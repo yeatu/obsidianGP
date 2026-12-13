@@ -85,6 +85,7 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
+    facet_assignment_sequence_key,
 )
 from .payload_chunks import SHA256_PREFIX_2_V1
 
