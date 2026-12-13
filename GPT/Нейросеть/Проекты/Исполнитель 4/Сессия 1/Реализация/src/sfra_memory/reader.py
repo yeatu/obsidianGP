@@ -1978,6 +1978,7 @@ class MemoryReader:
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         taxonomy = self._load_current_taxonomy(head, catalogue)
         candidate_v2 = catalogue.get("format") == "sfra.memory.catalogue.v2"
+        current_taxonomy_ref = catalogue.get("taxonomy")
         if candidate_v2:
             assignment_items = self._candidate_v2_facet_assignments(head, catalogue, taxonomy)
         else:
@@ -1998,6 +1999,22 @@ class MemoryReader:
         result: list[dict[str, Any]] = []
         for digest, assignment in assignment_items:
             target = assignment.get("target", {})
+            if candidate_v2:
+                assignment_taxonomy_ref = assignment.get("taxonomy")
+                if (
+                    not isinstance(current_taxonomy_ref, Mapping)
+                    or not isinstance(assignment_taxonomy_ref, Mapping)
+                    or assignment_taxonomy_ref.get("taxonomy_id")
+                    != current_taxonomy_ref.get("taxonomy_id")
+                    or assignment_taxonomy_ref.get("version")
+                    != current_taxonomy_ref.get("version")
+                    or assignment_taxonomy_ref.get("taxonomy_sha256")
+                    != current_taxonomy_ref.get("sha256")
+                ):
+                    # Validate historical records above, but this public
+                    # current-taxonomy listing must not present them as
+                    # assignments made under the active snapshot.
+                    continue
             if target_id is not None and target.get("target_id") != target_id:
                 continue
             if states is not None and assignment.get("state") not in states:
