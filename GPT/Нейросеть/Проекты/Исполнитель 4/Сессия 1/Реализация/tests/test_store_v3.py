@@ -11109,7 +11109,7 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
 
     proposal = _v3_assignment_with_taxonomy(
         taxonomy_sha,
-        value="artifact.kind.duplicate-root",
+        value="artifact.kind.one",
         created_at="2026-12-13T04:30:00Z",
     )
     first = store.append_record_v3(
