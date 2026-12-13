@@ -205,3 +205,60 @@ def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
             value,
             existing_assignments=[rule_proposal],
         )
+
+
+def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions() -> None:
+    confirmed_parent = assignment(state="confirmed")
+    confirmed_parent["assignment_id"] = "sha256:" + "a" * 64
+
+    superseded_marker = assignment(state="superseded")
+    superseded_marker["assignment_id"] = "sha256:" + "b" * 64
+    superseded_marker["supersedes"] = confirmed_parent["assignment_id"]
+
+    reopened_proposal = assignment(state="proposed")
+    reopened_proposal["assignment_id"] = "sha256:" + "c" * 64
+    reopened_proposal["supersedes"] = superseded_marker["assignment_id"]
+
+    terminal_parent = assignment(state="confirmed")
+    terminal_parent["assignment_id"] = "sha256:" + "d" * 64
+    terminal_marker = assignment(state="superseded")
+    terminal_marker["assignment_id"] = "sha256:" + "e" * 64
+    terminal_marker["supersedes"] = terminal_parent["assignment_id"]
+
+    candidates = [
+        {
+            "id": "reopened",
+            "facet_assignments": [
+                confirmed_parent,
+                superseded_marker,
+                reopened_proposal,
+            ],
+        },
+        {
+            "id": "terminal",
+            "facet_assignments": [terminal_parent, terminal_marker],
+        },
+    ]
+    query = [{"facet_id": "subject", "value": "person"}]
+
+    assert filter_candidates_by_facets(
+        candidates,
+        query,
+        states=("confirmed",),
+    ) == []
+    assert [
+        item["id"]
+        for item in filter_candidates_by_facets(
+            candidates,
+            query,
+            states=("superseded",),
+        )
+    ] == ["terminal"]
+    assert [
+        item["id"]
+        for item in filter_candidates_by_facets(
+            candidates,
+            query,
+            states=("proposed",),
+        )
+    ] == ["reopened"]
