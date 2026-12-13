@@ -691,3 +691,59 @@ def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
         O_DIRECTORY=2,
     )
     assert write_request_module._supports_open_dir_fd(platform) is True
+
+
+def test_regular_file_reader_normalizes_value_error_from_openat(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    original_open = write_request_module.os.open
+
+    def invalid_open(path, flags, *args, **kwargs):
+        if path == "payload.bin" and kwargs.get("dir_fd") is not None:
+            raise ValueError("embedded null byte")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", invalid_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+def test_regular_file_reader_normalizes_nul_in_path(tmp_path) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "bad\\x00name"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be inspected safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+def test_regular_file_reader_normalizes_symlink_loop_in_root(tmp_path) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    alternate = tmp_path / "alternate"
+    root.symlink_to(alternate, target_is_directory=True)
+    alternate.symlink_to(root, target_is_directory=True)
+    target = root / "requests" / "request.json"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox root path must not contain symlinks|inbox input could not be inspected safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
