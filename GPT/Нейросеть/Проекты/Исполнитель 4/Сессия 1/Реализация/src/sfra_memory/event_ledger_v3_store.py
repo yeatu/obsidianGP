@@ -1694,6 +1694,12 @@ def _preflight_taxonomy_snapshot_event_references(
         raise MemoryStoreError(
             "candidate taxonomy EventLedger writer is not pinned to the exact commit"
         )
+    indexed_event_count = writer.event_count
+    if indexed_event_count > MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION:
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger replay exceeds the public Auditor "
+            f"work-page limit of {MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION} EventRecords"
+        )
     if lineage_index is None:
         lineage_index = store._load_candidate_facet_assignment_lineage(
             commit_sha,
@@ -1704,12 +1710,6 @@ def _preflight_taxonomy_snapshot_event_references(
             raise MemoryStoreError(
                 "candidate taxonomy replay cannot proceed without an assignment lineage anchor"
             )
-    indexed_event_count = writer.event_count
-    if indexed_event_count > MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION:
-        raise MemoryStoreError(
-            "candidate taxonomy EventLedger replay exceeds the public Auditor "
-            f"work-page limit of {MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION} EventRecords"
-        )
     read_only_writer: EventLedgerV3IndexWriter | None = None
     payload_index = None
     if indexed_event_count == 0:
