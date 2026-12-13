@@ -463,6 +463,29 @@ def test_pinned_snapshot_detects_source_head_drift(tmp_path: Path):
         built.snapshot.verify_current()
 
 
+def test_rejects_workspace_with_symlinked_parent_before_creation(
+    tmp_path: Path,
+) -> None:
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    workspace_target = tmp_path / "workspace-target"
+    workspace_target.mkdir()
+    linked_parent = tmp_path / "workspace-link"
+    linked_parent.symlink_to(workspace_target, target_is_directory=True)
+    workspace = linked_parent / "runner-temp"
+
+    with pytest.raises(EphemeralSnapshotError) as captured:
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-workspace-parent-symlink",
+        )
+
+    assert captured.value.diagnostic_code == "EPHEMERAL_WORKSPACE_ERROR"
+    assert not (workspace_target / "runner-temp").exists()
+
+
 def test_rejects_workspace_inside_source_checkout(tmp_path: Path):
     checkout, source, source_sha = _source_checkout(tmp_path)
 
