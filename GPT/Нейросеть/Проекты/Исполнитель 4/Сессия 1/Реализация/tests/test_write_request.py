@@ -637,7 +637,7 @@ def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(tmp_pat
     original_open = write_request_module.os.open
 
     def swap_before_open(path, flags, *args, **kwargs):
-        if Path(path) == target:
+        if Path(path) == Path("payload.bin") and kwargs.get("dir_fd") is not None:
             target.unlink()
             target.symlink_to(outside)
         return original_open(path, flags, *args, **kwargs)
@@ -651,3 +651,39 @@ def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(tmp_pat
         match="inbox input could not be opened safely",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=16)
+
+def test_regular_file_reader_rejects_parent_directory_symlink_swap(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (nested / "payload.bin").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload.bin").write_bytes(b"outside")
+
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_parent_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == Path("nested") and kwargs.get("dir_fd") is not None and not swapped:
+            nested.rename(root / "nested-original")
+            nested.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_parent_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(
+            nested / "payload.bin",
+            root,
+            max_bytes=16,
+        )
+
+    assert swapped is True
