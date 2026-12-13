@@ -2137,6 +2137,7 @@ def _preflight_taxonomy_snapshot_event_references(
                                 ),
                                 prior_reference=prior_reference,
                                 use_prior_reference=True,
+                                event_sequence=expected_sequence,
                             )
                             if prior_reference is None:
                                 cardinality_first_references[group_key] = assignment_reference
