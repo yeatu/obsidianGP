@@ -344,6 +344,13 @@ def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
 def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError("node_refs must be a sequence")
+    values, _refs_bytes = _bounded_capture_json(
+        values,
+        label="node_refs",
+        maximum_bytes=MAX_REQUEST_BYTES,
+    )
+    if type(values) is not list:
+        raise CaptureError("node_refs must be a JSON array")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str, str | None]] = set()
     for index, item in enumerate(values):
@@ -374,6 +381,13 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
 def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
+    values, _refs_bytes = _bounded_capture_json(
+        values,
+        label=label,
+        maximum_bytes=MAX_REQUEST_BYTES,
+    )
+    if type(values) is not list:
+        raise CaptureError(f"{label} must be a JSON array")
     result: list[str] = []
     for index, value in enumerate(values):
         if index >= _MAX_CAPTURE_JSON_ITEMS:
