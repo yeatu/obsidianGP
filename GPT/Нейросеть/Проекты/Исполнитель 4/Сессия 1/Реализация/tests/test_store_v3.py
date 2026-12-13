@@ -13299,6 +13299,146 @@ def test_v3_reader_rejects_unlinked_same_value_cardinality_assignment() -> None:
         )
 
 
+
+def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
+    monkeypatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    group_count = 4
+    chain_length = 8
+    previous_by_group: dict[int, dict[str, Any]] = {}
+    total_assignments = 0
+
+    def append_assignment(group: int, chain_step: int) -> dict[str, Any]:
+        nonlocal total_assignments
+        target_id = f"artifact-reader-cardinality-group-{group}"
+        predecessor = previous_by_group.get(group)
+        created_at = f"2026-12-13T04:30:{total_assignments:02d}Z"
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model" if predecessor is None else "rule",
+            value="artifact.kind.one",
+            created_at=created_at,
+            supersedes=(
+                predecessor["assignment_id"]
+                if predecessor is not None
+                else None
+            ),
+        )
+        assignment["target"]["target_id"] = target_id
+        assignment["assignment_id"] = logical_record_id(
+            assignment,
+            "assignment_id",
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"store-v3-reader-multi-group-{total_assignments:03d}",
+                actor_type="assistant" if predecessor is None else "system",
+                actor_id="synthetic-model" if predecessor is None else "synthetic-rule-engine",
+            )
+        )
+        previous_by_group[group] = assignment
+        total_assignments += 1
+        return assignment
+
+    # Interleave independent chains so their active cardinality representatives
+    # coexist throughout replay. Passing every active assignment as validation
+    # context would grow with the number of target groups; the Reader must pass
+    # only the representative for the current (facet, target type, target ID).
+    for group in range(group_count):
+        append_assignment(group, 0)
+    for chain_step in range(1, chain_length):
+        for group in range(group_count):
+            append_assignment(group, chain_step)
+
+    assert total_assignments == group_count * chain_length
+
+    assignment_context_sizes: list[int] = []
+    transition_context_sizes: list[int] = []
+    original_validate_assignment = reader_module.validate_facet_assignment
+    original_validate_reopen = reader_module.validate_assignment_reopen_transition
+
+    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+        context = tuple(existing_assignments)
+        assignment_context_sizes.append(len(context))
+        assert len(context) <= 1
+        return original_validate_assignment(
+            assignment,
+            current_taxonomy,
+            existing_assignments=context,
+        )
+
+    def track_transition_context(
+        assignment,
+        existing_assignments,
+        *,
+        actor_type,
+        actor_id,
+        event_created_at,
+    ):
+        context = tuple(existing_assignments)
+        transition_context_sizes.append(len(context))
+        assert len(context) == 1
+        return original_validate_reopen(
+            assignment,
+            context,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_created_at=event_created_at,
+        )
+
+    monkeypatch.setattr(
+        reader_module,
+        "validate_facet_assignment",
+        track_assignment_context,
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_reopen_transition",
+        track_transition_context,
+    )
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(port.head, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    assignment_items = reader._candidate_v2_facet_assignments(
+        head,
+        current_catalogue,
+        current_taxonomy,
+    )
+
+    assert len(assignment_items) == total_assignments
+    assert assignment_context_sizes == (
+        [0] * group_count
+        + [1] * (total_assignments - group_count)
+    )
+    assert transition_context_sizes == [1] * (
+        group_count * (chain_length - 1)
+    )
+
+
 def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_snapshot() -> None:
     from collections.abc import Mapping
 
