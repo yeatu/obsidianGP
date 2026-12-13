@@ -104,6 +104,43 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
+_MAX_WRITE_MAPPING_ITEMS = 50_000
+
+
+def _copy_bounded_write_mapping(
+    value: Mapping[str, Any],
+    *,
+    label: str,
+) -> dict[str, Any]:
+    """Copy an untrusted write Mapping with a hard item ceiling.
+
+    Do not trust __len__, keys(), items(), or str-subclass hash/equality:
+    iterate explicitly, normalize each key to its builtin string value, and
+    reject duplicate serialized names before reading the associated value.
+    """
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    copied: dict[str, Any] = {}
+    try:
+        iterator = iter(value)
+        for key in iterator:
+            if len(copied) >= _MAX_WRITE_MAPPING_ITEMS:
+                raise ValueError(
+                    f"{label} exceeds the configured object member-count limit"
+                )
+            if not isinstance(key, str):
+                raise ValueError(f"{label} contains a non-string or duplicate key")
+            canonical_key = str.__str__(key)
+            if canonical_key in copied:
+                raise ValueError(f"{label} contains a non-string or duplicate key")
+            copied[canonical_key] = value[key]
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError(f"{label} could not be enumerated safely") from None
+    return copied
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
@@ -1947,6 +1984,7 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
+        record = _copy_bounded_write_mapping(record, label="record")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -1971,7 +2009,7 @@ class MemoryStore:
         if event_type not in _EVENT_TYPES:
             raise ValueError("unsupported event type")
 
-        supplied = dict(record)
+        supplied = record
         computed_logical_id = logical_record_id(supplied, id_field)
         existing_id = supplied.get(id_field)
         if existing_id is not None and existing_id != computed_logical_id:
@@ -1983,7 +2021,11 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
-        extra_objects = dict(additional_objects or {})
+        extra_objects = (
+            _copy_bounded_write_mapping(additional_objects, label="additional objects")
+            if additional_objects is not None
+            else {}
+        )
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
@@ -2189,6 +2231,7 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
+        record = _copy_bounded_write_mapping(record, label="record")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
@@ -2220,7 +2263,7 @@ class MemoryStore:
         else:
             event_type = default_event_type
 
-        supplied = dict(record)
+        supplied = record
         computed_logical_id = logical_record_id(supplied, id_field)
         existing_id = supplied.get(id_field)
         if existing_id is not None and existing_id != computed_logical_id:
@@ -2234,7 +2277,11 @@ class MemoryStore:
 
         if additional_objects is not None and not isinstance(additional_objects, Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
-        extra_objects = dict(additional_objects or {})
+        extra_objects = (
+            _copy_bounded_write_mapping(additional_objects, label="additional objects")
+            if additional_objects is not None
+            else {}
+        )
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin",
