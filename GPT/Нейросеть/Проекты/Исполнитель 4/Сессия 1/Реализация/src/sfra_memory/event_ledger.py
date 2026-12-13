@@ -3217,7 +3217,9 @@ def audit_event_ledger_stream(
                             if prior_reference is None:
                                 cardinality_first_references[group_key] = assignment_reference
                                 facet_assignment_cardinality_groups_verified += 1
-                            cardinality_current_references[group_key] = assignment_reference
+                                cardinality_current_references[group_key] = assignment_reference
+                            elif first_id_reference.sequence == sequence:
+                                cardinality_current_references[group_key] = assignment_reference
                     except FacetAssignmentLineageError as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
