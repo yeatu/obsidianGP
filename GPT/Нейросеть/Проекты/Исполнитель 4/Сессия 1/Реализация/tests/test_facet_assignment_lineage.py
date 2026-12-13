@@ -645,3 +645,110 @@ def test_lineage_strict_json_normalizes_canonical_serialization_recursion(
             b'{"value":1}',
             "synthetic lineage",
         )
+
+def test_v2_successor_edge_and_review_decision_counts_read_and_upgrade_v1() -> None:
+    port = MemoryPort()
+    index = make_index()
+    first_id = sha(b"first-assignment-id")
+    second_id = sha(b"reviewed-assignment-id")
+
+    index.append_assignment_event(
+        sequence=2,
+        event_sha256=sha(b"first-assignment-event"),
+        assignment_sha256=sha(b"first-assignment-object"),
+        assignment_id=first_id,
+    )
+    index.append_assignment_event(
+        sequence=5,
+        event_sha256=sha(b"reviewed-assignment-event"),
+        assignment_sha256=sha(b"reviewed-assignment-object"),
+        assignment_id=second_id,
+        predecessor_assignment_id=first_id,
+        review_decision=True,
+    )
+    root_v2, _ = persist(index, port)
+    descriptor_v2 = json.loads(root_v2)
+    assert descriptor_v2["format"] == "sfra.memory.facet-assignment-lineage-index.v2"
+    assert descriptor_v2["schema_version"] == 2
+    assert descriptor_v2["successor_edge_count"] == 1
+    assert descriptor_v2["review_decision_count"] == 1
+
+    # Recreate the exact v1 descriptor shape over the same persisted B+ roots.
+    # A v1 sidecar had only owner-review successors, so its two counters coincide.
+    descriptor_v1 = dict(descriptor_v2)
+    descriptor_v1["format"] = "sfra.memory.facet-assignment-lineage-index.v1"
+    descriptor_v1["schema_version"] = 1
+    descriptor_v1["reviewed_successor_count"] = descriptor_v1.pop("review_decision_count")
+    descriptor_v1["reviewed_successor_key"] = descriptor_v1.pop("successor_edge_key")
+    descriptor_v1["reviewed_successor_root"] = descriptor_v1.pop("successor_edge_root")
+    descriptor_v1.pop("successor_edge_count")
+    legacy_root = canonical_json_bytes(descriptor_v1)
+    legacy_root_sha = content_digest(legacy_root)
+    port.files[facet_assignment_lineage_root_path(legacy_root_sha)] = legacy_root
+
+    event_root_sha = sha(b"legacy-event-ledger-root")
+    legacy_head = canonical_json_bytes(
+        {
+            "assignment_event_count": 2,
+            "event_count": 5,
+            "event_ledger_root_sha256": event_root_sha,
+            "format": "sfra.memory.facet-assignment-lineage-head.v1",
+            "lineage_root_path": facet_assignment_lineage_root_path(legacy_root_sha),
+            "lineage_root_sha256": legacy_root_sha,
+            "schema_version": 1,
+        }
+    )
+    validate_facet_assignment_lineage_head(
+        legacy_head,
+        expected_event_count=5,
+        expected_event_ledger_root_sha256=event_root_sha,
+    )
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        legacy_root,
+    )
+    assert reopened.successor_edge_count == 1
+    assert reopened.reviewed_successor_count == 1
+
+    # A proposal continuation is a successor edge, but not an owner review.
+    reopened.append_assignment_event(
+        sequence=8,
+        event_sha256=sha(b"continuation-event"),
+        assignment_sha256=sha(b"continuation-object"),
+        assignment_id=sha(b"continuation-id"),
+        predecessor_assignment_id=second_id,
+        review_decision=False,
+    )
+    assert reopened.successor_edge_count == 2
+    assert reopened.reviewed_successor_count == 1
+
+    upgraded_root, _ = persist(reopened, port)
+    upgraded = json.loads(upgraded_root)
+    assert upgraded["format"] == "sfra.memory.facet-assignment-lineage-index.v2"
+    assert upgraded["schema_version"] == 2
+    assert upgraded["successor_edge_count"] == 2
+    assert upgraded["review_decision_count"] == 1
+
+    upgraded_head = build_facet_assignment_lineage_head(
+        event_count=8,
+        event_ledger_root_sha256=event_root_sha,
+        lineage_root_bytes=upgraded_root,
+    )
+    parsed_head = json.loads(upgraded_head)
+    assert parsed_head["format"] == "sfra.memory.facet-assignment-lineage-head.v2"
+    assert parsed_head["schema_version"] == 2
+    validate_facet_assignment_lineage_head(
+        upgraded_head,
+        expected_event_count=8,
+        expected_event_ledger_root_sha256=event_root_sha,
+    )
+
+    upgraded_reader = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        upgraded_root,
+    )
+    assert upgraded_reader.successor_edge_count == 2
+    assert upgraded_reader.reviewed_successor_count == 1
