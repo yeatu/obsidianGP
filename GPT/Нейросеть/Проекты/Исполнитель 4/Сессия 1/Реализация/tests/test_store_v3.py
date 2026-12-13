@@ -10799,6 +10799,42 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
 
+    # The public Reader must apply the same terminal-slot semantics as Store
+    # and Auditor: consumed historical values no longer occupy cardinality one.
+    from sfra_memory.facet_engine import filter_candidates_by_facets
+    from sfra_memory.reader import MemoryReader
+
+    reader = MemoryReader(port)
+    reader_head, reader_catalogue = reader._snapshot(
+        reopened_result.commit_sha,
+        allow_v2=True,
+    )
+    reader_taxonomy = reader._load_current_taxonomy(reader_head, reader_catalogue)
+    reader_assignments = reader._candidate_v2_facet_assignments(
+        reader_head,
+        reader_catalogue,
+        reader_taxonomy,
+    )
+    reader_candidate = {
+        "facet_assignments": [assignment for _digest, assignment in reader_assignments]
+    }
+    verified_successors = reader._validated_assignment_successor_ids[reader_head]
+    assert len(verified_successors) == 3
+    assert filter_candidates_by_facets(
+        [reader_candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        taxonomy=reader_taxonomy,
+        validated_successor_assignment_ids=verified_successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [reader_candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+        states=("proposed",),
+        taxonomy=reader_taxonomy,
+        validated_successor_assignment_ids=verified_successors,
+    ) == [reader_candidate]
+
     # Replays of every historical node remain idempotent after the chain has
     # advanced. In particular, cardinality validation must use each replay's
     # original EventLedger sequence, not the current HEAD sequence.
