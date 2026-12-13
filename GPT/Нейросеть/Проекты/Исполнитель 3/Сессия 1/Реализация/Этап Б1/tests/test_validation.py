@@ -383,7 +383,9 @@ def test_literal_task_marker_handles_multiline_nested_raw_text_opening_attribute
 
 def test_literal_task_marker_clears_nested_raw_text_state_after_pending_outer_close():
     raw_text = (
-        "<div><script></script></div\n"
+        "<div>\n"
+        "<script>\n"
+        "</script></div\n"
         ">\n"
         "- [ ] visible after pending outer close\n"
         "<div>\n"
