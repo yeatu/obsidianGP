@@ -499,3 +499,20 @@ def test_literal_task_marker_still_recognizes_outer_close_after_nested_raw_text_
     )
 
     assert has_literal_task_marker(raw_text, ("- [ ]",))
+
+
+def test_literal_task_marker_finds_raw_text_close_after_unfinished_tag_like_content():
+    raw_text = (
+        "<div>\n"
+        "<script>\n"
+        'const example = "<div class="\n'
+        "</script><!-- </div> -->\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
