@@ -207,9 +207,15 @@ def _iter_canonical_json_bytes(
         if task_kind == "dict-next":
             _kind, mapping, keys, index, depth = task
             if index >= len(keys):
-                if dict.__len__(mapping) != len(keys):
+                if (
+                    dict.__len__(mapping) != len(keys)
+                    or any(
+                        not dict.__contains__(mapping, key)
+                        for key in keys
+                    )
+                ):
                     raise RuntimeError(
-                        "object changed size during canonical JSON serialization"
+                        "object keys changed during canonical JSON serialization"
                     )
                 active_containers.remove(id(mapping))
                 yield emit(b"}")

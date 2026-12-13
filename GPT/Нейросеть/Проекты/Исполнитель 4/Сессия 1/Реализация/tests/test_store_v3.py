@@ -7472,12 +7472,19 @@ def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
 )
 @pytest.mark.parametrize(
     "mutation_kind",
-    ["mapping-delete", "sequence-shrink", "mapping-add", "sequence-append"],
+    [
+        "mapping-delete",
+        "sequence-shrink",
+        "mapping-add",
+        "sequence-append",
+        "mapping-replace",
+    ],
     ids=[
         "mapping-key-deletion",
         "sequence-shrink",
         "mapping-key-addition",
         "sequence-append",
+        "same-size-mapping-key-replacement-after-read",
     ],
 )
 def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before_commit(
@@ -7509,7 +7516,20 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
         # second fragment arrives after the key snapshot; for lists, the
         # opener is emitted after the initial item count has been captured.
         yield next(iterator)
-        if mutation_kind.startswith("mapping-"):
+        if mutation_kind == "mapping-replace":
+            # "attachments" is the first sorted key and is serialized before
+            # this mutation. Replacing it with a new key keeps dict.__len__
+            # unchanged, so the finalizer must compare the original key set,
+            # not only its count.
+            for fragment in iterator:
+                yield fragment
+                if fragment == b"]":
+                    value[0].pop("attachments")
+                    value[0]["zz_replacement"] = []
+                    break
+            else:
+                raise AssertionError("attachments value was not serialized")
+        elif mutation_kind.startswith("mapping-"):
             yield next(iterator)
             if mutation_kind == "mapping-delete":
                 value[0].pop("speaker_id")
@@ -7530,6 +7550,8 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="bounded transcript mutation regression")
+    if mutation_kind == "mapping-replace":
+        interaction["entries"][0]["attachments"] = []
 
     expected_error = (
         "interaction transcript changed while bounded size and digest were being measured"
