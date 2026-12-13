@@ -1309,8 +1309,13 @@ class MemoryReader:
             return []
 
         provenance = self._load_candidate_assignment_event_context(head, len(digests))
+        # Keep the complete immutable history for predecessor/provenance checks,
+        # but track only assignments whose cardinality-one slot is still active.
+        # A verified successor consumes its predecessor; terminal rejected or
+        # superseded records do not continue occupying the slot.
         prior: list[Mapping[str, Any]] = []
         prior_by_id: dict[str, Mapping[str, Any]] = {}
+        active_prior_by_id: dict[str, Mapping[str, Any]] = {}
         result: list[tuple[str, dict[str, Any]]] = []
         validated_successors: set[str] = set()
         observed_edges = 0
@@ -1341,7 +1346,7 @@ class MemoryReader:
                 validate_facet_assignment(
                     assignment,
                     taxonomy,
-                    existing_assignments=prior,
+                    existing_assignments=tuple(active_prior_by_id.values()),
                 )
             except FacetValidationError:
                 raise MemoryReadError(
@@ -1389,8 +1394,14 @@ class MemoryReader:
                 if predecessor_reference.assignment_sha256 != digest or predecessor_reference.sequence != reference.sequence:
                     raise MemoryReadError("candidate facet-assignment successor reference is inconsistent")
                 validated_successors.add(assignment["assignment_id"])
+                # Only a lineage-verified successor can retire a predecessor
+                # from cardinality evaluation. Keep the predecessor in history
+                # so subsequent transitions can still prove its exact lineage.
+                active_prior_by_id.pop(predecessor_id, None)
             if assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}:
                 observed_reviews += 1
+            if assignment.get("state") in {"proposed", "confirmed", "disputed"}:
+                active_prior_by_id[assignment["assignment_id"]] = assignment
 
             prior.append(assignment)
             prior_by_id[assignment["assignment_id"]] = assignment
