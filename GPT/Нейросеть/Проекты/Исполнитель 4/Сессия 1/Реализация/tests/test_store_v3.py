@@ -11085,3 +11085,35 @@ def test_v3_streaming_encoder_rejects_cyclic_list_containers():
         match="circular JSON container reference",
     ):
         list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=1024))
+
+def test_v3_high_level_interaction_normalizes_record_identity_recursion_before_commit() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+
+    # The streaming transcript encoder accepts this depth (its independent
+    # ceiling is 4,096), but canonical logical-record identity still uses the
+    # bounded recursive JSON serializer and must fail closed at this boundary.
+    nested: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(1_500):
+        nested = {"value": nested}
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "nested": nested,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-record-identity-recursion-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
