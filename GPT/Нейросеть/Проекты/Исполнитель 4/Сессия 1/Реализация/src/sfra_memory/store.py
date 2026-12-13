@@ -114,6 +114,7 @@ def _iter_canonical_json_bytes(
     value: Any,
     *,
     maximum_bytes: int | None = None,
+    require_builtin_containers: bool = False,
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -126,6 +127,8 @@ def _iter_canonical_json_bytes(
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
+    if type(require_builtin_containers) is not bool:
+        raise ValueError("require_builtin_containers must be a boolean")
 
     emitted_bytes = 0
 
@@ -275,6 +278,10 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
+            if require_builtin_containers and type(item) is not dict:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
                 raise CanonicalizationError(
                     "maximum JSON nesting depth "
@@ -308,6 +315,10 @@ def _iter_canonical_json_bytes(
             yield emit(b"{")
             pending.append(("dict-next", item, keys, 0, depth))
         elif isinstance(item, list):
+            if require_builtin_containers and type(item) is not list:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
                 raise CanonicalizationError(
                     "maximum JSON nesting depth "
@@ -323,6 +334,10 @@ def _iter_canonical_json_bytes(
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
         elif isinstance(item, tuple):
+            if require_builtin_containers:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
                 raise CanonicalizationError(
                     "maximum JSON nesting depth "
@@ -352,6 +367,7 @@ def _candidate_v3_interaction_entries_identity(
         for fragment in _iter_canonical_json_bytes(
             entries,
             maximum_bytes=_MAX_ARTIFACT_BYTES,
+            require_builtin_containers=True,
         ):
             if len(fragment) > _MAX_ARTIFACT_BYTES - total_bytes:
                 raise MemoryStoreError(
@@ -376,7 +392,11 @@ def _build_candidate_v3_interaction_manifest(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build bounded, distinct-size chunks from a second canonical serialization pass."""
     lengths = _candidate_v3_chunk_lengths(total_bytes)
-    fragments = iter(_iter_canonical_json_bytes(entries, maximum_bytes=total_bytes))
+    fragments = iter(_iter_canonical_json_bytes(
+        entries,
+        maximum_bytes=total_bytes,
+        require_builtin_containers=True,
+    ))
     pending = b""
     pending_offset = 0
     aggregate = hashlib.sha256()
@@ -2986,16 +3006,21 @@ class MemoryStore:
             interaction["entries"] = []
             interaction["transcript_payload"] = manifest
 
-        return self.append_record_v3(
-            interaction,
-            record_kind="interaction_record",
-            event_id=event_id,
-            actor_type=actor_type,
-            actor_id=actor_id,
-            created_at=created_at,
-            target_type="interaction",
-            additional_objects=additional_objects,
-        )
+        try:
+            return self.append_record_v3(
+                interaction,
+                record_kind="interaction_record",
+                event_id=event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                created_at=created_at,
+                target_type="interaction",
+                additional_objects=additional_objects,
+            )
+        except CanonicalizationError:
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
 
     def append_artifact_payload_v3(
         self,
