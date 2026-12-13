@@ -45,6 +45,15 @@ _ARTIFACT_KINDS = {
 class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
 
+def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("E1 manifest contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
 
 def _timestamp(value: str | None) -> str:
     if value is None:
@@ -438,9 +447,14 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 verifier did not return a manifest mapping")
     manifest_bytes = manifest_path.read_bytes()
     try:
-        manifest = json.loads(manifest_bytes.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise CaptureError("E1 manifest is not valid UTF-8 JSON") from None
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_manifest_pairs,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise CaptureError(
+            "E1 manifest is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
     if not isinstance(manifest, dict) or dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
     database_bytes = database_path.read_bytes()
