@@ -396,6 +396,7 @@ def _copy_v3_high_level_record_mapping(
     if not isinstance(record, Mapping):
         raise MemoryStoreError("candidate v3 record must be a mapping")
     copied: dict[str, Any] = {}
+    minimum_object_bytes = 1
     try:
         for key in record:
             if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
@@ -406,6 +407,13 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
+            # Bound aggregate key-copy allocation before materializing builtin
+            # strings from caller-controlled str subclasses. This is a
+            # conservative lower bound for braces, quotes, colons, commas and
+            # one-byte minimum values in the eventual JSON object.
+            minimum_object_bytes += 5 + str.__len__(key)
+            if minimum_object_bytes > MAX_BLOB_BYTES:
+                raise MemoryStoreError("record exceeds the single-object size limit")
             # Normalize str subclasses with the builtin implementation before
             # duplicate detection. A hostile subclass can override __hash__ and
             # __eq__ so two keys with identical JSON text occupy distinct dict
