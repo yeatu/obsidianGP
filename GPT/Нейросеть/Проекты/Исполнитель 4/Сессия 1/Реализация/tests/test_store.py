@@ -4893,7 +4893,7 @@ def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalizatio
         )
 
 
-def test_bounded_json_copy_uses_utf8_codepoint_lower_bound_without_false_rejection() -> None:
+def test_bounded_json_copy_uses_utf8_width_without_false_rejection() -> None:
     from sfra_memory.store import _copy_bounded_json_value
 
     value = {"text": "é" * 20}
@@ -4906,8 +4906,13 @@ def test_bounded_json_copy_uses_utf8_codepoint_lower_bound_without_false_rejecti
     assert type(copied["text"]) is str
 
 
-def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit() -> None:
-    port = FakeGitDataPort()
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit(
+    writer_version: str,
+) -> None:
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    append = store.append_record if writer_version == "v1" else store.append_record_v2
     record = {
         "format": "sfra.knowledge-record.v1",
         "schema_version": 1,
@@ -4917,10 +4922,10 @@ def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit() -> 
     }
 
     with pytest.raises(ValueError, match="configured JSON byte limit"):
-        MemoryStore(port).append_record(
+        append(
             record,
             record_kind="knowledge_record",
-            event_id="bounded-copy-preflight-oversized-record",
+            event_id=f"bounded-copy-preflight-oversized-record-{writer_version}",
             actor_type="assistant",
             actor_id="synthetic-test",
             created_at=record["created_at"],
@@ -4973,7 +4978,7 @@ def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
 
     class OneItem(Mapping):
         def __iter__(self):
-            yield OversizedKey("k" * 100)
+            yield OversizedKey("я" * 10)
 
         def __len__(self):
             return 1
