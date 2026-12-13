@@ -831,6 +831,87 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
     assert port.head == before == first.commit_sha
     assert len(port.snapshots) == 2
 
+def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
+    from collections.abc import Mapping
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated = 0
+
+        def __iter__(self):
+            for index in range(60_000):
+                self.iterated += 1
+                yield f"field-{index}"
+
+        def __getitem__(self, key):
+            return 0
+
+        def __len__(self):
+            return 1
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            record,
+            event_id="store-v3-high-level-interaction-mapping-bound",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert record.iterated == 50_001
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_artifact_bounds_record_mapping_before_copying():
+    from collections.abc import Mapping
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated = 0
+
+        def __iter__(self):
+            for index in range(60_000):
+                self.iterated += 1
+                yield f"field-{index}"
+
+        def __getitem__(self, key):
+            return 0
+
+        def __len__(self):
+            return 1
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_artifact_payload_v3(
+            record,
+            b"synthetic artifact bytes",
+            event_id="store-v3-high-level-artifact-mapping-bound",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert record.iterated == 50_001
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_bounds_caller_record_mapping_before_copying():
     from collections.abc import Mapping
 
