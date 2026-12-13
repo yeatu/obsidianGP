@@ -12060,3 +12060,98 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+
+
+def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_order() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            first,
+            "store-v3-reader-digest-order-first",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    # Find a valid successor whose object digest sorts before its predecessor.
+    # The catalogue family is a B+ mapping keyed by digest, so this makes the
+    # page order deliberately opposite to the authenticated EventLedger order.
+    successor = None
+    successor_sha = None
+    for attempt in range(256):
+        candidate = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value=first["value"],
+            created_at=f"2026-12-13T04:{1 + attempt // 60:02d}:{attempt % 60:02d}Z",
+            supersedes=first["assignment_id"],
+        )
+        candidate_sha = content_digest(canonical_json_bytes(candidate))
+        if candidate_sha < first_result.object_sha256:
+            successor = candidate
+            successor_sha = candidate_sha
+            break
+    assert successor is not None
+    assert successor_sha is not None
+    assert successor_sha < first_result.object_sha256
+
+    successor_result = store.append_record_v3(
+        **_v3_assignment_args(
+            successor,
+            "store-v3-reader-digest-order-successor",
+            actor_type="system",
+            actor_id="synthetic-rule-engine",
+        )
+    )
+    assert [first_result.sequence, successor_result.sequence] == [1, 2]
+
+    reader = MemoryReader(port)
+    head, catalogue = reader._snapshot(
+        successor_result.commit_sha,
+        allow_v2=True,
+    )
+    taxonomy = reader._load_current_taxonomy(head, catalogue)
+    catalogue_digests = reader._catalogue_family_digests(
+        head,
+        catalogue,
+        "facet_assignments",
+        maximum=100,
+    )
+    assert catalogue_digests == [
+        successor_result.object_sha256,
+        first_result.object_sha256,
+    ]
+
+    assignments = reader._candidate_v2_facet_assignments(
+        head,
+        catalogue,
+        taxonomy,
+        digests=catalogue_digests,
+    )
+    assert [record["assignment_id"] for _digest, record in assignments] == [
+        first["assignment_id"],
+        successor["assignment_id"],
+    ]
+    assert [digest for digest, _record in assignments] == [
+        first_result.object_sha256,
+        successor_result.object_sha256,
+    ]
+    assert reader._validated_assignment_successor_ids[head] == frozenset({
+        successor["assignment_id"],
+    })
+
