@@ -207,15 +207,40 @@ def test_relation_revision_chain_and_both_endpoints_must_resolve():
 
     missing_endpoint = EntityRegistryStreamAudit()
     missing_endpoint.add_knowledge_record(entity_a)
-    missing_endpoint.add_knowledge_record(
-        relation_record(
-            entity_a["body"]["entity"]["entity_id"],
-            "ent:" + "0" * 64,
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="endpoint entities must appear earlier in the EventLedger",
+    ):
+        missing_endpoint.add_knowledge_record(
+            relation_record(
+                entity_a["body"]["entity"]["entity_id"],
+                "ent:" + "0" * 64,
+            )
         )
-    )
-    with pytest.raises(EntityRegistryStreamAuditError, match="missing from this memory snapshot"):
-        missing_endpoint.validate()
 
+
+
+def test_relation_endpoints_must_precede_the_relation_event() -> None:
+    entity_a = entity_record("ordered-relation-a", "A")
+    entity_b = entity_record("ordered-relation-b", "B")
+    relation = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+    )
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(entity_a)
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="endpoint entities must appear earlier in the EventLedger",
+    ):
+        audit.add_knowledge_record(relation)
+
+    # A rejected Relation is not retained as partial audit state.
+    assert audit.relation_revision_count == 0
+    audit.add_knowledge_record(entity_b)
+    audit.add_knowledge_record(relation)
+    assert audit.validate()["relation_count"] == 1
 
 def test_invalid_entity_identity_descriptor_is_rejected_before_metadata_is_retained():
     record = entity_record("entity-invalid", "Invalid")
