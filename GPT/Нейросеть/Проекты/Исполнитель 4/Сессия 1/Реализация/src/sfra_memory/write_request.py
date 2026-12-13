@@ -109,16 +109,38 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
     if not resolved.is_file():
         raise MemoryWriteRequestError("inbox input is not a regular file")
 
-    # Pin the checked file to one descriptor. O_NOFOLLOW closes the final-
-    # component symlink race; the byte cap is enforced by read(max_bytes + 1),
-    # not only by a pre-read stat that could become stale.
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # On POSIX, pin the root and each child directory with openat/O_NOFOLLOW.
+    # This prevents a checked parent directory from being swapped for a
+    # symlink after the lexical/realpath checks and before the file is opened.
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    supports_dir_fd = os.name == "posix" and os.open in getattr(os, "supports_dir_fd", set())
+    root_descriptor = None
+    owned_parent_descriptor = None
+    descriptor = None
     try:
-        descriptor = os.open(resolved, flags)
-    except OSError:
-        raise MemoryWriteRequestError("inbox input could not be opened safely") from None
+        if supports_dir_fd:
+            root_descriptor = os.open(root_abs.anchor, directory_flags)
+            for part in root_abs.parts[1:]:
+                next_descriptor = os.open(part, directory_flags, dir_fd=root_descriptor)
+                os.close(root_descriptor)
+                root_descriptor = next_descriptor
+            current_directory = root_descriptor
+            for part in relative.parts[:-1]:
+                next_descriptor = os.open(part, directory_flags, dir_fd=current_directory)
+                if owned_parent_descriptor is not None:
+                    os.close(owned_parent_descriptor)
+                owned_parent_descriptor = next_descriptor
+                current_directory = next_descriptor
+            descriptor = os.open(relative.parts[-1], file_flags, dir_fd=current_directory)
+        else:
+            descriptor = os.open(resolved, file_flags)
 
-    try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise MemoryWriteRequestError("inbox input is not a regular file")
@@ -143,9 +165,14 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             raise MemoryWriteRequestError("inbox input size is outside the configured limit")
         return data
     except OSError:
-        raise MemoryWriteRequestError("inbox input could not be read safely") from None
+        raise MemoryWriteRequestError("inbox input could not be opened or read safely") from None
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
+        if owned_parent_descriptor is not None:
+            os.close(owned_parent_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
 
 
 def _schema() -> dict[str, Any]:
