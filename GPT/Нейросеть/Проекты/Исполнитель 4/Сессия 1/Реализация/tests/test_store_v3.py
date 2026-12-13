@@ -5139,6 +5139,10 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     invalid = dict(proposal)
     invalid["state"] = state
     invalid["supersedes"] = proposal["assignment_id"]
+    if state == "proposed":
+        # A same-value proposal successor is valid; a different value cannot
+        # bypass the active cardinality-one predecessor.
+        invalid["value"] = "artifact.kind.two"
     invalid["assignment_id"] = logical_record_id(invalid, "assignment_id")
     with pytest.raises(MemorySchemaError, match="candidate v3"):
         store.append_record_v3(
