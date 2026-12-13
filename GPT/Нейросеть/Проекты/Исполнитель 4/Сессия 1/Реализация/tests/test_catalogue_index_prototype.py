@@ -957,6 +957,25 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
         tree.get(invalid_key)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("kind", "corruption", "message"),
+    [
+        pytest.param("ordered", "child_sha", "index child identity/count is invalid", id="ordered-child-sha"),
+        pytest.param("mapping", "child_sha", "index child identity/count is invalid", id="mapping-child-sha"),
+        pytest.param("membership", "child_count_bool", "index child identity/count is invalid", id="membership-child-count-bool"),
+        pytest.param("ordered", "child_count_zero", "index child identity/count is invalid", id="ordered-child-count-zero"),
+        pytest.param("ordered", "ordered_min_type", "ordered child count/range descriptor is invalid or non-contiguous", id="ordered-min-type"),
+        pytest.param("ordered", "ordered_count_mismatch", "ordered child count/range descriptor is invalid or non-contiguous", id="ordered-count-mismatch"),
+        pytest.param("ordered", "ordered_gap", "ordered child ranges are not contiguous", id="ordered-gap"),
+        pytest.param("ordered", "ordered_max_before_min", "ordered child count/range descriptor is invalid or non-contiguous", id="ordered-max-before-min"),
+        pytest.param("mapping", "mapping_min_invalid", "mapping child range descriptor is invalid", id="mapping-min-invalid"),
+        pytest.param("membership", "membership_max_invalid", "membership child range descriptor is invalid", id="membership-max-invalid"),
+        pytest.param("ordered", "extra_field", "index child descriptor is malformed", id="child-extra-field"),
+        pytest.param("ordered", "one_child", "index internal node fanout is invalid", id="internal-node-one-child"),
+        pytest.param("ordered", "fanout_overflow", "index internal node fanout is invalid", id="internal-node-fanout-overflow"),
+        pytest.param("membership", "overlap", "membership child ranges overlap", id="membership-overlapping-child-ranges"),
+    ],
+)
 def test_persisted_point_lookup_rejects_malformed_child_descriptors_before_child_refs(
     kind: str,
     corruption: str,
