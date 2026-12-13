@@ -558,9 +558,7 @@ def test_v2_entity_registry_accepts_exact_hash_of_prior_typed_revision(
         stable_id = original["body"]["entity"]["entity_id"]
         records = [original, latest]
         assignment = _assignment(stable_id)
-        result_accessor = lambda reader: reader.list_entity_registry(commit_sha=COMMIT)[
-            "entities"
-        ][0]["facet_assignments"]
+        projection_key = "entities"
     else:
         left = _entity_record("fixture/content-hash/relation-left", "Synthetic Left")
         right = _entity_record("fixture/content-hash/relation-right", "Synthetic Right")
@@ -582,16 +580,18 @@ def test_v2_entity_registry_accepts_exact_hash_of_prior_typed_revision(
             facet_id="relation.kind",
             value="membership",
         )
-        result_accessor = lambda reader: reader.list_entity_relations(
-            left["body"]["entity"]["entity_id"],
-            direction="outgoing",
-            commit_sha=COMMIT,
-        )["relations"][0]["facet_assignments"]
+        projection_key = "relations"
 
     assignment["target"]["content_hash"] = content_digest(canonical_json_bytes(original))
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     reader = MemoryReader(_registry_port(records, [assignment]))
-    assert result_accessor(reader) == [assignment]
+    snapshot = reader._entity_registry_snapshot(COMMIT)
+
+    original_item = snapshot["item_by_record_id"][original["record_id"]]
+    latest_item = snapshot["item_by_record_id"][latest["record_id"]]
+    assert original_item["facet_assignments"] == [assignment]
+    assert latest_item["facet_assignments"] == []
+    assert snapshot["registry"][projection_key][stable_id]["record_id"] == latest["record_id"]
 
 
 @pytest.mark.parametrize("target_type", ["entity", "relation"])
@@ -600,26 +600,45 @@ def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
 ) -> None:
     if target_type == "entity":
         entity = _entity_record("fixture/content-hash/mismatch-entity", "Synthetic Entity")
+        unrelated = _entity_record(
+            "fixture/content-hash/mismatch-unrelated-entity",
+            "Synthetic Unrelated Entity",
+        )
         stable_id = entity["body"]["entity"]["entity_id"]
-        records = [entity]
+        records = [entity, unrelated]
+        wrong_revision_hash = content_digest(canonical_json_bytes(unrelated))
         assignment = _assignment(stable_id)
     else:
         left = _entity_record("fixture/content-hash/mismatch-relation-left", "Synthetic Left")
         right = _entity_record("fixture/content-hash/mismatch-relation-right", "Synthetic Right")
+        other_left = _entity_record(
+            "fixture/content-hash/mismatch-relation-other-left",
+            "Synthetic Other Left",
+        )
+        other_right = _entity_record(
+            "fixture/content-hash/mismatch-relation-other-right",
+            "Synthetic Other Right",
+        )
         relation = _relation_record(
             "member_of",
             left["body"]["entity"]["entity_id"],
             right["body"]["entity"]["entity_id"],
         )
+        unrelated_relation = _relation_record(
+            "member_of",
+            other_left["body"]["entity"]["entity_id"],
+            other_right["body"]["entity"]["entity_id"],
+        )
         stable_id = relation["body"]["relation"]["relation_id"]
-        records = [left, right, relation]
+        records = [left, right, other_left, other_right, relation, unrelated_relation]
+        wrong_revision_hash = content_digest(canonical_json_bytes(unrelated_relation))
         assignment = _assignment(
             stable_id,
             target_type="relation",
             facet_id="relation.kind",
             value="membership",
         )
-    assignment["target"]["content_hash"] = "sha256:" + "f" * 64
+    assignment["target"]["content_hash"] = wrong_revision_hash
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     reader = MemoryReader(_registry_port(records, [assignment]))
 
