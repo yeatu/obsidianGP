@@ -810,3 +810,29 @@ def test_legacy_v2_reader_rejects_unindexed_superseded_state() -> None:
             commit_sha=COMMIT,
         )
 
+def test_legacy_v2_reader_rejects_missing_event_ledger_head_when_catalogue_declares_it() -> None:
+    entity = _entity_record(
+        "fixture/legacy-v2/missing-event-ledger-head",
+        "Synthetic ledger-backed catalogue",
+    )
+    target_id = entity["body"]["entity"]["entity_id"]
+    assignment = _assignment(target_id)
+    port = _registry_port([entity], [assignment])
+
+    # Remove both authenticated sidecar entry points but retain the catalogue
+    # declaration. This is a damaged ledger-backed snapshot, not a legacy V2
+    # snapshot that genuinely predates EventLedger.
+    del port.files["memory/v1/ledger/v2/HEAD.json"]
+    del port.files["memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json"]
+
+    with pytest.raises(
+        MemoryReadError,
+        match="catalogue declares an EventLedger HEAD but the exact HEAD file is missing",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            [{"facet_id": "entity.kind", "value": "person"}],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
