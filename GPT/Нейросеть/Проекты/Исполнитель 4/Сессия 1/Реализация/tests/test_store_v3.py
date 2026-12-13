@@ -10083,6 +10083,15 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         "validate_cardinality_one_assignment",
         lambda *_args, **_kwargs: None,
     )
+    # A successor proposal also checks that an active predecessor keeps the
+    # same value. Bypass that append-time transition guard too, so this test
+    # can exercise the independent taxonomy-preflight replay against a
+    # structurally valid but semantically corrupted immutable history.
+    monkeypatch.setattr(
+        store_module,
+        "validate_assignment_reopen_transition",
+        lambda *_args, **_kwargs: None,
+    )
     second = _v3_assignment_with_taxonomy(
         taxonomy_sha,
         value="artifact.kind.two",
