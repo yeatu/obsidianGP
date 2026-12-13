@@ -239,3 +239,44 @@ def test_source_address_inventory_enforces_entry_limit_while_scanning(
 
     assert consumed == [0, 1, 2]
     assert not (tmp_path / "sidecar").exists()
+
+def test_rooted_markdown_reader_rejects_parent_symlink_swap_after_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    nested = vault / "nested"
+    nested.mkdir(parents=True)
+    source = _write_note(vault, "nested/note.md", "# In-vault source\\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "note.md").write_text("# Outside source\\n", encoding="utf-8")
+
+    original_open_root = indexer._open_canonical_root
+
+    def swap_parent_then_open(root: Path) -> int:
+        nested.rename(vault / "nested-original")
+        nested.symlink_to(outside, target_is_directory=True)
+        return original_open_root(root)
+
+    monkeypatch.setattr(indexer, "_open_canonical_root", swap_parent_then_open)
+
+    with pytest.raises(ValueError, match="could not be read safely"):
+        indexer.read_vault_markdown_file(vault, "nested/note.md")
+
+    assert source.read_text(encoding="utf-8") == "# In-vault source\\n"
+    assert (outside / "note.md").read_text(encoding="utf-8") == "# Outside source\\n"
+
+
+def test_rooted_markdown_reader_preserves_line_endings_and_rejects_outside_paths(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    note = _write_note(vault, "note.md", "first\\r\\nsecond\\r")
+    outside = _write_note(tmp_path, "outside.md", "outside")
+
+    assert indexer.read_vault_markdown_file(vault, "note.md") == "first\\r\\nsecond\\r"
+    with pytest.raises(ValueError, match="outside the pinned Vault"):
+        indexer.read_vault_markdown_file(vault, outside)
+
+
