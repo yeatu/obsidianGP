@@ -72,6 +72,7 @@ from .entity_registry import (
 _MAX_RETRIES = 4
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_MAX_STREAMING_JSON_DEPTH = 4096
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ID_FIELDS = {
@@ -181,7 +182,7 @@ def _iter_canonical_json_bytes(
     # Use an explicit task stack instead of recursive encoder generator frames.
     # The shared canonical serializer supports deeper valid JSON than a chain of
     # nested Python generator frames; this encoder must preserve the same domain.
-    pending: list[tuple[Any, ...]] = [("value", value)]
+    pending: list[tuple[Any, ...]] = [("value", value, 0)]
     active_containers: set[int] = set()
     while pending:
         task = pending.pop()
@@ -196,14 +197,14 @@ def _iter_canonical_json_bytes(
             continue
 
         if task_kind == "dict-next":
-            _kind, mapping, keys, index = task
+            _kind, mapping, keys, index, depth = task
             if index >= len(keys):
                 active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
             key = keys[index]
-            pending.append(("dict-next", mapping, keys, index + 1))
-            pending.append(("value", dict.__getitem__(mapping, key)))
+            pending.append(("dict-next", mapping, keys, index + 1, depth))
+            pending.append(("value", dict.__getitem__(mapping, key), depth + 1))
             pending.append(("emit", b":"))
             pending.append(("string", key))
             if index:
@@ -211,7 +212,7 @@ def _iter_canonical_json_bytes(
             continue
 
         if task_kind == "sequence-next":
-            _kind, sequence, index, sequence_kind, item_count = task
+            _kind, sequence, index, sequence_kind, item_count, depth = task
             if index >= item_count:
                 active_containers.remove(id(sequence))
                 yield emit(b"]")
@@ -226,8 +227,9 @@ def _iter_canonical_json_bytes(
                 index + 1,
                 sequence_kind,
                 item_count,
+                depth,
             ))
-            pending.append(("value", child))
+            pending.append(("value", child, depth + 1))
             if index:
                 pending.append(("emit", b","))
             continue
@@ -235,7 +237,7 @@ def _iter_canonical_json_bytes(
         if task_kind != "value":
             raise AssertionError("unknown canonical JSON encoder task")
 
-        item = task[1]
+        item, depth = task[1], task[2]
         if item is None:
             yield emit(b"null")
         elif item is True:
@@ -267,6 +269,10 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
+            if depth >= _MAX_STREAMING_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "JSON nesting exceeds the configured streaming depth limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
@@ -290,23 +296,31 @@ def _iter_canonical_json_bytes(
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
             yield emit(b"{")
-            pending.append(("dict-next", item, keys, 0))
+            pending.append(("dict-next", item, keys, 0, depth))
         elif isinstance(item, list):
+            if depth >= _MAX_STREAMING_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "JSON nesting exceeds the configured streaming depth limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
             item_count = list.__len__(item)
             yield emit(b"[")
-            pending.append(("sequence-next", item, 0, "list", item_count))
+            pending.append(("sequence-next", item, 0, "list", item_count, depth))
         elif isinstance(item, tuple):
+            if depth >= _MAX_STREAMING_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "JSON nesting exceeds the configured streaming depth limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
             item_count = tuple.__len__(item)
             yield emit(b"[")
-            pending.append(("sequence-next", item, 0, "tuple", item_count))
+            pending.append(("sequence-next", item, 0, "tuple", item_count, depth))
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
