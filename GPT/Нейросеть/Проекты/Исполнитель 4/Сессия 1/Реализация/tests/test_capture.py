@@ -1081,3 +1081,29 @@ def test_capture_timestamp_normalizes_string_subclass_before_replace() -> None:
             media_type="application/octet-stream",
             created_at=ForgedTimestamp("not-a-date"),
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("artifact_kind", [], "artifact_kind is unsupported"),
+        ("media_type", [], "media_type must be a valid type/subtype"),
+    ],
+)
+def test_capture_builder_rejects_non_string_scalar_contract_fields(
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    arguments = {
+        "request_id": "capture-non-string-scalar",
+        "artifact_kind": "other",
+        "source_binding": _source_binding(),
+        "producer": {"component": "fixture", "version": "1"},
+        "payload_bytes": b"synthetic only",
+        "media_type": "application/octet-stream",
+    }
+    arguments[field] = value
+
+    with pytest.raises(CaptureError, match=message):
+        build_computation_artifact_request(**arguments)

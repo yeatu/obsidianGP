@@ -245,12 +245,14 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     for index, value in enumerate(values):
         if index >= _MAX_CAPTURE_REFERENCE_ITEMS:
             raise CaptureError(f"{label} exceeds the configured reference-count limit")
-        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        if not isinstance(value, str):
             raise CaptureError(f"{label} entries must be SHA-256 references")
-        # The digest grammar is ASCII-only. Use the base str encoder for the
-        # membership key so even an unhashable str subclass cannot force a
-        # quadratic list scan or invoke user-defined hash/equality methods.
-        digest_key = str.encode(value, "ascii")
+        canonical_value = str.__str__(value)
+        if not _SHA256_RE.fullmatch(canonical_value):
+            raise CaptureError(f"{label} entries must be SHA-256 references")
+        # The digest grammar is ASCII-only. Use builtin string bytes for set
+        # membership so caller-defined hash/equality/string hooks are not run.
+        digest_key = str.encode(canonical_value, "ascii")
         if digest_key not in seen:
             seen.add(digest_key)
             result.append(digest_key.decode("ascii"))
@@ -279,7 +281,7 @@ def build_computation_artifact_request(
         media_type = str.__str__(media_type)
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
         raise CaptureError("request_id is invalid")
-    if artifact_kind not in _ARTIFACT_KINDS:
+    if not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
     if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
