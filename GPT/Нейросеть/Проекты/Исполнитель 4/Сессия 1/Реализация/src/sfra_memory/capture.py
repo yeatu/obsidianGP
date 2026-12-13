@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import unicodedata
 import tempfile
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -44,6 +45,228 @@ _ARTIFACT_KINDS = {
 
 class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
+
+_MAX_CAPTURE_JSON_DEPTH = 64
+_MAX_CAPTURE_JSON_ITEMS = 50_000
+
+
+def _capture_string_json_size(value: str, remaining_bytes: int, label: str) -> int:
+    """Measure canonical JSON bytes for a string without encoding a large copy."""
+    size = 2
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise CaptureError(f"{label} contains a string that is not valid UTF-8")
+        if (
+            codepoint in {0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09}
+        ):
+            size += 2
+        elif codepoint < 0x20:
+            size += 6
+        elif codepoint <= 0x7F:
+            size += 1
+        elif codepoint <= 0x7FF:
+            size += 2
+        elif codepoint <= 0xFFFF:
+            size += 3
+        else:
+            size += 4
+        if size > remaining_bytes:
+            raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+    if not unicodedata.is_normalized("NFC", value):
+        raise CaptureError(f"{label} contains non-canonical Unicode")
+    return size
+
+
+def _bounded_capture_json(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+) -> tuple[Any, bytes]:
+    """Normalize JSON data and prove its exact canonical size before encoding."""
+    if type(maximum_bytes) is not int or maximum_bytes < 1:
+        raise CaptureError("capture JSON byte limit must be a positive integer")
+
+    active: set[int] = set()
+    item_count = 0
+
+    def copy_value(item: Any, depth: int, remaining_bytes: int) -> tuple[Any, int]:
+        nonlocal item_count
+        if depth > _MAX_CAPTURE_JSON_DEPTH:
+            raise CaptureError(f"{label} exceeds the configured JSON nesting limit")
+
+        if item is None:
+            if remaining_bytes < 4:
+                raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+            return None, 4
+        if item is True:
+            if remaining_bytes < 4:
+                raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+            return True, 4
+        if item is False:
+            if remaining_bytes < 5:
+                raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+            return False, 5
+
+        if isinstance(item, str):
+            size = _capture_string_json_size(item, remaining_bytes, label)
+            return str.__str__(item), size
+
+        if isinstance(item, int):
+            bit_length = int.bit_length(item)
+            minimum_digits = (
+                1
+                if bit_length == 0
+                else ((bit_length - 1) * 30102999566) // 100000000000 + 1
+            )
+            if int.__lt__(item, 0) is True:
+                minimum_digits += 1
+            if minimum_digits > remaining_bytes:
+                raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+            normalized = int.__int__(item)
+            try:
+                exact_size = len(int.__str__(normalized))
+            except ValueError:
+                raise CaptureError(
+                    f"{label} contains an integer outside canonical JSON limits"
+                ) from None
+            if exact_size > remaining_bytes:
+                raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+            return normalized, exact_size
+
+        if isinstance(item, float):
+            normalized = float.__float__(item)
+            try:
+                encoded = json.dumps(
+                    normalized,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
+                raise CaptureError(
+                    f"{label} contains a non-canonical JSON number"
+                ) from None
+            size = len(encoded)
+            if size > remaining_bytes:
+                raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+            return normalized, size
+
+        if isinstance(item, Mapping):
+            identity = id(item)
+            if identity in active:
+                raise CaptureError(f"{label} contains a circular JSON mapping")
+            active.add(identity)
+            try:
+                is_builtin_dict = isinstance(item, dict)
+                iterator = iter(dict.items(item)) if is_builtin_dict else iter(item)
+                pairs: list[tuple[str, int, Any, Any]] = []
+                seen: set[str] = set()
+                key_total = 2
+                if key_total > remaining_bytes:
+                    raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+                for entry in iterator:
+                    item_count += 1
+                    if item_count > _MAX_CAPTURE_JSON_ITEMS:
+                        raise CaptureError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    if is_builtin_dict:
+                        key, child = entry
+                    else:
+                        key, child = entry, None
+                    if not isinstance(key, str):
+                        raise CaptureError(f"{label} contains a non-string object key")
+
+                    key_size = _capture_string_json_size(
+                        key,
+                        remaining_bytes - key_total,
+                        label,
+                    )
+                    normalized_key = str.__str__(key)
+                    if normalized_key in seen:
+                        raise CaptureError(
+                            f"{label} contains duplicate canonical object keys"
+                        )
+                    seen.add(normalized_key)
+                    member_cost = (1 if pairs else 0) + key_size + 1
+                    if member_cost > remaining_bytes - key_total:
+                        raise CaptureError(
+                            f"{label} exceeds the configured JSON byte limit"
+                        )
+                    key_total += member_cost
+                    pairs.append((
+                        normalized_key,
+                        key_size,
+                        child,
+                        None if is_builtin_dict else key,
+                    ))
+
+                pairs.sort(key=lambda pair: pair[0])
+                total = key_total
+                copied: dict[str, Any] = {}
+                for normalized_key, _key_size, child, original_key in pairs:
+                    if original_key is not None:
+                        child = item[original_key]
+                    normalized_child, child_size = copy_value(
+                        child,
+                        depth + 1,
+                        remaining_bytes - total,
+                    )
+                    total += child_size
+                    copied[normalized_key] = normalized_child
+                return copied, total
+            finally:
+                active.remove(identity)
+
+        if isinstance(item, (list, tuple)):
+            identity = id(item)
+            if identity in active:
+                raise CaptureError(f"{label} contains a circular JSON sequence")
+            active.add(identity)
+            try:
+                is_list = isinstance(item, list)
+                size = list.__len__(item) if is_list else tuple.__len__(item)
+                if size > _MAX_CAPTURE_JSON_ITEMS - item_count:
+                    raise CaptureError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                total = 2
+                if total > remaining_bytes:
+                    raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+                copied: list[Any] = []
+                for index in range(size):
+                    item_count += 1
+                    if index:
+                        total += 1
+                    child = (
+                        list.__getitem__(item, index)
+                        if is_list
+                        else tuple.__getitem__(item, index)
+                    )
+                    normalized_child, child_size = copy_value(
+                        child,
+                        depth + 1,
+                        remaining_bytes - total,
+                    )
+                    total += child_size
+                    copied.append(normalized_child)
+                return copied, total
+            finally:
+                active.remove(identity)
+
+        raise CaptureError(f"{label} contains a value that is not JSON-compatible")
+
+    normalized, measured_bytes = copy_value(value, 0, maximum_bytes)
+    try:
+        payload = canonical_json_bytes(normalized)
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise CaptureError(f"{label} cannot be represented as canonical JSON") from None
+    if len(payload) != measured_bytes or len(payload) > maximum_bytes:
+        raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+    return normalized, payload
+
 
 def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
@@ -205,8 +428,11 @@ def build_computation_artifact_request(
             "media_type": media_type,
         },
     }
-    if len(canonical_json_bytes(request)) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    request, _request_bytes = _bounded_capture_json(
+        request,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
     return request
 
 
@@ -611,10 +837,17 @@ def build_e2_retrieval_result_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an artifact request for a validated one-shot E2 retrieval report."""
-    if not isinstance(search_report, Mapping) or search_report.get("runtime") != "one-shot-memory":
+    if not isinstance(search_report, Mapping):
+        raise CaptureError("E2 report must be a mapping")
+    normalized_report, payload = _bounded_capture_json(
+        search_report,
+        label="E2 retrieval report",
+        maximum_bytes=MAX_PAYLOAD_BYTES,
+    )
+    if normalized_report.get("runtime") != "one-shot-memory":
         raise CaptureError("E2 report does not match the one-shot runtime contract")
-    integrity = search_report.get("integrity")
-    search = search_report.get("search")
+    integrity = normalized_report.get("integrity")
+    search = normalized_report.get("search")
     if not isinstance(integrity, Mapping) or integrity.get("ok") is not True:
         raise CaptureError("E2 report has no successful index integrity check")
     if not isinstance(search, Mapping) or not isinstance(search.get("results"), list):
@@ -628,7 +861,6 @@ def build_e2_retrieval_result_request(
             "content_hash": hit.get("content_hash"),
             "role": "retrieved",
         })
-    payload = canonical_json_bytes(dict(search_report))
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="retrieval_result",
@@ -656,29 +888,38 @@ def build_b1_context_pack_request(
         raise CaptureError("B1 Context Pack must be a mapping")
     if not callable(validate_context_pack):
         raise CaptureError("B1 producer validator is required")
+    normalized_context_pack, _preflight_payload = _bounded_capture_json(
+        context_pack,
+        label="B1 Context Pack",
+        maximum_bytes=MAX_PAYLOAD_BYTES,
+    )
     try:
-        validate_context_pack(context_pack)
+        validate_context_pack(normalized_context_pack)
     except Exception as exc:
         raise CaptureError("B1 Context Pack failed producer validation") from exc
-    if context_pack.get("schema_version") != "sfra.context_pack.v1":
+    if normalized_context_pack.get("schema_version") != "sfra.context_pack.v1":
         raise CaptureError("B1 Context Pack schema version is unsupported")
 
     refs: list[dict[str, str]] = []
     for section, role in (("Included", "included"), ("Deferred", "deferred"), ("Known", "known")):
-        entries = context_pack.get(section, [])
+        entries = normalized_context_pack.get(section, [])
         if not isinstance(entries, list):
             raise CaptureError(f"B1 {section} section must be an array")
         for item in entries:
             if not isinstance(item, Mapping):
                 raise CaptureError(f"B1 {section} entries must be objects")
             refs.append({"node_id": item.get("node_id"), "content_hash": item.get("content_hash"), "role": role})
-    for item in context_pack.get("Version Changes", []):
+    for item in normalized_context_pack.get("Version Changes", []):
         if not isinstance(item, Mapping):
             raise CaptureError("B1 Version Changes entries must be objects")
         for field, role in (("known_hash", "version_known"), ("current_hash", "version_current")):
             refs.append({"node_id": item.get("node_id"), "content_hash": item.get(field), "role": role})
 
-    payload = canonical_json_bytes(dict(context_pack))
+    _normalized_context_pack, payload = _bounded_capture_json(
+        normalized_context_pack,
+        label="B1 Context Pack",
+        maximum_bytes=MAX_PAYLOAD_BYTES,
+    )
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="b1_context_pack",
