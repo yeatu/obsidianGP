@@ -88,7 +88,11 @@ from .facet_assignment_lineage import (
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
-from .payload_chunks import SHA256_PREFIX_2_V1
+from .payload_chunks import (
+    PayloadChunkPathError,
+    SHA256_PREFIX_2_V1,
+    parse_payload_chunk_inventory_path,
+)
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -136,6 +140,7 @@ _KIND_METADATA = {
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 _MAX_V3_INPUT_MAPPING_ITEMS = 50_000
+_MAX_V3_INPUT_MAPPING_KEY_CHARS = MAX_BLOB_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -579,35 +584,61 @@ def _prepare_payload(
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
-    # Do not call dict(mapping) before enforcing the hard item ceiling. A
-    # caller-controlled Mapping may expose a very large or unbounded iterator;
-    # copy at most the permitted number of entries into the append plan.
+    # Enforce the item and aggregate-byte ceilings while traversing the
+    # caller-controlled Mapping. Do not materialize an unbounded dict first.
     extras: dict[str, bytes] = {}
+    total_extra_bytes = 0
     if additional_objects is not None:
         try:
-            iterator = iter(additional_objects)
-            for path in iterator:
+            # Bypass caller overrides on dict subclasses. For other Mapping
+            # implementations, preserve bounded protocol iteration.
+            if isinstance(additional_objects, dict):
+                iterator = iter(dict.items(additional_objects))
+                is_builtin_dict = True
+            else:
+                iterator = iter(additional_objects)
+                is_builtin_dict = False
+            for item in iterator:
                 if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
                     raise MemoryStoreError(
                         "additional payload object set exceeds its hard item limit"
                     )
+                if is_builtin_dict:
+                    path, chunk = item
+                else:
+                    path = item
+                # All supported canonical payload paths are at most 106
+                # characters (the sharded interactions path is the longest).
+                # Check the builtin string length before copying a str subclass
+                # or asking an untrusted Mapping to materialize its value.
                 if not isinstance(path, str) or str.__len__(path) > 106:
                     raise MemoryStoreError(
                         "additional payload chunks must map bounded canonical paths to non-empty bytes"
                     )
-                # Canonical payload chunk paths are at most 106 code points.
-                # Reject longer caller strings before str.__str__ can create a
-                # full-size copy of an untrusted subclass.
-                # Use the exact builtin string value for path identity. str
-                # subclasses may override hashing/equality and otherwise make
-                # repeated textual paths appear distinct in a Python dict.
-                canonical_path = str.__str__(path)
+                # Materialize an exact built-in string. str.__str__ may preserve
+                # a malicious subclass with caller-defined hash/equality methods.
+                try:
+                    canonical_path = str.encode(path, "utf-8", "strict").decode("utf-8")
+                except UnicodeEncodeError:
+                    raise MemoryStoreError(
+                        "additional payload chunk paths must be canonical"
+                    ) from None
+                try:
+                    parse_payload_chunk_inventory_path(
+                        canonical_path,
+                        namespace=namespace,
+                    )
+                except PayloadChunkPathError:
+                    raise MemoryStoreError(
+                        "additional payload chunks must use canonical paths in their record namespace"
+                    ) from None
                 if canonical_path in extras:
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
-                chunk = additional_objects[path]
-                if not isinstance(chunk, bytes) or not chunk:
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
+                if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
                     )
@@ -615,6 +646,11 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload chunk exceeds the single-blob size limit"
                     )
+                if len(chunk) > _MAX_ARTIFACT_BYTES - total_extra_bytes:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its aggregate byte limit"
+                    )
+                total_extra_bytes += len(chunk)
                 extras[canonical_path] = chunk
         except MemoryStoreError:
             raise
@@ -891,17 +927,46 @@ def append_record_v3(
     supplied: dict[str, Any] = {}
     try:
         # The public API accepts any Mapping, not only a pre-sized dict. Bound
-        # traversal before copying caller-controlled top-level entries.
-        for key in record:
+        # traversal and aggregate key-copy allocation before reading values.
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        total_key_chars = 0
+        for item in iterator:
             if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
-            if not isinstance(key, str) or key in supplied:
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+            if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            supplied[key] = record[key]
+            key_chars = str.__len__(key)
+            if key_chars > _MAX_V3_INPUT_MAPPING_KEY_CHARS - total_key_chars:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-key size limit"
+                )
+            total_key_chars += key_chars
+            try:
+                canonical_key = str.encode(key, "utf-8", "strict").decode("utf-8")
+            except UnicodeEncodeError:
+                raise MemoryStoreError(
+                    "record mapping keys must be canonical UTF-8 strings"
+                ) from None
+            if canonical_key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            if not is_builtin_dict:
+                item_value = record[key]
+            supplied[canonical_key] = item_value
     except MemoryStoreError:
         raise
     except Exception:
