@@ -600,26 +600,45 @@ def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
 ) -> None:
     if target_type == "entity":
         entity = _entity_record("fixture/content-hash/mismatch-entity", "Synthetic Entity")
+        unrelated = _entity_record(
+            "fixture/content-hash/mismatch-unrelated-entity",
+            "Synthetic Unrelated Entity",
+        )
         stable_id = entity["body"]["entity"]["entity_id"]
-        records = [entity]
+        records = [entity, unrelated]
+        wrong_revision_hash = content_digest(canonical_json_bytes(unrelated))
         assignment = _assignment(stable_id)
     else:
         left = _entity_record("fixture/content-hash/mismatch-relation-left", "Synthetic Left")
         right = _entity_record("fixture/content-hash/mismatch-relation-right", "Synthetic Right")
+        other_left = _entity_record(
+            "fixture/content-hash/mismatch-relation-other-left",
+            "Synthetic Other Left",
+        )
+        other_right = _entity_record(
+            "fixture/content-hash/mismatch-relation-other-right",
+            "Synthetic Other Right",
+        )
         relation = _relation_record(
             "member_of",
             left["body"]["entity"]["entity_id"],
             right["body"]["entity"]["entity_id"],
         )
+        unrelated_relation = _relation_record(
+            "member_of",
+            other_left["body"]["entity"]["entity_id"],
+            other_right["body"]["entity"]["entity_id"],
+        )
         stable_id = relation["body"]["relation"]["relation_id"]
-        records = [left, right, relation]
+        records = [left, right, other_left, other_right, relation, unrelated_relation]
+        wrong_revision_hash = content_digest(canonical_json_bytes(unrelated_relation))
         assignment = _assignment(
             stable_id,
             target_type="relation",
             facet_id="relation.kind",
             value="membership",
         )
-    assignment["target"]["content_hash"] = "sha256:" + "f" * 64
+    assignment["target"]["content_hash"] = wrong_revision_hash
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     reader = MemoryReader(_registry_port(records, [assignment]))
 
