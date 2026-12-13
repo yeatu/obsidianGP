@@ -46,7 +46,9 @@ from .audit_resume_cursor import (
 )
 from .facet_engine import (
     FacetValidationError,
+    validate_assignment_reopen_transition,
     validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
@@ -1119,13 +1121,7 @@ def prepare_event_ledger_commit(
                 payload_record,
                 cardinality_one=facet_assignment_cardinality_one,
             )
-            assignment_state = payload_record.get("state")
-            reviewed_states = {"confirmed", "rejected", "disputed"}
-            predecessor_id = (
-                payload_record.get("supersedes")
-                if assignment_state in reviewed_states
-                else None
-            )
+            predecessor_id = payload_record.get("supersedes")
             facet_assignment_lineage.append_assignment_event(
                 sequence=sequence,
                 event_sha256=event_sha,
@@ -2607,6 +2603,7 @@ def audit_event_ledger_stream(
     payload_chunks_verified = 0
     facet_assignment_events_verified = 0
     facet_assignment_reviews_verified = 0
+    facet_assignment_successor_edges_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
     last_facet_assignment_sequence: int | None = None
@@ -3200,12 +3197,17 @@ def audit_event_ledger_stream(
                                         "first cardinality representative does not match its event"
                                     )
                                 facet_assignment_cardinality_groups_verified += 1
-                            else:
+                            elif representative.sequence < sequence:
                                 validate_cardinality_one_assignment(
                                     lineage,
                                     payload_record,
                                     cardinality_one=True,
                                     load_assignment=lambda digest: read_assignment_object(digest),
+                                    before_sequence=sequence,
+                                )
+                            else:
+                                raise FacetAssignmentLineageError(
+                                    "cardinality root representative is later than the current EventLedger event"
                                 )
                     except FacetAssignmentLineageError as exc:
                         raise EventLedgerStreamAuditError(
@@ -3251,15 +3253,15 @@ def audit_event_ledger_stream(
                             )
 
                     assignment_state = payload_record.get("state")
-                    if assignment_state in {"confirmed", "rejected", "disputed"}:
-                        predecessor_id = payload_record.get("supersedes")
+                    predecessor_id = payload_record.get("supersedes")
+                    if predecessor_id is not None:
                         predecessor_reference = lineage.get_assignment_reference(predecessor_id)
                         if (
                             predecessor_reference is None
                             or predecessor_reference.sequence >= sequence
                         ):
                             raise EventLedgerStreamAuditError(
-                                "facet review predecessor is missing or not earlier than its decision"
+                                "facet-assignment predecessor is missing or not earlier than its successor"
                             )
                         predecessor = read_assignment_object(
                             predecessor_reference.assignment_sha256,
@@ -3268,10 +3270,16 @@ def audit_event_ledger_stream(
                         actor = event.get("actor")
                         if not isinstance(actor, Mapping):
                             raise EventLedgerStreamAuditError(
-                                "facet review event actor identity is invalid"
+                                "facet-assignment successor event actor identity is invalid"
                             )
                         try:
-                            validate_assignment_review_transition(
+                            if assignment_state == "superseded":
+                                transition_validator = validate_assignment_supersession_transition
+                            elif assignment_state == "proposed":
+                                transition_validator = validate_assignment_reopen_transition
+                            else:
+                                transition_validator = validate_assignment_review_transition
+                            transition_validator(
                                 payload_record,
                                 [predecessor],
                                 actor_type=actor.get("actor_type"),
@@ -3280,13 +3288,19 @@ def audit_event_ledger_stream(
                             )
                         except FacetValidationError as exc:
                             raise EventLedgerStreamAuditError(
-                                f"facet review event {sequence} has invalid provenance or predecessor: {exc}"
+                                f"facet-assignment successor event {sequence} has invalid provenance or predecessor: {exc}"
                             ) from exc
                         if lineage.get_reviewed_successor_reference(predecessor_id) != assignment_reference:
                             raise EventLedgerStreamAuditError(
-                                "reviewed assignment is not the exact unique successor indexed for its predecessor"
+                                "facet assignment is not the exact unique successor indexed for its predecessor"
                             )
-                        facet_assignment_reviews_verified += 1
+                        # Preserve the public review metric: it counts
+                        # owner decisions, including supersession markers.
+                        # Proposal continuations are tracked separately for
+                        # exact successor-root reconciliation.
+                        facet_assignment_successor_edges_verified += 1
+                        if assignment_state in {"confirmed", "rejected", "disputed", "superseded"}:
+                            facet_assignment_reviews_verified += 1
 
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = sequence
@@ -3367,7 +3381,7 @@ def audit_event_ledger_stream(
             lineage.assignment_event_count != facet_assignment_events_verified
             or lineage.last_assignment_event_sequence != last_facet_assignment_sequence
             or lineage.assignment_id_count != facet_assignment_id_entries_verified
-            or lineage.reviewed_successor_count != facet_assignment_reviews_verified
+            or lineage.reviewed_successor_count != facet_assignment_successor_edges_verified
             or lineage.cardinality_group_count != facet_assignment_cardinality_groups_verified
         ):
             raise EventLedgerStreamAuditError(
@@ -3467,7 +3481,7 @@ def audit_event_ledger_stream(
                 child = read_assignment_object(reference.assignment_sha256)
                 predecessor_id = child.get("supersedes")
                 if (
-                    child.get("state") not in {"confirmed", "rejected", "disputed"}
+                    child.get("state") not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}
                     or not isinstance(predecessor_id, str)
                     or predecessor_key != facet_assignment_predecessor_key(predecessor_id)
                     or lineage.assignment_sequences.get(
@@ -3490,10 +3504,10 @@ def audit_event_ledger_stream(
                     clear_lineage_caches()
             if (
                 successor_entries != lineage.reviewed_successor_count
-                or successor_entries != facet_assignment_reviews_verified
+                or successor_entries != facet_assignment_successor_edges_verified
             ):
                 raise EventLedgerStreamAuditError(
-                    "reviewed-successor root count does not reconcile with review events"
+                    "reviewed-successor root count does not reconcile with explicit predecessor edges"
                 )
 
             group_entries = 0
