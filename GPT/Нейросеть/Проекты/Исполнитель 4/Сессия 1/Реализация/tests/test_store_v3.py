@@ -9697,6 +9697,10 @@ def test_v3_taxonomy_proposal_replays_chunked_artifact_payload_map_and_blobs_bef
 
 
 def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit() -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _load_v3_writer,
+        _preflight_taxonomy_snapshot_event_references,
+    )
     port = _candidate_port()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
