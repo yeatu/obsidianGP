@@ -94,7 +94,7 @@ The Auditor streams EventLedger in order, validates each assignment event and tr
 
 ## Sidecar publication lifecycle
 
-When there are no assignment events, the sidecar may be absent. The first assignment append creates the companion roots/references and publishes the HEAD in the same expected-head commit as the EventLedger event/root/HEAD, assignment object and catalogue root. Once bootstrapped, every later EventLedger append, including non-assignment events, refreshes the sidecar HEAD against the new exact EventLedger root and event count in that same commit.
+An initial candidate snapshot with no V3 EventRecords and no assignment events may have no sidecar. The first ordinary V3 EventRecord append bootstraps an empty companion index and publishes its HEAD in the same expected-head commit as the EventLedger event/root/HEAD, record object and catalogue root. This avoids rescanning the complete EventRecord history on every later non-assignment append while the sidecar remains absent. The first facet-assignment append then advances the already-published empty sidecar to its first assignment event. Once bootstrapped, every later EventLedger append, including non-assignment events, refreshes the sidecar HEAD against the new exact EventLedger root and event count in that same commit.
 
 An audit or Reader that sees assignment events without a matching sidecar, a sidecar pinned to a different EventLedger root/count, malformed descriptors, missing references or inconsistent indexes fails closed. There is no v1 import, adoption or migration.
 
