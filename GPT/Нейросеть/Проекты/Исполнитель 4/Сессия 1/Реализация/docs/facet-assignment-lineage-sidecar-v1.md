@@ -1,99 +1,115 @@
-# Facet-assignment lineage sidecar v1
+# Facet-assignment lineage sidecar v2 (legacy v1 read compatibility)
 
-**Status:** the synthetic candidate sidecar, EventLedger/Store append integration, and streaming Auditor integration are implemented and merged in PR #686. The v1 Store/Auditor remain authoritative; this candidate path is not production-enabled.
+**Status:** synthetic candidate implementation only. The v1 Store/Auditor and the `sfra-memory` production branch remain authoritative. This document describes the candidate V2/V3 lineage contract; it does not authorize production activation or migration.
 
-## Why a sidecar instead of an EventLedger v3 root
+## Purpose and compatibility boundary
 
-The candidate EventLedger v2 root descriptor and HEAD have strict exact-field contracts. Adding four assignment roots to either descriptor would silently change that contract or require a v3 reader/writer transition. Assignment lineage is an optional capability of the candidate event stream, so it is kept in a separately versioned companion index.
+The EventLedger v2 root and HEAD keep their exact existing field contracts. Assignment lineage is an optional companion index pinned to the exact EventLedger root SHA and event count in the same Git commit.
 
-The companion sidecar is pinned to the exact EventLedger v2 root SHA and event count in the same Git commit. The EventLedger v2 root/HEAD bytes and their formats are unchanged.
+The sidecar JSON descriptor is independently versioned from its physical storage namespace. Current candidate writes emit lineage index v2 and lineage HEAD v2. Readers accept legacy index/HEAD v1 descriptors and the next successful candidate append upgrades the descriptor to v2. Existing immutable references and B+ nodes are not rewritten during that upgrade.
+
+Legacy v1 had one counter, `reviewed_successor_count`, whose meaning was the number of predecessor-to-successor edges because every supported successor was an owner review decision. V2 separates two concepts:
+
+- `successor_edge_count`: every explicit predecessor-to-successor edge, including owner review decisions, owner supersession markers and proposal continuations.
+- `review_decision_count`: only edges created by an owner review decision. The public compatibility property `reviewed_successor_count` exposes this value.
+
+When a v1 descriptor is read, its legacy `reviewed_successor_count` is interpreted as both counts. This preserves the v1 contract, where the counts were necessarily equal. A v2 descriptor must store the two values independently and satisfy `0 <= review_decision_count <= successor_edge_count`.
 
 ## Paths and immutable objects
+
+The candidate keeps its existing physical path namespace; the `/v1/` path component is not the JSON descriptor schema version:
 
 - Mutable sidecar pointer: `memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json`
 - Content-addressed roots: `memory/v1/ledger/facet-assignment-lineage/v1/index-roots/sha256/<2>/<62>.json`
 - B+ nodes: `memory/v1/ledger/facet-assignment-lineage/v1/index-nodes/sha256/<2>/<62>.json`
 - Per-assignment-event references: `memory/v1/ledger/facet-assignment-lineage/v1/assignment-refs/sha256/<2>/<62>.json`
 
-A reference object is canonical JSON with exact fields:
-
-```json
-{
-  "assignment_sha256": "sha256:<64-hex>",
-  "event_sha256": "sha256:<64-hex>",
-  "format": "sfra.memory.facet-assignment-lineage-ref.v1",
-  "schema_version": 1,
-  "sequence": 123
-}
-```
-
-It carries the true integer EventLedger sequence even though the B+ mapping key is hashed.
+A reference object is canonical JSON with exact fields: `assignment_sha256`, `event_sha256`, `format`, `schema_version`, and the one-based integer `sequence`. The sequence is stored in the reference because B+ mapping keys are domain-separated SHA-256 values rather than integer keys.
 
 ## Four bounded mapping roots
 
-All roots use the existing persisted `PersistentBPlusTree(kind="mapping")` format, exact-commit reads, and content-addressed nodes. Mapping keys and values remain full SHA-256 references.
+All four roots use the persisted `PersistentBPlusTree(kind="mapping")` format, exact-commit reads and content-addressed nodes.
 
-1. **Assignment event sequence -> reference digest.** Key is a domain-separated SHA-256 of the one-based EventLedger sequence. Every `facet_assignment` event must resolve through this root.
-2. **Assignment ID -> first reference digest.** Key is a domain-separated assignment ID. Repeated events for the same immutable assignment object are allowed; a different object under the same logical ID is rejected.
-3. **Predecessor assignment ID -> successor reference digest.** A predecessor may have at most one explicit successor. Successors include owner review decisions, owner supersession markers, and a new proposal that continues the chain after a terminal state. A second child is rejected even when the assignment bytes are identical but the event ID/sequence differs.
-4. **Cardinality group -> latest transition reference digest.** The key hashes canonical `[target_type, target_id, facet_id]`. It intentionally excludes taxonomy ID/version to preserve v1 grouping. A newly written root points at the current chain leaf; a legacy sidecar-v1 root that still points at the first event remains readable and is normalized to the latest leaf on the next new transition.
+1. **Assignment event sequence → reference digest.** Every `facet_assignment` EventRecord must resolve through this mapping.
+2. **Assignment ID → first reference digest.** Repeated EventRecords may reference the same immutable assignment object. A different object under the same logical ID is rejected.
+3. **Predecessor assignment ID → successor reference digest.** Each predecessor may have at most one explicit successor. This mapping includes owner review decisions, owner supersession markers and proposal continuations. A second child is rejected even when the assignment bytes are identical but the event ID or sequence differs.
+4. **Cardinality group → latest transition reference digest.** The key hashes canonical `[target_type, target_id, facet_id]` and intentionally excludes taxonomy ID/version. New roots point at the latest transition. Legacy v1 roots that still point at the first event remain readable and normalize to the current leaf on the next new transition.
 
-The B+ mapping key for a sequence is a domain-separated SHA-256 rather than an integer because the shared persisted mapping tree intentionally accepts only SHA-256 keys. The reference object preserves the integer sequence for audit and ordering comparisons.
+The sequence mapping uses a domain-separated SHA-256 key because the shared persisted mapping tree accepts only SHA-256 keys. The immutable reference retains the integer sequence for ordering and audit.
 
-## Preserved v1 semantics
+## Assignment transition semantics
 
-The index primitives do not replace schema/taxonomy validation. The candidate `MemoryStore.append_record_v2` integration validates the incoming assignment against the exact current taxonomy snapshot before the EventLedger planner mutates any sidecar mapping. On the first sidecar bootstrap, the Store scans an older no-sidecar event stream pagewise and refuses bootstrap if assignment events already exist without lineage state.
+The sidecar is an index, not an authorization source. Every transition is validated against the exact assignment object, its EventRecord, the current taxonomy, and the predecessor history.
 
-The candidate review validator resolves the predecessor through the assignment-ID root and requires:
-- predecessor exists, is `proposed`, and has no review;
-- exact target object, taxonomy reference, facet ID and value are preserved;
-- `actor_type=user`, reviewer equals actor ID, origin is `reviewer`, review outcome equals the state, and reviewed/assignment/event timestamps match;
-- the predecessor has no existing successor.
+- A new proposal may begin a chain without a predecessor.
+- An active same-value proposal may continue its chain by naming the current leaf as `supersedes`.
+- An owner review transition must name the exact predecessor and preserve target, taxonomy, facet and value. The EventRecord actor must be a user; its ID must equal the reviewer; origin must be `reviewer`; and assignment/review/EventRecord timestamps must match.
+- An owner supersession marker is an immutable successor with outer `state="superseded"`. The authoritative current assignment schema allows that state, but its `review.outcome` enum is exactly `confirmed`, `rejected`, or `disputed`. Therefore a supersession marker uses `review.outcome="rejected"`; the lifecycle state carries the retirement meaning. The reviewer must match the user actor and all timestamps must match.
+- A proposal may reopen a slot after a terminal predecessor such as `rejected` or `superseded`, preserving the exact target, taxonomy and facet. A new value is permitted only after the predecessor is terminal.
 
-For cardinality=`one`, the sidecar root points at the latest transition for the target+facet group. Every subsequent proposal, review decision or supersession marker must point to the current chain leaf. A same-value proposal may continue an active chain; a proposal after `rejected` or `superseded` may reopen the slot with a new value. The comparison for active values uses Python value equality, matching v1 (`1 == 1.0`). An active value cannot be changed by an unreviewed proposal. The target+facet grouping does not include taxonomy version. An older sidecar-v1 root that points at the first group record is accepted and followed once when appending the next transition; that append path-copies the mapping root to the current leaf.
+For cardinality=`one`, every transition must link to the current group leaf. The comparison for active values uses Python value equality, matching the existing v1 behavior (`1 == 1.0`). The root must never point to a middle node.
 
-The helper `validate_cardinality_one_assignment` receives a callback that reads the exact predecessor object from the pinned commit. Appends use one point lookup against the latest cardinality root (or one-time legacy-chain normalization); streaming Auditor and taxonomy-preflight maintain one current reference per group while replaying EventLedger in order, so each transition is checked in O(1) lineage point reads rather than rescanning the entire chain.
+## V1 and V2 descriptor contracts
 
-## Sidecar HEAD and atomic lifecycle
+### Legacy v1
 
-The sidecar HEAD is canonical JSON with exact fields:
-- `format = sfra.memory.facet-assignment-lineage-head.v1`
-- `schema_version = 1`
-- `event_count` and `event_ledger_root_sha256`
-- `lineage_root_path` and `lineage_root_sha256`
-- `assignment_event_count`
+A legacy index descriptor declares `format="sfra.memory.facet-assignment-lineage-index.v1"` and `schema_version=1`. It contains `reviewed_successor_count`, `reviewed_successor_key`, and `reviewed_successor_root`. The legacy HEAD declares `format="sfra.memory.facet-assignment-lineage-head.v1"` and `schema_version=1`.
 
-The root descriptor has exact versioned fields, the four root references, four counts, key algorithms, node bounds and `last_assignment_event_sequence`. Since the B+ sequence key is hashed, this explicit numeric tail enforces strictly increasing assignment-event sequence numbers and lets the Auditor compare the final indexed assignment event with the stream. It does not modify EventLedger v2.
+Readers interpret the legacy successor counter as both the total edge count and the review-decision count. This is valid for v1 histories because the v1 writer only emitted owner-review successor edges. V1 readers do not infer support for proposal-continuation/reopen semantics that were not representable by that descriptor.
 
-When there are no assignment events, the sidecar may be absent. The first assignment append must create the empty-to-populated sidecar and publish its HEAD in the same expected-head commit as the EventLedger v2 event/root/HEAD, record object and catalogue root. Once the sidecar exists, **every later EventLedger append**, including non-assignment events, must refresh its HEAD to anchor the new exact EventLedger root and event count in that same commit. An audit that sees assignment events without a matching sidecar, or a sidecar HEAD anchored to a different EventLedger root/count, fails closed.
+### Current v2
 
-A v2 candidate snapshot with no assignment events and no sidecar remains readable as ordinary v2. There is no v1 import, adoption or migration.
+The v2 index descriptor declares `format="sfra.memory.facet-assignment-lineage-index.v2"` and `schema_version=2`. It includes the four root descriptors and their existing counts, plus:
 
-## Audit reconciliation plan
+- `successor_edge_count`, `successor_edge_key`, and `successor_edge_root`;
+- `review_decision_count`.
 
-The candidate streaming Auditor verifies each assignment event against the sequence root and its reference descriptor. It resolves the assignment-ID mapping and checks that the first reference points to the same immutable assignment object. For every explicit successor event, it resolves the predecessor and successor references and checks sequence ordering plus the exact transition contract: owner review, owner supersession, or proposal continuation after a terminal state. Cardinality-one events are replayed in EventLedger order using a compact current-reference map; the persisted cardinality root must point either at the first group event (legacy sidecar-v1) or at the latest event (new writes). Exact duplicate EventRecords for an earlier immutable assignment do not change the group's current leaf.
+The v2 HEAD declares `format="sfra.memory.facet-assignment-lineage-head.v2"` and `schema_version=2`. It remains pinned to the exact EventLedger root SHA and event count and includes the lineage root path/digest and assignment-event count.
 
-After the event pass, the Auditor streams each mapping root and reconciles entries with the sequence root using bounded point lookups. The reference descriptor's numeric sequence makes this possible without a process-wide assignment set. Counts must agree with the streamed assignment-event total. The opt-in exact-commit orphan scan verifies every reference file digest/path and rejects both unindexed extra files and missing indexed files.
+The v1 and v2 descriptor validators require exact field sets, key-algorithm identifiers, valid non-negative counts, consistent root cardinalities, node bounds and a valid final assignment sequence. Unknown versions or mixed v1/v2 fields fail closed.
 
-## Implemented in this change
+## Cardinality replay and bounded reads
 
-- Four-root sidecar mapping index with transactional path-copy append and bounded path-copy mapping replacement.
-- Domain-separated keys for event sequence, assignment ID, predecessor ID and cardinality group.
-- Content-addressed per-event reference descriptors containing the integer sequence.
-- Persisted last assignment-event sequence, strict append monotonicity, prior-ID sequence checks and missing-predecessor rejection.
-- Duplicate immutable assignment IDs are permitted across distinct events; different objects under one ID are rejected.
-- A predecessor's second successor of any kind is rejected.
-- Cardinality-one latest-transition root with path-copy mapping replacement; legacy first-representative roots remain readable and normalize on the next transition.
-- Exact-commit root open/read and sidecar HEAD build/validation helpers.
-- Candidate EventLedger planner integration: every commit after sidecar bootstrap refreshes the sidecar HEAD against the exact new EventLedger v2 root/count; first assignment append publishes the sidecar roots, references, catalogue and event objects atomically.
-- Candidate `MemoryStore.append_record_v2` support for facet-assignment proposal/review, exact taxonomy validation, bounded predecessor/cardinality point lookups and pagewise pre-sidecar history refusal.
-- Candidate streaming Auditor replay of assignment schema/taxonomy, proposal/review/supersession provenance, predecessor/successor chains, cardinality-one slot release/reopen rules and all four root reconciliations.
-- Opt-in exact-commit orphan reference-file scan.
-- Synthetic tests for key separation, strict descriptors, append/read-back, duplicate assignment events, ID collision rollback, single-child rollback, cardinality semantics, EventLedger anchor mismatch, proposal/review replay, missing sidecar, orphan refs, atomic HEAD refresh and a real `GitHubGitDataPort` fake-HTTP round trip with `_tree_index()` disabled.
+`validate_cardinality_one_assignment` accepts an explicit prior reference during ordered replay. The Auditor and taxonomy preflight keep one current reference per cardinality group and pass it with `use_prior_reference=True`. This avoids restarting at the first representative for every EventRecord. Store appends read the latest cardinality representative directly, with one-time normalization for a legacy v1 first-representative root.
+
+The intended aggregate work is linear in the number of assignment events: a bounded number of exact object reads per transition, rather than a repeated walk of every prior successor. The synthetic regression `test_v3_cardinality_one_append_and_audit_assignment_object_reads_are_linear` measures aggregate assignment-object reads across a 24-transition chain for both repeated Store append and the public streaming Auditor.
+
+## Reader and Auditor integrity
+
+Before a successor can suppress its predecessor in facet queries, the Reader binds the candidate assignment to:
+
+- the exact EventLedger HEAD/root and EventLedger index;
+- the companion lineage HEAD/root and assignment sequence/ID/successor indexes;
+- the digest-verified EventRecord, sequence, payload SHA, event type, target, metadata, timestamp and actor;
+- the owner-review, supersession or proposal-continuation transition contract;
+- the exact successor reference indexed under the predecessor ID.
+
+Only successor IDs verified from that exact commit are passed to facet filtering. An unindexed object carrying a `supersedes` field is not sufficient to hide a predecessor. The synthetic public-query regression replaces a legitimate catalogue assignment digest with a schema-valid but unindexed successor and requires both `query_knowledge_records` and `query_memory_records` to fail closed.
+
+The Auditor streams EventLedger in order, validates each assignment event and transition, reconciles event/ID/edge/review/cardinality counts against the four roots, and optionally scans orphan reference files. For every cardinality group it carries the current reference forward. Exact duplicate EventRecords for an earlier immutable assignment do not change the group's current leaf.
+
+## Sidecar publication lifecycle
+
+When there are no assignment events, the sidecar may be absent. The first assignment append creates the companion roots/references and publishes the HEAD in the same expected-head commit as the EventLedger event/root/HEAD, assignment object and catalogue root. Once bootstrapped, every later EventLedger append, including non-assignment events, refreshes the sidecar HEAD against the new exact EventLedger root and event count in that same commit.
+
+An audit or Reader that sees assignment events without a matching sidecar, a sidecar pinned to a different EventLedger root/count, malformed descriptors, missing references or inconsistent indexes fails closed. There is no v1 import, adoption or migration.
+
+## Synthetic verification coverage
+
+The candidate test suite now covers:
+
+- legacy v1 root/HEAD read followed by a v2 descriptor/HEAD upgrade;
+- independent successor-edge and owner-review counters;
+- exact current-schema fixture pinning by Git blob SHA, including `state="superseded"` with `review.outcome="rejected"`;
+- Store append, Reader query and Auditor replay for supersession/reopen chains;
+- Reader rejection of an unindexed successor before it can suppress a predecessor;
+- EventRecord state/event-type binding and owner-actor provenance;
+- aggregate assignment-object read bounds across a long cardinality-one chain;
+- duplicate immutable assignment events, index/root mismatch, missing sidecar and orphan references.
 
 ## Explicit scope boundary
 
-- No live `sfra-memory` writes, v1 Store/Auditor changes, production switch, W1/workflow/settings/permission change, or Vault/source/`ГП/` reads.
-- PR #686 is merged. Exact-head CI passed: 296 foundation tests and 2 synthetic producer integration tests. The implementation remains synthetic-only; merge does not authorize production activation.
-- There is no v1 import, adoption or migration. EventLedger v2 remains byte-contract compatible.
-- The sidecar's presence does not authorize taxonomy decisions or a production switch.
+- No live `sfra-memory` writes, production migration/adoption, activation/switch, W1/workflow/settings/permission changes, or live Vault/source/`ГП/` reads.
+- The authoritative schema is read from the exact production branch snapshot and copied into a test fixture pinned to its Git blob SHA. This candidate work does not change the production schema.
+- EventLedger v2's own root and HEAD byte contracts remain unchanged; lineage versioning is isolated to the companion sidecar.
+- Sidecar presence does not authorize a taxonomy decision or production switch. The implementation remains synthetic-only until the project's independent gates are met.
