@@ -9781,7 +9781,6 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
         ),
     ) is not None
 
-
 def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeypatch) -> None:
     from sfra_memory import store as store_module
     from sfra_memory.event_ledger import (
