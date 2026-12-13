@@ -3240,10 +3240,10 @@ class MemoryReader:
                     states=states,
                     taxonomy=taxonomy,
                     include_descendants=include_descendants,
-            validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
-                head,
-                frozenset(),
-            ),
+                    validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                        head,
+                        frozenset(),
+                    ),
                 ))
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None

@@ -10533,7 +10533,7 @@ def test_taxonomy_activation_rejects_naive_or_malformed_timestamps(
         validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
 
 
-def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
+def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_auditable_chain(monkeypatch) -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.facet_assignment_lineage import (
         cardinality_group_key_for_assignment,
@@ -10682,6 +10682,63 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     assert audit.facet_assignment_events_verified == 4
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
+
+    # Reader independently binds every successor to its EventRecord and exact
+    # lineage edge before allowing it to consume a predecessor during queries.
+    from sfra_memory.reader import MemoryReader, MemoryReadError
+
+    reader = MemoryReader(port)
+    reader_head, reader_catalogue = reader._snapshot(
+        reopened_result.commit_sha,
+        allow_v2=True,
+    )
+    reader_taxonomy = reader._load_current_taxonomy(
+        reader_head,
+        reader_catalogue,
+    )
+    assignments = reader._candidate_v2_facet_assignments(
+        reader_head,
+        reader_catalogue,
+        reader_taxonomy,
+    )
+    assert len(assignments) == 4
+    assert reader._validated_assignment_successor_ids[reader_head] == frozenset({
+        same_value_successor["assignment_id"],
+        superseded["assignment_id"],
+        reopened["assignment_id"],
+    })
+
+    tampered_reader = MemoryReader(port)
+    read_exact_event = tampered_reader._read_candidate_assignment_event
+
+    def replace_owner_actor(head, provenance, assignment, assignment_sha256):
+        reference, event = read_exact_event(
+            head,
+            provenance,
+            assignment,
+            assignment_sha256,
+        )
+        if assignment.get("state") == "superseded":
+            event = dict(event)
+            event_actor = dict(event["actor"])
+            event_actor["actor_type"] = "system"
+            event["actor"] = event_actor
+        return reference, event
+
+    monkeypatch.setattr(
+        tampered_reader,
+        "_read_candidate_assignment_event",
+        replace_owner_actor,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="successor lacks valid provenance or transition semantics",
+    ):
+        tampered_reader._candidate_v2_facet_assignments(
+            reader_head,
+            reader_catalogue,
+            reader_taxonomy,
+        )
 
     # Replays of every historical node remain idempotent after the chain has
     # advanced. In particular, cardinality validation must use each replay's
