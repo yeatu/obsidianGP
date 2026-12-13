@@ -1679,6 +1679,11 @@ def _preflight_taxonomy_snapshot_event_references(
     """
     from .store import MemoryStoreError
 
+    if writer.commit_sha != commit_sha:
+        raise MemoryStoreError(
+            "candidate taxonomy EventLedger writer is not pinned to the exact commit"
+        )
+
     if lineage_index is None:
         lineage_index = store._load_candidate_facet_assignment_lineage(
             commit_sha,
@@ -1689,11 +1694,6 @@ def _preflight_taxonomy_snapshot_event_references(
             raise MemoryStoreError(
                 "candidate taxonomy replay cannot proceed without an assignment lineage anchor"
             )
-
-    if writer.commit_sha != commit_sha:
-        raise MemoryStoreError(
-            "candidate taxonomy EventLedger writer is not pinned to the exact commit"
-        )
     indexed_event_count = writer.event_count
     if indexed_event_count > MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION:
         raise MemoryStoreError(
