@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from .canonical import canonical_json_bytes
+
 
 class FacetValidationError(ValueError):
     """Taxonomy or assignment violates the SFRA facet contract."""
@@ -119,7 +121,18 @@ def validate_taxonomy_activation_preserves_review_snapshot(
         # legacy-valid review snapshot may omit `review` entirely; adding
         # an explicit null during normalization would be a false mutation.
         normalized_active.pop("review", None)
-    if normalized_active != dict(reviewed):
+    try:
+        # Python equality treats distinct JSON scalar values such as 1 and
+        # 1.0 as equal. Compare canonical bytes so activation preserves the
+        # exact reviewed JSON representation, not merely Python value equality.
+        unchanged = canonical_json_bytes(normalized_active) == canonical_json_bytes(
+            dict(reviewed)
+        )
+    except (TypeError, ValueError, RecursionError):
+        raise FacetValidationError(
+            "taxonomy activation snapshot cannot be compared as canonical JSON"
+        ) from None
+    if not unchanged:
         raise FacetValidationError(
             "taxonomy activation changed the exact reviewed snapshot"
         )
