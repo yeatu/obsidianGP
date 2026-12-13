@@ -3625,3 +3625,24 @@ def test_v2_high_level_interaction_replans_after_competing_artifact_append() -> 
         "facet_assignments": 0,
         "computation_artifacts": 1,
     }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_store_json_object_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="synthetic store object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "synthetic store object")
