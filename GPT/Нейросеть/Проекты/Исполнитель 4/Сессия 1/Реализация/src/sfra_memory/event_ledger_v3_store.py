@@ -538,39 +538,53 @@ def _prepare_payload(
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
     # Enforce the item ceiling while traversing the caller-controlled Mapping.
-    # Do not materialize an unbounded dict before checking its size.
+    # For dicts, capture key/value pairs through the builtin items view so a
+    # str-subclass key is never re-hashed after enumeration.
     extras: dict[str, bytes] = {}
+
+    def canonical_payload_path(path: Any) -> str:
+        if not isinstance(path, str) or str.__len__(path) > 106:
+            raise MemoryStoreError(
+                "additional payload chunks must map bounded canonical paths to non-empty bytes"
+            )
+        canonical_path = str.__str__(path)
+        if canonical_path in extras:
+            raise MemoryStoreError(
+                "additional payload object mapping contains a duplicate path"
+            )
+        return canonical_path
+
+    def add_payload_chunk(canonical_path: str, chunk: Any) -> None:
+        if type(chunk) is not bytes or not chunk:
+            raise MemoryStoreError(
+                "additional payload chunks must map canonical paths to non-empty bytes"
+            )
+        if len(chunk) > MAX_BLOB_BYTES:
+            raise MemoryStoreError(
+                "additional payload chunk exceeds the single-blob size limit"
+            )
+        extras[canonical_path] = chunk
+
     if additional_objects is not None:
         try:
-            iterator = iter(additional_objects)
-            for path in iterator:
-                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
-                    raise MemoryStoreError(
-                        "additional payload object set exceeds its hard item limit"
-                    )
-                if not isinstance(path, str):
-                    raise MemoryStoreError(
-                        "additional payload chunks must map canonical paths to non-empty bytes"
-                    )
-                # Normalize str subclasses to their builtin string value.
-                # Their custom hash/equality may otherwise let two identical
-                # textual paths coexist in the caller's Mapping and evade the
-                # duplicate-path check.
-                canonical_path = str.__str__(path)
-                if canonical_path in extras:
-                    raise MemoryStoreError(
-                        "additional payload object mapping contains a duplicate path"
-                    )
-                chunk = additional_objects[path]
-                if type(chunk) is not bytes or not chunk:
-                    raise MemoryStoreError(
-                        "additional payload chunks must map canonical paths to non-empty bytes"
-                    )
-                if len(chunk) > MAX_BLOB_BYTES:
-                    raise MemoryStoreError(
-                        "additional payload chunk exceeds the single-blob size limit"
-                    )
-                extras[canonical_path] = chunk
+            if isinstance(additional_objects, dict):
+                for path, chunk in dict.items(additional_objects):
+                    if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                        raise MemoryStoreError(
+                            "additional payload object set exceeds its hard item limit"
+                        )
+                    add_payload_chunk(canonical_payload_path(path), chunk)
+            else:
+                for path in additional_objects:
+                    if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                        raise MemoryStoreError(
+                            "additional payload object set exceeds its hard item limit"
+                        )
+                    # A generic Mapping exposes values through __getitem__.
+                    # Validate/canonicalize before performing that lookup.
+                    canonical_path = canonical_payload_path(path)
+                    chunk = additional_objects[path]
+                    add_payload_chunk(canonical_path, chunk)
         except MemoryStoreError:
             raise
         except Exception:
