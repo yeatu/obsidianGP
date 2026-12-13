@@ -150,7 +150,7 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             raise MemoryWriteRequestError("inbox input is not a regular file")
     except MemoryWriteRequestError:
         raise
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         raise MemoryWriteRequestError(
             "inbox input could not be inspected safely"
         ) from None
@@ -237,7 +237,7 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         return b"".join(chunks)
     except MemoryWriteRequestError:
         raise
-    except OSError:
+    except (OSError, ValueError):
         raise MemoryWriteRequestError(
             "inbox input could not be opened or read safely"
         ) from None
