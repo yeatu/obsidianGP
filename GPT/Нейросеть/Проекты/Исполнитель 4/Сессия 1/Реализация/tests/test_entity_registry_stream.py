@@ -416,7 +416,10 @@ def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
     _append_entity_audit_record(port, entity_a, 1)
     _append_entity_audit_record(port, relation, 2)
 
-    with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="relation endpoint entities must appear earlier in the EventLedger",
+    ):
         audit_event_ledger_stream(port, port.head, page_size=1)
 
 
