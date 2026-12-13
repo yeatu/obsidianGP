@@ -20,6 +20,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.write_request import MAX_PAYLOAD_BYTES
 
 
 def _source_binding(**extra):
@@ -419,3 +420,151 @@ def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
             (valid_request, valid_payload),
             (invalid_request, b"tampered"),
         ])
+
+
+@pytest.mark.parametrize(
+    "manifest_raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"format_version":1,"format_version":1}',
+            id="duplicate-json-key",
+        ),
+    ],
+)
+def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
+    tmp_path,
+    manifest_raw: bytes,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(manifest_raw)
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-parser-bound",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: (_ for _ in ()).throw(
+                AssertionError("invalid E1 manifest must fail before verification")
+            ),
+        )
+
+
+def test_e1_snapshot_adapter_bounds_manifest_bytes_before_reading(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest_path = state / "manifest.json"
+    manifest_path.write_bytes(b" " * (512 * 1024 + 1))
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is unsafe or exceeds the configured size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: (_ for _ in ()).throw(
+                AssertionError("oversized E1 manifest must fail before verification")
+            ),
+        )
+
+
+def test_e1_snapshot_adapter_rejects_oversized_database_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(b"not-read"),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True),
+        encoding="utf-8",
+    )
+    database_path = state / "structure.sqlite3"
+    with database_path.open("wb") as database_file:
+        database_file.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    original_read_bytes = Path.read_bytes
+
+    def reject_database_read(path: Path) -> bytes:
+        if path == database_path:
+            raise AssertionError(
+                "oversized E1 database must be rejected before reading its bytes"
+            )
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_database_read)
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 database snapshot is unsafe or exceeds the configured size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-database",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: (_ for _ in ()).throw(
+                AssertionError("oversized E1 database must fail before verification")
+            ),
+        )
+
+
+def test_e2_snapshot_adapter_preflights_size_and_exact_bytes_type_before_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_validation(*_args, **_kwargs):
+        raise AssertionError("oversized or untrusted E2 bytes must fail before SQLite validation")
+
+    monkeypatch.setattr(
+        "sfra_memory.capture._validate_sqlite_snapshot",
+        unexpected_validation,
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="payload exceeds the configured memory writer size limit",
+    ):
+        build_e2_index_snapshot_request(
+            request_id="capture-e2-oversized",
+            snapshot_bytes=b"x" * (MAX_PAYLOAD_BYTES + 1),
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+        )
+
+    class LyingBytes(bytes):
+        def __len__(self) -> int:
+            return 1
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 snapshot_bytes must be non-empty bytes",
+    ):
+        build_e2_index_snapshot_request(
+            request_id="capture-e2-bytes-subclass",
+            snapshot_bytes=LyingBytes(b"synthetic sqlite"),
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+        )
