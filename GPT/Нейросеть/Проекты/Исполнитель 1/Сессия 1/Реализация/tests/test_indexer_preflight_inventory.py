@@ -306,3 +306,26 @@ def test_source_address_indexer_bounds_caller_inventory_iteration(
 
     assert consumed == [0, 1, 2]
     assert not sidecar.exists()
+
+
+
+@pytest.mark.parametrize("missing_flag", ["O_NOFOLLOW", "O_NONBLOCK"])
+def test_bounded_markdown_reader_fails_closed_without_safe_open_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    missing_flag: str,
+) -> None:
+    note = _write_note(tmp_path, "bounded.md", "# safe\n")
+    monkeypatch.setattr(indexer.os, missing_flag, 0)
+    opened: list[Path] = []
+
+    def reject_open(path, flags, *args, **kwargs):
+        opened.append(Path(path))
+        raise AssertionError("unsafe bounded reader must fail before os.open")
+
+    monkeypatch.setattr(indexer.os, "open", reject_open)
+
+    with pytest.raises(ValueError, match="does not support safe bounded"):
+        indexer.read_markdown_file(note, max_bytes=64)
+
+    assert opened == []
