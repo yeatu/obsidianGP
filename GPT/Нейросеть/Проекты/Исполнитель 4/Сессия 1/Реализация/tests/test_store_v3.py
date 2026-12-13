@@ -11119,7 +11119,10 @@ def test_authoritative_sfra_memory_assignment_schema_fixture_is_pinned_and_accep
     with pytest.raises(ValidationError):
         validator.validate(incompatible)
 
-def test_v3_cardinality_one_append_and_audit_assignment_object_reads_are_linear() -> None:
+def test_v3_cardinality_one_append_and_audit_object_reads_are_linear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import event_ledger as event_ledger_module
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
     port = _candidate_port()
@@ -11179,6 +11182,18 @@ def test_v3_cardinality_one_append_and_audit_assignment_object_reads_are_linear(
     assert append_object_reads <= 8 * transition_count + 12
 
     object_reads.clear()
+    facet_index_versions: list[int] = []
+    original_facet_index_builder = event_ledger_module._build_taxonomy_facet_index
+
+    def counted_facet_index_builder(taxonomy):
+        facet_index_versions.append(taxonomy.get("version"))
+        return original_facet_index_builder(taxonomy)
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_build_taxonomy_facet_index",
+        counted_facet_index_builder,
+    )
     audit = audit_event_ledger_stream(
         port,
         port.head,
@@ -11186,6 +11201,10 @@ def test_v3_cardinality_one_append_and_audit_assignment_object_reads_are_linear(
     )
     assert audit.complete is True
     assert audit.event_count == audit.verified_event_count == transition_count + 1
+
+    # The event-time taxonomy is immutable for this entire chain. Its facet ID
+    # lookup must therefore be built once, not rescanned for every assignment.
+    assert facet_index_versions == [1]
 
     # Auditor carries the current lineage reference per cardinality group and
     # must not re-read every historical assignment for every later event.
