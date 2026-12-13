@@ -3694,12 +3694,15 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     assert appended_relation.sequence == 3
 
 
-def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> None:
+def test_v3_store_requires_owner_review_for_supersession_and_allows_reopen() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
-    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T10:15:00Z",
+    )
     proposed = store.append_record_v3(
         **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
     )
@@ -3707,59 +3710,70 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
 
-    proposed_with_predecessor = dict(proposal)
-    proposed_with_predecessor.update({
-        "state": "proposed",
+    unreviewed = dict(proposal)
+    unreviewed.update({
+        "state": "superseded",
         "origin": "model",
         "created_at": "2026-12-09T10:16:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
-    proposed_with_predecessor["assignment_id"] = logical_record_id(
-        proposed_with_predecessor,
-        "assignment_id",
-    )
-
-    with pytest.raises(
-        MemorySchemaError,
-        match="proposed assignments cannot carry a supersedes predecessor",
-    ):
+    unreviewed["assignment_id"] = logical_record_id(unreviewed, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
         store.append_record_v3(
             **_v3_assignment_args(
-                proposed_with_predecessor,
-                "store-v3-proposal-with-predecessor",
+                unreviewed,
+                "store-v3-superseded-without-owner-review",
                 actor_type="system",
                 actor_id="synthetic-system",
             )
         )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
 
+    reviewed_at = "2026-12-09T10:17:00Z"
     superseded = dict(proposal)
     superseded.update({
         "state": "superseded",
-        "origin": "model",
-        "created_at": "2026-12-09T10:17:00Z",
+        "origin": "reviewer",
+        "created_at": reviewed_at,
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "superseded",
+        },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
-
-    with pytest.raises(
-        MemorySchemaError,
-        match="does not yet support superseded assignment records",
-    ):
-        store.append_record_v3(
-            **_v3_assignment_args(
-                superseded,
-                "store-v3-superseded-unsupported",
-                actor_type="system",
-                actor_id="synthetic-system",
-            )
+    retired = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-superseded-owner-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
         )
+    )
+    assert retired.sequence == 2
 
-    assert port.head == before_head == proposed.commit_sha
-    assert port.commits == before_commits == 1
-    assert len(port.snapshots) == before_snapshots == 2
-
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        state="proposed",
+        origin="model",
+        created_at="2026-12-09T10:18:00Z",
+        supersedes=superseded["assignment_id"],
+    )
+    next_proposal = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-superseded-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert next_proposal.sequence == 3
+    assert port.head == next_proposal.commit_sha
 
 def test_reader_entity_and_relation_assignments_require_the_typed_logical_id() -> None:
     from sfra_memory.reader import MemoryReader
@@ -5175,6 +5189,10 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     invalid = dict(proposal)
     invalid["state"] = state
     invalid["supersedes"] = proposal["assignment_id"]
+    if state == "proposed":
+        # A same-value continuation is valid; changing the active value without
+        # an owner terminal decision must fail the cardinality-one contract.
+        invalid["value"] = "artifact.kind.two"
     invalid["assignment_id"] = logical_record_id(invalid, "assignment_id")
     with pytest.raises(MemorySchemaError, match="candidate v3"):
         store.append_record_v3(
@@ -10880,3 +10898,398 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.duplicate-root",
+        created_at="2026-12-13T04:30:00Z",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-historical-duplicate-root-original",
+        )
+    )
+
+    review_time = "2026-12-13T04:31:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-historical-duplicate-root-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    # A distinct EventRecord may reference the same immutable assignment ID
+    # after that assignment already has a successor. It is not a new
+    # cardinality transition and must not be compared with the current leaf.
+    duplicate = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-historical-duplicate-root-later-event",
+        )
+    )
+    assert [first.sequence, reviewed.sequence, duplicate.sequence] == [1, 2, 3]
+    assert duplicate.idempotent_replay is False
+    assert duplicate.object_sha256 == first.object_sha256
+    assert duplicate.commit_sha == port.head
+
+    sidecar = json.loads(
+        port.read_file(
+            duplicate.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        duplicate.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        duplicate.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 3
+    assert lineage.assignment_id_count == 2
+    assert lineage.reviewed_successor_count == 1
+    assert lineage.cardinality_group_count == 1
+
+    group_key = cardinality_group_key_for_assignment(proposal, cardinality_one=True)
+    assert group_key is not None
+    cardinality_root_reference = lineage.get_cardinality_representative(group_key)
+    assert cardinality_root_reference is not None
+    # The repeated proposal is historical, not a new transition. The group
+    # root must remain on the rejection that consumed the first proposal.
+    assert cardinality_root_reference.sequence == reviewed.sequence
+    assert cardinality_root_reference.assignment_sha256 == reviewed.object_sha256
+
+    # A proposal may reopen the cardinality-one slot after the rejected
+    # terminal state, using the true terminal predecessor even though a
+    # later EventRecord repeated the original immutable proposal.
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.reopened",
+        created_at="2026-12-13T04:32:00Z",
+        supersedes=rejected["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-historical-duplicate-root-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert reopened_result.sequence == 4
+    assert reopened_result.commit_sha == port.head
+
+    final_sidecar = json.loads(
+        port.read_file(
+            reopened_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    final_lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        final_sidecar["lineage_root_path"],
+    )
+    final_lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        final_lineage_root,
+    )
+    final_cardinality_leaf = final_lineage.get_cardinality_representative(group_key)
+    assert final_lineage.assignment_event_count == 4
+    assert final_lineage.assignment_id_count == 3
+    assert final_lineage.successor_edge_count == 2
+    # Proposal continuation is a lineage edge, not an owner review decision.
+    assert final_lineage.reviewed_successor_count == 1
+    assert final_lineage.cardinality_group_count == 1
+    assert final_cardinality_leaf is not None
+    assert final_cardinality_leaf.sequence == reopened_result.sequence
+    assert final_cardinality_leaf.assignment_sha256 == reopened_result.object_sha256
+    audit = audit_event_ledger_stream(
+        port,
+        reopened_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 4
+    assert audit.facet_assignment_events_verified == 4
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.facet_assignment_lineage import (
+        cardinality_group_key_for_assignment,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-superseded-first-proposal")
+    )
+
+    same_value_successor = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        origin="rule",
+        created_at="2026-12-13T02:01:00Z",
+        supersedes=first["assignment_id"],
+    )
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(
+            same_value_successor,
+            "store-v3-superseded-same-value-successor",
+            actor_type="system",
+            actor_id="synthetic-rule-engine",
+        )
+    )
+
+    supersession_time = "2026-12-13T02:02:00Z"
+    superseded = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="superseded",
+        origin="reviewer",
+        value="artifact.kind.one",
+        created_at=supersession_time,
+        supersedes=same_value_successor["assignment_id"],
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": supersession_time,
+            "outcome": "rejected",
+        },
+    )
+    superseded_result = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-superseded-owner-marker",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    reopened_time = "2026-12-13T02:03:00Z"
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.two",
+        created_at=reopened_time,
+        supersedes=superseded["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-superseded-reopen-with-new-value",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    assert [
+        first_result.sequence,
+        second_result.sequence,
+        superseded_result.sequence,
+        reopened_result.sequence,
+    ] == [1, 2, 3, 4]
+    assert all(
+        result.idempotent_replay is False
+        for result in (
+            first_result,
+            second_result,
+            superseded_result,
+            reopened_result,
+        )
+    )
+
+    sidecar = json.loads(
+        port.read_file(
+            reopened_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 4
+    assert lineage.assignment_id_count == 4
+    assert lineage.successor_edge_count == 3
+    assert lineage.reviewed_successor_count == 1
+    assert lineage.cardinality_group_count == 1
+
+    group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
+    assert group_key is not None
+    # New writes keep the cardinality root on the latest transition so
+    # append validation stays O(log N); the Auditor still verifies the full
+    # first-to-latest successor chain in event order.
+    representative = lineage.get_cardinality_representative(group_key)
+    assert representative is not None
+    assert representative.sequence == reopened_result.sequence
+    assert representative.assignment_sha256 == reopened_result.object_sha256
+
+    expected_edges = (
+        (first, second_result),
+        (same_value_successor, superseded_result),
+        (superseded, reopened_result),
+    )
+    for predecessor, successor_result in expected_edges:
+        reference = lineage.get_reviewed_successor_reference(
+            predecessor["assignment_id"]
+        )
+        assert reference is not None
+        assert reference.sequence == successor_result.sequence
+        assert reference.assignment_sha256 == successor_result.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        reopened_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 4
+    assert audit.facet_assignment_events_verified == 4
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+    # Replays of every historical node remain idempotent after the chain has
+    # advanced. In particular, cardinality validation must use each replay's
+    # original EventLedger sequence, not the current HEAD sequence.
+    replay_head = port.head
+    replay_cases = (
+        (
+            first,
+            "store-v3-superseded-first-proposal",
+            "assistant",
+            "model",
+        ),
+        (
+            same_value_successor,
+            "store-v3-superseded-same-value-successor",
+            "system",
+            "synthetic-rule-engine",
+        ),
+        (
+            superseded,
+            "store-v3-superseded-owner-marker",
+            "user",
+            "synthetic-owner",
+        ),
+        (
+            reopened,
+            "store-v3-superseded-reopen-with-new-value",
+            "assistant",
+            "synthetic-model",
+        ),
+    )
+    for record, event_id, actor_type, actor_id in replay_cases:
+        replayed = store.append_record_v3(
+            **_v3_assignment_args(
+                record,
+                event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+            )
+        )
+        assert replayed.idempotent_replay is True
+        assert replayed.sequence == (
+            1 if record is first
+            else 2 if record is same_value_successor
+            else 3 if record is superseded
+            else 4
+        )
+        assert replayed.commit_sha == replay_head
+    assert port.head == replay_head
+    assert port.commits == 4
+
+    # Taxonomy proposal performs a separate bounded EventLedger/lineage
+    # preflight. It must replay this complete supersession/reopen history too.
+    current_taxonomy = json.loads(
+        port.read_file(
+            replay_head,
+            "memory/v1/taxonomy/core-v1.json",
+        )
+    )
+    proposal_time = "2026-12-13T02:05:00Z"
+    taxonomy_proposal = dict(current_taxonomy)
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal after assignment supersession history.",
+        "review": None,
+    })
+    taxonomy_result = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-proposal-after-supersession-chain",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert taxonomy_result.sequence == 5
+    assert taxonomy_result.commit_sha == port.head
+
+    taxonomy_audit = audit_event_ledger_stream(
+        port,
+        taxonomy_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert taxonomy_audit.complete is True
+    assert taxonomy_audit.event_count == taxonomy_audit.verified_event_count == 5
+    assert taxonomy_audit.facet_assignment_events_verified == 4
+    assert taxonomy_audit.facet_assignment_reviews_verified == 1
+    assert taxonomy_audit.orphan_facet_assignment_reference_count == 0
