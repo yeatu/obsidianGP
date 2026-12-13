@@ -675,6 +675,28 @@ def _prepare_bounded_record_payload(
 _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
 
 
+def _bounded_utf8_key_bytes(value: str, maximum_bytes: int) -> int:
+    """Count strict UTF-8 bytes without allocating an encoded copy of the key."""
+    size = 0
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise MemoryStoreError(
+                "record mapping contains a non-canonical top-level key"
+            )
+        if codepoint <= 0x7F:
+            size += 1
+        elif codepoint <= 0x7FF:
+            size += 2
+        elif codepoint <= 0xFFFF:
+            size += 3
+        else:
+            size += 4
+        if size > maximum_bytes:
+            raise MemoryStoreError("record exceeds the single-object size limit")
+    return size
+
+
 def _copy_v3_high_level_record_mapping(
     record: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -713,9 +735,9 @@ def _copy_v3_high_level_record_mapping(
             # builtin string or asking a custom Mapping for its value. The
             # lower bound includes braces, quotes, colons, commas and one-byte
             # minimum values for every member.
-            minimum_object_bytes += 5 + str.__len__(key)
-            if minimum_object_bytes > MAX_BLOB_BYTES:
-                raise MemoryStoreError("record exceeds the single-object size limit")
+            key_byte_limit = MAX_BLOB_BYTES - minimum_object_bytes - 5
+            key_bytes = _bounded_utf8_key_bytes(key, key_byte_limit)
+            minimum_object_bytes += 5 + key_bytes
             try:
                 canonical_key = str.encode(key, "utf-8", "strict").decode("utf-8")
             except UnicodeEncodeError:
