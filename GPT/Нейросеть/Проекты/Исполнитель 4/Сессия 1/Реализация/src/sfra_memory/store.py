@@ -140,12 +140,15 @@ def _copy_bounded_write_mapping(
                 key, item_value = item
             else:
                 key = item
-                item_value = value[key]
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            # Reject duplicate serialized keys before invoking the caller's
+            # value lookup. A rejected duplicate must not execute __getitem__.
+            if not is_builtin_dict:
+                item_value = value[key]
             copied[canonical_key] = item_value
     except ValueError:
         raise
@@ -209,7 +212,6 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         key, child = entry
                     else:
                         key = entry
-                        child = item[key]
                     if not isinstance(key, str):
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
@@ -219,6 +221,10 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    # Do not ask an untrusted Mapping for a duplicate key's
+                    # value after its canonical JSON name has already collided.
+                    if not is_builtin_dict:
+                        child = item[key]
                     copied[canonical_key] = copy_item(child, depth + 1)
             finally:
                 active.remove(identity)
