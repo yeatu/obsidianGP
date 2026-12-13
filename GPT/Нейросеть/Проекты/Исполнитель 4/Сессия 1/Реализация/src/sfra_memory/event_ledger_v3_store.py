@@ -3110,6 +3110,7 @@ def activate_taxonomy_v3(
                     store,
                     head,
                     writer,
+                    lineage_index,
                 )
                 current_ref = store._taxonomy_ref(catalogue)
                 current_taxonomy_bytes = _read_exact(
@@ -3217,6 +3218,7 @@ def activate_taxonomy_v3(
                 store,
                 head,
                 writer,
+                lineage_index,
             )
             if (
                 replayed_taxonomy.get("taxonomy_id") != taxonomy_id
