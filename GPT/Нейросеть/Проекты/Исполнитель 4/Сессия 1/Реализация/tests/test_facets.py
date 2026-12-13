@@ -4,6 +4,7 @@ from sfra_memory.facet_engine import (
     FacetValidationError,
     facet_descendants,
     filter_candidates_by_facets,
+    validate_assignment_taxonomy_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -488,3 +489,149 @@ def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
         states=("confirmed",),
         validated_successor_assignment_ids=validated_successors,
     ) == [candidate]
+
+
+
+def _taxonomy_with_digest(version: int, parent: dict | None = None, status: str = "active") -> dict:
+    value = taxonomy(status=status)
+    value["version"] = version
+    value["parent_taxonomy"] = parent
+    return value
+
+
+def _assignment_taxonomy_ref(record: dict, version: int, digest: str) -> None:
+    record["taxonomy"] = {
+        "taxonomy_id": "demo",
+        "version": version,
+        "taxonomy_sha256": digest,
+    }
+
+
+def test_assignment_transition_accepts_exact_compatible_taxonomy_descendant() -> None:
+    from sfra_memory.canonical import content_digest, canonical_json_bytes
+
+    v1 = _taxonomy_with_digest(1)
+    digest_v1 = content_digest(canonical_json_bytes(v1))
+    v2 = _taxonomy_with_digest(
+        2,
+        parent={"taxonomy_id": "demo", "version": 1, "sha256": digest_v1},
+    )
+    # Display copy and an additive controlled value do not change the meaning
+    # of the already assigned stable facet/value.
+    v2["facets"][0]["label"] = "Subject (revised label)"
+    v2["facets"][0]["definition"] = "A clearer description."
+    v2["facets"][0]["values"].append(
+        {"value_id": "place", "label": "Place"}
+    )
+    digest_v2 = content_digest(canonical_json_bytes(v2))
+
+    predecessor = assignment(state="proposed")
+    predecessor["assignment_id"] = "sha256:" + "1" * 64
+    _assignment_taxonomy_ref(predecessor, 1, digest_v1)
+    successor = assignment(state="proposed")
+    successor["assignment_id"] = "sha256:" + "2" * 64
+    successor["supersedes"] = predecessor["assignment_id"]
+    _assignment_taxonomy_ref(successor, 2, digest_v2)
+
+    validate_assignment_taxonomy_transition(
+        predecessor,
+        successor,
+        taxonomy_snapshots={digest_v1: v1, digest_v2: v2},
+    )
+
+
+@pytest.mark.parametrize("mutation", ["cardinality", "applicability", "old_value_removed", "old_value_redefined", "facet_parent"])
+def test_assignment_transition_rejects_semantic_taxonomy_break(mutation: str) -> None:
+    from sfra_memory.canonical import content_digest, canonical_json_bytes
+
+    v1 = _taxonomy_with_digest(1)
+    digest_v1 = content_digest(canonical_json_bytes(v1))
+    v2 = _taxonomy_with_digest(
+        2,
+        parent={"taxonomy_id": "demo", "version": 1, "sha256": digest_v1},
+    )
+    facet = v2["facets"][0]
+    if mutation == "cardinality":
+        facet["cardinality"] = "one"
+    elif mutation == "applicability":
+        facet["applies_to"] = ["document"]
+    elif mutation == "old_value_removed":
+        facet["values"] = []
+    elif mutation == "old_value_redefined":
+        facet["values"][0]["parent_value_id"] = "missing"
+    elif mutation == "facet_parent":
+        facet["parent_id"] = "subject.person"
+    digest_v2 = content_digest(canonical_json_bytes(v2))
+
+    predecessor = assignment(state="proposed")
+    predecessor["assignment_id"] = "sha256:" + "3" * 64
+    _assignment_taxonomy_ref(predecessor, 1, digest_v1)
+    successor = assignment(state="proposed")
+    successor["assignment_id"] = "sha256:" + "4" * 64
+    successor["supersedes"] = predecessor["assignment_id"]
+    _assignment_taxonomy_ref(successor, 2, digest_v2)
+
+    with pytest.raises(FacetValidationError):
+        validate_assignment_taxonomy_transition(
+            predecessor,
+            successor,
+            taxonomy_snapshots={digest_v1: v1, digest_v2: v2},
+        )
+
+
+def test_assignment_transition_rejects_a_broken_parent_digest() -> None:
+    from sfra_memory.canonical import content_digest, canonical_json_bytes
+
+    v1 = _taxonomy_with_digest(1)
+    digest_v1 = content_digest(canonical_json_bytes(v1))
+    wrong_parent = "sha256:" + "f" * 64
+    v2 = _taxonomy_with_digest(
+        2,
+        parent={"taxonomy_id": "demo", "version": 1, "sha256": wrong_parent},
+    )
+    digest_v2 = content_digest(canonical_json_bytes(v2))
+    predecessor = assignment(state="proposed")
+    successor = assignment(state="proposed")
+    predecessor["assignment_id"] = "sha256:" + "5" * 64
+    successor["assignment_id"] = "sha256:" + "6" * 64
+    successor["supersedes"] = predecessor["assignment_id"]
+    _assignment_taxonomy_ref(predecessor, 1, digest_v1)
+    _assignment_taxonomy_ref(successor, 2, digest_v2)
+
+    with pytest.raises(FacetValidationError, match="parent snapshot is absent"):
+        validate_assignment_taxonomy_transition(
+            predecessor,
+            successor,
+            taxonomy_snapshots={digest_v1: v1, digest_v2: v2},
+        )
+
+
+def test_assignment_transition_accepts_review_to_exact_active_snapshot_alias() -> None:
+    from sfra_memory.canonical import content_digest, canonical_json_bytes
+
+    review = _taxonomy_with_digest(2, status="review")
+    active = dict(review)
+    active["status"] = "active"
+    active["review"] = {
+        "reviewer": "owner",
+        "reviewed_at": "2026-12-13T04:00:00Z",
+        "outcome": "approved",
+    }
+    review_digest = content_digest(canonical_json_bytes(review))
+    active_digest = content_digest(canonical_json_bytes(active))
+
+    predecessor = assignment(state="proposed")
+    successor = assignment(state="proposed")
+    predecessor["assignment_id"] = "sha256:" + "7" * 64
+    successor["assignment_id"] = "sha256:" + "8" * 64
+    successor["supersedes"] = predecessor["assignment_id"]
+    _assignment_taxonomy_ref(predecessor, 2, review_digest)
+    _assignment_taxonomy_ref(successor, 2, active_digest)
+
+    validate_assignment_taxonomy_transition(
+        predecessor,
+        successor,
+        taxonomy_snapshots={review_digest: review, active_digest: active},
+        taxonomy_digest_aliases={review_digest: active_digest},
+    )
+
