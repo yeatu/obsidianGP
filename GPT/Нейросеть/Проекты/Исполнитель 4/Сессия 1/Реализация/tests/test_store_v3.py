@@ -6220,4 +6220,45 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
         "memory/v1/objects/synthetic/002.bin",
     ]
 
+def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_lookup(
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+
+    class DuplicatePathMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def __iter__(self):
+            yield "memory/v1/objects/synthetic/repeated.bin"
+            yield "memory/v1/objects/synthetic/repeated.bin"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, path: str) -> bytes:
+            self.read_paths.append(path)
+            return b"synthetic-chunk"
+
+    additional_objects = DuplicatePathMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object mapping contains a duplicate path",
+    ):
+        writer_module._prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=additional_objects,
+        )
+
+    assert additional_objects.read_paths == [
+        "memory/v1/objects/synthetic/repeated.bin",
+    ]
+
 
