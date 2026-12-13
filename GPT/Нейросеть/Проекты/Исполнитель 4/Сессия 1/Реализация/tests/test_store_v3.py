@@ -3975,6 +3975,65 @@ def test_v3_full_candidate_snapshot_reconciles_all_four_catalogue_families() -> 
     }
 
 
+@pytest.mark.parametrize(
+    ("target_type", "body"),
+    [
+        (
+            "entity",
+            {"entity": {"entity_id": "ent:" + "a" * 64}},
+        ),
+        (
+            "relation",
+            {"relation": {"relation_id": "rel:" + "b" * 64}},
+        ),
+    ],
+)
+def test_reader_rejects_typed_registry_targets_on_generic_knowledge_records(
+    target_type: str,
+    body: dict[str, object],
+) -> None:
+    from sfra_memory.reader import MemoryReader
+
+    assignment = {
+        "target": {
+            "target_type": target_type,
+            "target_id": next(iter(body.values()))[
+                "entity_id" if target_type == "entity" else "relation_id"
+            ],
+        }
+    }
+    # A generic record must not impersonate a typed Registry identity just
+    # because its body happens to carry a similarly named nested field.
+    generic_record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "knowledge_note",
+        "record_id": "sha256:" + "c" * 64,
+        "body": body,
+    }
+    assert MemoryReader._assignment_targets_record(assignment, generic_record) is False
+
+
+def test_reader_matches_entity_and_relation_targets_only_to_their_record_kinds() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    entity_id = "ent:" + "a" * 64
+    relation_id = "rel:" + "b" * 64
+    entity_assignment = {"target": {"target_type": "entity", "target_id": entity_id}}
+    relation_assignment = {"target": {"target_type": "relation", "target_id": relation_id}}
+    entity_record = {
+        "record_kind": "entity",
+        "body": {"entity": {"entity_id": entity_id}},
+    }
+    relation_record = {
+        "record_kind": "relation",
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+
+    assert MemoryReader._assignment_targets_record(entity_assignment, entity_record) is True
+    assert MemoryReader._assignment_targets_record(relation_assignment, relation_record) is True
+
+
 def test_v3_assignment_idempotent_replay_revalidates_current_entity_registry() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
