@@ -393,11 +393,16 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
-            if not isinstance(key, str) or key in copied:
+            if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            copied[key] = record[key]
+            canonical_key = str.__str__(key)
+            if canonical_key in copied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            copied[canonical_key] = record[key]
     except MemoryStoreError:
         raise
     except Exception:
