@@ -2885,4 +2885,27 @@ class MemoryStore:
             target_type="artifact",
             additional_objects=additional_objects,
         )
+    def propose_taxonomy_v3(
+        self,
+        taxonomy: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Propose a review-state taxonomy version on an opt-in synthetic V3 store.
 
+        This operation cannot activate a taxonomy and is separate from the
+        authoritative V1 proposal/activation workflow.
+        """
+        from .event_ledger_v3_store import propose_taxonomy_v3
+
+        return propose_taxonomy_v3(
+            self,
+            taxonomy,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+        )
