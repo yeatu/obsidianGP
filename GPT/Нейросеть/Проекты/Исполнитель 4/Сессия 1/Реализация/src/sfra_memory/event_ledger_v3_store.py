@@ -552,6 +552,10 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
                     )
+                if path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
                 chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
@@ -560,10 +564,6 @@ def _prepare_payload(
                 if len(chunk) > MAX_BLOB_BYTES:
                     raise MemoryStoreError(
                         "additional payload chunk exceeds the single-blob size limit"
-                    )
-                if path in extras:
-                    raise MemoryStoreError(
-                        "additional payload object mapping contains a duplicate path"
                     )
                 extras[path] = chunk
         except MemoryStoreError:
