@@ -1799,6 +1799,8 @@ def _preflight_taxonomy_snapshot_event_references(
     facet_assignment_successor_edges_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
+    cardinality_first_references: dict[str, Any] = {}
+    cardinality_current_references: dict[str, Any] = {}
     last_facet_assignment_sequence: int | None = None
     from .entity_registry_stream import (
         EntityRegistryStreamAudit,
@@ -2124,33 +2126,22 @@ def _preflight_taxonomy_snapshot_event_references(
                             cardinality_one=cardinality_one,
                         )
                         if group_key is not None:
-                            representative = lineage_index.get_cardinality_representative(
-                                group_key
+                            prior_reference = cardinality_current_references.get(group_key)
+                            validate_cardinality_one_assignment(
+                                lineage_index,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: store._read_candidate_assignment_object(
+                                    commit_sha,
+                                    digest,
+                                ),
+                                prior_reference=prior_reference,
+                                use_prior_reference=True,
                             )
-                            if (
-                                representative is None
-                                or representative.sequence > expected_sequence
-                            ):
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
-                                )
-                            if representative.sequence == expected_sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
-                                    )
+                            if prior_reference is None:
+                                cardinality_first_references[group_key] = assignment_reference
                                 facet_assignment_cardinality_groups_verified += 1
-                            else:
-                                validate_cardinality_one_assignment(
-                                    lineage_index,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: store._read_candidate_assignment_object(
-                                        commit_sha,
-                                        digest,
-                                    ),
-                                    before_sequence=expected_sequence,
-                                )
+                            cardinality_current_references[group_key] = assignment_reference
 
                         assignment_state = payload_record.get("state")
                         predecessor_id = payload_record.get("supersedes")
@@ -2277,6 +2268,14 @@ def _preflight_taxonomy_snapshot_event_references(
         raise MemoryStoreError(
             "candidate taxonomy EventLedger references could not be verified at the exact commit"
         ) from None
+
+    for group_key, first_reference in cardinality_first_references.items():
+        current_reference = cardinality_current_references[group_key]
+        root_reference = lineage_index.get_cardinality_representative(group_key)
+        if root_reference not in {first_reference, current_reference}:
+            raise MemoryStoreError(
+                "candidate cardinality root does not point to the first or latest lineage reference"
+            )
 
     if (
         facet_assignment_events_verified != lineage_index.assignment_event_count
