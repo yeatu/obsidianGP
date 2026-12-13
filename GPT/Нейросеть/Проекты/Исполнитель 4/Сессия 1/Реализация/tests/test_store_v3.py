@@ -8917,3 +8917,159 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert audited.facet_assignment_events_verified == 1
     assert audited.facet_assignment_cardinality_groups_verified == 1
     assert audited.orphan_facet_assignment_reference_count == 0
+
+
+@pytest.mark.parametrize(
+    ("payload_damage", "expected_error"),
+    [
+        (
+            "missing",
+            "candidate EventRecord-referenced payload object is missing at its exact commit",
+        ),
+        (
+            "digest",
+            "candidate EventRecord-referenced payload object digest mismatch",
+        ),
+    ],
+)
+def test_v3_taxonomy_proposal_replays_non_taxonomy_payload_objects_before_commit(
+    payload_damage: str,
+    expected_error: str,
+) -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    interaction = sample_interaction(content="ordinary EventRecord payload preflight")
+    appended = store.append_interaction_record_v3(
+        interaction,
+        event_id=f"store-v3-taxonomy-payload-preflight-{payload_damage}",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=interaction["created_at"],
+    )
+    event = json.loads(
+        port.read_file(
+            appended.commit_sha,
+            event_record_path(appended.event_sha256),
+        )
+    )
+    payload_path = event_payload_object_path(event["payload_sha256"])
+    payload_bytes = port.read_file(appended.commit_sha, payload_path)
+    assert payload_bytes is not None
+    assert content_digest(payload_bytes) == event["payload_sha256"]
+
+    # Mutate only this synthetic immutable snapshot to model a missing or
+    # corrupt prior payload. Proposal replay must fail before any new commit.
+    if payload_damage == "missing":
+        del port.snapshots[appended.commit_sha][payload_path]
+    else:
+        port.snapshots[appended.commit_sha][payload_path] = b'{"corrupt":true}'
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    initial_raw = port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    assert initial_raw is not None
+    proposal_time = "2026-12-13T04:50:00Z"
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal after ordinary payload corruption.",
+        "review": None,
+    })
+
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id=f"store-v3-taxonomy-payload-preflight-proposal-{payload_damage}",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at=proposal_time,
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+@pytest.mark.parametrize(
+    ("event_change", "expected_error"),
+    [
+        (
+            "event_type",
+            "candidate EventRecord event type is inconsistent with its record kind",
+        ),
+        (
+            "target",
+            "candidate EventRecord payload record type or logical identity does not match its event target",
+        ),
+    ],
+)
+def test_v3_taxonomy_payload_preflight_rejects_event_type_and_target_mismatch(
+    event_change: str,
+    expected_error: str,
+) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _validate_non_taxonomy_event_payload_reference,
+    )
+
+    port = _candidate_port()
+    _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    interaction = sample_interaction(content="event envelope identity preflight")
+    appended = store.append_interaction_record_v3(
+        interaction,
+        event_id=f"store-v3-taxonomy-event-envelope-{event_change}",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=interaction["created_at"],
+    )
+    raw_event = port.read_file(
+        appended.commit_sha,
+        event_record_path(appended.event_sha256),
+    )
+    assert raw_event is not None
+    event = json.loads(raw_event)
+    taxonomy_bytes = port.read_file(
+        appended.commit_sha,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert taxonomy_bytes is not None
+    taxonomy = json.loads(taxonomy_bytes)
+
+    # First prove the persisted, untampered envelope and payload pass the same
+    # exact-commit helper used by taxonomy proposal replay.
+    validated = _validate_non_taxonomy_event_payload_reference(
+        store,
+        appended.commit_sha,
+        event,
+        timeline_taxonomy=taxonomy,
+        timeline_taxonomy_digest=content_digest(taxonomy_bytes),
+    )
+    assert validated["format"] == "sfra.interaction-record.v1"
+    assert validated["interaction_id"] == event["target"]["target_id"]
+
+    if event_change == "event_type":
+        event["event_type"] = "knowledge_record_added"
+    else:
+        event["target"] = {
+            "target_type": "interaction",
+            "target_id": "sha256:" + "0" * 64,
+        }
+
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        _validate_non_taxonomy_event_payload_reference(
+            store,
+            appended.commit_sha,
+            event,
+            timeline_taxonomy=taxonomy,
+            timeline_taxonomy_digest=content_digest(taxonomy_bytes),
+        )
