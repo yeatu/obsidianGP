@@ -2600,6 +2600,42 @@ def test_v3_high_level_record_mapping_copy_rejects_duplicate_serialized_str_subc
     assert source.read_keys == [first]
 
 
+def test_v3_high_level_record_mapping_bounds_str_subclass_key_copy_before_materialization() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class OversizedString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    oversized_key = OversizedString("x" * store_module.MAX_BLOB_BYTES)
+
+    class OversizedKeyMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield oversized_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "value"
+
+    source = OversizedKeyMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    assert source.read_keys == []
+
+
 def test_streaming_encoder_rejects_duplicate_serialized_str_subclass_keys_in_nested_objects() -> None:
     import sfra_memory.store as store_module
 
