@@ -2466,25 +2466,29 @@ def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_hist
 def test_v3_legacy_history_detector_recognizes_each_assignment_marker(
     metadata, event_type, target_type
 ) -> None:
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
     store = MemoryStore(_candidate_port())
     event = {
+        "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+        "created_at": "2026-12-12T12:00:00Z",
+        "event_id": "legacy-marker-detection",
+        "event_type": event_type,
         "format": "sfra.memory.event.v1",
         "metadata": metadata,
-        "event_type": event_type,
+        "payload_sha256": "sha256:" + ("a" * 64),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
         "target": {"target_type": target_type, "target_id": "synthetic-target"},
     }
     raw = canonical_json_bytes(event)
     digest = content_digest(raw)
     store._read_exact_candidate_file = lambda _head, _path: raw
-
-    empty_tree = lambda: SimpleNamespace(nodes={}, refs={})
-    event_pair = SimpleNamespace(
-        event_count=1,
-        ordered=empty_tree(),
-        event_ids=empty_tree(),
-        event_digests=empty_tree(),
-        payload_chunks=empty_tree(),
-        page=lambda _start, _limit: [(1, digest)],
+    event_pair, _root = build_event_ledger_indexes(
+        [(event["event_id"], digest)],
+        leaf_capacity=8,
+        fanout=4,
     )
 
     assert store._candidate_event_history_has_facet_assignments(
@@ -2495,28 +2499,35 @@ def test_v3_legacy_history_detector_recognizes_each_assignment_marker(
 
 @pytest.mark.parametrize("metadata", [None, [], "not-an-object"])
 def test_v3_legacy_history_detector_rejects_malformed_event_metadata(metadata) -> None:
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
     store = MemoryStore(_candidate_port())
     event = {
+        "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+        "created_at": "2026-12-12T12:00:00Z",
+        "event_id": "legacy-malformed-metadata",
+        "event_type": "interaction_record_added",
         "format": "sfra.memory.event.v1",
         "metadata": metadata,
-        "event_type": "ordinary_event",
+        "payload_sha256": "sha256:" + ("a" * 64),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
         "target": {"target_type": "artifact", "target_id": "synthetic-target"},
     }
     raw = canonical_json_bytes(event)
     digest = content_digest(raw)
     store._read_exact_candidate_file = lambda _head, _path: raw
-
-    empty_tree = lambda: SimpleNamespace(nodes={}, refs={})
-    event_pair = SimpleNamespace(
-        event_count=1,
-        ordered=empty_tree(),
-        event_ids=empty_tree(),
-        event_digests=empty_tree(),
-        payload_chunks=empty_tree(),
-        page=lambda _start, _limit: [(1, digest)],
+    event_pair, _root = build_event_ledger_indexes(
+        [(event["event_id"], digest)],
+        leaf_capacity=8,
+        fanout=4,
     )
 
-    with pytest.raises(MemoryStoreError, match="historical event metadata is malformed"):
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate historical event record 1 is invalid",
+    ):
         store._candidate_event_history_has_facet_assignments(
             "a" * 40,
             event_pair,
