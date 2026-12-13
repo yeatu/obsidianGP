@@ -56,10 +56,17 @@ _MAX_CAPTURE_REFERENCE_ITEMS = 50_000
 
 def _copy_capture_mapping(value: Mapping[str, Any], *, label: str) -> dict[str, Any]:
     """Copy caller-owned metadata mappings under the shared hard member cap."""
-    from .store import _copy_bounded_write_mapping
+    from .store import (
+        _copy_bounded_json_value,
+        _copy_bounded_write_mapping,
+    )
 
     try:
-        return _copy_bounded_write_mapping(value, label=label)
+        copied = _copy_bounded_write_mapping(value, label=label)
+        normalized = _copy_bounded_json_value(copied, label=label)
+        if type(normalized) is not dict:
+            raise ValueError("capture metadata must normalize to an object")
+        return normalized
     except Exception:
         raise CaptureError(f"{label} is not a safe bounded mapping") from None
 
