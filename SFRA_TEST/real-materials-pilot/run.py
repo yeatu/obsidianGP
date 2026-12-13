@@ -43,7 +43,17 @@ def sha256_text(value: str) -> str:
 
 def list_markdown_files(vault_root: Path) -> list[Path]:
     """Enumerate Markdown files without following symlinks or special files."""
-    root = vault_root.resolve(strict=True)
+    root_candidate = vault_root.absolute()
+    for component in (root_candidate, *root_candidate.parents):
+        try:
+            if component.is_symlink():
+                raise PilotFailure("source root path contains a symbolic link")
+        except OSError:
+            raise PilotFailure("source root path cannot be safely inspected") from None
+    try:
+        root = root_candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise PilotFailure("source root cannot be resolved safely") from None
     if not root.is_dir():
         raise PilotFailure("source root is not a directory")
 
@@ -53,7 +63,7 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
         directory = pending.pop()
         try:
             with os.scandir(directory) as scan:
-                entries = sorted(scan, key=lambda entry: entry.name.casefold())
+                entries = sorted(scan, key=lambda entry: (entry.name.casefold(), entry.name))
                 for entry in entries:
                     path = Path(entry.path)
                     relative = path.relative_to(root).as_posix()
@@ -81,7 +91,10 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
 
     return sorted(
         markdown_files,
-        key=lambda item: item.relative_to(root).as_posix().casefold(),
+        key=lambda item: (
+            item.relative_to(root).as_posix().casefold(),
+            item.relative_to(root).as_posix(),
+        ),
     )
 
 
