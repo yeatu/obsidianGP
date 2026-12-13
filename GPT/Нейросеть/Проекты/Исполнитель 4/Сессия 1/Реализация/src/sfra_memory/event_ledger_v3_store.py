@@ -676,13 +676,13 @@ def _prepare_payload(
             )
         try:
             interaction_entry_validator.validate(item)
-        except (ValidationError, RecursionError):
-            # A deeply nested but syntactically valid entry can exhaust
-            # jsonschema's recursive walker before it produces ValidationError.
-            # Keep parser/validator depth failures inside the stable Store error
-            # boundary and abort before an atomic append is planned.
+        except ValidationError:
             raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+        except RecursionError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry exceeds the schema recursion limit"
             ) from None
 
     transcript_projector = (
@@ -1095,6 +1095,7 @@ def append_record_v3(
                     next_sequence=assignment_lineage_reference.sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    require_target_content_hash=True,
                     replay_reference=(
                         assignment_lineage_reference.sequence,
                         assignment_lineage_reference.event_sha256,
@@ -1161,6 +1162,7 @@ def append_record_v3(
                 next_sequence=sequence,
                 knowledge_index_pair=knowledge_index_pair,
                 knowledge_record_count=knowledge_record_count,
+                require_target_content_hash=True,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
