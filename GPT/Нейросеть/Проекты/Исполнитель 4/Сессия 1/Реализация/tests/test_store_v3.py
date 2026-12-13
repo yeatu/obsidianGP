@@ -7411,7 +7411,11 @@ def test_v3_inline_interaction_append_rejects_hostile_list_without_iteration() -
 
 
 @pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
-@pytest.mark.parametrize("mutation_kind", ["mapping", "sequence"], ids=["mapping-key-deletion", "sequence-shrink"])
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["mapping-delete", "sequence-shrink", "mapping-add", "sequence-append"],
+    ids=["mapping-key-deletion", "sequence-shrink", "mapping-key-addition", "sequence-append"],
+)
 def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before_commit(
     pass_number: int,
     mutation_kind: str,
@@ -7438,11 +7442,21 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
         # has been captured. Mutate the caller-owned input while the encoder
         # is suspended so it exercises a real first/second-pass race.
         yield next(iterator)
-        if mutation_kind == "mapping":
+        if mutation_kind.startswith("mapping-"):
+            # The mapping key snapshot has been captured before its opening
+            # brace is yielded. Both deletion and growth must be detected.
             yield next(iterator)
-            value[0].pop("speaker_id")
-        else:
+            if mutation_kind == "mapping-delete":
+                value[0].pop("speaker_id")
+            else:
+                value[0]["late_field"] = "added after key snapshot"
+        elif mutation_kind == "sequence-shrink":
             value.clear()
+        else:
+            # The sequence length snapshot has been captured before its
+            # opening bracket is yielded. This append would otherwise be
+            # silently omitted by the fixed item_count.
+            value.append(dict(value[0]))
         yield from iterator
 
     monkeypatch.setattr(
