@@ -82,6 +82,7 @@ from .facet_assignment_lineage import (
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
+    facet_assignment_sequence_key,
     validate_cardinality_one_assignment,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
@@ -2087,6 +2088,13 @@ def _preflight_taxonomy_snapshot_event_references(
                             assignment_sha256=payload_sha,
                             assignment_id=assignment_id,
                         )
+                        sequence_reference_sha = lineage_index.assignment_sequences.get(
+                            facet_assignment_sequence_key(expected_sequence)
+                        )
+                        if sequence_reference_sha != content_digest(assignment_reference.to_bytes()):
+                            raise FacetAssignmentLineageError(
+                                "sequence root does not point at the canonical assignment reference"
+                            )
                         first_assignment_reference = lineage_index.get_assignment_reference(
                             assignment_id
                         )
