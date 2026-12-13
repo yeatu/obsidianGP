@@ -205,7 +205,9 @@ def test_persisted_bplus_node_reads_forward_shared_api_and_tree_budgets(
     lazy.refs.clear()
     observed.clear()
     assert lazy.get(512) == values[512]
-    assert len(observed) == ordered.height
+    # height counts edges from root to leaf, while the point lookup reads
+    # every node on that path, including both endpoints.
+    assert len(observed) == ordered.height + 1
     assert observed
     assert all(tree is tree_budget and api is api_budget for tree, api, _ in observed)
 
