@@ -7187,7 +7187,7 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
     replacement_speaker = "x" * len(original_speaker)
     assert replacement_speaker != original_speaker
 
-    def mutate_same_cardinality(entries: list[dict[str, Any]]) -> None:
+    def mutate_same_cardinality(entries: list[dict[str, object]]) -> None:
         if mutation_kind == "mapping-value":
             entries[0]["speaker_id"] = replacement_speaker
             return
