@@ -4832,3 +4832,35 @@ def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch)
     assert len(port.snapshots) == 1
 
 
+
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
+    writer_name: str,
+) -> None:
+    from collections import UserDict
+
+    port = FakeGitDataPort()
+    record = sample_interaction()
+    attachment = {
+        "media_type": "image/png",
+        "reference": "artifact/image",
+    }
+    # Caller-owned Mapping values inside a schema-defined attachment are
+    # normalized before the canonical transcript serialization pass.
+    record["entries"][0]["attachments"] = [UserDict(attachment)]
+
+    result = getattr(MemoryStore(port), writer_name)(
+        record,
+        event_id=f"normalized-transcript-{writer_name}",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=record["created_at"],
+    )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"][0]["attachments"] == [attachment]
