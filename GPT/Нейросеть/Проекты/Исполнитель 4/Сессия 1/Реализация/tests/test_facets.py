@@ -496,10 +496,8 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
         validate_facet_taxonomy_continuity,
     )
 
+    # Version 1 is the root snapshot and therefore has no parent.
     previous = taxonomy(status="active")
-    previous["parent_taxonomy"] = {"taxonomy_id": "demo", "version": 0, "sha256": "sha256:" + "0" * 64}
-    # The fixture validator intentionally does not constrain a parent version;
-    # this models a valid v1 snapshot already pinned by the owner-approved root.
     current = {
         **previous,
         "version": 2,
