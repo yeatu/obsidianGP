@@ -200,3 +200,42 @@ def test_legacy_markdown_reader_remains_unbounded_without_explicit_limit(
     assert indexer.read_markdown_file(note) == "one\\r\\ntwo\\r"
     with pytest.raises(ValueError, match="configured byte limit"):
         indexer.read_markdown_file(note, max_bytes=3)
+
+def test_source_address_inventory_enforces_entry_limit_while_scanning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    consumed: list[int] = []
+
+    class FakeEntry:
+        def __init__(self, index: int) -> None:
+            self.name = f"entry-{index}"
+            self.path = str(vault / self.name)
+
+    class FakeScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(10):
+                consumed.append(index)
+                yield FakeEntry(index)
+
+    monkeypatch.setattr(indexer, "MAX_SOURCE_TREE_ENTRIES", 2)
+    monkeypatch.setattr(indexer.os, "scandir", lambda _path: FakeScan())
+
+    with pytest.raises(ValueError, match="configured entry limit"):
+        index_vault(
+            vault,
+            tmp_path / "sidecar",
+            node_id_strategy="source-address-v1",
+            source_identity="github:yeatu/obsidianGP@main:ГП",
+        )
+
+    assert consumed == [0, 1, 2]
+    assert not (tmp_path / "sidecar").exists()
