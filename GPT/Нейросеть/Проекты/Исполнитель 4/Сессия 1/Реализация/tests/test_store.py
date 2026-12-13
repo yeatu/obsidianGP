@@ -2494,19 +2494,19 @@ def test_streaming_encoder_rejects_oversized_integer_before_decimal_materializat
         # that the streaming encoder rejects the value using bit_length alone.
         set_limit(0)
 
-        original_dumps = store_module.json.dumps
+        original_dumps = json.dumps
 
-        def forbid_integer_decimal_materialization(value, *args, **kwargs):
-            if type(value) is int:
-                conversion_attempts.append(value.bit_length())
-                raise AssertionError("json.dumps must not materialize the oversized integer")
-            return original_dumps(value, *args, **kwargs)
+        class InstrumentedJson:
+            @staticmethod
+            def dumps(value, *args, **kwargs):
+                if type(value) is int:
+                    conversion_attempts.append(value.bit_length())
+                    raise AssertionError("json.dumps must not materialize the oversized integer")
+                return original_dumps(value, *args, **kwargs)
 
-        monkeypatch.setattr(
-            store_module.json,
-            "dumps",
-            forbid_integer_decimal_materialization,
-        )
+        # Replace only the Store module's JSON dependency. Do not mutate the
+        # process-global json module used by unrelated tests or worker threads.
+        monkeypatch.setattr(store_module, "json", InstrumentedJson)
         oversized_integer = 10 ** 100_000
 
         with pytest.raises(
