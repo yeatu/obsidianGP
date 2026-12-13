@@ -62,6 +62,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
+    validate_taxonomy_activation_preserves_review_snapshot,
 )
 from .taxonomy_lineage import (
     TaxonomyLineageError,
@@ -1469,10 +1470,12 @@ class MemoryReader:
             str,
         ] = {}
         result: list[tuple[str, dict[str, Any]]] = []
+
         def taxonomy_for_assignment(assignment_record: Mapping[str, Any]) -> Mapping[str, Any]:
             return self._candidate_assignment_taxonomy(
                 assignment_record,
                 taxonomy_snapshots,
+                fallback=taxonomy,
             )
         validated_successors: set[str] = set()
         observed_edges = 0
@@ -1783,6 +1786,10 @@ class MemoryReader:
             try:
                 review_bytes = canonical_json_bytes(review_taxonomy)
                 validate_taxonomy(review_taxonomy)
+                validate_taxonomy_activation_preserves_review_snapshot(
+                    review_taxonomy,
+                    active_taxonomy,
+                )
             except (FacetValidationError, TypeError, ValueError, RecursionError):
                 raise MemoryReadError("candidate historical review taxonomy cannot be reconstructed") from None
             review_digest = content_digest(review_bytes)
@@ -1879,18 +1886,33 @@ class MemoryReader:
     def _candidate_assignment_taxonomy(
         assignment: Mapping[str, Any],
         taxonomy_snapshots: Mapping[str, Mapping[str, Any]],
+        *,
+        fallback: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
-        """Resolve an assignment only to the exact taxonomy in current ancestry."""
+        """Resolve an assignment only to an exact ancestor or same-version fallback."""
         reference = assignment.get("taxonomy")
         if not isinstance(reference, Mapping):
             raise MemoryReadError("candidate facet assignment taxonomy reference is malformed")
+        taxonomy_id = reference.get("taxonomy_id")
+        version = reference.get("version")
         digest = reference.get("taxonomy_sha256")
+        if digest is None:
+            if (
+                isinstance(fallback, Mapping)
+                and fallback.get("taxonomy_id") == taxonomy_id
+                and type(version) is int
+                and fallback.get("version") == version
+            ):
+                return fallback
+            raise MemoryReadError(
+                "digest-less historical facet assignment cannot be rebound to a different taxonomy version"
+            )
         taxonomy = taxonomy_snapshots.get(digest) if isinstance(digest, str) else None
         if (
             not isinstance(taxonomy, Mapping)
-            or reference.get("taxonomy_id") != taxonomy.get("taxonomy_id")
-            or type(reference.get("version")) is not int
-            or reference.get("version") != taxonomy.get("version")
+            or taxonomy.get("taxonomy_id") != taxonomy_id
+            or type(version) is not int
+            or taxonomy.get("version") != version
         ):
             raise MemoryReadError(
                 "candidate facet assignment does not reference an exact ancestor of the current taxonomy"
