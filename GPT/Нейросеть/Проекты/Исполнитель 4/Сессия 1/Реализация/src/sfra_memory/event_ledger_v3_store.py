@@ -109,6 +109,7 @@ _KIND_METADATA = {
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 _MAX_V3_INPUT_MAPPING_ITEMS = 50_000
+_MAX_V3_INPUT_MAPPING_KEY_CHARS = MAX_BLOB_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,10 +560,13 @@ def _prepare_payload(
                     path, chunk = item
                 else:
                     path = item
-                    chunk = additional_objects[path]
-                if not isinstance(path, str):
+                # All supported canonical payload paths are at most 106
+                # characters (the sharded interactions path is the longest).
+                # Check the builtin string length before copying a str subclass
+                # or asking an untrusted Mapping to materialize its value.
+                if not isinstance(path, str) or str.__len__(path) > 106:
                     raise MemoryStoreError(
-                        "additional payload chunks must map canonical paths to non-empty bytes"
+                        "additional payload chunks must map bounded canonical paths to non-empty bytes"
                     )
                 # Normalize str subclasses to their builtin string value.
                 # Their custom hash/equality may otherwise let two identical
@@ -573,6 +577,8 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -860,6 +866,7 @@ def append_record_v3(
         else:
             iterator = iter(record)
             is_builtin_dict = False
+        total_key_chars = 0
         for item in iterator:
             if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
                 raise MemoryStoreError(
@@ -869,16 +876,23 @@ def append_record_v3(
                 key, item_value = item
             else:
                 key = item
-                item_value = record[key]
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
+            key_chars = str.__len__(key)
+            if key_chars > _MAX_V3_INPUT_MAPPING_KEY_CHARS - total_key_chars:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-key size limit"
+                )
+            total_key_chars += key_chars
             canonical_key = str.__str__(key)
             if canonical_key in supplied:
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
+            if not is_builtin_dict:
+                item_value = record[key]
             supplied[canonical_key] = item_value
     except MemoryStoreError:
         raise
