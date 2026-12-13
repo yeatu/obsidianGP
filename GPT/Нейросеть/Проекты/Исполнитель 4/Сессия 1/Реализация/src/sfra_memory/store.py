@@ -1425,6 +1425,7 @@ class MemoryStore:
         knowledge_index_pair: CatalogueIndexPair | None = None,
         knowledge_record_count: int | None = None,
         replay_reference: tuple[int, str, str] | None = None,
+        require_target_content_hash: bool = False,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
@@ -1462,6 +1463,7 @@ class MemoryStore:
                     None,
                     self._read_exact_candidate_file,
                     expected_target=target,
+                    require_target_content_hash=require_target_content_hash,
                 )
             facet_id = assignment.get("facet_id")
             facet = next(
@@ -2279,6 +2281,7 @@ class MemoryStore:
         read_exact,
         *,
         expected_target: Mapping[str, Any] | None = None,
+        require_target_content_hash: bool = False,
     ) -> None:
         """Validate one candidate Entity/Relation write using bounded exact-commit pages.
 
@@ -2310,6 +2313,13 @@ class MemoryStore:
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        expected_target_revision_digests: set[str] = set()
+        expected_target_type = (
+            expected_target.get("target_type") if expected_target is not None else None
+        )
+        expected_target_id = (
+            expected_target.get("target_id") if expected_target is not None else None
+        )
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -2378,6 +2388,20 @@ class MemoryStore:
                         "candidate knowledge catalogue contains duplicate record IDs"
                     )
                 record_positions[record_id] = sequence
+                if expected_target is not None and previous.get("record_kind") == expected_target_type:
+                    previous_body = previous.get("body")
+                    previous_typed = (
+                        previous_body.get(expected_target_type)
+                        if isinstance(previous_body, Mapping)
+                        else None
+                    )
+                    if (
+                        isinstance(previous_typed, Mapping)
+                        and previous_typed.get(f"{expected_target_type}_id") == expected_target_id
+                    ):
+                        # Accept any exact prior immutable revision of the stable ID,
+                        # not only the latest Registry projection.
+                        expected_target_revision_digests.add(digest)
                 existing.append(previous)
 
             # Bound cached tree material to one page even if this catalogue
@@ -2429,6 +2453,16 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
+            if require_target_content_hash:
+                target_content_hash = expected_target.get("content_hash")
+                if (
+                    not isinstance(target_content_hash, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+                    or target_content_hash not in expected_target_revision_digests
+                ):
+                    raise MemorySchemaError(
+                        f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+                    )
 
         if incoming is None:
             return
@@ -3326,6 +3360,7 @@ class MemoryStore:
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    require_target_content_hash=True,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
