@@ -1015,7 +1015,6 @@ def write_computation_artifact_to_inbox(
     report = preview_computation_artifact(normalized_request, payload_bytes)
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
-    payload_ref = normalized_request["payload_ref"]
     root_input = Path(inbox_root).expanduser()
     root, root_descriptor = _open_inbox_directory_chain(
         root_input,
@@ -1111,7 +1110,7 @@ def write_computation_artifact_to_inbox(
         _write_new_file(
             requests_descriptor,
             request_name,
-            request_bytes + b"\\n",
+            request_bytes + b"\n",
         )
         _verify_directory_link(
             root_descriptor,
