@@ -119,10 +119,13 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         )
     try:
         root_abs = root.absolute()
-        root_resolved = root.resolve(strict=True)
+        # Inspect every lexical root component without following it. This must
+        # happen before resolve(), which would otherwise traverse a symlinked
+        # root or ancestor before the path is rejected.
         for parent in (root_abs, *root_abs.parents):
-            if parent.exists() and parent.is_symlink():
+            if parent.is_symlink():
                 raise MemoryWriteRequestError("inbox root path must not contain symlinks")
+        root_resolved = root_abs.resolve(strict=True)
         candidate = path if path.is_absolute() else Path.cwd() / path
         try:
             relative = candidate.absolute().relative_to(root_abs)
