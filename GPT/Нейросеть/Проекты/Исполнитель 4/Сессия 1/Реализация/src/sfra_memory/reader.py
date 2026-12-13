@@ -63,6 +63,7 @@ from .facet_assignment_lineage import (
 )
 from .facet_engine import (
     FacetValidationError,
+    effective_facet_assignments,
     filter_candidates_by_facets,
     validate_assignment_reopen_transition,
     validate_assignment_review_transition,
@@ -4142,6 +4143,19 @@ class MemoryReader:
                     # already completed in _candidate_v2_facet_assignments().
                     continue
                 assignments_by_artifact.setdefault(target_id, []).append(assignment)
+
+        if has_facet_filter and candidate_v2:
+            validated_successors = self._validated_assignment_successor_ids.get(
+                head,
+                frozenset(),
+            )
+            for target_id, assignments in tuple(assignments_by_artifact.items()):
+                assignments_by_artifact[target_id] = list(
+                    effective_facet_assignments(
+                        assignments,
+                        validated_successor_assignment_ids=validated_successors,
+                    )
+                )
 
         for artifact in ordered:
             record = artifact["record"]
