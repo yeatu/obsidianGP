@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,6 +16,196 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+
+
+def _supports_open_dir_fd(os_module: Any = os) -> bool:
+    """Return whether fd-relative traversal can reject symlinks at every step."""
+    open_function = getattr(os_module, "open", None)
+    supported_dir_fd = getattr(os_module, "supports_dir_fd", ())
+    no_follow_flag = getattr(os_module, "O_NOFOLLOW", None)
+    directory_flag = getattr(os_module, "O_DIRECTORY", None)
+    try:
+        supports_dir_fd = open_function in supported_dir_fd
+    except TypeError:
+        supports_dir_fd = False
+    return (
+        getattr(os_module, "name", None) == "posix"
+        and callable(open_function)
+        and supports_dir_fd
+        and isinstance(no_follow_flag, int)
+        and no_follow_flag != 0
+        and isinstance(directory_flag, int)
+        and directory_flag != 0
+    )
+
+
+_SUPPORTS_OPEN_DIR_FD = _supports_open_dir_fd()
+
+
+def _directory_flags() -> int:
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise MemoryWriteRequestError(
+            "inbox directories cannot be opened safely on this platform"
+        )
+    return os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_child_directory(parent_fd: int, name: str, *, create: bool = False) -> int:
+    """Open one directory component relative to a pinned parent descriptor."""
+    if not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise MemoryWriteRequestError("inbox directory component is invalid")
+    flags = _directory_flags()
+    try:
+        try:
+            descriptor = os.open(name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                # Another creator won the race. The following no-follow open
+                # still rejects a symlink or non-directory replacement.
+                pass
+            descriptor = os.open(name, flags, dir_fd=parent_fd)
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            raise MemoryWriteRequestError("inbox path component is not a directory")
+        return descriptor
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError("inbox directory cannot be opened safely") from None
+
+
+def _open_directory_path(path: Path, *, create: bool = False) -> int:
+    """Open a directory path by walking each component with openat/O_NOFOLLOW."""
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise MemoryWriteRequestError(
+            "inbox directories cannot be opened safely on this platform"
+        )
+    try:
+        absolute = path.absolute()
+        anchor = absolute.anchor
+        if not anchor:
+            raise MemoryWriteRequestError("inbox root path is invalid")
+        descriptor = os.open(anchor, _directory_flags())
+        try:
+            for component in absolute.parts[1:]:
+                next_descriptor = _open_child_directory(
+                    descriptor,
+                    component,
+                    create=create,
+                )
+                os.close(descriptor)
+                descriptor = next_descriptor
+            return descriptor
+        except Exception:
+            os.close(descriptor)
+            raise
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise MemoryWriteRequestError("inbox root cannot be opened safely") from None
+
+
+def _entry_exists_at(parent_fd: int, name: str) -> bool:
+    """Check for any directory entry, without following a final symlink."""
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError("inbox entry cannot be inspected safely") from None
+
+
+def _read_regular_file_at(
+    parent_fd: int,
+    name: str,
+    *,
+    max_bytes: int,
+) -> bytes | None:
+    """Read a regular file through a pinned directory descriptor and no-follow open."""
+    if not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise MemoryWriteRequestError("inbox file name is invalid")
+    descriptor = None
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError("inbox file cannot be opened safely") from None
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if before.st_size <= 0 or before.st_size > max_bytes:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+        after = os.fstat(descriptor)
+        if not stat.S_ISREG(after.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if (
+            before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise MemoryWriteRequestError("inbox input changed while being read")
+        if not data or len(data) > max_bytes or len(data) != after.st_size:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+        return data
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError("inbox file cannot be read safely") from None
+    finally:
+        os.close(descriptor)
+
+
+def _write_new_file_at(parent_fd: int, name: str, content: bytes) -> None:
+    """Create a new regular file relative to a pinned directory, never following links."""
+    if type(content) is not bytes:
+        raise MemoryWriteRequestError("inbox file content must be bytes")
+    if not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise MemoryWriteRequestError("inbox file name is invalid")
+    descriptor = None
+    try:
+        descriptor = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise MemoryWriteRequestError("inbox output is not a regular file")
+        view = memoryview(content)
+        offset = 0
+        while offset < len(view):
+            written = os.write(descriptor, view[offset:])
+            if written <= 0:
+                raise OSError("short inbox file write")
+            offset += written
+        os.fsync(descriptor)
+        os.fsync(parent_fd)
+    except FileExistsError:
+        raise
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError("inbox file cannot be created safely") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
@@ -84,32 +276,49 @@ class MemoryWriteRequestError(ValueError):
 
 
 def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
-    root_abs = root.absolute()
-    root_resolved = root.resolve(strict=True)
-    for parent in (root_abs, *root_abs.parents):
-        if parent.exists() and parent.is_symlink():
-            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
-    candidate = path if path.is_absolute() else Path.cwd() / path
+    """Read a file under root with race-safe descriptor-relative traversal."""
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise MemoryWriteRequestError(
+            "inbox input cannot be opened safely on this platform"
+        )
     try:
+        root_abs = root.absolute()
+        for parent in (root_abs, *root_abs.parents):
+            if parent.is_symlink():
+                raise MemoryWriteRequestError("inbox root path must not contain symlinks")
+        candidate = path if path.is_absolute() else Path.cwd() / path
         relative = candidate.absolute().relative_to(root_abs)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input is outside the configured root") from None
-    current = root_abs
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
-    resolved = current.resolve(strict=True)
+        if not relative.parts:
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise MemoryWriteRequestError("inbox input could not be opened or read safely") from None
+
+    root_descriptor = None
+    owned_parent_descriptor = None
     try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
-    if not resolved.is_file():
-        raise MemoryWriteRequestError("inbox input is not a regular file")
-    size = resolved.stat().st_size
-    if size <= 0 or size > max_bytes:
-        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
-    return resolved.read_bytes()
+        root_descriptor = _open_directory_path(root_abs)
+        current_directory = root_descriptor
+        for part in relative.parts[:-1]:
+            next_descriptor = _open_child_directory(current_directory, part)
+            if owned_parent_descriptor is not None:
+                os.close(owned_parent_descriptor)
+            owned_parent_descriptor = next_descriptor
+            current_directory = next_descriptor
+        data = _read_regular_file_at(
+            current_directory,
+            relative.parts[-1],
+            max_bytes=max_bytes,
+        )
+        if data is None:
+            raise MemoryWriteRequestError("inbox input could not be opened or read safely")
+        return data
+    finally:
+        if owned_parent_descriptor is not None:
+            os.close(owned_parent_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
 
 
 def _schema() -> dict[str, Any]:

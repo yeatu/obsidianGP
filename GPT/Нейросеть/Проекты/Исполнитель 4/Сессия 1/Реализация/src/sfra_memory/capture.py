@@ -25,6 +25,11 @@ from .write_request import (
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
     _parse_json_object,
+    _open_directory_path,
+    _open_child_directory,
+    _entry_exists_at,
+    _read_regular_file_at,
+    _write_new_file_at,
     _read_regular_file,
     _scan_sensitive_bytes,
     _scan_sensitive_value,
@@ -472,7 +477,7 @@ def write_computation_artifact_to_inbox(
     request: Mapping[str, Any],
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
-    """Append a request and payload locally; never overwrite an existing request."""
+    """Append an inbox request using pinned directories and no-follow file creation."""
     normalized_request, request_bytes = _bounded_capture_json_payload(
         request,
         label="write request",
@@ -483,43 +488,71 @@ def write_computation_artifact_to_inbox(
     digest = report["payload"]["sha256"]
     payload_ref = normalized_request["payload_ref"]
     root = Path(inbox_root).expanduser()
-    _check_no_symlink_components(root)
-    root.mkdir(parents=True, exist_ok=True)
-    if root.is_symlink() or not root.is_dir():
-        raise CaptureError("inbox root is unsafe")
-    requests_dir = root / "requests"
-    payloads_dir = root / "payloads"
-    requests_dir.mkdir(exist_ok=True)
-    payloads_dir.mkdir(exist_ok=True)
-    for directory in (root, requests_dir, payloads_dir):
-        _check_no_symlink_components(directory)
-        if directory.is_symlink() or not directory.is_dir():
-            raise CaptureError("inbox directory is unsafe")
 
-    request_path = requests_dir / f"{request_id}.json"
-    payload_path = payloads_dir / f"{digest.split(':', 1)[1]}.bin"
-    if request_path.exists() or request_path.is_symlink():
-        raise CaptureError("request ID already exists; inbox is append-only")
+    request_path = root / "requests" / f"{request_id}.json"
+    payload_path = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
     relative = Path(str(payload_ref.get("path", "")))
     if relative.is_absolute() or relative.parts != ("payloads", payload_path.name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
-    if payload_path.exists():
-        if payload_path.is_symlink() or not payload_path.is_file():
-            raise CaptureError("existing content-addressed payload does not match")
+
+    root_fd = requests_fd = payloads_fd = None
+    try:
+        root_fd = _open_directory_path(root, create=True)
+        requests_fd = _open_child_directory(root_fd, "requests", create=True)
+        payloads_fd = _open_child_directory(root_fd, "payloads", create=True)
+
+        if _entry_exists_at(requests_fd, request_path.name):
+            raise CaptureError("request ID already exists; inbox is append-only")
+
         try:
-            existing_payload = _read_regular_file(
-                payload_path,
-                root,
+            existing_payload = _read_regular_file_at(
+                payloads_fd,
+                payload_path.name,
                 max_bytes=MAX_PAYLOAD_BYTES,
             )
         except MemoryWriteRequestError:
             raise CaptureError("existing content-addressed payload does not match") from None
-        if existing_payload != payload_bytes:
-            raise CaptureError("existing content-addressed payload does not match")
-    else:
-        _write_new_file(payload_path, payload_bytes)
-    request_bytes += b"\n"
-    _write_new_file(request_path, request_bytes)
+
+        if existing_payload is not None:
+            if existing_payload != payload_bytes:
+                raise CaptureError("existing content-addressed payload does not match")
+        else:
+            try:
+                _write_new_file_at(payloads_fd, payload_path.name, payload_bytes)
+            except FileExistsError:
+                # Another writer may have created the exact content-addressed
+                # object after the read. Re-open through the same pinned fd.
+                try:
+                    existing_payload = _read_regular_file_at(
+                        payloads_fd,
+                        payload_path.name,
+                        max_bytes=MAX_PAYLOAD_BYTES,
+                    )
+                except MemoryWriteRequestError:
+                    raise CaptureError(
+                        "existing content-addressed payload does not match"
+                    ) from None
+                if existing_payload != payload_bytes:
+                    raise CaptureError(
+                        "existing content-addressed payload does not match"
+                    )
+
+        try:
+            _write_new_file_at(requests_fd, request_path.name, request_bytes + b"\n")
+        except FileExistsError:
+            raise CaptureError("request ID already exists; inbox is append-only") from None
+    except CaptureError:
+        raise
+    except MemoryWriteRequestError:
+        raise CaptureError("inbox path cannot be opened or modified safely") from None
+    finally:
+        if payloads_fd is not None:
+            os.close(payloads_fd)
+        if requests_fd is not None:
+            os.close(requests_fd)
+        if root_fd is not None:
+            os.close(root_fd)
+
     return request_path, payload_path
 
 
