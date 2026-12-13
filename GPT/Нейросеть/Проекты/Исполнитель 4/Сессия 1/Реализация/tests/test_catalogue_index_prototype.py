@@ -952,3 +952,15 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+def test_pinned_reader_enforces_root_declared_page_limit() -> None:
+    values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(17)
+    root = json.loads(root_bytes)
+    root["max_page_entries"] = 1
+    bounded_root = canonical_json_bytes(root)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, bounded_root)
+
+    assert reader.page(0, 1) == [(0, values[0])]
+    with pytest.raises(CatalogueIndexError, match="root's bounded page size"):
+        reader.page(0, 2)
