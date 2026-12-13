@@ -2600,6 +2600,34 @@ def test_v3_high_level_record_mapping_copy_rejects_duplicate_serialized_str_subc
     assert source.read_keys == [first]
 
 
+def test_streaming_encoder_rejects_duplicate_serialized_str_subclass_keys_in_nested_objects() -> None:
+    import sfra_memory.store as store_module
+
+    class AdversarialString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    first = AdversarialString("nested-field")
+    second = AdversarialString("nested-field")
+    nested = {first: "first", second: "second"}
+
+    # The top-level record copy is intentionally shallow. The streaming
+    # encoder must therefore enforce unique serialized key names at every
+    # nested object boundary, not only on its copied root mapping.
+    with pytest.raises(
+        store_module.CanonicalizationError,
+        match="object has duplicate serialized keys",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                {"nested": nested},
+                maximum_bytes=1024,
+            )
+        )
+
+
 def test_streaming_encoder_rejects_oversized_integer_before_decimal_materialization(
     monkeypatch,
 ) -> None:
