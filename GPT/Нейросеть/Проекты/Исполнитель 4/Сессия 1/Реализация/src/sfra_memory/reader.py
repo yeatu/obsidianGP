@@ -996,6 +996,8 @@ class MemoryReader:
     def _assignment_targets_record(
         assignment: Mapping[str, Any],
         record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
     ) -> bool:
         target = assignment.get("target")
         if not isinstance(target, Mapping):
@@ -1004,17 +1006,27 @@ class MemoryReader:
         body = record.get("body")
         if record_kind == "entity":
             entity = body.get("entity") if isinstance(body, Mapping) else None
+            target_content_hash = target.get("content_hash")
             return (
                 target.get("target_type") == "entity"
                 and isinstance(entity, Mapping)
                 and target.get("target_id") == entity.get("entity_id")
+                and (
+                    target_content_hash is None
+                    or target_content_hash == object_sha256
+                )
             )
         if record_kind == "relation":
             relation = body.get("relation") if isinstance(body, Mapping) else None
+            target_content_hash = target.get("content_hash")
             return (
                 target.get("target_type") == "relation"
                 and isinstance(relation, Mapping)
                 and target.get("target_id") == relation.get("relation_id")
+                and (
+                    target_content_hash is None
+                    or target_content_hash == object_sha256
+                )
             )
         # Entity/Relation assignment targets are backed by the typed Registry,
         # not by arbitrary nested keys on a generic Knowledge record.
@@ -1220,7 +1232,11 @@ class MemoryReader:
                 assignment = catalogue_assignments.get(assignment_digest)
                 if assignment is None:
                     raise MemoryReadError("knowledge record references a facet assignment outside the catalogue")
-                if not self._assignment_targets_record(assignment, record):
+                if not self._assignment_targets_record(
+                    assignment,
+                    record,
+                    object_sha256=digest,
+                ):
                     raise MemoryReadError("facet assignment target does not match its knowledge record")
             loaded_records.append((digest, record))
 
@@ -1254,7 +1270,11 @@ class MemoryReader:
                 for assignment_digest, assignment in assignments_by_target_id.get(target_id, []):
                     if assignment_digest in seen_assignment_digests:
                         continue
-                    if not self._assignment_targets_record(assignment, record):
+                    if not self._assignment_targets_record(
+                    assignment,
+                    record,
+                    object_sha256=digest,
+                ):
                         continue
                     previous_owner = matched_assignment_owners.get(assignment_digest)
                     if previous_owner is not None and previous_owner != digest:
