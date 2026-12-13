@@ -2606,6 +2606,11 @@ def audit_event_ledger_stream(
     facet_assignment_successor_edges_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
+    # Compact event-order state: one first and one current leaf reference per
+    # cardinality-one group. This avoids replaying the complete successor chain
+    # for every EventLedger record.
+    cardinality_first_references: dict[str, Any] = {}
+    cardinality_current_references: dict[str, Any] = {}
     last_facet_assignment_sequence: int | None = None
     facet_assignment_schema_validator: Any | None = None
     taxonomy_schema_validator: Any | None = None
@@ -3196,29 +3201,19 @@ def audit_event_ledger_stream(
                             cardinality_one=cardinality_one,
                         )
                         if group_key is not None:
-                            representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None or representative.sequence > sequence:
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
-                                )
-                            if representative.sequence == sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
-                                    )
+                            prior_reference = cardinality_current_references.get(group_key)
+                            validate_cardinality_one_assignment(
+                                lineage,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: read_assignment_object(digest),
+                                prior_reference=prior_reference,
+                                use_prior_reference=True,
+                            )
+                            if prior_reference is None:
+                                cardinality_first_references[group_key] = assignment_reference
                                 facet_assignment_cardinality_groups_verified += 1
-                            elif representative.sequence < sequence:
-                                validate_cardinality_one_assignment(
-                                    lineage,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: read_assignment_object(digest),
-                                    before_sequence=sequence,
-                                )
-                            else:
-                                raise FacetAssignmentLineageError(
-                                    "cardinality root representative is later than the current EventLedger event"
-                                )
+                            cardinality_current_references[group_key] = assignment_reference
                     except FacetAssignmentLineageError as exc:
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
@@ -3527,7 +3522,9 @@ def audit_event_ledger_stream(
                 target = representative.get("target")
                 if (
                     not isinstance(target, Mapping)
-                    or representative.get("state") not in {"proposed", "confirmed", "disputed"}
+                    or representative.get("state") not in {
+                        "proposed", "confirmed", "rejected", "disputed", "superseded",
+                    }
                     or group_key != facet_assignment_cardinality_group_key(
                         target.get("target_type"),
                         target.get("target_id"),
@@ -3536,6 +3533,10 @@ def audit_event_ledger_stream(
                     or lineage.assignment_sequences.get(
                         facet_assignment_sequence_key(reference.sequence)
                     ) != reference_sha
+                    or reference not in {
+                        cardinality_first_references.get(group_key),
+                        cardinality_current_references.get(group_key),
+                    }
                 ):
                     raise EventLedgerStreamAuditError(
                         "cardinality representative root contains an orphan or mis-keyed reference"
