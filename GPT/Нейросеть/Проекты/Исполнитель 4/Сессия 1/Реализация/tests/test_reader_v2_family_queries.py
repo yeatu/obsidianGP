@@ -2482,3 +2482,21 @@ def test_read_catalogue_page_rejects_v2_family_over_bound_before_root_read(
         )
 
     assert (COMMIT, root_path) not in port.calls
+
+
+def test_v2_snapshot_rejects_duplicate_catalogue_keys_before_index_reads() -> None:
+    port = _v2_port(count=1)
+    canonical_catalogue = port.files[CATALOGUE_PATH]
+    # Duplicate a valid field without changing the value json.loads retains.
+    # A mapping-only schema check would miss this ambiguous byte representation.
+    port.files[CATALOGUE_PATH] = canonical_catalogue[:-1] + b',"schema_version":2}'
+    reader = MemoryReader(port)
+    port.calls.clear()
+
+    with pytest.raises(MemoryReadError, match="v2 catalogue is not canonical JSON"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            commit_sha=COMMIT,
+        )
+
+    assert port.calls == [(COMMIT, CATALOGUE_PATH)]

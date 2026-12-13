@@ -584,6 +584,14 @@ class MemoryReader:
             and type(schema_version) is int
             and schema_version == 2
         ):
+            try:
+                canonical_catalogue = canonical_json_bytes(catalogue)
+            except (RecursionError, TypeError, ValueError):
+                raise MemoryReadError(
+                    "v2 catalogue cannot be represented as canonical JSON"
+                ) from None
+            if canonical_catalogue != raw:
+                raise MemoryReadError("v2 catalogue is not canonical JSON")
             _validate_catalogue_v2(catalogue)
             self._remember_snapshot(head, catalogue)
             return head, catalogue
