@@ -553,7 +553,7 @@ def _prepare_payload(
                         "additional payload chunks must map canonical paths to non-empty bytes"
                     )
                 chunk = additional_objects[path]
-                if not isinstance(chunk, bytes) or not chunk:
+                if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
                     )
