@@ -94,17 +94,17 @@ def test_canonical_json_deep_valid_value_uses_memory_linear_in_depth() -> None:
     finally:
         tracemalloc.stop()
 
-    # Retaining a rendered path per depth requires >14 MiB at this depth.
+    # Retaining a rendered path per depth requires >13 MiB at this depth.
     # Linked path segments and iterator frames should stay comfortably below
     # this fixed regression ceiling.
     assert peak < 6 * 1024 * 1024
 
 
 def test_canonical_json_unicode_failure_preserves_nested_path_diagnostic() -> None:
-    value = {"outer": [{"label": "e\\u0301"}]}
+    value = {"outer": [{"label": "e\u0301"}]}
 
     with pytest.raises(
         CanonicalizationError,
-        match=r"\\$\\.outer\\[0\\]\\.label must use Unicode NFC normalization",
+        match=r"\$\.outer\[0\]\.label must use Unicode NFC normalization",
     ):
         canonical_json_bytes(value)
