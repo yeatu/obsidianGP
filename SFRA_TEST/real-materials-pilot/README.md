@@ -80,32 +80,33 @@ The manual path checks the pinned main code checkout before it checks out any re
 This keeps the manual pilot from reading real source against a main code SHA that does not contain the accepted unique-name retrieval fix. The historical PR #505 path remains unchanged and does not run this manual-dispatch preflight. The manual path still requires a full lowercase source SHA, a full code SHA derived from the dispatching main commit, and explicit read-only confirmation; the issue/comment client remains in-memory only.
 
 
-## Manual-dispatch owner authorization gate
+## Standing owner authorization for read-only source validation
 
-The manual real-materials path is **default-deny**. In addition to
-`confirm_read_only=true`, the repository administrator must set two Actions
-repository variables for the exact approved invocation:
+The project owner has granted all AI participants standing authorization to run
+bounded, read-only acceptance and implementation tests against the canonical
+Markdown source tree `ГП/` for SFRA. A separate owner approval, administrator
+action, or per-run SHA authorization pair is **not** required.
 
-- `SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA`: the exact full lowercase
-  source commit SHA supplied as `source_sha`.
-- `SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA`: the exact full lowercase
-  `github.sha` of the `main` commit supplying this workflow and its runtime.
+The manual `workflow_dispatch` path is available only from the repository's
+default `main` branch and requires:
 
-The workflow's job-level condition compares both values before the job starts.
-The first validation step repeats the equality checks before either checkout.
-If either variable is missing or stale, the real-materials job is skipped; no
-source checkout occurs. Any change to the authorized source snapshot or
-workflow-code commit requires a fresh administrator authorization and updated
-values. The checkbox is a run-time acknowledgement, not an authorization
-mechanism.
+- the exact full lowercase 40-character source commit SHA in `source_sha`;
+- `confirm_read_only=true`, acknowledging the read-only execution boundary;
+- the workflow-code SHA is pinned automatically to the dispatching `github.sha`.
 
-Repository variables persist after a workflow run; GitHub does not consume them.
-They are a reusable authorization for this exact source/code pair
-until an administrator changes or deletes them. **Immediately after any
-authorized manual pilot run, an administrator must delete or clear both
-variables and verify that a subsequent manual dispatch is skipped.** A later
-pilot requires a fresh, explicitly approved pair. Do not leave either variable
-configured between runs.
+These SHAs are immutable provenance and reproducibility controls, not approval
+tokens. The workflow validates both values before checkout and uses only
+`contents: read`. The source checkout is sparse to `ГП/`; the runner builds
+any SQLite index, manifest, or sidecar needed for the test only in temporary
+workspace storage, then removes it. The source tree is never changed.
+
+This standing authorization does **not** permit writes to `ГП/`, reads or
+writes of existing production `sfra-state` or persistent production databases,
+live memory mutation, remote Issue/comment writes, taxonomy activation,
+deployment, credential changes, or W1 production activation. Those remain
+governed by their separate runbooks and gates. If a run cannot satisfy the
+technical boundary, stop that run and report the exact blocker; do not ask the
+owner to re-authorize an already covered read-only test.
 
 The historical same-repository PR #505 path remains governed by its existing
-one-shot allowlist and is not changed by these manual-dispatch variables.
+one-shot allowlist.
