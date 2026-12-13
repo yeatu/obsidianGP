@@ -9314,3 +9314,86 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
 
     assert port.head == before_head
     assert port.commits == before_commits
+
+
+def test_v3_taxonomy_proposal_replays_entity_registry_assignment_target(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    schema = json.loads(port.read_file(port.head, schema_path))
+    schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"],
+    }
+    port.snapshots[port.head][schema_path] = canonical_json_bytes(schema)
+
+    # Build an otherwise structurally valid synthetic EventRecord that points
+    # to an Entity absent from the exact prior Registry history. Bypass only
+    # the normal append preflight to make the corrupt historical state.
+    monkeypatch.setattr(
+        MemoryStore,
+        "_validate_candidate_facet_assignment_append",
+        lambda *_args, **_kwargs: True,
+    )
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T02:10:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "entity",
+        "target_id": "entity-not-in-registry",
+        "content_hash": "sha256:" + "f" * 64,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-taxonomy-preflight-missing-entity-target",
+        )
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet assignment entity target is missing from prior Entity Registry events",
+    ):
+        audit_event_ledger_stream(port, appended.commit_sha)
+
+    before_head = port.head
+    before_commits = port.commits
+    proposal = json.loads(
+        port.read_file(before_head, "memory/v1/taxonomy/core-v1.json")
+    )
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-13T02:11:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic proposal must reject an unregistered assignment target.",
+        "review": None,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment lineage replay failed: candidate facet-assignment entity target is missing from prior Entity Registry events",
+    ):
+        store.propose_taxonomy_v3(
+            proposal,
+            event_id="store-v3-taxonomy-preflight-missing-entity-target-proposal",
+            actor_type="user",
+            actor_id="synthetic-reviewer",
+            created_at="2026-12-13T02:11:00Z",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
