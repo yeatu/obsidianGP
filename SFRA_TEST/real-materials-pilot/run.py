@@ -28,7 +28,10 @@ _MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 def resolve_path_without_symlinks(path: Path, label: str) -> Path:
     """Reject symlinks in the supplied path before resolving it canonically."""
     try:
-        candidate = Path(path).expanduser().absolute()
+        supplied = Path(path).expanduser()
+        if ".." in supplied.parts:
+            raise PilotFailure(f"{label} path contains a parent traversal component")
+        candidate = supplied.absolute()
         for component in (candidate, *candidate.parents):
             if component.is_symlink():
                 raise PilotFailure(f"{label} path contains a symbolic link")
@@ -61,9 +64,11 @@ def sha256_text(value: str) -> str:
 
 def list_markdown_files(vault_root: Path) -> list[Path]:
     """Enumerate Markdown files without following symlinks or special files."""
+    if ".." in vault_root.parts:
+        raise PilotFailure("source root path contains a parent traversal component")
     try:
         root_candidate = vault_root.absolute()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         raise PilotFailure("source root cannot be resolved safely") from None
     for component in (root_candidate, *root_candidate.parents):
         try:
