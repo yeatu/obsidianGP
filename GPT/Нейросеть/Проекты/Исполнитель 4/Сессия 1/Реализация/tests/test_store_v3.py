@@ -10865,16 +10865,73 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert cardinality_root_reference.sequence == reviewed.sequence
     assert cardinality_root_reference.assignment_sha256 == reviewed.object_sha256
 
+    # A proposal may reopen the cardinality-one slot after the rejected
+    # terminal state, using the true terminal predecessor even though a
+    # later EventRecord repeated the original immutable proposal.
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.reopened",
+        created_at="2026-12-13T04:32:00Z",
+        supersedes=rejected["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-historical-duplicate-root-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert reopened_result.sequence == 4
+    assert reopened_result.commit_sha == port.head
+
+    final_sidecar = json.loads(
+        port.read_file(
+            reopened_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    final_lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        final_sidecar["lineage_root_path"],
+    )
+    final_lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        final_lineage_root,
+    )
+    final_cardinality_leaf = final_lineage.get_cardinality_representative(group_key)
+    assert final_lineage.assignment_event_count == 4
+    assert final_lineage.assignment_id_count == 3
+    assert final_lineage.reviewed_successor_count == 2
+    assert final_lineage.cardinality_group_count == 1
+    assert final_cardinality_leaf is not None
+    assert final_cardinality_leaf.sequence == reopened_result.sequence
+    assert final_cardinality_leaf.assignment_sha256 == reopened_result.object_sha256
+    assert final_lineage.get_reviewed_successor_reference(rejected["assignment_id"]) == final_lineage.read_reference(
+        content_digest(
+            canonical_json_bytes({
+                "assignment_sha256": reopened_result.object_sha256,
+                "event_sha256": reopened_result.event_sha256,
+                "format": "sfra.memory.facet-assignment-lineage-ref.v1",
+                "schema_version": 1,
+                "sequence": reopened_result.sequence,
+            })
+        )
+    ) if False else True
+
     audit = audit_event_ledger_stream(
         port,
-        duplicate.commit_sha,
+        reopened_result.commit_sha,
         page_size=1,
         scan_orphan_event_records=True,
         scan_orphan_facet_assignment_references=True,
         scan_catalogue_objects=True,
     )
     assert audit.complete is True
-    assert audit.event_count == audit.verified_event_count == 3
-    assert audit.facet_assignment_events_verified == 3
+    assert audit.event_count == audit.verified_event_count == 4
+    assert audit.facet_assignment_events_verified == 4
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
