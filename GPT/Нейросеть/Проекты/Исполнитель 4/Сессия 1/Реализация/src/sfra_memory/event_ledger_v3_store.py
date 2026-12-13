@@ -943,10 +943,14 @@ def append_record_v3(
         # Validate and plan only against a detached snapshot parsed from the
         # exact bytes. The caller may still mutate its original nested objects.
         supplied = serialized_record
+    except MemoryStoreError:
+        raise
     except (
         CanonicalizationError,
         json.JSONDecodeError,
         RecursionError,
+        TypeError,
+        ValueError,
         UnicodeDecodeError,
     ):
         raise MemoryStoreError(
