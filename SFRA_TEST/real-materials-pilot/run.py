@@ -80,42 +80,42 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
                     entries.append(entry)
             entries.sort(key=lambda entry: (entry.name.casefold(), entry.name))
             for entry in entries:
-                    path = Path(entry.path)
-                    relative = path.relative_to(root).as_posix()
-                    try:
-                        if entry.is_symlink():
-                            raise PilotFailure(
-                                "source tree contains a symbolic link: " + relative
-                            )
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(path)
-                        elif entry.is_file(follow_symlinks=False):
-                            if path.suffix.lower() == ".md":
-                                info = entry.stat(follow_symlinks=False)
-                                if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
-                                    raise PilotFailure(
-                                        "Markdown document exceeds the configured byte limit: "
-                                        + relative
-                                    )
-                                markdown_files.append(path)
-                                if len(markdown_files) > _MAX_MARKDOWN_DOCUMENTS:
-                                    raise PilotFailure(
-                                        "source tree exceeds the Markdown document limit"
-                                    )
-                                total_markdown_bytes += info.st_size
-                                if total_markdown_bytes > _MAX_TOTAL_MARKDOWN_BYTES:
-                                    raise PilotFailure(
-                                        "source tree exceeds the configured Markdown byte limit"
-                                    )
-                        else:
-                            raise PilotFailure(
-                                "source tree contains a non-regular filesystem entry: "
-                                + relative
-                            )
-                    except OSError:
+                path = Path(entry.path)
+                relative = path.relative_to(root).as_posix()
+                try:
+                    if entry.is_symlink():
                         raise PilotFailure(
-                            "source tree changed during safe enumeration: " + relative
-                        ) from None
+                            "source tree contains a symbolic link: " + relative
+                        )
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False):
+                        if path.suffix.lower() == ".md":
+                            info = entry.stat(follow_symlinks=False)
+                            if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
+                                raise PilotFailure(
+                                    "Markdown document exceeds the configured byte limit: "
+                                    + relative
+                                )
+                            markdown_files.append(path)
+                            if len(markdown_files) > _MAX_MARKDOWN_DOCUMENTS:
+                                raise PilotFailure(
+                                    "source tree exceeds the Markdown document limit"
+                                )
+                            total_markdown_bytes += info.st_size
+                            if total_markdown_bytes > _MAX_TOTAL_MARKDOWN_BYTES:
+                                raise PilotFailure(
+                                    "source tree exceeds the configured Markdown byte limit"
+                                )
+                    else:
+                        raise PilotFailure(
+                            "source tree contains a non-regular filesystem entry: "
+                            + relative
+                        )
+                except OSError:
+                    raise PilotFailure(
+                        "source tree changed during safe enumeration: " + relative
+                    ) from None
         except OSError:
             raise PilotFailure("source tree cannot be safely enumerated") from None
 
