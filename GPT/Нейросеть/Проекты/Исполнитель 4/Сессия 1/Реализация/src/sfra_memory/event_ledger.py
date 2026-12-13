@@ -2657,6 +2657,10 @@ def audit_event_ledger_stream(
     # The exact immediately preceding taxonomy snapshot is retained across
     # activation so cross-version assignment successors can prove direct parentage.
     timeline_parent_taxonomy: dict[str, Any] | None = None
+    # Retain exact immutable snapshots by digest so an assignment after a
+    # review-to-active transition can resolve the review snapshot actually
+    # referenced by its predecessor, rather than the older vN parent.
+    taxonomy_snapshots_by_digest: dict[str, dict[str, Any]] = {}
     timeline_facet_index_digest: str | None = None
     timeline_facet_index: dict[str, Mapping[str, Any]] = {}
 
@@ -2826,6 +2830,7 @@ def audit_event_ledger_stream(
             )
         timeline_taxonomy = initial
         timeline_taxonomy_digest = content_digest(initial_bytes)
+        taxonomy_snapshots_by_digest[timeline_taxonomy_digest] = initial
         timeline_taxonomy_path = TAXONOMY_INITIAL_PATH
         taxonomy_snapshot_paths.add(TAXONOMY_INITIAL_PATH)
         taxonomy_snapshots_verified = 1
@@ -3045,6 +3050,7 @@ def audit_event_ledger_stream(
 
                 if event_type == "facet_taxonomy_proposed":
                     timeline_parent_taxonomy = timeline_taxonomy
+                taxonomy_snapshots_by_digest[payload_sha] = snapshot
                 timeline_taxonomy = snapshot
                 timeline_taxonomy_digest = payload_sha
                 timeline_taxonomy_path = snapshot_path
@@ -3343,14 +3349,21 @@ def audit_event_ledger_stream(
                             if assignment_taxonomy_reference(predecessor) == assignment_taxonomy_reference(payload_record):
                                 transition_predecessor = predecessor
                             else:
-                                if timeline_parent_taxonomy is None or timeline_taxonomy is None:
+                                predecessor_taxonomy_ref = assignment_taxonomy_reference(predecessor)
+                                predecessor_taxonomy_digest = predecessor_taxonomy_ref[2]
+                                exact_predecessor_taxonomy = (
+                                    taxonomy_snapshots_by_digest.get(predecessor_taxonomy_digest)
+                                    if predecessor_taxonomy_digest is not None
+                                    else None
+                                )
+                                if exact_predecessor_taxonomy is None or timeline_taxonomy is None:
                                     raise TaxonomyLineageError(
-                                        "cross-version assignment transition has no exact event-time parent taxonomy"
+                                        "assignment transition lacks its exact predecessor taxonomy snapshot"
                                     )
                                 transition_predecessor = prepare_assignment_taxonomy_transition_predecessor(
                                     predecessor,
                                     payload_record,
-                                    timeline_parent_taxonomy,
+                                    exact_predecessor_taxonomy,
                                     timeline_taxonomy,
                                 )
                             transition_validator(

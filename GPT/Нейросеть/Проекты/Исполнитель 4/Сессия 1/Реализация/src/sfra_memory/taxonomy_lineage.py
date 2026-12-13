@@ -7,7 +7,11 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
-from .facet_engine import FacetValidationError, validate_taxonomy
+from .facet_engine import (
+    FacetValidationError,
+    validate_taxonomy,
+    validate_taxonomy_activation_preserves_review_snapshot,
+)
 from .github_gitdata import MAX_BLOB_BYTES
 
 TAXONOMY_INITIAL_PATH = "memory/v1/taxonomy/core-v1.json"
@@ -147,13 +151,16 @@ def prepare_assignment_taxonomy_transition_predecessor(
     previous_taxonomy: Mapping[str, Any] | None,
     successor_taxonomy: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Authorize only a direct-parent transition with an unchanged facet definition.
+    """Authorize exact compatible version hops and review-to-active activation edges.
 
     A stable facet ID may continue its cardinality-one lineage into the
     immediately following taxonomy version only when that version names the
     predecessor's exact immutable snapshot as parent and the full facet
-    definition is canonically identical. Definition/value/cardinality/scope
-    changes require an explicit owner-reviewed migration or reset.
+    definition is canonically identical. An assignment made against a vN
+    review snapshot may also continue to the approved active snapshot for the
+    same vN, but only when activation preserves that exact reviewed snapshot.
+    Definition/value/cardinality/scope changes require an explicit
+    owner-reviewed migration or reset.
     """
     predecessor_ref = assignment_taxonomy_reference(predecessor)
     successor_ref = assignment_taxonomy_reference(successor)
@@ -169,10 +176,9 @@ def prepare_assignment_taxonomy_transition_predecessor(
         previous_digest is None
         or successor_digest is None
         or previous_id != successor_id
-        or successor_version != previous_version + 1
     ):
         raise TaxonomyLineageError(
-            "assignment transition must follow the immediately preceding taxonomy version"
+            "assignment transition requires exact taxonomy snapshot digests"
         )
     try:
         validate_taxonomy(previous_taxonomy)
@@ -192,21 +198,42 @@ def prepare_assignment_taxonomy_transition_predecessor(
         raise TaxonomyLineageError(
             "assignment taxonomy references do not identify their exact snapshots"
         )
-    if previous_taxonomy.get("status") not in {"draft", "active"}:
-        raise TaxonomyLineageError("only a draft or active taxonomy can be a lineage parent")
-    if successor_taxonomy.get("status") not in {"review", "active"}:
-        raise TaxonomyLineageError("successor assignment taxonomy is not reviewable or active")
 
-    expected_parent = {
-        "taxonomy_id": previous_id,
-        "version": previous_version,
-        "sha256": previous_digest,
-    }
-    parent = successor_taxonomy.get("parent_taxonomy")
-    if not isinstance(parent, Mapping) or dict(parent) != expected_parent:
-        raise TaxonomyLineageError(
-            "successor taxonomy does not extend the predecessor's exact immutable snapshot"
-        )
+    same_version_activation = (
+        successor_version == previous_version
+        and previous_taxonomy.get("status") == "review"
+        and successor_taxonomy.get("status") == "active"
+    )
+    if same_version_activation:
+        try:
+            validate_taxonomy_activation_preserves_review_snapshot(
+                previous_taxonomy,
+                successor_taxonomy,
+            )
+        except FacetValidationError:
+            raise TaxonomyLineageError(
+                "same-version assignment transition does not follow an exact approved taxonomy activation"
+            ) from None
+    else:
+        if successor_version != previous_version + 1:
+            raise TaxonomyLineageError(
+                "assignment transition must follow the immediately preceding taxonomy version"
+            )
+        if previous_taxonomy.get("status") not in {"draft", "active"}:
+            raise TaxonomyLineageError("only a draft or active taxonomy can be a lineage parent")
+        if successor_taxonomy.get("status") not in {"review", "active"}:
+            raise TaxonomyLineageError("successor assignment taxonomy is not reviewable or active")
+
+        expected_parent = {
+            "taxonomy_id": previous_id,
+            "version": previous_version,
+            "sha256": previous_digest,
+        }
+        parent = successor_taxonomy.get("parent_taxonomy")
+        if not isinstance(parent, Mapping) or dict(parent) != expected_parent:
+            raise TaxonomyLineageError(
+                "successor taxonomy does not extend the predecessor's exact immutable snapshot"
+            )
 
     predecessor_facet_id = predecessor.get("facet_id")
     successor_facet_id = successor.get("facet_id")
