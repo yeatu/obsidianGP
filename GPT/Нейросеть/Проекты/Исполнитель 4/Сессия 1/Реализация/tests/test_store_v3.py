@@ -9326,6 +9326,18 @@ def test_v3_taxonomy_proposal_replays_entity_registry_assignment_target(monkeypa
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
+    # Extend only this synthetic fixture's scope to allow entity targets.
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    taxonomy["facets"][0]["applies_to"] = ["artifact", "entity"]
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
     schema_path = "memory/v1/schemas/facet-assignment.schema.json"
     schema = json.loads(port.read_file(port.head, schema_path))
     schema["properties"]["target"]["properties"]["target_type"] = {
