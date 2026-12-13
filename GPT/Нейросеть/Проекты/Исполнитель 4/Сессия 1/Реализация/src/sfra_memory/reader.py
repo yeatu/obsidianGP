@@ -2003,25 +2003,15 @@ class MemoryReader:
                     "candidate facet assignment does not reference the taxonomy active at its EventRecord sequence"
                 )
             taxonomy_snapshots_by_digest[event_time_taxonomy_entry[1]] = event_time_taxonomy
-            synthetic_current_assignment = dict(assignment)
-            synthetic_current_assignment["taxonomy"] = {
-                "taxonomy_id": taxonomy.get("taxonomy_id"),
-                "version": taxonomy.get("version"),
-                "taxonomy_sha256": current_taxonomy_sha256,
-            }
-            try:
-                validate_assignment_taxonomy_lineage(
-                    assignment,
-                    synthetic_current_assignment,
-                    taxonomy,
-                    current_taxonomy_sha256=current_taxonomy_sha256,
-                    load_taxonomy_snapshot=load_taxonomy_snapshot,
-                )
-            except FacetValidationError:
-                # A changed/removed facet remains immutable historical data,
-                # but it is no longer an assignment for the current taxonomy.
-                pass
-            else:
+            # Semantic compatibility across taxonomy versions authorizes a
+            # successor transition, not direct participation in current-version
+            # queries. Historical assignments remain immutable and auditable,
+            # but only records from the exact current taxonomy version may
+            # satisfy a query until a successor assignment is explicitly added.
+            if (
+                event_time_taxonomy_entry[3] == taxonomy.get("taxonomy_id")
+                and event_time_taxonomy_entry[4] == taxonomy.get("version")
+            ):
                 taxonomy_compatible_assignment_ids.add(assignment.get("assignment_id"))
 
             target = assignment["target"]
