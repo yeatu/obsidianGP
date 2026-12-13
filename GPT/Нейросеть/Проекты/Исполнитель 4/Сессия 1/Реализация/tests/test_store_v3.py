@@ -11153,16 +11153,36 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
         )
     )
 
-    # A distinct EventRecord may reference the same immutable assignment ID
-    # after that assignment already has a successor. It is not a new
-    # cardinality transition and must not be compared with the current leaf.
+    # A second event may reference the exact same reviewed successor object.
+    # It is not a second transition and must keep the original predecessor
+    # edge, cardinality leaf and owner-review counter unchanged.
+    duplicate_reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-historical-duplicate-root-review-duplicate-event",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    assert duplicate_reviewed.sequence == 3
+    assert duplicate_reviewed.idempotent_replay is False
+    assert duplicate_reviewed.object_sha256 == reviewed.object_sha256
+
+    # A distinct EventRecord may also reference the same immutable proposal
+    # after that proposal already has a successor. It is historical, not a
+    # new cardinality transition, and must not move the current group leaf.
     duplicate = store.append_record_v3(
         **_v3_assignment_args(
             proposal,
             "store-v3-historical-duplicate-root-later-event",
         )
     )
-    assert [first.sequence, reviewed.sequence, duplicate.sequence] == [1, 2, 3]
+    assert [
+        first.sequence,
+        reviewed.sequence,
+        duplicate_reviewed.sequence,
+        duplicate.sequence,
+    ] == [1, 2, 3, 4]
     assert duplicate.idempotent_replay is False
     assert duplicate.object_sha256 == first.object_sha256
     assert duplicate.commit_sha == port.head
@@ -11182,23 +11202,27 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
         duplicate.commit_sha,
         lineage_root,
     )
-    assert lineage.assignment_event_count == 3
+    assert lineage.assignment_event_count == 4
     assert lineage.assignment_id_count == 2
     assert lineage.reviewed_successor_count == 1
+    assert lineage.successor_edge_count == 1
+    assert lineage.get_reviewed_successor_reference(
+        proposal["assignment_id"]
+    ).sequence == reviewed.sequence
     assert lineage.cardinality_group_count == 1
 
     group_key = cardinality_group_key_for_assignment(proposal, cardinality_one=True)
     assert group_key is not None
     cardinality_root_reference = lineage.get_cardinality_representative(group_key)
     assert cardinality_root_reference is not None
-    # The repeated proposal is historical, not a new transition. The group
-    # root must remain on the rejection that consumed the first proposal.
+    # Neither repeated EventRecord moves the root away from the rejection
+    # that consumed the first proposal.
     assert cardinality_root_reference.sequence == reviewed.sequence
     assert cardinality_root_reference.assignment_sha256 == reviewed.object_sha256
 
     # A proposal may reopen the cardinality-one slot after the rejected
-    # terminal state, using the true terminal predecessor even though a
-    # later EventRecord repeated the original immutable proposal.
+    # terminal state, using the true terminal predecessor even though later
+    # EventRecords repeated both the proposal and its reviewed successor.
     reopened = _v3_assignment_with_taxonomy(
         taxonomy_sha,
         state="proposed",
@@ -11215,7 +11239,7 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
             actor_id="synthetic-model",
         )
     )
-    assert reopened_result.sequence == 4
+    assert reopened_result.sequence == 5
     assert reopened_result.commit_sha == port.head
 
     final_sidecar = json.loads(
@@ -11234,10 +11258,11 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
         final_lineage_root,
     )
     final_cardinality_leaf = final_lineage.get_cardinality_representative(group_key)
-    assert final_lineage.assignment_event_count == 4
+    assert final_lineage.assignment_event_count == 5
     assert final_lineage.assignment_id_count == 3
     assert final_lineage.successor_edge_count == 2
-    # Proposal continuation is a lineage edge, not an owner review decision.
+    # Proposal continuation is a lineage edge, not an owner review decision;
+    # the duplicate reviewed EventRecord does not increment the review count.
     assert final_lineage.reviewed_successor_count == 1
     assert final_lineage.cardinality_group_count == 1
     assert final_cardinality_leaf is not None
@@ -11252,8 +11277,8 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
         scan_catalogue_objects=True,
     )
     assert audit.complete is True
-    assert audit.event_count == audit.verified_event_count == 4
-    assert audit.facet_assignment_events_verified == 4
+    assert audit.event_count == audit.verified_event_count == 5
+    assert audit.facet_assignment_events_verified == 5
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
 
