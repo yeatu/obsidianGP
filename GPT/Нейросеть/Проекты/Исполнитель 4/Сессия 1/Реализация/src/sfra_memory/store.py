@@ -163,6 +163,39 @@ _MAX_WRITE_JSON_DEPTH = 64
 _MAX_STREAMING_JSON_DEPTH = _MAX_WRITE_JSON_DEPTH
 
 
+def _copy_bounded_artifact_record(
+    record: Mapping[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Preflight nested artifact metadata before copying the enclosing record."""
+    if not isinstance(record, Mapping):
+        raise ValueError("record must be a mapping")
+
+    record_copy: dict[str, Any] | None
+    if isinstance(record, dict):
+        # A builtin dict view bypasses dict-subclass get/items overrides. Inspect
+        # its nested caller-controlled metadata before the larger outer object.
+        payload_metadata_source = dict.get(record, "payload")
+        record_copy = None
+    else:
+        record_copy = _copy_bounded_write_mapping(record, label="record")
+        payload_metadata_source = record_copy.get("payload")
+
+    if not isinstance(payload_metadata_source, Mapping):
+        raise ValueError("artifact payload metadata must be an object")
+    payload_metadata = _copy_bounded_write_mapping(
+        payload_metadata_source,
+        label="payload metadata",
+    )
+    media_type = payload_metadata.get("media_type")
+    if type(media_type) is not str or not str.strip(media_type):
+        raise ValueError("artifact media_type is required")
+
+    if record_copy is None:
+        record_copy = _copy_bounded_write_mapping(record, label="record")
+    record_copy["payload"] = payload_metadata
+    return _copy_bounded_json_value(record_copy, label="record"), media_type
+
+
 def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
     """Normalize caller-owned JSON data without trusting builtin subclasses.
 
@@ -1824,12 +1857,14 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = _copy_bounded_json_value(record, label="record")
-        entries = interaction.get("entries")
-        if type(entries) is not list:
+        interaction_input = _copy_bounded_write_mapping(record, label="record")
+        entries_input = interaction_input.get("entries")
+        if type(entries_input) is not list:
             raise ValueError("interaction entries must be a list")
-        if any(type(entry) is not dict for entry in entries):
+        if any(type(entry) is not dict for entry in entries_input):
             raise ValueError("interaction entries must contain objects")
+        interaction = _copy_bounded_json_value(interaction_input, label="record")
+        entries = interaction.get("entries")
         entries_bytes = _bounded_canonical_json_bytes(
             entries,
             maximum_bytes=_MAX_ARTIFACT_BYTES,
@@ -1886,14 +1921,7 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
-            raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
-        media_type = payload_meta.get("media_type")
-        if type(media_type) is not str or not media_type.strip():
-            raise ValueError("artifact media_type is required")
+        artifact, media_type = _copy_bounded_artifact_record(record)
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
@@ -2231,6 +2259,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
+        extra_objects = (
+            _copy_bounded_write_mapping(additional_objects, label="additional objects")
+            if additional_objects is not None
+            else {}
+        )
         record = _copy_bounded_json_value(record, label="record")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -2263,11 +2296,6 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
-        extra_objects = (
-            _copy_bounded_write_mapping(additional_objects, label="additional objects")
-            if additional_objects is not None
-            else {}
-        )
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
@@ -2485,6 +2513,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
+        extra_objects = (
+            _copy_bounded_write_mapping(additional_objects, label="additional objects")
+            if additional_objects is not None
+            else {}
+        )
         record = _copy_bounded_json_value(record, label="record")
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -2526,11 +2559,6 @@ class MemoryStore:
 
         if additional_objects is not None and not isinstance(additional_objects, Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
-        extra_objects = (
-            _copy_bounded_write_mapping(additional_objects, label="additional objects")
-            if additional_objects is not None
-            else {}
-        )
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin",
@@ -3203,19 +3231,21 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
-        interaction = _copy_bounded_json_value(record, label="record")
-        entries = interaction.get("entries")
-        if type(entries) is not list:
+        interaction_input = _copy_bounded_write_mapping(record, label="record")
+        entries_input = interaction_input.get("entries")
+        if type(entries_input) is not list:
             raise ValueError("interaction entries must be a list")
-        if any(type(entry) is not dict for entry in entries):
+        if any(type(entry) is not dict for entry in entries_input):
             raise ValueError("interaction entries must contain objects")
         try:
+            interaction = _copy_bounded_json_value(interaction_input, label="record")
+            entries = interaction.get("entries")
             entries_bytes = _bounded_canonical_json_bytes(
                 entries,
                 maximum_bytes=_MAX_ARTIFACT_BYTES,
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, TypeError, ValueError, UnicodeError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
@@ -3269,14 +3299,7 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
-            raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
-        media_type = payload_meta.get("media_type")
-        if type(media_type) is not str or not media_type.strip():
-            raise ValueError("artifact media_type is required")
+        artifact, media_type = _copy_bounded_artifact_record(record)
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
