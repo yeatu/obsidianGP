@@ -2346,6 +2346,48 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         "computation_artifacts": 0,
     }
 
+    # A legitimate taxonomy proposal must replay both the original proposal
+    # and its rejected review successor without rejecting valid lineage.
+    taxonomy_proposal = json.loads(
+        port.read_file(reviewed.commit_sha, "memory/v1/taxonomy/core-v1.json")
+    )
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-09T10:16:00Z",
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal over a valid reviewed assignment history.",
+        "review": None,
+    })
+    taxonomy_result = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-after-assignment-review",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at="2026-12-09T10:16:00Z",
+    )
+    assert taxonomy_result.sequence == 4
+    assert taxonomy_result.idempotent_replay is False
+
+    audited_after_taxonomy = audit_event_ledger_stream(
+        port,
+        taxonomy_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited_after_taxonomy.complete is True
+    assert audited_after_taxonomy.event_count == 4
+    assert audited_after_taxonomy.facet_assignment_events_verified == 2
+    assert audited_after_taxonomy.facet_assignment_reviews_verified == 1
+    assert audited_after_taxonomy.facet_assignment_cardinality_groups_verified == 1
+    assert audited_after_taxonomy.orphan_facet_assignment_reference_count == 0
+
 
 def test_v3_store_bootstraps_empty_lineage_sidecar_once_for_legacy_ordinary_history() -> None:
     port = _candidate_port()
