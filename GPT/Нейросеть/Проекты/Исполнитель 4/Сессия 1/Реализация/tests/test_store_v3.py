@@ -13820,3 +13820,163 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert audit.facet_assignment_events_verified == 2
     assert audit.facet_assignment_reviews_verified == 0
     assert audit.orphan_facet_assignment_reference_count == 0
+
+def test_v3_reader_validates_compatible_cross_version_assignment_successor_at_event_time() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_v1_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    artifact_created_at = "2026-12-13T05:30:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "b" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic compatible cross-version assignment lineage"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="reader-cross-version-lineage-artifact",
+        actor_type="system",
+        actor_id="synthetic-taxonomy-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment_v1 = _v3_assignment_with_taxonomy(
+        taxonomy_v1_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:31:00Z",
+    )
+    assignment_v1["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "b" * 40,
+    })
+    assignment_v1["assignment_id"] = logical_record_id(
+        assignment_v1,
+        "assignment_id",
+    )
+    appended_v1_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v1,
+            "reader-cross-version-lineage-v1-assignment",
+        )
+    )
+    assert appended_v1_assignment.sequence == 2
+
+    proposal_time = "2026-12-13T05:32:00Z"
+    v2_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    v2_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_v1_sha,
+        },
+        "description": "Synthetic v2 taxonomy with unchanged artifact.kind semantics.",
+        "review": None,
+    })
+    proposed_taxonomy = store.propose_taxonomy_v3(
+        v2_proposal,
+        event_id="reader-cross-version-lineage-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed_taxonomy.sequence == 3
+
+    activation_time = "2026-12-13T05:33:00Z"
+    activated_taxonomy = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activation_time,
+        event_id="reader-cross-version-lineage-v2-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activation_time,
+    )
+    assert activated_taxonomy.sequence == 4
+    taxonomy_v2_sha = activated_taxonomy.object_sha256
+
+    # Same target, facet and value continue across an exact compatible
+    # taxonomy parent edge. The immutable taxonomy SHA changes, but the
+    # transition is authorized by the complete EventLedger-verified chain.
+    assignment_v2 = _v3_assignment_with_taxonomy(
+        taxonomy_v2_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:34:00Z",
+    )
+    assignment_v2["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": taxonomy_v2_sha,
+    })
+    assignment_v2["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "b" * 40,
+    })
+    assignment_v2["supersedes"] = assignment_v1["assignment_id"]
+    assignment_v2["assignment_id"] = logical_record_id(
+        assignment_v2,
+        "assignment_id",
+    )
+    appended_v2_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v2,
+            "reader-cross-version-lineage-v2-successor",
+        )
+    )
+    assert appended_v2_assignment.sequence == 5
+
+    current_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_v2_assignment.commit_sha,
+    )
+    assert current_result["memory_commit_sha"] == appended_v2_assignment.commit_sha
+    assert current_result["total_matches"] == 1
+    assert current_result["family_match_counts"] == {"artifacts": 1}
+    selected = current_result["results"][0]
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment_v2]
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended_v2_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 0
+    assert audited.facet_assignment_successor_edges_verified == 1
+    assert audited.taxonomy_snapshots_verified == 3
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
