@@ -109,7 +109,7 @@ def _iter_canonical_json_bytes(
     value: Any,
     *,
     maximum_bytes: int | None = None,
-    maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
+    maximum_bytes_error: str = maximum_bytes_error,
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -122,6 +122,8 @@ def _iter_canonical_json_bytes(
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
+    if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
+        raise ValueError("maximum_bytes_error must be a non-empty string")
 
     emitted_bytes = 0
 
@@ -129,7 +131,7 @@ def _iter_canonical_json_bytes(
         nonlocal emitted_bytes
         if maximum_bytes is not None and len(fragment) > maximum_bytes - emitted_bytes:
             raise MemoryStoreError(
-                "interaction transcript exceeds the configured total size limit"
+                maximum_bytes_error
             )
         emitted_bytes += len(fragment)
         return fragment
@@ -144,7 +146,7 @@ def _iter_canonical_json_bytes(
         )
         if remaining_bytes is not None and str.__len__(text) + 2 > remaining_bytes:
             raise MemoryStoreError(
-                "interaction transcript exceeds the configured total size limit"
+                maximum_bytes_error
             )
         if not unicodedata.is_normalized("NFC", text):
             raise CanonicalizationError("string must use Unicode NFC normalization")
@@ -309,7 +311,7 @@ def _iter_canonical_json_bytes(
                 )
                 if minimum_object_bytes > remaining_bytes:
                     raise MemoryStoreError(
-                        "interaction transcript exceeds the configured total size limit"
+                        maximum_bytes_error
                     )
                 for key in dict.keys(item):
                     if not isinstance(key, str):
@@ -317,7 +319,7 @@ def _iter_canonical_json_bytes(
                     minimum_object_bytes += str.__len__(key)
                     if minimum_object_bytes > remaining_bytes:
                         raise MemoryStoreError(
-                            "interaction transcript exceeds the configured total size limit"
+                            maximum_bytes_error
                         )
             keys = list(dict.keys(item))
             if any(not isinstance(key, str) for key in keys):
