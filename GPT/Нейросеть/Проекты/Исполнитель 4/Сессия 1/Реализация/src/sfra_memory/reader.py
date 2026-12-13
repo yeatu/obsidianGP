@@ -967,6 +967,17 @@ class MemoryReader:
         if expected_digest is not None and content_digest(raw) != expected_digest:
             raise MemoryReadError("current facet taxonomy digest verification failed")
         taxonomy = self._json_object(raw, "facet taxonomy")
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            try:
+                canonical_taxonomy = canonical_json_bytes(taxonomy)
+            except (RecursionError, TypeError, ValueError):
+                raise MemoryReadError(
+                    "current v2 facet taxonomy object cannot be represented as canonical JSON"
+                ) from None
+            if canonical_taxonomy != raw:
+                raise MemoryReadError(
+                    "current v2 facet taxonomy object is not canonical JSON"
+                )
         if taxonomy.get("taxonomy_id") != taxonomy_id or taxonomy.get("version") != version:
             raise MemoryReadError("taxonomy content identity differs from the catalogue pointer")
         try:

@@ -2500,3 +2500,44 @@ def test_v2_snapshot_rejects_duplicate_catalogue_keys_before_index_reads() -> No
         )
 
     assert port.calls == [(COMMIT, CATALOGUE_PATH)]
+
+
+@pytest.mark.parametrize(
+    "noncanonical_suffix",
+    [
+        pytest.param(b" ", id="trailing-whitespace"),
+        pytest.param(b',"taxonomy_id":"sfra.core"}', id="duplicate-json-key"),
+    ],
+)
+def test_candidate_v2_reader_rejects_noncanonical_taxonomy_bytes(
+    noncanonical_suffix: bytes,
+) -> None:
+    port = _v2_port(count=1)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    canonical_taxonomy = port.files[TAXONOMY_PATH]
+    assert canonical_taxonomy.endswith(b"}")
+    if noncanonical_suffix == b" ":
+        malformed_taxonomy = canonical_taxonomy + noncanonical_suffix
+    else:
+        malformed_taxonomy = canonical_taxonomy[:-1] + noncanonical_suffix
+
+    # Keep the catalogue digest binding valid so the failure is specifically
+    # the taxonomy's noncanonical byte representation, not a hash mismatch.
+    catalogue["taxonomy"]["sha256"] = content_digest(malformed_taxonomy)
+    port.files[TAXONOMY_PATH] = malformed_taxonomy
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    port.calls.clear()
+
+    with pytest.raises(
+        MemoryReadError,
+        match="current v2 facet taxonomy object is not canonical JSON",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            limit=1,
+            commit_sha=COMMIT,
+        )
+
+    assert port.calls == [
+        (COMMIT, CATALOGUE_PATH),
+        (COMMIT, TAXONOMY_PATH),
+    ]
