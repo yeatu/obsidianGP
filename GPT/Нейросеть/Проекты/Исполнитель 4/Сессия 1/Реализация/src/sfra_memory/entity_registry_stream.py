@@ -51,6 +51,8 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
+        self._entity_ids: set[str] = set()
+        self._relation_ids: set[str] = set()
         self._validated = False
 
     @property
@@ -63,11 +65,11 @@ class EntityRegistryStreamAudit:
 
     def contains_entity(self, entity_id: str) -> bool:
         """Return whether this stable Entity ID appeared earlier in the streamed Knowledge history."""
-        return any(entry.stable_id == entity_id for entry in self._entities)
+        return isinstance(entity_id, str) and entity_id in self._entity_ids
 
     def contains_relation(self, relation_id: str) -> bool:
         """Return whether this stable Relation ID appeared earlier in the streamed Knowledge history."""
-        return any(entry.stable_id == relation_id for entry in self._relations)
+        return isinstance(relation_id, str) and relation_id in self._relation_ids
 
     def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
         """Validate and retain only registry metadata from one Knowledge record."""
@@ -94,6 +96,7 @@ class EntityRegistryStreamAudit:
                     position=len(self._entities),
                 )
             )
+            self._entity_ids.add(str(descriptor["entity_id"]))
         elif record.get("record_kind") == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
                 raise EntityRegistryStreamAuditError(
@@ -115,6 +118,7 @@ class EntityRegistryStreamAudit:
                     position=len(self._relations),
                 )
             )
+            self._relation_ids.add(str(descriptor["relation_id"]))
 
     @staticmethod
     def _latest_revisions(

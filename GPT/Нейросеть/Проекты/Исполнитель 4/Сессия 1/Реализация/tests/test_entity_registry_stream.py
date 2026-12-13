@@ -408,3 +408,30 @@ def test_candidate_stream_audit_rejects_entity_forward_supersedes_reference():
 
     with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+
+def test_streamed_registry_exposes_only_entity_and_relation_ids_seen_so_far() -> None:
+    entity_a = entity_record("incremental-a", "A")
+    entity_b = entity_record("incremental-b", "B")
+    relation = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+    )
+    audit = EntityRegistryStreamAudit()
+
+    entity_a_id = entity_a["body"]["entity"]["entity_id"]
+    entity_b_id = entity_b["body"]["entity"]["entity_id"]
+    relation_id = relation["body"]["relation"]["relation_id"]
+
+    assert audit.contains_entity(entity_a_id) is False
+    assert audit.contains_relation(relation_id) is False
+
+    audit.add_knowledge_record(entity_a)
+    assert audit.contains_entity(entity_a_id) is True
+    assert audit.contains_entity(entity_b_id) is False
+    assert audit.contains_relation(relation_id) is False
+
+    audit.add_knowledge_record(entity_b)
+    audit.add_knowledge_record(relation)
+    assert audit.contains_entity(entity_b_id) is True
+    assert audit.contains_relation(relation_id) is True
