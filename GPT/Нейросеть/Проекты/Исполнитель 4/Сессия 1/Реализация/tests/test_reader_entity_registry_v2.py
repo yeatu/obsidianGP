@@ -178,6 +178,7 @@ def _registry_port(
     *,
     bad_object_digest=False,
     recompute_assignment_ids=True,
+    install_event_ledger=True,
 ):
     port = ExactCommitRegistryPort()
     taxonomy = _taxonomy()
@@ -264,7 +265,8 @@ def _registry_port(
         )
         for assignment in assignments
     )
-    install_reader_event_ledger(port, taxonomy, event_entries)
+    if install_event_ledger:
+        install_reader_event_ledger(port, taxonomy, event_entries)
     return port
 
 
@@ -476,6 +478,7 @@ def test_v2_entity_registry_rejects_assignment_with_wrong_logical_identity():
         [entity],
         [assignment],
         recompute_assignment_ids=False,
+        install_event_ledger=False,
     )
 
     with pytest.raises(MemoryReadError, match="canonical form or logical identity"):
@@ -794,7 +797,11 @@ def test_legacy_v2_reader_rejects_unindexed_assignment_successor_transition() ->
     successor["supersedes"] = predecessor["assignment_id"]
     successor["assignment_id"] = logical_record_id(successor, "assignment_id")
 
-    port = _registry_port([entity], [predecessor, successor])
+    port = _registry_port(
+        [entity],
+        [predecessor, successor],
+        install_event_ledger=False,
+    )
     _strip_event_ledger(port)
     with pytest.raises(
         MemoryReadError,
@@ -828,7 +835,11 @@ def test_legacy_v2_reader_rejects_unindexed_superseded_state() -> None:
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
 
-    port = _registry_port([entity], [predecessor, superseded])
+    port = _registry_port(
+        [entity],
+        [predecessor, superseded],
+        install_event_ledger=False,
+    )
     _strip_event_ledger(port)
     with pytest.raises(
         MemoryReadError,
