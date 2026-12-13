@@ -1664,7 +1664,7 @@ def _preflight_taxonomy_snapshot_event_references(
     store: Any,
     commit_sha: str,
     writer: EventLedgerV3IndexWriter,
-    lineage_index: FacetAssignmentLineageIndex,
+    lineage_index: FacetAssignmentLineageIndex | None = None,
 ) -> tuple[set[str], dict[str, Any], str, str]:
     """Resolve the bounded taxonomy inventory from exact EventRecord references.
 
@@ -1678,6 +1678,17 @@ def _preflight_taxonomy_snapshot_event_references(
     public Auditor's 100,000-work-page ceiling before reading any EventRecord.
     """
     from .store import MemoryStoreError
+
+    if lineage_index is None:
+        lineage_index = store._load_candidate_facet_assignment_lineage(
+            commit_sha,
+            writer._pair,
+            incoming_record_kind="facet_assignment",
+        )
+        if lineage_index is None:
+            raise MemoryStoreError(
+                "candidate taxonomy replay cannot proceed without an assignment lineage anchor"
+            )
 
     if writer.commit_sha != commit_sha:
         raise MemoryStoreError(
