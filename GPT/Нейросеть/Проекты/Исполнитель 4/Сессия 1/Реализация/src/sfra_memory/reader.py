@@ -1903,6 +1903,45 @@ class MemoryReader:
         event_time_taxonomy_entry = taxonomy_timeline[0]
         event_time_taxonomy_digest: str | None = None
         event_time_taxonomy: dict[str, Any] | None = None
+        taxonomy_entries_by_identity = {
+            (entry[3], entry[4], entry[1]): entry
+            for entry in taxonomy_timeline
+        }
+        taxonomy_lineage_snapshot_cache: dict[
+            tuple[str, int, str],
+            dict[str, Any],
+        ] = {}
+
+        def load_taxonomy_snapshot(
+            taxonomy_id: str,
+            version: int,
+            digest: str,
+        ) -> Mapping[str, Any]:
+            identity = (taxonomy_id, version, digest)
+            cached_snapshot = taxonomy_lineage_snapshot_cache.get(identity)
+            if cached_snapshot is not None:
+                return cached_snapshot
+            entry = taxonomy_entries_by_identity.get(identity)
+            if entry is None:
+                raise FacetValidationError(
+                    "assignment taxonomy parent is not an exact EventLedger timeline snapshot"
+                )
+            try:
+                snapshot = self._load_candidate_taxonomy_timeline_snapshot(
+                    head,
+                    entry,
+                    taxonomy_schema_validator,
+                )
+            except MemoryReadError:
+                raise FacetValidationError(
+                    "assignment taxonomy parent snapshot failed exact EventLedger verification"
+                ) from None
+            if len(taxonomy_lineage_snapshot_cache) >= 8:
+                taxonomy_lineage_snapshot_cache.pop(
+                    next(iter(taxonomy_lineage_snapshot_cache))
+                )
+            taxonomy_lineage_snapshot_cache[identity] = snapshot
+            return snapshot
 
         # Historical predecessors stay addressable in prior_by_id, but
         # validation receives at most the exact predecessor and the current
@@ -1947,6 +1986,16 @@ class MemoryReader:
                     taxonomy_schema_validator,
                 )
                 event_time_taxonomy_digest = event_time_taxonomy_entry[1]
+                identity = (
+                    event_time_taxonomy_entry[3],
+                    event_time_taxonomy_entry[4],
+                    event_time_taxonomy_entry[1],
+                )
+                if len(taxonomy_lineage_snapshot_cache) >= 8:
+                    taxonomy_lineage_snapshot_cache.pop(
+                        next(iter(taxonomy_lineage_snapshot_cache))
+                    )
+                taxonomy_lineage_snapshot_cache[identity] = event_time_taxonomy
             if event_time_taxonomy is None:
                 raise MemoryReadError("candidate assignment has no event-time taxonomy snapshot")
             assignment_taxonomy = assignment.get("taxonomy")
@@ -2059,11 +2108,26 @@ class MemoryReader:
                     "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
                 )
             transition_context = () if predecessor is None else (predecessor,)
+            taxonomy_continuity_validated = False
+            if predecessor is not None:
+                try:
+                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                        predecessor,
+                        assignment,
+                        event_time_taxonomy,
+                        current_taxonomy_sha256=event_time_taxonomy_entry[1],
+                        load_taxonomy_snapshot=load_taxonomy_snapshot,
+                    )
+                except FacetValidationError:
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor crosses incompatible or unauthenticated taxonomy history"
+                    ) from None
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,
                 event,
                 transition_context,
+                taxonomy_continuity_validated=taxonomy_continuity_validated,
             )
             if (
                 has_successor_edge
