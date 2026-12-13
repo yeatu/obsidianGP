@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 
@@ -108,6 +109,35 @@ def validate_taxonomy_activation_preserves_review_snapshot(
     ):
         raise FacetValidationError(
             "taxonomy activation does not contain an approved active review"
+        )
+
+    proposal_created_at = reviewed.get("created_at")
+    decision_reviewed_at = decision.get("reviewed_at")
+    try:
+        if not isinstance(proposal_created_at, str) or not isinstance(
+            decision_reviewed_at, str
+        ):
+            raise ValueError
+        proposal_time = datetime.fromisoformat(
+            proposal_created_at.replace("Z", "+00:00")
+        )
+        decision_time = datetime.fromisoformat(
+            decision_reviewed_at.replace("Z", "+00:00")
+        )
+        if (
+            proposal_time.tzinfo is None
+            or proposal_time.utcoffset() is None
+            or decision_time.tzinfo is None
+            or decision_time.utcoffset() is None
+        ):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise FacetValidationError(
+            "taxonomy activation timestamps must be valid timezone-aware ISO-8601 values"
+        ) from None
+    if decision_time < proposal_time:
+        raise FacetValidationError(
+            "taxonomy activation review decision predates the exact reviewed snapshot"
         )
 
     normalized_active = dict(active)
