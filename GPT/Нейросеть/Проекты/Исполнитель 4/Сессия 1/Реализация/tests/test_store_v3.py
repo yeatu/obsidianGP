@@ -7925,3 +7925,46 @@ def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_sna
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+
+def test_v3_writer_preserves_non_registry_knowledge_target_type() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+
+    schema_path = "memory/v1/schemas/knowledge-record.schema.json"
+    schema = json.loads(port.read_file(port.head, schema_path))
+    schema["properties"]["record_kind"]["enum"].append("document")
+    port.snapshots[port.head][schema_path] = canonical_json_bytes(schema)
+
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "document",
+        "created_at": "2026-12-13T03:00:00Z",
+        "source": None,
+        "body": {"label": "Synthetic document", "content": "Ordinary Knowledge target."},
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    result = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="knowledge_record",
+        event_id="v3-ordinary-knowledge-document-target",
+        actor_type="system",
+        actor_id="synthetic-document-writer",
+        created_at=record["created_at"],
+        target_type="document",
+    )
+
+    event_bytes = port.read_file(
+        result.commit_sha,
+        event_record_path(result.event_sha256),
+    )
+    assert event_bytes is not None
+    event = json.loads(event_bytes)
+    assert event["target"] == {
+        "target_type": "document",
+        "target_id": record["record_id"],
+    }
