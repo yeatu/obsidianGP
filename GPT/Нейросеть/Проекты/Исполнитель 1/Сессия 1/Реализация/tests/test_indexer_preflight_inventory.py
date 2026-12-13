@@ -329,3 +329,47 @@ def test_bounded_markdown_reader_fails_closed_without_safe_open_flags(
         indexer.read_markdown_file(note, max_bytes=64)
 
     assert opened == []
+
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_bounded_markdown_reader_rejects_symlinked_parent_directory(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "note.md").write_text("# outside\n", encoding="utf-8")
+    (vault / "nested").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="could not be opened safely"):
+        indexer.read_markdown_file(vault / "nested" / "note.md", max_bytes=1024)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="FIFO substitution test requires POSIX")
+def test_bounded_markdown_reader_rejects_fifo_swap_before_fstat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    note = _write_note(tmp_path, "bounded.md", "# original\n")
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("non-blocking FIFO opens are unavailable")
+
+    original_open_beneath = indexer._open_beneath
+    replaced = False
+
+    def replace_with_fifo(root_fd: int, components: tuple[str, ...]) -> int:
+        nonlocal replaced
+        if components[-1] == note.name and not replaced:
+            note.unlink()
+            os.mkfifo(note)
+            replaced = True
+        return original_open_beneath(root_fd, components)
+
+    monkeypatch.setattr(indexer, "_open_beneath", replace_with_fifo)
+
+    with pytest.raises(ValueError, match="regular file"):
+        indexer.read_markdown_file(note, max_bytes=1024)
+
+    assert replaced is True
