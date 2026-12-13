@@ -38,6 +38,19 @@ def test_list_markdown_files_rejects_nested_directory_symlink(tmp_path: Path) ->
         list_markdown_files(source_root)
 
 
+def test_list_markdown_files_preflights_document_size_before_content_read(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    (source_root / "oversized.md").write_bytes(b"x" * 9)
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_MARKDOWN_DOCUMENT_BYTES", 8)
+
+    with pytest.raises(PilotFailure, match="configured byte limit"):
+        list_markdown_files(source_root)
+
+
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
     valid = "0123456789abcdef0123456789abcdef01234567"
     assert validate_full_commit_sha(valid, "source SHA") == valid
