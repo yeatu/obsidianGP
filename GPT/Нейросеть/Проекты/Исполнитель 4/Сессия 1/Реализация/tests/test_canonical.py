@@ -220,3 +220,34 @@ def test_canonical_json_rejects_list_subclasses_before_custom_iteration() -> Non
 
     assert HostileList.iteration_called is False
     assert HostileList.index_calls == 0
+
+
+def test_canonical_json_error_path_is_bounded_for_deep_shared_large_keys() -> None:
+    import tracemalloc
+
+    from sfra_memory.canonical import _check_unicode
+
+    shared_key = "k" * 100_000
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(300):
+        child: dict[str, object] = {}
+        current[shared_key] = child
+        current = child
+    current["leaf"] = "e\\u0301"
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(CanonicalizationError) as error:
+            _check_unicode(root)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    message = str(error.value)
+    assert "path truncated" in message
+    assert "must use Unicode NFC normalization" in message
+    assert len(message) < 4096
+    # The input graph is caller-owned and created before tracing. Rendering an
+    # error must not copy a 100 KB key at each of the 300 nested levels.
+    assert peak < 6 * 1024 * 1024
