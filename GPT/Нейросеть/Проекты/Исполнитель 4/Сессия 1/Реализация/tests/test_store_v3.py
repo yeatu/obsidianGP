@@ -11093,7 +11093,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
         review={
             "reviewer": "synthetic-owner",
             "reviewed_at": supersession_time,
-            "outcome": "rejected",
+            "outcome": "superseded",
         },
     )
     superseded_result = store.append_record_v3(
