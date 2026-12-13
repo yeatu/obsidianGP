@@ -55,6 +55,7 @@ from .facet_engine import (
     validate_assignment_review_transition,
     validate_assignment_reopen_transition,
     validate_assignment_supersession_transition,
+    validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -998,6 +999,63 @@ class MemoryStore:
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
                 )
+                taxonomy_continuity_validated = False
+                if predecessor.get("taxonomy") != assignment.get("taxonomy"):
+                    current_taxonomy_ref = self._taxonomy_ref(catalogue)
+                    current_taxonomy_sha256 = current_taxonomy_ref.get("sha256")
+                    assignment_taxonomy_ref = assignment.get("taxonomy")
+                    if (
+                        not isinstance(assignment_taxonomy_ref, Mapping)
+                        or assignment_taxonomy_ref.get("taxonomy_sha256") != current_taxonomy_sha256
+                    ):
+                        raise FacetValidationError(
+                            "successor assignment does not use the exact current taxonomy snapshot"
+                        )
+
+                    def load_taxonomy_snapshot(
+                        taxonomy_id: str,
+                        version: int,
+                        digest: str,
+                    ) -> Mapping[str, Any]:
+                        hex_digest = digest.split(":", 1)[1]
+                        paths: list[str] = []
+                        if taxonomy_id == "sfra.core" and version == 1:
+                            paths.append(f"{MEMORY_ROOT}taxonomy/core-v1.json")
+                        paths.extend((
+                            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-active-{hex_digest}.json",
+                            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-review-{hex_digest}.json",
+                        ))
+                        for snapshot_path in paths:
+                            raw = self._read_exact_candidate_file(head, snapshot_path)
+                            if (
+                                not isinstance(raw, bytes)
+                                or not raw
+                                or len(raw) > MAX_BLOB_BYTES
+                                or content_digest(raw) != digest
+                            ):
+                                continue
+                            try:
+                                snapshot = self._json_object(raw, "assignment taxonomy history")
+                                self._validate_taxonomy_snapshot(head, snapshot)
+                            except (MemoryStoreError, MemorySchemaError):
+                                continue
+                            if (
+                                snapshot.get("taxonomy_id") == taxonomy_id
+                                and type(snapshot.get("version")) is int
+                                and snapshot["version"] == version
+                            ):
+                                return snapshot
+                        raise FacetValidationError(
+                            "exact predecessor taxonomy snapshot is missing or corrupt"
+                        )
+
+                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                        predecessor,
+                        assignment,
+                        taxonomy,
+                        current_taxonomy_sha256=current_taxonomy_sha256,
+                        load_taxonomy_snapshot=load_taxonomy_snapshot,
+                    )
                 successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
                 if successor_reference is not None and (
                     replay_reference is None
@@ -1022,6 +1080,7 @@ class MemoryStore:
                     actor_type=actor_type,
                     actor_id=actor_id,
                     event_created_at=event_created_at,
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
             return cardinality_one
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
