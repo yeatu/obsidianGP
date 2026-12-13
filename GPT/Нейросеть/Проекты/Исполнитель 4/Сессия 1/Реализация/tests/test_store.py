@@ -4900,7 +4900,7 @@ def test_bounded_json_copy_uses_utf8_codepoint_lower_bound_without_false_rejecti
     copied = _copy_bounded_json_value(
         value,
         label="record",
-        maximum_bytes=31,
+        maximum_bytes=51,
     )
     assert copied == value
     assert type(copied["text"]) is str

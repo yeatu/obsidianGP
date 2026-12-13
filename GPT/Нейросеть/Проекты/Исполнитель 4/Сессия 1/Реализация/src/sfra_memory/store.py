@@ -109,6 +109,38 @@ _MAX_WRITE_RECORD_FIELDS = 256
 _MAX_WRITE_JSON_ITEMS = 50_000
 
 
+def _bounded_json_string_bytes(
+    value: str,
+    *,
+    maximum_bytes: int | None,
+    label: str,
+) -> int:
+    """Return the exact UTF-8 size of a quoted JSON string, failing before copying."""
+    if maximum_bytes is None:
+        return str.__len__(value) + 2
+    if maximum_bytes < 2:
+        raise ValueError(f"{label} exceeds the configured byte limit")
+    if str.isascii(value):
+        size = str.__len__(value) + 2
+        if size > maximum_bytes:
+            raise ValueError(f"{label} exceeds the configured byte limit")
+        return size
+
+    size = 2  # JSON quotes
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        width = (
+            1 if codepoint <= 0x7F
+            else 2 if codepoint <= 0x7FF
+            else 3 if codepoint <= 0xFFFF
+            else 4
+        )
+        if width > maximum_bytes - size:
+            raise ValueError(f"{label} exceeds the configured byte limit")
+        size += width
+    return size
+
+
 def _copy_bounded_write_mapping(
     value: Mapping[str, Any],
     *,
@@ -155,12 +187,17 @@ def _copy_bounded_write_mapping(
                 item_value = None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
-            key_lower_bound = str.__len__(key) + 2
-            if maximum_key_bytes is not None and (
-                key_lower_bound > maximum_key_bytes - copied_key_bytes
-            ):
-                raise ValueError(f"{label} exceeds the configured key-byte limit")
-            copied_key_bytes += key_lower_bound
+            key_bytes = _bounded_json_string_bytes(
+                key,
+                maximum_bytes=(
+                    None
+                    if maximum_key_bytes is None
+                    else maximum_key_bytes - copied_key_bytes
+                ),
+                label=f"{label} key",
+            )
+            if maximum_key_bytes is not None:
+                copied_key_bytes += key_bytes
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
@@ -243,7 +280,13 @@ def _copy_bounded_json_value(
         if isinstance(item, str):
             # UTF-8 is at least one byte per code point; JSON quoting adds
             # two more. This lower bound is safe even for escaping/non-ASCII.
-            charge(str.__len__(item) + 2)
+            charge(_bounded_json_string_bytes(
+                item,
+                maximum_bytes=(
+                    None if maximum_bytes is None else maximum_bytes - lower_bound_bytes
+                ),
+                label=label,
+            ))
             return str.__str__(item)
         if isinstance(item, int):
             bit_length = int.bit_length(item)
@@ -294,7 +337,13 @@ def _copy_bounded_json_value(
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
-                    charge(str.__len__(key) + 2)  # quoted key
+                    charge(_bounded_json_string_bytes(
+                        key,
+                        maximum_bytes=(
+                            None if maximum_bytes is None else maximum_bytes - lower_bound_bytes
+                        ),
+                        label=label,
+                    ))
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise ValueError(
