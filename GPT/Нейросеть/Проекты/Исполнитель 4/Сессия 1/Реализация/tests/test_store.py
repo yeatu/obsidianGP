@@ -2560,6 +2560,46 @@ def test_v3_high_level_record_mapping_copy_rejects_duplicate_and_non_string_keys
     assert source.read_keys == expected_reads
 
 
+def test_v3_high_level_record_mapping_copy_rejects_duplicate_serialized_str_subclass_keys() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class AdversarialString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    first = AdversarialString("field")
+    second = AdversarialString("field")
+
+    class DuplicateSerializedKeyMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self) -> int:
+            raise AssertionError("bounded mapping copy must not trust caller-reported length")
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "value"
+
+    source = DuplicateSerializedKeyMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    # The second key is rejected from its canonical textual identity before
+    # invoking caller-controlled __getitem__ a second time.
+    assert source.read_keys == [first]
+
+
 def test_streaming_encoder_rejects_oversized_integer_before_decimal_materialization(
     monkeypatch,
 ) -> None:
