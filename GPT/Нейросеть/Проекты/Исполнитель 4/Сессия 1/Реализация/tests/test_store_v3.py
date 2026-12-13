@@ -10983,6 +10983,52 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
 
     assert key_list_materializations == 0
 
+def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materialization(monkeypatch):
+    import sys
+
+    from sfra_memory import store as store_module
+
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("CPython integer conversion digit guard is unavailable")
+
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        # The production process normally has a finite digit guard. Disable it
+        # to prove the encoder's own byte ceiling does not depend on that global
+        # interpreter setting before it can reject a very large integer.
+        sys.set_int_max_str_digits(0)
+        oversized = int("9" * (MAX_BLOB_BYTES + 128))
+        original_dumps = store_module.json.dumps
+
+        def reject_integer_materialization(value, *args, **kwargs):
+            if isinstance(value, int) and not isinstance(value, bool):
+                raise AssertionError(
+                    "oversized integer reached decimal-string materialization"
+                )
+            return original_dumps(value, *args, **kwargs)
+
+        monkeypatch.setattr(
+            store_module.json,
+            "dumps",
+            reject_integer_materialization,
+        )
+        with pytest.raises(
+            MemoryStoreError,
+            match="record exceeds the configured object size limit",
+        ):
+            list(
+                store_module._iter_canonical_json_bytes(
+                    oversized,
+                    maximum_bytes=MAX_BLOB_BYTES,
+                    maximum_bytes_error=(
+                        "record exceeds the configured object size limit"
+                    ),
+                )
+            )
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+
 def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass():
     from sfra_memory import store as store_module
     from sfra_memory.canonical import CanonicalizationError
