@@ -10905,7 +10905,9 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     final_cardinality_leaf = final_lineage.get_cardinality_representative(group_key)
     assert final_lineage.assignment_event_count == 4
     assert final_lineage.assignment_id_count == 3
-    assert final_lineage.reviewed_successor_count == 2
+    assert final_lineage.successor_edge_count == 2
+    # Proposal continuation is a lineage edge, not an owner review decision.
+    assert final_lineage.reviewed_successor_count == 1
     assert final_lineage.cardinality_group_count == 1
     assert final_cardinality_leaf is not None
     assert final_cardinality_leaf.sequence == reopened_result.sequence
