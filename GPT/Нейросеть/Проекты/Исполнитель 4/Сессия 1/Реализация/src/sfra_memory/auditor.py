@@ -100,15 +100,17 @@ class MemoryAuditor:
             )
         except MemoryAuditError:
             raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryAuditError(f"{label} is not valid UTF-8 JSON") from None
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise MemoryAuditError(
+                f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise MemoryAuditError(f"{label} must be a JSON object")
         if require_canonical:
             try:
                 if canonical_json_bytes(value) != raw:
                     raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
         return value
 
@@ -135,14 +137,14 @@ class MemoryAuditor:
         try:
             Draft202012Validator.check_schema(schema)
             return Draft202012Validator(schema, format_checker=FormatChecker())
-        except (SchemaError, TypeError, ValueError):
+        except (SchemaError, TypeError, ValueError, RecursionError):
             raise MemoryAuditError(f"{schema_name} is not a valid JSON Schema") from None
 
     @staticmethod
     def _validate(validator: Draft202012Validator, value: Mapping[str, Any], label: str) -> None:
         try:
             validator.validate(value)
-        except (ValidationError, TypeError, ValueError):
+        except (ValidationError, TypeError, ValueError, RecursionError):
             raise MemoryAuditError(f"{label} failed its versioned schema") from None
 
     @staticmethod
@@ -256,13 +258,19 @@ class MemoryAuditor:
                 )
             except MemoryAuditError:
                 raise
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
-            if (
-                not isinstance(entries, list)
-                or any(not isinstance(item, dict) for item in entries)
-                or canonical_json_bytes(entries) != combined
-            ):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                ) from None
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
+            try:
+                canonical_entries = canonical_json_bytes(entries)
+            except (TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript cannot be represented as canonical JSON"
+                ) from None
+            if canonical_entries != combined:
                 raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
 

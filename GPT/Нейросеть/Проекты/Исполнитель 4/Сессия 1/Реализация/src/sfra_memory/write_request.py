@@ -104,9 +104,20 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
 def _schema() -> dict[str, Any]:
     schema_path = Path(__file__).with_name("schemas") / "write-request-v1.schema.json"
     try:
-        value = json.loads(schema_path.read_text(encoding="utf-8"))
+        value = json.loads(
+            schema_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_pairs,
+        )
         Draft202012Validator.check_schema(value)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ):
         raise MemoryWriteRequestError("write request schema is missing or invalid") from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError("write request schema must be an object")
@@ -121,8 +132,10 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
         )
     except MemoryWriteRequestError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise MemoryWriteRequestError(f"{label} is not valid UTF-8 JSON") from None
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise MemoryWriteRequestError(
+            f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError(f"{label} must contain a JSON object")
     return value
@@ -258,9 +271,16 @@ def process_write_request(
             if payload_ref.get("media_type") != expected_media:
                 raise MemoryWriteRequestError("interaction transcript media type is invalid")
             try:
-                entries = json.loads(payload.decode("utf-8", errors="strict"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
+                entries = json.loads(
+                    payload.decode("utf-8", errors="strict"),
+                    object_pairs_hook=_reject_duplicate_pairs,
+                )
+            except MemoryWriteRequestError:
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+                raise MemoryWriteRequestError(
+                    "interaction transcript payload is not valid JSON or exceeds parser bounds"
+                ) from None
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryWriteRequestError("interaction transcript payload must be an array of entry objects")
             _scan_sensitive_value(entries)
