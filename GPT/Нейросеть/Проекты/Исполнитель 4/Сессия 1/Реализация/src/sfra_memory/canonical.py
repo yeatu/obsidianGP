@@ -88,11 +88,21 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                     f"{location} contains an unpaired surrogate"
                 )
         elif isinstance(current, dict):
+            if type(current) is not dict:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON object"
+                )
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
                 pending.append(("mapping", iter(dict.items(current)), current_path))
         elif isinstance(current, list):
+            if type(current) is not list:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON array"
+                )
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)
@@ -102,6 +112,11 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                     current_path,
                 ))
         elif isinstance(current, tuple):
+            if type(current) is not tuple:
+                location = _format_unicode_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON sequence"
+                )
             identity = id(current)
             if identity not in visited_containers:
                 visited_containers.add(identity)

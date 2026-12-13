@@ -184,32 +184,39 @@ def test_canonical_json_bypasses_string_subclass_iteration_during_preflight() ->
     assert canonical_json_bytes(value) == b'{"label":"caf\xc3\xa9"}'
     assert HostileIterationString.iteration_calls == 0
 
-def test_canonical_json_preflight_uses_builtin_dict_and_sequence_storage() -> None:
+def test_canonical_json_rejects_dict_subclasses_before_custom_items() -> None:
     class HostileDict(dict):
         items_called = False
 
         def items(self):
             type(self).items_called = True
-            raise AssertionError("preflight must use built-in dict storage")
+            raise AssertionError("preflight must reject dict subclasses before iteration")
 
+    value = {"object": HostileDict({"value": "plain"})}
+
+    with pytest.raises(CanonicalizationError, match="built-in JSON object"):
+        canonical_json_bytes(value)
+
+    assert HostileDict.items_called is False
+
+
+def test_canonical_json_rejects_list_subclasses_before_custom_iteration() -> None:
     class HostileList(list):
         iteration_called = False
         index_calls = 0
 
         def __iter__(self):
             type(self).iteration_called = True
-            raise AssertionError("preflight must use built-in list storage")
+            raise AssertionError("preflight must reject list subclasses before iteration")
 
         def __getitem__(self, index):
             type(self).index_calls += 1
-            raise AssertionError("preflight must use built-in list storage")
+            raise AssertionError("preflight must reject list subclasses before indexing")
 
-    value = {
-        "object": HostileDict({"value": "plain"}),
-        "array": HostileList(["plain"]),
-    }
+    value = {"array": HostileList(["plain"])}
 
-    assert canonical_json_bytes(value) == b'{"array":["plain"],"object":{"value":"plain"}}'
-    assert HostileDict.items_called is False
+    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
+        canonical_json_bytes(value)
+
     assert HostileList.iteration_called is False
     assert HostileList.index_calls == 0
