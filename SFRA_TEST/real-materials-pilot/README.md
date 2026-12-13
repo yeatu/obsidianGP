@@ -100,7 +100,7 @@ values. The checkbox is a run-time acknowledgement, not an authorization
 mechanism.
 
 Repository variables persist after a workflow run; GitHub does not consume them.
-They are therefore a reusable authorization for this exact source/code pair
+They are a reusable authorization for this exact source/code pair
 until an administrator changes or deletes them. **Immediately after any
 authorized manual pilot run, an administrator must delete or clear both
 variables and verify that a subsequent manual dispatch is skipped.** A later
