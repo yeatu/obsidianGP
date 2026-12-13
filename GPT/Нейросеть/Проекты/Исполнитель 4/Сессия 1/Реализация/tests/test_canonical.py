@@ -70,3 +70,183 @@ def test_canonical_json_detects_cycles_after_iterative_preflight() -> None:
         match="cannot be encoded as canonical UTF-8 JSON",
     ):
         canonical_json_bytes(root)
+
+
+
+def test_canonical_json_deep_valid_value_uses_memory_linear_in_depth() -> None:
+    import tracemalloc
+
+    from sfra_memory.canonical import _check_unicode
+
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(2000):
+        child: dict[str, object] = {}
+        current["nested"] = child
+        current = child
+    current["leaf"] = "valid NFC text"
+
+    # Exclude the caller-owned input graph; measure only the preflight walker.
+    tracemalloc.start()
+    try:
+        _check_unicode(root)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Retaining a rendered path per depth requires >13 MiB at this depth.
+    # Linked path segments and iterator frames should stay comfortably below
+    # this fixed regression ceiling.
+    assert peak < 6 * 1024 * 1024
+
+
+def test_canonical_json_unicode_failure_preserves_nested_path_diagnostic() -> None:
+    value = {"outer": [{"label": "e\u0301"}]}
+
+    with pytest.raises(
+        CanonicalizationError,
+        match=r"\$\.outer\[0\]\.label must use Unicode NFC normalization",
+    ):
+        canonical_json_bytes(value)
+
+
+
+def test_canonical_json_deep_shared_large_keys_are_not_copied_per_level() -> None:
+    import tracemalloc
+
+    from sfra_memory.canonical import _check_unicode
+
+    shared_key = "k" * 100_000
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(300):
+        child: dict[str, object] = {}
+        current[shared_key] = child
+        current = child
+    current["leaf"] = "valid NFC text"
+
+    tracemalloc.start()
+    try:
+        _check_unicode(root)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Copying the full key into every rendered prefix requires about 30 MiB.
+    # The linked path should keep only the original shared key reference.
+    assert peak < 6 * 1024 * 1024
+
+
+def test_canonical_json_rejects_str_subclass_keys_before_sorting() -> None:
+    class HostileStringKey(str):
+        comparison_calls = 0
+
+        def __lt__(self, _other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical sorting must not invoke key subclass comparisons")
+
+        def __gt__(self, _other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical sorting must not invoke key subclass comparisons")
+
+    value = {"plain": 0, HostileStringKey("hostile"): 1}
+
+    with pytest.raises(CanonicalizationError, match="plain strings"):
+        canonical_json_bytes(value)
+
+    assert HostileStringKey.comparison_calls == 0
+
+
+def test_canonical_json_checks_underlying_string_not_overridden_inequality() -> None:
+    class MisleadingComparisonString(str):
+        def __ne__(self, _other):
+            return False
+
+    value = {"label": MisleadingComparisonString("e\u0301")}
+
+    with pytest.raises(
+        CanonicalizationError,
+        match=r"\$\.label must use Unicode NFC normalization",
+    ):
+        canonical_json_bytes(value)
+
+
+def test_canonical_json_bypasses_string_subclass_iteration_during_preflight() -> None:
+    class HostileIterationString(str):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("Unicode preflight must inspect built-in string storage")
+
+    value = {"label": HostileIterationString("café")}
+
+    assert canonical_json_bytes(value) == b'{"label":"caf\xc3\xa9"}'
+    assert HostileIterationString.iteration_calls == 0
+
+def test_canonical_json_rejects_dict_subclasses_before_custom_items() -> None:
+    class HostileDict(dict):
+        items_called = False
+
+        def items(self):
+            type(self).items_called = True
+            raise AssertionError("preflight must reject dict subclasses before iteration")
+
+    value = {"object": HostileDict({"value": "plain"})}
+
+    with pytest.raises(CanonicalizationError, match="built-in JSON object"):
+        canonical_json_bytes(value)
+
+    assert HostileDict.items_called is False
+
+
+def test_canonical_json_rejects_list_subclasses_before_custom_iteration() -> None:
+    class HostileList(list):
+        iteration_called = False
+        index_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_called = True
+            raise AssertionError("preflight must reject list subclasses before iteration")
+
+        def __getitem__(self, index):
+            type(self).index_calls += 1
+            raise AssertionError("preflight must reject list subclasses before indexing")
+
+    value = {"array": HostileList(["plain"])}
+
+    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
+        canonical_json_bytes(value)
+
+    assert HostileList.iteration_called is False
+    assert HostileList.index_calls == 0
+
+
+def test_logical_record_id_rejects_dict_subclasses_before_custom_items() -> None:
+    class HostileDict(dict):
+        items_called = False
+
+        def items(self):
+            type(self).items_called = True
+            return [("forged", "value")]
+
+    record = HostileDict({"actual": "value", "record_id": "old"})
+
+    with pytest.raises(TypeError, match="built-in JSON object"):
+        logical_record_id(record, "record_id")
+
+    assert HostileDict.items_called is False
+
+
+def test_logical_record_id_rejects_string_subclass_keys_before_identity_filtering() -> None:
+    class DeceptiveStringKey(str):
+        def __eq__(self, _other):
+            return True
+
+        def __hash__(self):
+            return hash(str(self))
+
+    record = {DeceptiveStringKey("actual-field"): "value"}
+
+    with pytest.raises(CanonicalizationError, match="plain strings"):
+        logical_record_id(record, "record_id")
