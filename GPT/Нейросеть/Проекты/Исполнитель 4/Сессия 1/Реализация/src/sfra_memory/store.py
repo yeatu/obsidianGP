@@ -1145,7 +1145,7 @@ class MemoryStore:
             return cardinality_one
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
             raise MemorySchemaError(
-                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
+                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}: {exc}"
             ) from None
 
     def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
