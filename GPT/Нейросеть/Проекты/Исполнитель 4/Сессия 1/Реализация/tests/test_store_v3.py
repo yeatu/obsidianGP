@@ -9839,6 +9839,24 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(m
     )
     assert appended.commit_sha == port.head
 
+    # The first ordinary V3 EventRecord bootstraps an empty lineage sidecar.
+    lineage_head_raw = port.read_file(
+        appended.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert lineage_head_raw is not None
+    lineage_head = json.loads(lineage_head_raw)
+    event_head = json.loads(
+        port.read_file(appended.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    )
+    assert lineage_head["event_count"] == event_head["event_count"] == 1
+    assert lineage_head["assignment_event_count"] == 0
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    lineage_root = json.loads(
+        port.read_file(appended.commit_sha, lineage_head["lineage_root_path"])
+    )
+    assert lineage_root["assignment_event_count"] == 0
+
     cache_state_before_clear: list[tuple[int, int]] = []
     cache_state_after_clear: list[tuple[int, int]] = []
     resolve_cache_state: list[tuple[int, int]] = []
