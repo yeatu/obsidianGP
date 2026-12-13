@@ -46,6 +46,8 @@ from .facet_assignment_lineage import (
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
+    validate_assignment_reopen_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -708,14 +710,6 @@ class MemoryStore:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
             state = assignment.get("state")
-            if state == "superseded":
-                raise FacetValidationError(
-                    "candidate lineage does not yet support superseded assignment transitions"
-                )
-            if state == "proposed" and assignment.get("supersedes") is not None:
-                raise FacetValidationError(
-                    "proposed assignments cannot carry a predecessor edge"
-                )
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
@@ -761,14 +755,23 @@ class MemoryStore:
                         head,
                         digest,
                     ),
+                    before_sequence=(
+                        replay_reference[0]
+                        if replay_reference is not None
+                        else next_sequence
+                    ),
                 )
 
-            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
+            has_predecessor = assignment.get("supersedes") is not None
+            if (
+                assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}
+                or (assignment.get("state") == "proposed" and has_predecessor)
+            ):
                 predecessor_id = assignment.get("supersedes")
                 predecessor_ref = lineage.get_assignment_reference(predecessor_id)
                 if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
                     raise FacetValidationError(
-                        "facet review must supersede an existing earlier proposed assignment"
+                        "facet assignment transition must reference an existing earlier assignment"
                     )
                 predecessor = self._read_candidate_assignment_object(
                     head,
@@ -785,9 +788,15 @@ class MemoryStore:
                     ) != replay_reference
                 ):
                     raise FacetValidationError(
-                        "a proposed assignment can have only one reviewed successor"
+                        "an assignment can have only one successor"
                     )
-                validate_assignment_review_transition(
+                if assignment.get("state") == "superseded":
+                    transition_validator = validate_assignment_supersession_transition
+                elif assignment.get("state") == "proposed":
+                    transition_validator = validate_assignment_reopen_transition
+                else:
+                    transition_validator = validate_assignment_review_transition
+                transition_validator(
                     assignment,
                     [predecessor],
                     actor_type=actor_type,
