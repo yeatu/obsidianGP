@@ -72,7 +72,9 @@ from .github_gitdata import (
 )
 from .facet_engine import (
     FacetValidationError,
+    validate_assignment_reopen_transition,
     validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy_activation_preserves_review_snapshot,
 )
@@ -1783,6 +1785,7 @@ def _preflight_taxonomy_snapshot_event_references(
     expected_sequence = 1
     facet_assignment_events_verified = 0
     facet_assignment_reviews_verified = 0
+    facet_assignment_successor_edges_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
     last_facet_assignment_sequence: int | None = None
@@ -2135,14 +2138,12 @@ def _preflight_taxonomy_snapshot_event_references(
                                         commit_sha,
                                         digest,
                                     ),
+                                    before_sequence=expected_sequence,
                                 )
 
-                        if payload_record.get("state") in {
-                            "confirmed",
-                            "rejected",
-                            "disputed",
-                        }:
-                            predecessor_id = payload_record.get("supersedes")
+                        assignment_state = payload_record.get("state")
+                        predecessor_id = payload_record.get("supersedes")
+                        if predecessor_id is not None:
                             predecessor_reference = lineage_index.get_assignment_reference(
                                 predecessor_id
                             )
@@ -2151,7 +2152,7 @@ def _preflight_taxonomy_snapshot_event_references(
                                 or predecessor_reference.sequence >= expected_sequence
                             ):
                                 raise FacetAssignmentLineageError(
-                                    "facet review predecessor is missing or not earlier than its decision"
+                                    "facet-assignment predecessor is missing or not earlier than its successor"
                                 )
                             predecessor = store._read_candidate_assignment_object(
                                 commit_sha,
@@ -2161,9 +2162,15 @@ def _preflight_taxonomy_snapshot_event_references(
                             actor = event.get("actor")
                             if not isinstance(actor, Mapping):
                                 raise FacetAssignmentLineageError(
-                                    "facet review event actor identity is invalid"
+                                    "facet-assignment successor event actor identity is invalid"
                                 )
-                            validate_assignment_review_transition(
+                            if assignment_state == "superseded":
+                                transition_validator = validate_assignment_supersession_transition
+                            elif assignment_state == "proposed":
+                                transition_validator = validate_assignment_reopen_transition
+                            else:
+                                transition_validator = validate_assignment_review_transition
+                            transition_validator(
                                 payload_record,
                                 [predecessor],
                                 actor_type=actor.get("actor_type"),
@@ -2177,9 +2184,13 @@ def _preflight_taxonomy_snapshot_event_references(
                                 != assignment_reference
                             ):
                                 raise FacetAssignmentLineageError(
-                                    "reviewed assignment is not the exact unique successor indexed for its predecessor"
+                                    "facet assignment is not the exact unique successor indexed for its predecessor"
                                 )
-                            facet_assignment_reviews_verified += 1
+                            facet_assignment_successor_edges_verified += 1
+                            if assignment_state in {
+                                "confirmed", "rejected", "disputed", "superseded",
+                            }:
+                                facet_assignment_reviews_verified += 1
                     except (FacetAssignmentLineageError, FacetValidationError) as exc:
                         raise MemoryStoreError(
                             f"candidate facet-assignment lineage replay failed: {exc}"
@@ -2258,7 +2269,7 @@ def _preflight_taxonomy_snapshot_event_references(
 
     if (
         facet_assignment_events_verified != lineage_index.assignment_event_count
-        or facet_assignment_reviews_verified != lineage_index.reviewed_successor_count
+        or facet_assignment_successor_edges_verified != lineage_index.reviewed_successor_count
         or facet_assignment_id_entries_verified != lineage_index.assignment_id_count
         or facet_assignment_cardinality_groups_verified != lineage_index.cardinality_group_count
         or last_facet_assignment_sequence != lineage_index.last_assignment_event_sequence
