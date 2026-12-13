@@ -9878,6 +9878,89 @@ def test_v3_public_auditor_rejects_relation_before_later_endpoint_entity(
         )
 
 
+def test_v3_assignment_event_type_must_match_payload_state_in_auditor_and_taxonomy_preflight(
+    monkeypatch,
+) -> None:
+    from sfra_memory import event_ledger as event_ledger_module
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+        event_record_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _validate_non_taxonomy_event_payload_reference,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T02:05:00Z",
+    )
+    event_id = "store-v3-assignment-event-type-state-binding"
+    appended = store.append_record_v3(
+        **_v3_assignment_args(assignment, event_id)
+    )
+
+    event_raw = port.read_file(
+        appended.commit_sha,
+        event_record_path(appended.event_sha256),
+    )
+    assert event_raw is not None
+    event = json.loads(event_raw)
+    assert event["event_type"] == "facet_assignment_proposed"
+    # This is a digest-valid EventRecord shape with a semantically mismatched
+    # event classification. Exercise the replay helper directly, then inject
+    # the same mismatch after immutable EventRecord parsing for the public
+    # Auditor path without rewriting the synthetic B+ roots.
+    mismatched_event = dict(event)
+    mismatched_event["event_type"] = "facet_assignment_reviewed"
+
+    taxonomy_raw = port.read_file(
+        appended.commit_sha,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert taxonomy_raw is not None
+    with pytest.raises(
+        MemoryStoreError,
+        match="facet-assignment event type does not match its assignment state",
+    ):
+        _validate_non_taxonomy_event_payload_reference(
+            store,
+            appended.commit_sha,
+            mismatched_event,
+            timeline_taxonomy=json.loads(taxonomy_raw),
+            timeline_taxonomy_digest=taxonomy_sha,
+            payload_index=None,
+            max_manifest_part_references=100_000,
+        )
+
+    original_validate_event = event_ledger_module._validated_event_record
+
+    def return_mismatched_event(raw: bytes):
+        parsed = original_validate_event(raw)
+        if parsed.get("event_id") == event_id:
+            parsed = dict(parsed)
+            parsed["event_type"] = "facet_assignment_reviewed"
+        return parsed
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_validated_event_record",
+        return_mismatched_event,
+    )
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="facet-assignment event type does not match its assignment state",
+    ):
+        audit_event_ledger_stream(
+            port,
+            appended.commit_sha,
+            page_size=1,
+        )
+
+
 def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeypatch) -> None:
     from sfra_memory import store as store_module
     from sfra_memory.event_ledger import (
