@@ -4948,7 +4948,11 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
 ) -> None:
     from collections import UserDict
 
-    port = FakeGitDataPort()
+    port = (
+        FakeGitDataPort()
+        if writer_name == "append_interaction_record"
+        else make_v2_fake_port()
+    )
     record = sample_interaction()
     attachment = {
         "media_type": "image/png",
