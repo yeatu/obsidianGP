@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from sfra_indexer import index_vault
+import sfra_indexer.indexer as indexer
+
+
+def _write_note(root: Path, relative: str, source: str) -> Path:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8", newline="")
+    return path
+
+
+def _index_source_address(root: Path, output: Path, files: list[Path]):
+    return index_vault(
+        root,
+        output,
+        node_id_strategy="source-address-v1",
+        source_identity="github:yeatu/obsidianGP@main:ГП",
+        markdown_files=files,
+    )
+
+
+def test_source_address_indexer_consumes_the_supplied_inventory_without_rglob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    upper = _write_note(vault, "A.md", "# Upper\n")
+    lower = _write_note(vault, "a.md", "# Lower\n")
+    original_rglob = Path.rglob
+
+    def reject_vault_rescan(path: Path, pattern: str):
+        if path == vault:
+            raise AssertionError("E1 must consume the preflight inventory, not rescan the Vault")
+        return original_rglob(path, pattern)
+
+    monkeypatch.setattr(Path, "rglob", reject_vault_rescan)
+
+    result = _index_source_address(vault, tmp_path / "sidecar", [lower, upper])
+
+    connection = sqlite3.connect(result.database_path)
+    try:
+        paths = [
+            row[0]
+            for row in connection.execute(
+                "SELECT source_path FROM documents WHERE status='active' ORDER BY document_pk"
+            )
+        ]
+    finally:
+        connection.close()
+
+    assert result.documents_seen == 2
+    assert result.documents_indexed == 2
+    assert paths == ["A.md", "a.md"]
+
+
+def test_source_address_indexer_rejects_symlinked_inventory_before_sidecar_creation(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("# outside\n", encoding="utf-8")
+    linked = vault / "linked.md"
+    linked.symlink_to(outside)
+
+    sidecar = tmp_path / "sidecar"
+    with pytest.raises(ValueError, match="non-regular source file"):
+        _index_source_address(vault, sidecar, [linked])
+
+    assert not sidecar.exists()
+
+
+def test_source_address_indexer_rejects_symlinked_parent_in_inventory(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    note = outside / "note.md"
+    note.write_text("# outside\n", encoding="utf-8")
+    linked_dir = vault / "linked"
+    linked_dir.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="unsafe directory"):
+        _index_source_address(vault, tmp_path / "sidecar", [linked_dir / "note.md"])
+
+
+def test_source_address_indexer_preflights_per_document_size_before_sidecar_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    note = _write_note(vault, "oversized.md", "# " + ("x" * 32) + "\n")
+    monkeypatch.setattr(indexer, "MAX_MARKDOWN_DOCUMENT_BYTES", 16)
+
+    sidecar = tmp_path / "sidecar"
+    with pytest.raises(ValueError, match="document exceeds"):
+        _index_source_address(vault, sidecar, [note])
+
+    assert not sidecar.exists()
+
+
+def test_source_address_indexer_preflights_aggregate_bytes_before_sidecar_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    first = _write_note(vault, "one.md", "1234")
+    second = _write_note(vault, "two.md", "5678")
+    monkeypatch.setattr(indexer, "MAX_TOTAL_MARKDOWN_BYTES", 7)
+
+    sidecar = tmp_path / "sidecar"
+    with pytest.raises(ValueError, match="source tree exceeds"):
+        _index_source_address(vault, sidecar, [first, second])
+
+    assert not sidecar.exists()
+
+
+def test_source_address_indexer_rejects_duplicate_or_outside_inventory_paths(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    note = _write_note(vault, "note.md", "# note\n")
+    outside = _write_note(tmp_path, "outside.md", "# outside\n")
+
+    with pytest.raises(ValueError, match="duplicate source path"):
+        _index_source_address(vault, tmp_path / "duplicate-sidecar", [note, note])
+
+    with pytest.raises(ValueError, match="outside the pinned Vault"):
+        _index_source_address(vault, tmp_path / "outside-sidecar", [outside])
