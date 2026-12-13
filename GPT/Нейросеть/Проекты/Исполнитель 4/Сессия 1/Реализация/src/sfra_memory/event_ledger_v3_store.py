@@ -954,6 +954,10 @@ def append_record_v3(
             raise MemoryStoreError(
                 "record changed during canonical serialization"
             )
+        # From this point onward, validate and plan only against the detached
+        # object parsed from the exact immutable bytes. The original caller may
+        # still hold references to nested dict/list values in its input.
+        supplied = serialized_record
     except (
         CanonicalizationError,
         json.JSONDecodeError,
