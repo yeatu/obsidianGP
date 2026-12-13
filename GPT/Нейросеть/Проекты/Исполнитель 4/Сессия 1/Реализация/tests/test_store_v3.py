@@ -13627,3 +13627,135 @@ def test_v3_writer_rejects_unhashable_knowledge_record_kind_without_type_error()
 
     assert port.head == before_head
     assert port.commits == before_commits
+
+def test_v3_reader_replays_cross_version_assignment_successor_at_event_time() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    v1_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    v1_assignment = _v3_assignment_with_taxonomy(
+        v1_taxonomy_sha,
+        created_at="2026-12-13T05:10:00Z",
+    )
+    v1_result = store.append_record_v3(
+        **_v3_assignment_args(
+            v1_assignment,
+            "reader-event-time-taxonomy-v1-assignment",
+        )
+    )
+    assert v1_result.sequence == 1
+
+    v1_taxonomy = json.loads(
+        port.read_file(
+            v1_result.commit_sha,
+            "memory/v1/taxonomy/core-v1.json",
+        )
+    )
+    proposal_time = "2026-12-13T05:11:00Z"
+    v2_proposal = dict(v1_taxonomy)
+    v2_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": v1_taxonomy_sha,
+        },
+        "description": "Synthetic v2 taxonomy preserving the exact v1 facet semantics.",
+        "review": None,
+    })
+    proposed = store.propose_taxonomy_v3(
+        v2_proposal,
+        event_id="reader-event-time-taxonomy-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed.sequence == 2
+
+    activation_time = "2026-12-13T05:12:00Z"
+    activated = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activation_time,
+        event_id="reader-event-time-taxonomy-v2-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activation_time,
+    )
+    assert activated.sequence == 3
+
+    # The v2 successor deliberately keeps the same target, facet and value.
+    # Its taxonomy identity changes only through the exact reviewed v1→v2
+    # parent chain; Reader must not apply v1's schema or reject the edge merely
+    # because the immutable taxonomy reference changed.
+    v2_assignment = _v3_assignment_with_taxonomy(
+        activated.object_sha256,
+        created_at="2026-12-13T05:13:00Z",
+    )
+    v2_assignment["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated.object_sha256,
+    })
+    v2_assignment["supersedes"] = v1_assignment["assignment_id"]
+    v2_assignment["assignment_id"] = logical_record_id(
+        v2_assignment,
+        "assignment_id",
+    )
+    v2_result = store.append_record_v3(
+        **_v3_assignment_args(
+            v2_assignment,
+            "reader-event-time-taxonomy-v2-successor",
+        )
+    )
+    assert v2_result.sequence == 4
+
+    reader = MemoryReader(port)
+    head, catalogue = reader._snapshot(v2_result.commit_sha, allow_v2=True)
+    active_taxonomy = reader._load_current_taxonomy(head, catalogue)
+    assignments = reader._candidate_v2_facet_assignments(
+        head,
+        catalogue,
+        active_taxonomy,
+    )
+    assignments_by_id = {
+        record["assignment_id"]: record
+        for _digest, record in assignments
+    }
+    assert assignments_by_id[v1_assignment["assignment_id"]]["taxonomy"]["version"] == 1
+    assert assignments_by_id[v2_assignment["assignment_id"]]["taxonomy"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated.object_sha256,
+    }
+    assert v2_assignment["assignment_id"] in reader._validated_assignment_successor_ids[head]
+
+    # Public current-version listing excludes v1 history and retains the
+    # v2 successor; the historical v1 EventRecord remains fully replayable.
+    current_assignments = reader.list_facet_assignments(
+        commit_sha=v2_result.commit_sha,
+    )
+    assert len(current_assignments) == 1
+    assert current_assignments[0]["record"]["assignment_id"] == v2_assignment["assignment_id"]
+
+    audited = audit_event_ledger_stream(
+        port,
+        v2_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.taxonomy_snapshots_verified == 3
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
