@@ -216,15 +216,15 @@ def test_literal_task_marker_does_not_close_raw_html_block_on_tag_text_inside_at
     from sfra_context_builder.validation import has_literal_task_marker
 
     raw_text = (
-        "<div>\\n"
-        f"{element}\\n"
-        "- [ ] remains inside raw HTML\\n"
+        "<div>\n"
+        f"{element}\n"
+        "- [ ] remains inside raw HTML\n"
         "</div>"
     )
 
     assert not has_literal_task_marker(raw_text, ("- [ ] ",))
     assert has_literal_task_marker(
-        raw_text + "\\n- [ ] outside the HTML block",
+        raw_text + "\n- [ ] outside the HTML block",
         ("- [ ] ",),
     )
 
