@@ -1348,7 +1348,7 @@ class MemoryReader:
         *,
         digests: Sequence[str] | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
-        """Load the bounded assignment stream and authenticate every successor edge."""
+        """Load assignments in authenticated EventLedger order, never digest order."""
         if digests is None:
             digests = self._catalogue_family_digests(
                 head,
@@ -1374,17 +1374,20 @@ class MemoryReader:
             return []
 
         provenance = self._load_candidate_assignment_event_context(head, len(digests))
-        # Keep the complete immutable history for predecessor/provenance checks,
-        # but track only assignments whose cardinality-one slot is still active.
-        # A verified successor consumes its predecessor; terminal rejected or
-        # superseded records do not continue occupying the slot.
-        prior: list[Mapping[str, Any]] = []
-        prior_by_id: dict[str, Mapping[str, Any]] = {}
-        active_prior_by_id: dict[str, Mapping[str, Any]] = {}
-        result: list[tuple[str, dict[str, Any]]] = []
-        validated_successors: set[str] = set()
-        observed_edges = 0
-        observed_reviews = 0
+
+        # The catalogue family is a B+ mapping keyed by object digest. Its
+        # lexicographic page order is unrelated to EventLedger append order.
+        # Resolve every immutable object to its exact, digest-verified
+        # EventRecord first, then replay only by that authenticated sequence.
+        staged: list[
+            tuple[
+                int,
+                str,
+                dict[str, Any],
+                FacetAssignmentLineageReference,
+                dict[str, Any],
+            ]
+        ] = []
         for digest in digests:
             assignment = self._load_v2_catalogue_object(
                 head,
@@ -1407,6 +1410,35 @@ class MemoryReader:
                 or not target.get("target_id")
             ):
                 raise MemoryReadError("v2 facet assignment target identity is malformed")
+            reference, event = self._read_candidate_assignment_event(
+                head,
+                provenance,
+                assignment,
+                digest,
+            )
+            staged.append((reference.sequence, digest, assignment, reference, event))
+
+        staged.sort(key=lambda item: item[0])
+        previous_sequence = 0
+        for sequence, _digest, _assignment, _reference, _event in staged:
+            if type(sequence) is not int or sequence <= previous_sequence:
+                raise MemoryReadError(
+                    "candidate facet-assignment lineage sequences are duplicated or not strictly increasing"
+                )
+            previous_sequence = sequence
+
+        # Keep the complete immutable history for predecessor/provenance checks,
+        # but track only assignments whose cardinality-one slot is still active.
+        # A verified successor consumes its predecessor; terminal rejected or
+        # superseded records do not continue occupying the slot.
+        prior: list[Mapping[str, Any]] = []
+        prior_by_id: dict[str, Mapping[str, Any]] = {}
+        active_prior_by_id: dict[str, Mapping[str, Any]] = {}
+        result: list[tuple[str, dict[str, Any]]] = []
+        validated_successors: set[str] = set()
+        observed_edges = 0
+        observed_reviews = 0
+        for sequence, digest, assignment, reference, event in staged:
             try:
                 validate_facet_assignment(
                     assignment,
@@ -1418,12 +1450,6 @@ class MemoryReader:
                     "v2 facet assignment does not validate against its exact taxonomy"
                 ) from None
 
-            reference, event = self._read_candidate_assignment_event(
-                head,
-                provenance,
-                assignment,
-                digest,
-            )
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,
@@ -1443,7 +1469,9 @@ class MemoryReader:
                 observed_edges += 1
                 predecessor = prior_by_id.get(predecessor_id)
                 if predecessor is None:
-                    raise MemoryReadError("candidate facet-assignment predecessor is absent from the earlier exact catalogue sequence")
+                    raise MemoryReadError(
+                        "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
+                    )
                 successor_reference_sha = provenance["successor_index"].get(
                     facet_assignment_predecessor_key(predecessor_id)
                 )
@@ -1451,13 +1479,21 @@ class MemoryReader:
                     facet_assignment_id_key(assignment["assignment_id"])
                 )
                 if successor_reference_sha != reference_sha:
-                    raise MemoryReadError("candidate facet-assignment successor is not the exact indexed lineage child")
-                predecessor_reference = self._read_candidate_assignment_lineage_reference(
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor is not the exact indexed lineage child"
+                    )
+                indexed_reference = self._read_candidate_assignment_lineage_reference(
                     head,
                     reference_sha,
                 )
-                if predecessor_reference.assignment_sha256 != digest or predecessor_reference.sequence != reference.sequence:
-                    raise MemoryReadError("candidate facet-assignment successor reference is inconsistent")
+                if (
+                    indexed_reference.assignment_sha256 != digest
+                    or indexed_reference.sequence != sequence
+                    or indexed_reference != reference
+                ):
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor reference is inconsistent"
+                    )
                 validated_successors.add(assignment["assignment_id"])
                 # Only a lineage-verified successor can retire a predecessor
                 # from cardinality evaluation. Keep the predecessor in history
@@ -1476,7 +1512,9 @@ class MemoryReader:
             observed_edges != provenance["successor_edge_count"]
             or observed_reviews != provenance["review_decision_count"]
         ):
-            raise MemoryReadError("candidate facet-assignment lineage counters do not reconcile with the exact assignment stream")
+            raise MemoryReadError(
+                "candidate facet-assignment lineage counters do not reconcile with the exact assignment stream"
+            )
 
         self._validated_assignment_successor_ids[head] = frozenset(validated_successors)
         while len(self._validated_assignment_successor_ids) > 8:
@@ -1484,7 +1522,6 @@ class MemoryReader:
                 next(iter(self._validated_assignment_successor_ids))
             )
         return result
-
 
     def _load_current_taxonomy(
         self,
