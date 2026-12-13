@@ -639,3 +639,135 @@ def test_lineage_strict_json_normalizes_canonical_serialization_recursion(
             b'{"value":1}',
             "synthetic lineage",
         )
+
+
+def test_cardinality_one_validation_reads_only_the_direct_predecessor() -> None:
+    index = make_index(leaf_capacity=8)
+    records: dict[str, dict] = {}
+    root = assignment(assignment_id=sha(b"cardinality-root"), value="owner")
+    root_sha = sha(b"cardinality-object-root")
+    group_key = cardinality_group_key_for_assignment(root, cardinality_one=True)
+    assert group_key is not None
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"cardinality-event-root"),
+        assignment_sha256=root_sha,
+        assignment_id=root["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+    records[root_sha] = root
+
+    predecessor = root
+    predecessor_sha = root_sha
+    for sequence in range(2, 258):
+        child = assignment(
+            assignment_id=sha(f"cardinality-id-{sequence}".encode()),
+            value="owner",
+        )
+        child["supersedes"] = predecessor["assignment_id"]
+        child_sha = sha(f"cardinality-object-{sequence}".encode())
+        index.append_assignment_event(
+            sequence=sequence,
+            event_sha256=sha(f"cardinality-event-{sequence}".encode()),
+            assignment_sha256=child_sha,
+            assignment_id=child["assignment_id"],
+            predecessor_assignment_id=predecessor["assignment_id"],
+            cardinality_group_key=group_key,
+        )
+        records[child_sha] = child
+        predecessor = child
+        predecessor_sha = child_sha
+
+    candidate = assignment(
+        assignment_id=sha(b"cardinality-final-candidate"),
+        value="owner",
+    )
+    candidate["supersedes"] = predecessor["assignment_id"]
+    reads: list[str] = []
+
+    def load_assignment(digest: str) -> dict:
+        reads.append(digest)
+        return records[digest]
+
+    validate_cardinality_one_assignment(
+        index,
+        candidate,
+        cardinality_one=True,
+        load_assignment=load_assignment,
+        before_sequence=258,
+    )
+
+    assert reads == [predecessor_sha]
+
+
+def test_cardinality_one_reopens_after_rejected_value_using_direct_edge() -> None:
+    index = make_index()
+    proposal = assignment(
+        assignment_id=sha(b"cardinality-reopen-proposal"),
+        value="first",
+    )
+    proposal_sha = sha(b"cardinality-reopen-proposal-object")
+    group_key = cardinality_group_key_for_assignment(
+        proposal,
+        cardinality_one=True,
+    )
+    assert group_key is not None
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"cardinality-reopen-proposal-event"),
+        assignment_sha256=proposal_sha,
+        assignment_id=proposal["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+
+    rejected = assignment(
+        assignment_id=sha(b"cardinality-reopen-rejected"),
+        state="rejected",
+        value="first",
+    )
+    rejected["supersedes"] = proposal["assignment_id"]
+    rejected_sha = sha(b"cardinality-reopen-rejected-object")
+    index.append_assignment_event(
+        sequence=2,
+        event_sha256=sha(b"cardinality-reopen-rejected-event"),
+        assignment_sha256=rejected_sha,
+        assignment_id=rejected["assignment_id"],
+        predecessor_assignment_id=proposal["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+
+    reopened = assignment(
+        assignment_id=sha(b"cardinality-reopen-successor"),
+        state="proposed",
+        value="second",
+    )
+    reopened["supersedes"] = rejected["assignment_id"]
+    reopened_sha = sha(b"cardinality-reopen-successor-object")
+    index.append_assignment_event(
+        sequence=3,
+        event_sha256=sha(b"cardinality-reopen-successor-event"),
+        assignment_sha256=reopened_sha,
+        assignment_id=reopened["assignment_id"],
+        predecessor_assignment_id=rejected["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+
+    reads: list[str] = []
+
+    def load_assignment(digest: str) -> dict:
+        reads.append(digest)
+        return {
+            proposal_sha: proposal,
+            rejected_sha: rejected,
+            reopened_sha: reopened,
+        }[digest]
+
+    validate_cardinality_one_assignment(
+        index,
+        reopened,
+        cardinality_one=True,
+        load_assignment=load_assignment,
+        before_sequence=3,
+    )
+
+    assert reads == [rejected_sha]
