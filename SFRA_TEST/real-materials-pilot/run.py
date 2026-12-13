@@ -612,7 +612,6 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     total_nodes = 0
     disambiguated_nodes = 0
     final_ids = set()
-    markdown_files = list_markdown_files(vault_root)
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
         parsed = parse_markdown(read_markdown_file(source_file), relative_path)
