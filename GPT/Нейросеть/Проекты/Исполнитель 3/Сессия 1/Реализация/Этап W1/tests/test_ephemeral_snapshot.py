@@ -202,6 +202,65 @@ def test_builder_enforces_entry_limit_before_materializing_directory_listing(
     assert not workspace.exists()
 
 
+def test_builder_preflights_markdown_byte_limit_before_workspace_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    monkeypatch.setattr(module, "_MAX_MARKDOWN_DOCUMENT_BYTES", 1)
+    workspace = tmp_path / "runner-markdown-size"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="Markdown document exceeds",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-markdown-size",
+        )
+
+    assert not workspace.exists()
+
+
+def test_builder_bounds_caller_inventory_iteration_before_workspace_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    consumed: list[int] = []
+
+    def oversized_inventory():
+        for index in range(10):
+            consumed.append(index)
+            yield source / f"note-{index}.md"
+
+    monkeypatch.setattr(module, "_MAX_MARKDOWN_DOCUMENTS", 2)
+    workspace = tmp_path / "runner-inventory-limit"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="inventory exceeds the document limit",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-inventory-limit",
+            markdown_files=oversized_inventory(),
+        )
+
+    assert consumed == [0, 1, 2]
+    assert not workspace.exists()
+
+
 def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_path: Path):
     checkout, source, source_sha, built = _build(tmp_path)
 
