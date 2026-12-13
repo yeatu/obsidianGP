@@ -11378,6 +11378,230 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
 
 
 
+def test_v3_lineage_audit_reads_long_cardinality_chain_linearly() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    assignments = []
+    results = []
+    predecessor_id = None
+    chain_length = 48
+    for sequence in range(chain_length):
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            value="artifact.kind.linear-chain",
+            origin="model",
+            created_at=f"2026-12-13T06:{sequence // 60:02d}:{sequence % 60:02d}Z",
+            supersedes=predecessor_id,
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"store-v3-lineage-linear-chain-{sequence:03d}",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+        assignments.append(assignment)
+        results.append(result)
+        predecessor_id = assignment["assignment_id"]
+
+    assignment_object_paths = {result.object_path for result in results}
+    assert len(assignment_object_paths) == chain_length
+    original_read_file = port.read_file
+    assignment_object_reads: list[str] = []
+
+    def track_assignment_object_reads(commit_sha, object_path):
+        if object_path in assignment_object_paths:
+            assignment_object_reads.append(object_path)
+        return original_read_file(commit_sha, object_path)
+
+    port.read_file = track_assignment_object_reads
+    audit = audit_event_ledger_stream(
+        port,
+        results[-1].commit_sha,
+        page_size=8,
+        scan_orphan_facet_assignment_references=True,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == chain_length
+    assert audit.facet_assignment_events_verified == chain_length
+    assert set(assignment_object_reads) == assignment_object_paths
+    # The event payload replay and the immediately preceding assignment
+    # validation are linear. A full predecessor walk for every event would
+    # exceed this aggregate bound by orders of magnitude at this chain length.
+    assert len(assignment_object_reads) <= 5 * chain_length
+
+@pytest.mark.parametrize("query_api", ("query_knowledge_records", "query_memory_records"))
+def test_v3_reader_fails_closed_on_catalogued_assignment_without_event_lineage(
+    monkeypatch,
+    query_api: str,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-13T04:50:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic object for Reader successor provenance" + (b"x" * 1024)
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id=f"reader-forged-successor-artifact-{query_api}",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    parent = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T04:51:00Z",
+    )
+    parent["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    parent["assignment_id"] = logical_record_id(parent, "assignment_id")
+    appended_parent = store.append_record_v3(
+        **_v3_assignment_args(
+            parent,
+            f"reader-forged-successor-parent-{query_api}",
+        )
+    )
+
+    # Keep the catalogue and lineage assignment counts equal: the synthetic
+    # tamper replaces a second legitimate catalogue digest with an unindexed
+    # successor object, rather than merely appending an extra list entry.
+    second_artifact = dict(artifact)
+    second_artifact["created_at"] = "2026-12-13T04:50:30Z"
+    appended_second_artifact = store.append_artifact_payload_v3(
+        second_artifact,
+        artifact_payload,
+        event_id=f"reader-forged-successor-second-artifact-{query_api}",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=second_artifact["created_at"],
+    )
+    second_persisted_artifact = json.loads(
+        port.snapshots[appended_second_artifact.commit_sha][appended_second_artifact.object_path]
+    )
+    unrelated = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        origin="rule",
+        created_at="2026-12-13T04:51:30Z",
+    )
+    unrelated["target"].update({
+        "target_id": appended_second_artifact.logical_id,
+        "content_hash": second_persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    unrelated["assignment_id"] = logical_record_id(unrelated, "assignment_id")
+    appended_unrelated = store.append_record_v3(
+        **_v3_assignment_args(
+            unrelated,
+            f"reader-forged-successor-unrelated-{query_api}",
+            actor_type="system",
+            actor_id="synthetic-rule",
+        )
+    )
+
+    # This schema-valid owner-marker-shaped object is not in the EventLedger
+    # nor in the lineage roots. Inject it into the exact snapshot and bypass
+    # only the catalogue family page so Reader exercises the object it would
+    # receive from a corrupted catalogue index.
+    forged = dict(parent)
+    forged.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-13T04:52:00Z",
+        "supersedes": parent["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": "2026-12-13T04:52:00Z",
+            "outcome": "rejected",
+        },
+    })
+    forged["assignment_id"] = logical_record_id(forged, "assignment_id")
+    forged_bytes = canonical_json_bytes(forged)
+    forged_digest = content_digest(forged_bytes)
+    forged_path = f"memory/v1/objects/sha256/{forged_digest.split(':', 1)[1]}.json"
+    port.snapshots[appended_unrelated.commit_sha][forged_path] = forged_bytes
+
+    reader = MemoryReader(port)
+    original_family_digests = reader._catalogue_family_digests
+
+    def include_unindexed_successor(head, catalogue, family, *, maximum):
+        digests = original_family_digests(
+            head,
+            catalogue,
+            family,
+            maximum=maximum,
+        )
+        if family == "facet_assignments":
+            assert digests == [
+                appended_parent.object_sha256,
+                appended_unrelated.object_sha256,
+            ]
+            return [digests[0], forged_digest]
+        return digests
+
+    monkeypatch.setattr(
+        reader,
+        "_catalogue_family_digests",
+        include_unindexed_successor,
+    )
+
+    required_facets = [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}]
+    with pytest.raises(MemoryReadError, match="lineage ID index|EventRecord"):
+        if query_api == "query_knowledge_records":
+            reader.query_knowledge_records(
+                required_facets,
+                states=("proposed", "superseded"),
+                limit=10,
+                commit_sha=appended_unrelated.commit_sha,
+            )
+        else:
+            reader.query_memory_records(
+                required_facets,
+                states=("proposed", "superseded"),
+                families=("knowledge",),
+                limit=10,
+                commit_sha=appended_unrelated.commit_sha,
+            )
+
+    # No public query may turn an unindexed supersedes marker into a
+    # suppression edge for the exact, persisted predecessor.
+    assert parent["assignment_id"] not in reader._validated_assignment_successor_ids.get(
+        appended_unrelated.commit_sha,
+        frozenset(),
+    )
+
+
 def test_v3_auditor_assignment_predecessor_reads_scale_linearly_with_long_successor_chain() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
