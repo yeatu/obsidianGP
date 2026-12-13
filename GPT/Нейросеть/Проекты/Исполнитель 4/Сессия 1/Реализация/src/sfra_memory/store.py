@@ -477,26 +477,53 @@ _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS = 50_000
 def _copy_v3_high_level_record_mapping(
     record: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Copy a caller-supplied V3 record mapping under a fixed member ceiling."""
+    """Copy a caller-supplied V3 record mapping under fixed member/byte ceilings."""
     if not isinstance(record, Mapping):
         raise MemoryStoreError("candidate v3 record must be a mapping")
     copied: dict[str, Any] = {}
+    minimum_object_bytes = 1
+
+    def canonicalize_key(key: Any) -> str:
+        nonlocal minimum_object_bytes
+        if not isinstance(key, str):
+            raise MemoryStoreError(
+                "record mapping has a non-string or duplicate top-level key"
+            )
+        # Bound key-copy allocation before materializing a builtin str from an
+        # untrusted subclass. This is a conservative lower bound for the final
+        # JSON object including braces, quotes, separators and one-byte values.
+        minimum_object_bytes += 5 + str.__len__(key)
+        if minimum_object_bytes > MAX_BLOB_BYTES:
+            raise MemoryStoreError("record exceeds the single-object size limit")
+        canonical_key = str.__str__(key)
+        if canonical_key in copied:
+            raise MemoryStoreError(
+                "record mapping has a non-string or duplicate top-level key"
+            )
+        return canonical_key
+
     try:
-        for key in record:
-            if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
-                raise MemoryStoreError(
-                    "record exceeds the configured object member-count limit"
-                )
-            if not isinstance(key, str):
-                raise MemoryStoreError(
-                    "record mapping has a non-string or duplicate top-level key"
-                )
-            canonical_key = str.__str__(key)
-            if canonical_key in copied:
-                raise MemoryStoreError(
-                    "record mapping has a non-string or duplicate top-level key"
-                )
-            copied[canonical_key] = record[key]
+        if isinstance(record, dict):
+            # Capture values through the builtin items view. Looking up a
+            # string-subclass key again via record[key] can invoke its custom
+            # __hash__ a second time after key normalization.
+            for key, value in dict.items(record):
+                if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
+                    raise MemoryStoreError(
+                        "record exceeds the configured object member-count limit"
+                    )
+                copied[canonicalize_key(key)] = value
+        else:
+            # Generic Mapping implementations expose values through
+            # __getitem__. Keep that call behind the item/key bounds and avoid
+            # consulting caller-controlled len() or get().
+            for key in record:
+                if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
+                    raise MemoryStoreError(
+                        "record exceeds the configured object member-count limit"
+                    )
+                canonical_key = canonicalize_key(key)
+                copied[canonical_key] = record[key]
     except MemoryStoreError:
         raise
     except Exception:
