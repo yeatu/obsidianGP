@@ -305,6 +305,34 @@ class _CanonicalInteractionEntriesError(ValueError):
     """A chunked interaction transcript is not a canonical JSON object array."""
 
 
+def _build_interaction_entry_validator(record_schema: Mapping[str, Any]):
+    """Build an item validator rooted in the exact interaction schema document."""
+    properties = record_schema.get("properties")
+    entries_schema = properties.get("entries") if isinstance(properties, Mapping) else None
+    item_schema = entries_schema.get("items") if isinstance(entries_schema, Mapping) else None
+    if not isinstance(item_schema, Mapping):
+        raise ValueError("interaction schema does not define entries.items")
+
+    validator_schema: dict[str, Any] = {
+        "$schema": record_schema.get(
+            "$schema",
+            "https://json-schema.org/draft/2020-12/schema",
+        ),
+    }
+    for shared_key in ("$id", "$defs", "definitions"):
+        if shared_key in record_schema:
+            validator_schema[shared_key] = record_schema[shared_key]
+    validator_schema.update(item_schema)
+    try:
+        Draft202012Validator.check_schema(validator_schema)
+        return Draft202012Validator(
+            validator_schema,
+            format_checker=FormatChecker(),
+        )
+    except (SchemaError, TypeError, ValueError):
+        raise ValueError("interaction schema entries.items is invalid") from None
+
+
 class _CanonicalInteractionEntriesProjector:
     """Validate a canonical JSON object array incrementally across payload chunks.
 
@@ -315,7 +343,8 @@ class _CanonicalInteractionEntriesProjector:
     are never materialized.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, entry_validator: Any | None = None) -> None:
+        self._entry_validator = entry_validator
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
         self._decoder = json.JSONDecoder()
         self._entry_parts: list[str] = []
@@ -481,6 +510,13 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     )
+                if self._entry_validator is not None:
+                    try:
+                        self._entry_validator.validate(item)
+                    except ValidationError:
+                        raise _CanonicalInteractionEntriesError(
+                            "transcript entry does not match the interaction record schema"
+                        ) from None
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
                 self._entry_parts.clear()
@@ -499,6 +535,7 @@ def _prepare_payload(
     record_kind: str,
     supplied: Mapping[str, Any],
     additional_objects: Mapping[str, bytes] | None,
+    interaction_entry_validator: Any | None = None,
 ) -> _PreparedPayload:
     from .store import MemoryStoreError
 
@@ -615,10 +652,14 @@ def _prepare_payload(
         )
 
     transcript_projector = (
-        _CanonicalInteractionEntriesProjector()
+        _CanonicalInteractionEntriesProjector(interaction_entry_validator)
         if record_kind == "interaction_record"
         else None
     )
+    if record_kind == "interaction_record" and interaction_entry_validator is None:
+        raise MemoryStoreError(
+            "chunked interaction validation requires the exact entries.items schema"
+        )
 
     def read_manifest_part(part: Any) -> bytes | None:
         if part.path in expected_new_paths:
@@ -730,7 +771,20 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        record_schema = store._schema_validate(head, schema_name, supplied)
+        interaction_entry_validator = None
+        if (
+            record_kind == "interaction_record"
+            and isinstance(supplied.get("transcript_payload"), Mapping)
+        ):
+            try:
+                interaction_entry_validator = _build_interaction_entry_validator(
+                    record_schema
+                )
+            except ValueError:
+                raise MemoryStoreError(
+                    "candidate v3 interaction schema cannot validate chunked entries"
+                ) from None
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -764,6 +818,7 @@ def append_record_v3(
                 record_kind,
                 supplied,
                 additional_objects,
+                interaction_entry_validator=interaction_entry_validator,
             )
         except MemoryStoreError:
             raise
