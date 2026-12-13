@@ -7219,7 +7219,7 @@ def test_v3_high_level_record_mapping_rejects_non_nfc_keys_before_value_lookup()
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    decomposed_key = "e\\u0301"
+    decomposed_key = "é"
 
     class NonCanonicalKeys(Mapping):
         def __init__(self) -> None:
