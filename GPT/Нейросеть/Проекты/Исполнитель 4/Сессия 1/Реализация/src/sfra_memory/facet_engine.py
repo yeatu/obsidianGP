@@ -24,13 +24,18 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
 def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
     """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies."""
     taxonomy = _mapping(taxonomy, "taxonomy")
-    if taxonomy.get("format") != "sfra.facet-taxonomy.v1" or taxonomy.get("schema_version") != 1:
+    if (
+        taxonomy.get("format") != "sfra.facet-taxonomy.v1"
+        or type(taxonomy.get("schema_version")) is not int
+        or taxonomy.get("schema_version") != 1
+    ):
         raise FacetValidationError("unsupported taxonomy format")
     if not isinstance(taxonomy.get("taxonomy_id"), str) or not taxonomy["taxonomy_id"]:
         raise FacetValidationError("taxonomy_id is required")
     if type(taxonomy.get("version")) is not int or taxonomy["version"] < 1:
         raise FacetValidationError("taxonomy version must be a positive integer")
-    if taxonomy.get("status") not in {"draft", "review", "active", "retired"}:
+    status = taxonomy.get("status")
+    if not isinstance(status, str) or status not in {"draft", "review", "active", "retired"}:
         raise FacetValidationError("taxonomy status is invalid")
 
     raw_facets = taxonomy.get("facets")
@@ -48,14 +53,22 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
             raise FacetValidationError(f"facet {facet_id} has no label")
         if not isinstance(facet.get("definition"), str) or not facet["definition"].strip():
             raise FacetValidationError(f"facet {facet_id} has no definition")
-        if facet.get("kind") not in {"classification", "attribute", "relation", "lifecycle"}:
+        kind = facet.get("kind")
+        if not isinstance(kind, str) or kind not in {"classification", "attribute", "relation", "lifecycle"}:
             raise FacetValidationError(f"facet {facet_id} has invalid kind")
-        if facet.get("value_type") not in {"controlled", "string", "number", "boolean", "date", "datetime", "interval", "entity_ref"}:
+        value_type = facet.get("value_type")
+        if not isinstance(value_type, str) or value_type not in {"controlled", "string", "number", "boolean", "date", "datetime", "interval", "entity_ref"}:
             raise FacetValidationError(f"facet {facet_id} has invalid value_type")
-        if facet.get("cardinality") not in {"one", "many"}:
+        cardinality = facet.get("cardinality")
+        if not isinstance(cardinality, str) or cardinality not in {"one", "many"}:
             raise FacetValidationError(f"facet {facet_id} has invalid cardinality")
-        if not isinstance(facet.get("applies_to"), list) or not facet["applies_to"]:
-            raise FacetValidationError(f"facet {facet_id} has no applies_to scopes")
+        applies_to = facet.get("applies_to")
+        if (
+            not isinstance(applies_to, list)
+            or not applies_to
+            or any(not isinstance(scope, str) or not scope for scope in applies_to)
+        ):
+            raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
         values = facet.get("values")
         if not isinstance(values, list):
             raise FacetValidationError(f"facet {facet_id} values must be an array")

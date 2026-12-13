@@ -102,6 +102,28 @@ def test_taxonomy_rejects_unhashable_parent_references():
         validate_taxonomy(invalid_value_parent)
 
 
+def test_taxonomy_rejects_wrong_types_for_enumerated_fields():
+    invalid_schema_version = taxonomy()
+    invalid_schema_version["schema_version"] = True
+    with pytest.raises(FacetValidationError, match="unsupported taxonomy format"):
+        validate_taxonomy(invalid_schema_version)
+
+    invalid_status = taxonomy()
+    invalid_status["status"] = []
+    with pytest.raises(FacetValidationError, match="taxonomy status is invalid"):
+        validate_taxonomy(invalid_status)
+
+    invalid_kind = taxonomy()
+    invalid_kind["facets"][0]["kind"] = {}
+    with pytest.raises(FacetValidationError, match="invalid kind"):
+        validate_taxonomy(invalid_kind)
+
+    invalid_scope = taxonomy()
+    invalid_scope["facets"][0]["applies_to"] = ["node", {}]
+    with pytest.raises(FacetValidationError, match="valid applies_to scopes"):
+        validate_taxonomy(invalid_scope)
+
+
 def test_taxonomy_validates_deep_parent_chain_without_python_recursion():
     value = taxonomy()
     depth = 2_500
