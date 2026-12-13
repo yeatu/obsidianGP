@@ -1725,10 +1725,20 @@ class MemoryReader:
             current_bytes = canonical_json_bytes(dict(current_taxonomy))
         except (TypeError, ValueError, RecursionError):
             raise MemoryReadError("candidate current taxonomy cannot be canonically verified") from None
+        current_status = current_taxonomy.get("status")
+        if current_version == 1:
+            expected_current_path = TAXONOMY_INITIAL_PATH
+        else:
+            if current_status not in {"review", "active"}:
+                raise MemoryReadError("candidate current taxonomy status is invalid")
+            expected_current_path = (
+                f"{MEMORY_ROOT}taxonomy/{current_id}-v{current_version}-"
+                f"{current_status}-{current_digest.split(':', 1)[1]}.json"
+            )
         current_path = taxonomy_ref.get("path")
         stored_current_bytes = (
             self._read_exact_file(head, current_path)
-            if isinstance(current_path, str)
+            if isinstance(current_path, str) and current_path == expected_current_path
             else None
         )
         if (
