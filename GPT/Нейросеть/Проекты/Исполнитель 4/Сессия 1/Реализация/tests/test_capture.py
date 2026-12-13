@@ -457,3 +457,22 @@ def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
             source_binding=_source_binding(),
             verify_state=lambda _root: {},
         )
+
+
+def test_e1_snapshot_adapter_bounds_manifest_bytes_before_reading(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest_path = state / "manifest.json"
+    manifest_path.write_bytes(b" " * (512 * 1024 + 1))
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is unsafe or exceeds the configured size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: {},
+        )
