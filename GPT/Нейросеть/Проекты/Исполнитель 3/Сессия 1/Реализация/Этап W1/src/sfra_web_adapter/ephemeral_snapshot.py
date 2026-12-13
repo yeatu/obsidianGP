@@ -344,6 +344,12 @@ def _validate_checkout(
             "The Markdown inventory differs from the pinned source Git tree",
             diagnostic_code="EPHEMERAL_SOURCE_TREE_IO_ERROR",
         )
+    final_head = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    if final_head != expected_sha:
+        raise EphemeralSnapshotError(
+            "The source checkout HEAD changed during source preflight",
+            diagnostic_code="EPHEMERAL_SOURCE_COMMIT_ERROR",
+        )
     return inventory
 
 
@@ -542,6 +548,17 @@ def build_ephemeral_pinned_snapshot(
         ) from exc
 
     try:
+        final_source_sha = _git(
+            checkout,
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        )
+        if final_source_sha != source_commit_sha:
+            raise EphemeralSnapshotError(
+                "The source checkout HEAD changed during temporary indexing",
+                diagnostic_code="EPHEMERAL_FINAL_VERIFY_ERROR",
+            )
         if _git(
             checkout,
             "status",
