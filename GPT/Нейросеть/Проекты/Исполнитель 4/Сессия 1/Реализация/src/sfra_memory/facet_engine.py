@@ -252,6 +252,7 @@ def validate_facet_taxonomy_continuity(
         not isinstance(parent, Mapping)
         or set(parent) != {"taxonomy_id", "version", "sha256"}
         or parent.get("taxonomy_id") != previous.get("taxonomy_id")
+        or type(parent.get("version")) is not int
         or parent.get("version") != old_version
         or parent.get("sha256") != previous_sha256
         or previous.get("status") not in {"draft", "active"}
@@ -331,6 +332,7 @@ def validate_assignment_taxonomy_lineage(
         or not isinstance(current_taxonomy_sha256, str)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_taxonomy_sha256)
         or current_taxonomy.get("taxonomy_id") != taxonomy_id
+        or type(current_taxonomy.get("version")) is not int
         or current_taxonomy.get("version") != current_version
     ):
         raise FacetValidationError("assignment taxonomy lineage reference is invalid")

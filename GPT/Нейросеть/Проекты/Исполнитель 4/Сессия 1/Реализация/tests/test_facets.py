@@ -545,6 +545,66 @@ def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
     ) == [candidate]
 
 
+def test_taxonomy_version_continuity_rejects_boolean_parent_version():
+    from sfra_memory.facet_engine import FacetValidationError, validate_facet_taxonomy_continuity
+
+    previous = taxonomy(status="active")
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": True,
+            "sha256": "sha256:" + "a" * 64,
+        },
+    }
+    with pytest.raises(FacetValidationError, match="exact parent snapshot"):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
+def test_assignment_lineage_rejects_boolean_current_taxonomy_version():
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_assignment_taxonomy_lineage,
+    )
+
+    digest = "sha256:" + "a" * 64
+    predecessor = {
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "taxonomy_sha256": digest,
+        }
+    }
+    successor = {
+        "facet_id": "subject",
+        "value": "person",
+        "taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "taxonomy_sha256": digest,
+        },
+    }
+    invalid_current = taxonomy()
+    invalid_current["version"] = True
+    with pytest.raises(FacetValidationError, match="lineage reference is invalid"):
+        validate_assignment_taxonomy_lineage(
+            predecessor,
+            successor,
+            invalid_current,
+            current_taxonomy_sha256=digest,
+            load_taxonomy_snapshot=lambda *_args: taxonomy(),
+        )
+
+
 def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
     from sfra_memory.facet_engine import (
         FacetValidationError,
