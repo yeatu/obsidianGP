@@ -1814,20 +1814,9 @@ def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
             raise AssertionError("caller-controlled payload metadata get() must not run")
 
     metadata = OversizedPayloadMetadata()
-    artifact = {
-        "format": "sfra.computation-artifact.v1",
-        "schema_version": 1,
-        "artifact_kind": "other",
-        "created_at": "2026-12-13T12:00:00Z",
-        "source_binding": {
-            "repository": "yeatu/obsidianGP",
-            "branch": "main",
-            "commit_sha": "a" * 40,
-            "scope": "synthetic/",
-        },
-        "producer": {"component": "store-test", "version": "1.0", "schema_version": 1},
-        "payload": metadata,
-    }
+    # Keep the outer mapping below the monkeypatched ceiling so this
+    # regression reaches the nested payload-metadata mapping itself.
+    artifact = {"payload": metadata}
     port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
     store = MemoryStore(port)
     original_head = port.head
