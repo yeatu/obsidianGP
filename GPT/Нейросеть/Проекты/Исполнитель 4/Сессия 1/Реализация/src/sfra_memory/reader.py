@@ -1439,6 +1439,35 @@ class MemoryReader:
         except EntityRegistryValidationError:
             raise MemoryReadError("v2 entity registry failed identity, revision or relation validation") from None
 
+        # Preserve exact immutable revision membership while the complete,
+        # already-bounded Registry history is in memory. Assignment lookups
+        # below are O(1) and cannot silently bind a stale/mismatched digest to
+        # the latest projection of the same stable Entity/Relation ID.
+        typed_revision_digests: dict[tuple[str, str], set[str]] = {}
+        for record in knowledge_records:
+            record_kind = record.get("record_kind")
+            if record_kind not in {"entity", "relation"}:
+                continue
+            body = record.get("body")
+            typed_record = body.get(record_kind) if isinstance(body, Mapping) else None
+            stable_id = (
+                typed_record.get(f"{record_kind}_id")
+                if isinstance(typed_record, Mapping)
+                else None
+            )
+            record_id = record.get("record_id")
+            item = item_by_record_id.get(record_id) if isinstance(record_id, str) else None
+            if (
+                not isinstance(stable_id, str)
+                or not stable_id
+                or item is None
+                or not isinstance(item.get("object_sha256"), str)
+            ):
+                raise MemoryReadError("v2 Entity Registry revision identity or digest is unavailable")
+            typed_revision_digests.setdefault((record_kind, stable_id), set()).add(
+                item["object_sha256"]
+            )
+
         assignment_pointer = indexes.get("facet_assignments")
         assignment_count = (
             assignment_pointer.get("count")
@@ -1535,7 +1564,18 @@ class MemoryReader:
                         selected_record = registry["relations"].get(target_id)
                         if selected_record is None:
                             raise MemoryReadError("v2 relation facet assignment points to a missing relation")
-                    else:
+                    if target_type in {"entity", "relation"}:
+                        target_content_hash = target.get("content_hash")
+                        if target_content_hash is not None and (
+                            not isinstance(target_content_hash, str)
+                            or not _SHA256_RE.fullmatch(target_content_hash)
+                            or target_content_hash
+                            not in typed_revision_digests.get((target_type, target_id), set())
+                        ):
+                            raise MemoryReadError(
+                                f"v2 {target_type} facet assignment content hash does not match an immutable Registry revision"
+                            )
+                    if target_type not in {"entity", "relation"}:
                         matches = [
                             record
                             for record in latest_records
