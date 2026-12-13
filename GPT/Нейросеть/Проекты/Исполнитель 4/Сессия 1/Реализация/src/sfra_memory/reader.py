@@ -3013,9 +3013,9 @@ class MemoryReader:
                             taxonomy,
                             existing_assignments=prior_assignments,
                         )
-                    except FacetValidationError:
+                    except (FacetValidationError, FacetAssignmentLineageError):
                         raise MemoryReadError(
-                            "v2 facet assignment does not validate against its exact taxonomy"
+                            "v2 facet assignment does not validate against its exact taxonomy or legacy lineage"
                         ) from None
                     prior_assignments.append(assignment)
                     target_type = target["target_type"]
@@ -4132,6 +4132,15 @@ class MemoryReader:
                     raise MemoryReadError("artifact facet assignment points to a missing artifact")
                 if not self._assignment_targets_record(assignment, artifacts_by_id[target_id]["record"]):
                     raise MemoryReadError("artifact facet assignment target does not match its artifact")
+                if candidate_v2 and assignment.get("assignment_id") not in self._taxonomy_compatible_assignment_ids.get(
+                    head,
+                    frozenset(),
+                ):
+                    # Historical revisions remain in the append-only Registry
+                    # and EventLedger, but do not leak into current-taxonomy
+                    # query payloads. Their exact event-time validation has
+                    # already completed in _candidate_v2_facet_assignments().
+                    continue
                 assignments_by_artifact.setdefault(target_id, []).append(assignment)
 
         for artifact in ordered:
