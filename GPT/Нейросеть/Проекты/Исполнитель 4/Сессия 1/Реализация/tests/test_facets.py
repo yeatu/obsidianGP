@@ -430,3 +430,61 @@ def test_rejected_successor_proposal_keeps_earlier_confirmed_assignment_effectiv
         states=("rejected",),
         validated_successor_assignment_ids=validated_successors,
     ) == [candidate]
+
+def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
+    confirmed_old = assignment(state="confirmed", value="old")
+    confirmed_old_id = "sha256:" + "a" * 64
+    confirmed_old["assignment_id"] = confirmed_old_id
+
+    pending_same_value = assignment(state="proposed", value="old")
+    pending_same_value_id = "sha256:" + "b" * 64
+    pending_same_value["assignment_id"] = pending_same_value_id
+    pending_same_value["supersedes"] = confirmed_old_id
+
+    rejected_proposal = assignment(state="rejected", value="old")
+    rejected_proposal_id = "sha256:" + "c" * 64
+    rejected_proposal["assignment_id"] = rejected_proposal_id
+    rejected_proposal["supersedes"] = pending_same_value_id
+
+    reopened_proposal = assignment(state="proposed", value="new")
+    reopened_proposal_id = "sha256:" + "d" * 64
+    reopened_proposal["assignment_id"] = reopened_proposal_id
+    reopened_proposal["supersedes"] = rejected_proposal_id
+
+    confirmed_new = assignment(state="confirmed", value="new")
+    confirmed_new_id = "sha256:" + "e" * 64
+    confirmed_new["assignment_id"] = confirmed_new_id
+    confirmed_new["supersedes"] = reopened_proposal_id
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [
+            confirmed_old,
+            pending_same_value,
+            rejected_proposal,
+            reopened_proposal,
+            confirmed_new,
+        ],
+    }
+    validated_successors = {
+        pending_same_value_id,
+        rejected_proposal_id,
+        reopened_proposal_id,
+        confirmed_new_id,
+    }
+
+    # Rejecting an update proposal preserves the original confirmed value. A
+    # later reopened proposal can replace it only when the new value is
+    # explicitly confirmed, even when the lineage contains terminal nodes.
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "old"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "new"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
