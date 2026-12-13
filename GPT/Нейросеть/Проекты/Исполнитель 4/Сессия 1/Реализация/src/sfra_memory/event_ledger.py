@@ -3380,7 +3380,7 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 f"facet-assignment successor event {sequence} has invalid provenance or predecessor: {exc}"
                             ) from exc
-                        if lineage.get_reviewed_successor_reference(predecessor_id) != assignment_reference:
+                        if lineage.get_reviewed_successor_reference(predecessor_id) != first_id_reference:
                             raise EventLedgerStreamAuditError(
                                 "facet assignment is not the exact unique successor indexed for its predecessor"
                             )
@@ -3408,10 +3408,10 @@ def audit_event_ledger_stream(
                             f"facet-assignment event {sequence} cardinality lineage failed: {exc}"
                         ) from exc
 
-                    # Preserve the public review metric: it counts
-                        # owner decisions, including supersession markers.
-                        # Proposal continuations are tracked separately for
-                        # exact successor-root reconciliation.
+                    # The sidecar stores one predecessor edge per immutable
+                    # successor assignment, even if later EventRecords repeat it.
+                    # Count only the first EventRecord for that assignment ID.
+                    if first_id_reference.sequence == sequence:
                         facet_assignment_successor_edges_verified += 1
                         if assignment_state in {"confirmed", "rejected", "disputed", "superseded"}:
                             facet_assignment_reviews_verified += 1
