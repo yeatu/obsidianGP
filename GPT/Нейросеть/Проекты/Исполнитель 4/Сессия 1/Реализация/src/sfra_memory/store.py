@@ -2796,6 +2796,31 @@ class MemoryStore:
             additional_objects=extra_objects,
         )
 
+    def propose_taxonomy_v3(
+        self,
+        taxonomy: Mapping[str, Any],
+        *,
+        event_id: str,
+        actor_type: str,
+        actor_id: str,
+        created_at: str,
+    ) -> AppendResult:
+        """Propose a review-state taxonomy version on an opt-in synthetic V3 store.
+
+        This candidate operation is separate from the authoritative v1 taxonomy
+        workflow and never activates the taxonomy.
+        """
+        from .event_ledger_v3_store import propose_taxonomy_v3
+
+        return propose_taxonomy_v3(
+            self,
+            taxonomy,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+        )
+
     def append_record_v3(
         self,
         record: Mapping[str, Any],
