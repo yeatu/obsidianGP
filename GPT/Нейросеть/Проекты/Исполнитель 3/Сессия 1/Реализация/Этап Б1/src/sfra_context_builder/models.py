@@ -33,6 +33,8 @@ class SearchRequest:
     zones: tuple[str, ...] = ()
     known: tuple[KnownVersion, ...] = ()
     focus: tuple[FocusAspect, ...] = ()
+    excluded_paths: tuple[str, ...] = ()
+    literal_line_markers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

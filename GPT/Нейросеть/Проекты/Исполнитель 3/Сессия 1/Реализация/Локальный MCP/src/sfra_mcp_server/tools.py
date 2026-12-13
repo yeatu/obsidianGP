@@ -49,6 +49,7 @@ FocusInput = NonEmptyString | FocusAspectInput
 
 _SEARCH_FIELDS = frozenset({
     "query", "task", "entities", "facets", "zones",
+    "excluded_paths", "literal_line_markers",
     "budget_tokens", "known", "focus",
 })
 _READ_SOURCE_FIELDS = frozenset({

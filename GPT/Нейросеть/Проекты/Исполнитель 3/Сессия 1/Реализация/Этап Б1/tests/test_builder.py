@@ -439,3 +439,60 @@ def test_context_builder_preserves_v2_snapshot_identity_for_dependency_resolutio
     assert resolver.seen_snapshot.snapshot_id == snapshot.snapshot_id
     assert resolver.calls == ["B"]
     assert {item["node_id"] for item in pack["Included"]} == {"A", "B"}
+
+
+def test_builder_applies_excluded_paths_and_literal_markers_before_inclusion(builder):
+    excluded = make_candidate(
+        "excluded", "- [ ] must never be included",
+        source_path="Хогвартс/Устройство Хогвартса.md",
+    )
+    semantic_near_match = make_candidate(
+        "near", "Определить, уточнить и разработать правила.",
+        source_path="tasks/near.md",
+    )
+    exact_match = make_candidate(
+        "match", "Обычный текст.\n  - [X] Исправить фильтрацию.",
+        source_path="tasks/match.md",
+    )
+    pack = builder.build(
+        make_request(
+            excluded_paths=("Хогвартс/Устройство Хогвартса.md",),
+            literal_line_markers=("- [ ] ", "- [X] "),
+        ),
+        make_batch(excluded, semantic_near_match, exact_match),
+    )
+    assert [item["node_id"] for item in pack["Included"]] == ["match"]
+    assert pack["search_complete"] is False
+    assert pack["status"] == "partial"
+    assert pack["Statistics"]["rejected_count"] == 2
+    assert {item["code"] for item in pack["Diagnostics"]} >= {
+        "excluded_source_path", "literal_task_marker_not_found",
+        "strict_source_filters_require_exhaustive_scan",
+    }
+
+
+def test_builder_does_not_include_unfiltered_required_dependency(builder):
+    class Snapshot:
+        snapshot_id = "synthetic-filter-snapshot"
+    class Resolver:
+        def resolve_node(self, node_id, snapshot):
+            assert node_id == "dependency"
+            assert snapshot.snapshot_id == "synthetic-filter-snapshot"
+            return make_candidate(
+                "dependency", "Semantic near match without a literal task marker.",
+                source_path="tasks/dependency.md",
+            )
+    parent = make_candidate(
+        "parent", "- [ ] include only with required dependency",
+        source_path="tasks/parent.md", required_with=["dependency"],
+    )
+    pack = builder.build(
+        make_request(literal_line_markers=("- [ ] ",)),
+        make_batch(parent),
+        dependency_resolver=Resolver(),
+        snapshot=Snapshot(),
+    )
+    assert pack["Included"] == []
+    assert pack["status"] == "partial"
+    assert any(item["code"] == "dependency_candidate_filtered_by_request" for item in pack["Diagnostics"])
+    assert any(item["reason"] == "unresolved_required_dependency" for item in pack["Deferred"])
