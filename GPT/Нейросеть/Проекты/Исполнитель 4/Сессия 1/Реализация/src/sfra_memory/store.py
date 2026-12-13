@@ -109,6 +109,7 @@ def _iter_canonical_json_bytes(
     value: Any,
     *,
     maximum_bytes: int | None = None,
+    maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
