@@ -56,10 +56,17 @@ _MAX_CAPTURE_REFERENCE_ITEMS = 50_000
 
 def _copy_capture_mapping(value: Mapping[str, Any], *, label: str) -> dict[str, Any]:
     """Copy caller-owned metadata mappings under the shared hard member cap."""
-    from .store import _copy_bounded_write_mapping
+    from .store import (
+        _copy_bounded_json_value,
+        _copy_bounded_write_mapping,
+    )
 
     try:
-        return _copy_bounded_write_mapping(value, label=label)
+        copied = _copy_bounded_write_mapping(value, label=label)
+        normalized = _copy_bounded_json_value(copied, label=label)
+        if type(normalized) is not dict:
+            raise ValueError("capture metadata must normalize to an object")
+        return normalized
     except Exception:
         raise CaptureError(f"{label} is not a safe bounded mapping") from None
 
@@ -126,6 +133,7 @@ def _timestamp(value: str | None) -> str:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     if not isinstance(value, str):
         raise CaptureError("created_at must be an ISO 8601 string")
+    value = str.__str__(value)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -233,13 +241,19 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
     result: list[str] = []
+    seen: set[bytes] = set()
     for index, value in enumerate(values):
         if index >= _MAX_CAPTURE_REFERENCE_ITEMS:
             raise CaptureError(f"{label} exceeds the configured reference-count limit")
         if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
-        if value not in result:
-            result.append(value)
+        # The digest grammar is ASCII-only. Use the base str encoder for the
+        # membership key so even an unhashable str subclass cannot force a
+        # quadratic list scan or invoke user-defined hash/equality methods.
+        digest_key = str.encode(value, "ascii")
+        if digest_key not in seen:
+            seen.add(digest_key)
+            result.append(digest_key.decode("ascii"))
     return result
 
 
@@ -257,6 +271,12 @@ def build_computation_artifact_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable write request and content-addressed payload reference."""
+    if isinstance(request_id, str):
+        request_id = str.__str__(request_id)
+    if isinstance(artifact_kind, str):
+        artifact_kind = str.__str__(artifact_kind)
+    if isinstance(media_type, str):
+        media_type = str.__str__(media_type)
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
         raise CaptureError("request_id is invalid")
     if artifact_kind not in _ARTIFACT_KINDS:
