@@ -45,6 +45,15 @@ _ARTIFACT_KINDS = {
 class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
 
+def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("E1 manifest contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
 
 def _timestamp(value: str | None) -> str:
     if value is None:
@@ -433,17 +442,38 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 state snapshot is incomplete")
     if not callable(verify_state):
         raise CaptureError("trusted E1 verify_state callback is required")
+    try:
+        database_bytes = _read_regular_file(
+            database_path,
+            root,
+            max_bytes=MAX_PAYLOAD_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError(
+            "E1 database snapshot is unsafe or exceeds the configured size limit"
+        ) from None
+    try:
+        manifest_bytes = _read_regular_file(
+            manifest_path,
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError("E1 manifest is unsafe or exceeds the configured size limit") from None
+    try:
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8", errors="strict"),
+            object_pairs_hook=_reject_duplicate_manifest_pairs,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise CaptureError(
+            "E1 manifest is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
     verified = verify_state(root)
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
-    manifest_bytes = manifest_path.read_bytes()
-    try:
-        manifest = json.loads(manifest_bytes.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise CaptureError("E1 manifest is not valid UTF-8 JSON") from None
     if not isinstance(manifest, dict) or dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
-    database_bytes = database_path.read_bytes()
     database_digest = content_digest(database_bytes)
     if manifest.get("database_sha256") != database_digest:
         raise CaptureError("E1 database bytes do not match the verified manifest")
@@ -527,6 +557,10 @@ def build_e2_index_snapshot_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an artifact request for a schema-v2 SFRA E2 SQLite index snapshot."""
+    if type(snapshot_bytes) is not bytes or not snapshot_bytes:
+        raise CaptureError("E2 snapshot_bytes must be non-empty bytes")
+    if len(snapshot_bytes) > MAX_PAYLOAD_BYTES:
+        raise CaptureError("payload exceeds the configured memory writer size limit")
     _validate_sqlite_snapshot(
         snapshot_bytes,
         {"index_meta", "documents", "nodes", "node_versions", "node_fts"},
