@@ -1145,7 +1145,7 @@ def test_capture_builder_rejects_non_string_scalar_contract_fields(
 
 
 def test_capture_mapping_preflights_metadata_bytes_before_copy() -> None:
-    from sfra_memory.capture import _source_binding
+    from sfra_memory.capture import CaptureError, _source_binding
 
     oversized = "x" * (MAX_REQUEST_BYTES + 1)
     with pytest.raises(CaptureError, match="source_binding is not a safe bounded mapping"):
@@ -1257,6 +1257,7 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sfra_memory.capture as capture_module
+    from sfra_memory.capture import CaptureError, build_computation_artifact_request, _source_binding
 
     monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
 
