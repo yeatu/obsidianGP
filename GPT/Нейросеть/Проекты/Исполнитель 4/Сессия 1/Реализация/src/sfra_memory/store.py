@@ -755,6 +755,7 @@ class MemoryStore:
                         head,
                         digest,
                     ),
+                    before_sequence=next_sequence,
                 )
 
             has_predecessor = assignment.get("supersedes") is not None
