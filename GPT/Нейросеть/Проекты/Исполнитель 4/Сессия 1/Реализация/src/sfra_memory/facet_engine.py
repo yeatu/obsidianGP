@@ -720,6 +720,89 @@ def facet_descendants(
     return frozenset(result)
 
 
+def effective_facet_assignments(
+    assignments: Sequence[Mapping[str, Any]],
+    *,
+    validated_successor_assignment_ids: Iterable[str] = (),
+) -> list[Mapping[str, Any]]:
+    """Return the exact current assignment projection for a validated lineage.
+
+    Historical assignment objects remain in the immutable catalogue and audit
+    stream. Consumer-facing record payloads, however, should expose only the
+    effective representatives. Pending proposals do not retire an already
+    confirmed or disputed assertion until an owner review decision exists.
+    """
+    if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence):
+        raise ValueError("facet assignments must be a finite sequence")
+    if any(not isinstance(item, Mapping) for item in assignments):
+        raise ValueError("facet assignments must contain mapping objects")
+    if (
+        isinstance(validated_successor_assignment_ids, (str, bytes))
+        or not isinstance(validated_successor_assignment_ids, Iterable)
+    ):
+        raise ValueError("validated successor assignment IDs must be an iterable")
+    validated_successors = frozenset(validated_successor_assignment_ids)
+    if any(not isinstance(item, str) or not item for item in validated_successors):
+        raise ValueError("validated successor assignment IDs contain an invalid value")
+
+    assignment_by_id = {
+        item.get("assignment_id"): item
+        for item in assignments
+        if isinstance(item.get("assignment_id"), str)
+    }
+    consumed_assignment_ids: set[str] = set()
+    for successor in assignments:
+        successor_id = successor.get("assignment_id")
+        predecessor_id = successor.get("supersedes")
+        if (
+            successor_id not in validated_successors
+            or not isinstance(predecessor_id, str)
+        ):
+            continue
+        predecessor = assignment_by_id.get(predecessor_id)
+        predecessor_state = (
+            predecessor.get("state")
+            if isinstance(predecessor, Mapping)
+            else None
+        )
+        if (
+            successor.get("state") == "proposed"
+            and predecessor_state in {"confirmed", "disputed"}
+        ):
+            continue
+
+        consumed_assignment_ids.add(predecessor_id)
+        if successor.get("state") != "confirmed":
+            continue
+
+        ancestor = predecessor
+        visited_ancestors: set[str] = set()
+        while isinstance(ancestor, Mapping):
+            ancestor_id = ancestor.get("assignment_id")
+            if not isinstance(ancestor_id, str) or ancestor_id in visited_ancestors:
+                break
+            visited_ancestors.add(ancestor_id)
+            ancestor_state = ancestor.get("state")
+            if ancestor_state in {"confirmed", "disputed"}:
+                consumed_assignment_ids.add(ancestor_id)
+                break
+            if (
+                ancestor_id not in validated_successors
+                or ancestor_state not in {"proposed", "rejected", "superseded"}
+            ):
+                break
+            next_predecessor_id = ancestor.get("supersedes")
+            if not isinstance(next_predecessor_id, str):
+                break
+            ancestor = assignment_by_id.get(next_predecessor_id)
+
+    return [
+        item
+        for item in assignments
+        if item.get("assignment_id") not in consumed_assignment_ids
+    ]
+
+
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
