@@ -116,12 +116,13 @@ def _bounded_json_string_bytes(
     label: str,
 ) -> int:
     """Return a safe UTF-8 lower bound for a quoted JSON string before copying."""
+    codepoints = str.__len__(value)
     if maximum_bytes is None:
-        return str.__len__(value) + 2
-    if maximum_bytes < 2:
+        return codepoints + 2
+    if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
         raise ValueError(f"{label} exceeds the configured byte limit")
     if str.isascii(value):
-        size = str.__len__(value) + 2
+        size = codepoints + 2
         if size > maximum_bytes:
             raise ValueError(f"{label} exceeds the configured byte limit")
         return size
@@ -2055,10 +2056,10 @@ class MemoryStore:
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         interaction = _copy_bounded_json_value(
-            raw_interaction,
-            label="record",
-            maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
-        )
+                raw_interaction,
+                label="record",
+                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+            )
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
         entries = interaction["entries"]
