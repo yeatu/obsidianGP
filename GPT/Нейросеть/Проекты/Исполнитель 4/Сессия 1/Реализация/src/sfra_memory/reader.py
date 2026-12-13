@@ -1457,9 +1457,10 @@ class MemoryReader:
             target = assignment["target"]
             cardinality_key = None
             cardinality_context: tuple[Mapping[str, Any], ...] = ()
-            if assignment.get("facet_id") in cardinality_one_facets:
+            facet_id = assignment.get("facet_id")
+            if isinstance(facet_id, str) and facet_id in cardinality_one_facets:
                 cardinality_key = (
-                    assignment["facet_id"],
+                    facet_id,
                     target["target_type"],
                     target["target_id"],
                 )
