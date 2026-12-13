@@ -6112,3 +6112,112 @@ def test_v3_direct_record_append_bounds_mutation_before_object_materialization(m
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_bounds_custom_mapping_before_lookup(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+
+    class OversizedRecord(Mapping):
+        def __init__(self) -> None:
+            self.iterated_keys: list[str] = []
+            self.read_keys: list[str] = []
+            self.get_called = False
+
+        def __iter__(self):
+            for index in range(100):
+                key = f"field-{index}"
+                self.iterated_keys.append(key)
+                yield key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            return len(self.read_keys)
+
+        def get(self, key, default=None):
+            self.get_called = True
+            raise AssertionError("caller-controlled Mapping.get must not run before bounded copying")
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-direct-record-custom-mapping-bound",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert record.iterated_keys == ["field-0", "field-1", "field-2", "field-3"]
+    assert record.read_keys == ["field-0", "field-1", "field-2"]
+    assert record.get_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+
+    class OversizedObjects(Mapping):
+        def __init__(self) -> None:
+            self.iterated_paths: list[str] = []
+            self.read_paths: list[str] = []
+
+        def __iter__(self):
+            for index in range(100):
+                path = f"memory/v1/objects/synthetic/{index:03d}.bin"
+                self.iterated_paths.append(path)
+                yield path
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, path: str) -> bytes:
+            self.read_paths.append(path)
+            return b"synthetic-chunk"
+
+    additional_objects = OversizedObjects()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object set exceeds its hard item limit",
+    ):
+        writer_module._prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=additional_objects,
+        )
+
+    assert additional_objects.iterated_paths == [
+        "memory/v1/objects/synthetic/000.bin",
+        "memory/v1/objects/synthetic/001.bin",
+        "memory/v1/objects/synthetic/002.bin",
+        "memory/v1/objects/synthetic/003.bin",
+    ]
+    assert additional_objects.read_paths == [
+        "memory/v1/objects/synthetic/000.bin",
+        "memory/v1/objects/synthetic/001.bin",
+        "memory/v1/objects/synthetic/002.bin",
+    ]
+
+
