@@ -187,3 +187,47 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     ]
     assert "github.event.pull_request.base.ref == 'main'" in historical_condition
 
+
+def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_shas() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (
+        repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+    readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
+
+    condition_start = workflow.index("    if: >-", workflow.index("  real-materials-pilot:"))
+    condition_end = workflow.index("    runs-on:", condition_start)
+    condition = workflow[condition_start:condition_end]
+
+    # The self-attested checkbox is necessary but not sufficient. The job-level
+    # gate requires an administrator to authorize this exact source snapshot
+    # and the exact code commit that supplies the workflow.
+    assert "inputs.confirm_read_only == true" in condition
+    assert (
+        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA == inputs.source_sha"
+        in condition
+    )
+    assert (
+        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA == github.sha"
+        in condition
+    )
+
+    validation_start = workflow.index(
+        "- name: Validate exact manual-dispatch inputs"
+    )
+    code_checkout = workflow.index(
+        "- name: Check out only the pilot harness and accepted SFRA runtime paths"
+    )
+    source_checkout = workflow.index(
+        "- name: Check out canonical source at the exact source SHA"
+    )
+    validation = workflow[validation_start:code_checkout]
+    assert validation_start < code_checkout < source_checkout
+    assert "AUTHORIZED_SOURCE_SHA:" in validation
+    assert "AUTHORIZED_CODE_SHA:" in validation
+    assert 'test "$AUTHORIZED_SOURCE_SHA" = "$SOURCE_SHA"' in validation
+    assert 'test "$AUTHORIZED_CODE_SHA" = "$CODE_SHA"' in validation
+
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA" in readme
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA" in readme
+    assert "Missing or stale values skip the real-materials job" in readme

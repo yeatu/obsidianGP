@@ -79,3 +79,25 @@ The manual path checks the pinned main code checkout before it checks out any re
 
 This keeps the manual pilot from reading real source against a main code SHA that does not contain the accepted unique-name retrieval fix. The historical PR #505 path remains unchanged and does not run this manual-dispatch preflight. The manual path still requires a full lowercase source SHA, a full code SHA derived from the dispatching main commit, and explicit read-only confirmation; the issue/comment client remains in-memory only.
 
+
+## Manual-dispatch owner authorization gate
+
+The manual real-materials path is **default-deny**. In addition to
+`confirm_read_only=true`, the repository administrator must set two Actions
+repository variables for the exact approved invocation:
+
+- `SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA`: the exact full lowercase
+  source commit SHA supplied as `source_sha`.
+- `SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA`: the exact full lowercase
+  `github.sha` of the `main` commit supplying this workflow and its runtime.
+
+The workflow's job-level condition compares both values before the job starts.
+The first validation step repeats the equality checks before either checkout.
+If either variable is missing or stale, the real-materials job is skipped; no
+source checkout occurs. Any change to the authorized source snapshot or
+workflow-code commit requires a fresh administrator authorization and updated
+values. The checkbox is a run-time acknowledgement, not an authorization
+mechanism.
+
+The historical same-repository PR #505 path remains governed by its existing
+one-shot allowlist and is not changed by these manual-dispatch variables.
