@@ -279,6 +279,7 @@ def validate_assignment_review_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    predecessor_has_successor: bool = False,
 ) -> None:
     """Require reviewed states to be an authenticated, single-child transition from a proposal.
 
@@ -335,7 +336,7 @@ def validate_assignment_review_transition(
     ):
         raise FacetValidationError("facet review must preserve the exact proposed target, taxonomy, facet and value")
 
-    if any(item.get("supersedes") == predecessor_id for item in prior):
+    if predecessor_has_successor or any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError("a proposed assignment can have only one reviewed successor")
 
 
@@ -347,6 +348,7 @@ def validate_assignment_supersession_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    predecessor_has_successor: bool = False,
 ) -> None:
     """Require an authenticated owner marker that retires one exact assignment.
 
@@ -411,7 +413,7 @@ def validate_assignment_supersession_transition(
             "facet supersession must preserve the exact active target, taxonomy, facet and value"
         )
 
-    if any(item.get("supersedes") == predecessor_id for item in prior):
+    if predecessor_has_successor or any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError(
             "an assignment can have only one reviewed successor"
         )
@@ -424,6 +426,7 @@ def validate_assignment_reopen_transition(
     actor_type: str,
     actor_id: str,
     event_created_at: str,
+    predecessor_has_successor: bool = False,
 ) -> None:
     """Require a proposal successor to continue one exact assignment lineage.
 
@@ -482,7 +485,7 @@ def validate_assignment_reopen_transition(
         raise FacetValidationError(
             "successor proposal cannot change an active cardinality-one value"
         )
-    if any(item.get("supersedes") == predecessor_id for item in prior):
+    if predecessor_has_successor or any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError(
             "an assignment can have only one successor"
         )
