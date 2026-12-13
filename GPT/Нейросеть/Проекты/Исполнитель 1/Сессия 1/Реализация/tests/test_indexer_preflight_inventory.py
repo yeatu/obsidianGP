@@ -140,3 +140,27 @@ def test_source_address_indexer_rejects_duplicate_or_outside_inventory_paths(
 
     with pytest.raises(ValueError, match="outside the pinned Vault"):
         _index_source_address(vault, tmp_path / "outside-sidecar", [outside])
+
+def test_source_address_indexer_rejects_file_replacement_after_inventory_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "ГП"
+    vault.mkdir()
+    note = _write_note(vault, "note.md", "# Original\\n")
+    original_connect = indexer.connect_database
+    mutated = False
+
+    def mutate_after_preflight(path):
+        nonlocal mutated
+        if not mutated:
+            note.write_text("# Replaced after inventory preflight\\n", encoding="utf-8")
+            mutated = True
+        return original_connect(path)
+
+    monkeypatch.setattr(indexer, "connect_database", mutate_after_preflight)
+
+    with pytest.raises(ValueError, match="source Markdown file could not be read safely"):
+        _index_source_address(vault, tmp_path / "sidecar", [note])
+
+    assert mutated is True
