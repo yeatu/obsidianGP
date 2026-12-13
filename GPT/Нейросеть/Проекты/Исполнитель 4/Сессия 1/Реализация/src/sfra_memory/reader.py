@@ -2230,7 +2230,6 @@ class MemoryReader:
                     "legacy facet-assignment lineage v1 cannot authorise proposal continuation edges"
                 )
             if has_successor_edge:
-                observed_edges += 1
                 successor_reference_sha = provenance["successor_index"].get(
                     facet_assignment_predecessor_key(predecessor_id)
                 )
@@ -2245,20 +2244,48 @@ class MemoryReader:
                     head,
                     reference_sha,
                 )
-                if (
-                    indexed_reference.assignment_sha256 != digest
-                    or indexed_reference.sequence != sequence
+                if indexed_reference.assignment_sha256 != digest:
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor reference is inconsistent"
+                    )
+                if is_historical_duplicate:
+                    # The sequence index pins this EventRecord, while the
+                    # assignment-ID and successor roots remain on the first
+                    # occurrence of the immutable assignment object.
+                    if indexed_reference.sequence >= sequence:
+                        raise MemoryReadError(
+                            "candidate repeated successor does not follow its first indexed EventRecord"
+                        )
+                    if cardinality_key is not None:
+                        current_group_assignment = (
+                            latest_cardinality_assignment_by_group.get(cardinality_key)
+                        )
+                        if (
+                            current_group_assignment is None
+                            or current_group_assignment.get("assignment_id")
+                            != assignment["assignment_id"]
+                        ):
+                            raise MemoryReadError(
+                                "candidate repeated successor is not the current indexed cardinality representative"
+                            )
+                elif (
+                    indexed_reference.sequence != sequence
                     or indexed_reference != reference
                 ):
                     raise MemoryReadError(
                         "candidate facet-assignment successor reference is inconsistent"
                     )
+                if not is_historical_duplicate:
+                    observed_edges += 1
+                    # Only the first indexed occurrence can retire a cardinality
+                    # representative; a later duplicate must not rewind replay.
+                    if cardinality_key is not None:
+                        active_cardinality_representatives.pop(cardinality_key, None)
                 validated_successors.add(assignment["assignment_id"])
-                # Only a lineage-verified successor can retire an active
-                # cardinality representative. Historical lookup is preserved.
-                if cardinality_key is not None:
-                    active_cardinality_representatives.pop(cardinality_key, None)
-            if assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}:
+            if (
+                not is_historical_duplicate
+                and assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}
+            ):
                 observed_reviews += 1
             if cardinality_key is not None and not is_historical_duplicate:
                 latest_cardinality_assignment_by_group[cardinality_key] = assignment
