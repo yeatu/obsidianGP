@@ -310,7 +310,7 @@ def test_source_address_indexer_bounds_caller_inventory_iteration(
 
 
 
-@pytest.mark.parametrize("missing_flag", ["O_NOFOLLOW", "O_NONBLOCK"])
+@pytest.mark.parametrize("missing_flag", ["O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK"])
 def test_bounded_markdown_reader_fails_closed_without_safe_open_flags(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
