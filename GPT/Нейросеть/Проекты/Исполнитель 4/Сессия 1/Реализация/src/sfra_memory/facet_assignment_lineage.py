@@ -1002,6 +1002,7 @@ def validate_cardinality_one_assignment(
     load_assignment: Callable[[str], Mapping[str, Any]],
     prior_reference: FacetAssignmentLineageReference | None = None,
     use_prior_reference: bool = False,
+    event_sequence: int | None = None,
 ) -> None:
     """Validate one cardinality-one transition with bounded point reads.
 
@@ -1027,6 +1028,43 @@ def validate_cardinality_one_assignment(
         FacetAssignmentLineageReference,
     ):
         raise FacetAssignmentLineageError("cardinality prior reference is invalid")
+    if event_sequence is not None and (
+        type(event_sequence) is not int or event_sequence < 1
+    ):
+        raise FacetAssignmentLineageError("cardinality event sequence is invalid")
+
+    # A distinct EventRecord may repeat an earlier immutable assignment ID.
+    # Such a duplicate is not a transition from the group's current leaf. The
+    # sequence lets append and audit distinguish it from the original event
+    # being processed at its own position in the stream.
+    current_id = assignment.get("assignment_id")
+    if event_sequence is not None and isinstance(current_id, str):
+        existing_reference = index.get_assignment_reference(current_id)
+        if existing_reference is not None:
+            if existing_reference.sequence > event_sequence:
+                raise FacetAssignmentLineageError(
+                    "assignment ID lineage points to a future cardinality event"
+                )
+            if existing_reference.sequence < event_sequence:
+                existing = load_assignment(existing_reference.assignment_sha256)
+                if not isinstance(existing, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "repeated assignment ID object is invalid"
+                    )
+                try:
+                    exact_duplicate = (
+                        canonical_json_bytes(existing)
+                        == canonical_json_bytes(assignment)
+                    )
+                except (TypeError, ValueError, RecursionError) as exc:
+                    raise FacetAssignmentLineageError(
+                        "repeated assignment ID payload cannot be compared"
+                    ) from exc
+                if not exact_duplicate:
+                    raise FacetAssignmentLineageConflict(
+                        "repeated assignment ID does not preserve its immutable cardinality payload"
+                    )
+                return
 
     if use_prior_reference:
         reference = prior_reference
