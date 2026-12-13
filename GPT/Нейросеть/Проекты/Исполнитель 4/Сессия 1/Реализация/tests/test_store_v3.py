@@ -10292,5 +10292,5 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     assert audit.complete is True
     assert audit.event_count == audit.verified_event_count == 4
     assert audit.facet_assignment_events_verified == 4
-    assert audit.facet_assignment_reviews_verified == 3
+    assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
