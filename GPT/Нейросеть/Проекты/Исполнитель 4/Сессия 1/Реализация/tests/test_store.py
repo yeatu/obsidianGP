@@ -26,7 +26,7 @@ from sfra_memory.capture import (
     build_e2_retrieval_result_request,
     write_computation_artifact_to_inbox,
 )
-from sfra_memory.github_gitdata import BranchConflict, MAX_BLOB_BYTES
+from sfra_memory.github_gitdata import BranchConflict, MAX_BLOB_BYTES, MAX_BLOB_BYTES
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -4889,7 +4889,7 @@ def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalizatio
         _copy_bounded_json_value(
             value,
             label="record",
-            maximum_bytes=64,
+            maximum_bytes=63,
         )
 
 
@@ -4900,7 +4900,7 @@ def test_bounded_json_copy_uses_utf8_codepoint_lower_bound_without_false_rejecti
     copied = _copy_bounded_json_value(
         value,
         label="record",
-        maximum_bytes=30,
+        maximum_bytes=31,
     )
     assert copied == value
     assert type(copied["text"]) is str
@@ -4961,3 +4961,29 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
 
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    class OversizedKey(str):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("oversized key must be rejected before key comparison")
+
+    class OneItem(Mapping):
+        def __iter__(self):
+            yield OversizedKey("k" * 100)
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise AssertionError("oversized key must be rejected before value lookup")
+
+    with pytest.raises(ValueError, match="configured key-byte limit"):
+        _copy_bounded_write_mapping(
+            OneItem(),
+            label="record",
+            maximum_key_bytes=16,
+        )

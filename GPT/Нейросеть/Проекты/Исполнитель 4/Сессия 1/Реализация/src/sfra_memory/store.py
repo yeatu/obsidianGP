@@ -114,6 +114,7 @@ def _copy_bounded_write_mapping(
     *,
     label: str,
     maximum_items: int | None = None,
+    maximum_key_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with a hard item ceiling.
 
@@ -126,7 +127,12 @@ def _copy_bounded_write_mapping(
     item_limit = _MAX_WRITE_MAPPING_ITEMS if maximum_items is None else maximum_items
     if type(item_limit) is not int or item_limit < 0:
         raise ValueError("maximum_items must be a non-negative integer")
+    if maximum_key_bytes is not None and (
+        type(maximum_key_bytes) is not int or maximum_key_bytes < 0
+    ):
+        raise ValueError("maximum_key_bytes must be a non-negative integer or None")
     copied: dict[str, Any] = {}
+    copied_key_bytes = 0
     try:
         # dict subclasses may override __iter__, __getitem__, items() and
         # __len__. Bypass those hooks with the builtin view; ordinary Mapping
@@ -149,6 +155,12 @@ def _copy_bounded_write_mapping(
                 item_value = None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            key_lower_bound = str.__len__(key) + 2
+            if maximum_key_bytes is not None and (
+                key_lower_bound > maximum_key_bytes - copied_key_bytes
+            ):
+                raise ValueError(f"{label} exceeds the configured key-byte limit")
+            copied_key_bytes += key_lower_bound
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
@@ -176,6 +188,7 @@ def _copy_bounded_record_mapping(
         value,
         label=label,
         maximum_items=maximum_items,
+        maximum_key_bytes=MAX_BLOB_BYTES,
     )
 
 
@@ -281,12 +294,12 @@ def _copy_bounded_json_value(
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    charge(str.__len__(key) + 2)  # quoted key
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
-                    charge(str.__len__(key) + 2)  # quoted key
                     charge(1)  # colon
                     if not is_builtin_dict:
                         child = item[key]
@@ -2013,7 +2026,11 @@ class MemoryStore:
         payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
+        payload_meta = _copy_bounded_write_mapping(
+            payload_meta,
+            label="payload metadata",
+            maximum_key_bytes=MAX_BLOB_BYTES,
+        )
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
@@ -3418,7 +3435,11 @@ class MemoryStore:
         payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
-        payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
+        payload_meta = _copy_bounded_write_mapping(
+            payload_meta,
+            label="payload metadata",
+            maximum_key_bytes=MAX_BLOB_BYTES,
+        )
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
