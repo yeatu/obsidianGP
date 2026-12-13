@@ -10926,3 +10926,102 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert audit.facet_assignment_events_verified == 4
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_streaming_auditor_reads_cardinality_assignment_objects_linearly_across_pages(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:59:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-linear-cardinality-first")
+    )
+    results = [first_result]
+    current = first
+
+    # Alternate owner supersession and model re-proposal so the same
+    # cardinality-one group develops a long immutable successor chain.
+    for cycle in range(1, 21):
+        supersession_time = f"2026-12-13T03:{cycle:02d}:00Z"
+        superseded = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="superseded",
+            origin="reviewer",
+            value=current["value"],
+            created_at=supersession_time,
+            supersedes=current["assignment_id"],
+            review={
+                "reviewer": "synthetic-owner",
+                "reviewed_at": supersession_time,
+                "outcome": "superseded",
+            },
+        )
+        superseded_result = store.append_record_v3(
+            **_v3_assignment_args(
+                superseded,
+                f"store-v3-linear-cardinality-superseded-{cycle}",
+                actor_type="user",
+                actor_id="synthetic-owner",
+            )
+        )
+        results.append(superseded_result)
+
+        reopen_time = f"2026-12-13T03:{cycle:02d}:30Z"
+        next_value = (
+            "artifact.kind.two"
+            if current["value"] == "artifact.kind.one"
+            else "artifact.kind.one"
+        )
+        reopened = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model",
+            value=next_value,
+            created_at=reopen_time,
+            supersedes=superseded["assignment_id"],
+        )
+        reopened_result = store.append_record_v3(
+            **_v3_assignment_args(
+                reopened,
+                f"store-v3-linear-cardinality-reopened-{cycle}",
+            )
+        )
+        results.append(reopened_result)
+        current = reopened
+
+    assignment_object_paths = {
+        event_payload_object_path(result.object_sha256)
+        for result in results
+    }
+    assignment_object_reads: list[str] = []
+    original_read_file = port.read_file
+
+    def counted_read_file(commit_sha: str, file_path: str):
+        if file_path in assignment_object_paths:
+            assignment_object_reads.append(file_path)
+        return original_read_file(commit_sha, file_path)
+
+    monkeypatch.setattr(port, "read_file", counted_read_file)
+
+    audit = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == len(results)
+    assert audit.facet_assignment_events_verified == len(results)
+    # Each event's payload is read once and its immediate predecessor is
+    # resolved a bounded number of times. Restarting the chain walk for every
+    # page would exceed this linear ceiling by a wide margin.
+    assert len(assignment_object_reads) <= 4 * len(results) + 8
