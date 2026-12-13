@@ -11018,3 +11018,23 @@ def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_
 
     with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
         list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
+
+
+def test_v3_streaming_encoder_matches_canonical_json_for_string_key_subclasses():
+    from sfra_memory import store as store_module
+
+    class CanonicalKey(str):
+        def __len__(self):
+            raise AssertionError("string subclass __len__ must not be called")
+
+        def __iter__(self):
+            raise AssertionError("string subclass __iter__ must not be called")
+
+    value = {
+        CanonicalKey("zeta"): 1,
+        CanonicalKey("alpha"): {"nested": "value"},
+    }
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == canonical_json_bytes(value)
