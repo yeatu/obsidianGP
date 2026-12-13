@@ -188,7 +188,7 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     assert "github.event.pull_request.base.ref == 'main'" in historical_condition
 
 
-def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_shas() -> None:
+def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin_variables() -> None:
     repository_root = Path(__file__).resolve().parents[2]
     workflow = (
         repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
@@ -199,18 +199,15 @@ def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_
     condition_end = workflow.index("    runs-on:", condition_start)
     condition = workflow[condition_start:condition_end]
 
-    # The self-attested checkbox is necessary but not sufficient. The job-level
-    # gate requires an administrator to authorize this exact source snapshot
-    # and the exact code commit that supplies the workflow.
+    # The standing owner authorization removes per-SHA admin variables while
+    # preserving repository, main-branch and explicit read-only dispatch guards.
+    assert "github.repository == 'yeatu/obsidianGP'" in condition
+    assert "github.event_name == 'workflow_dispatch'" in condition
+    assert "github.ref == 'refs/heads/main'" in condition
     assert "inputs.confirm_read_only == true" in condition
-    assert (
-        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA == inputs.source_sha"
-        in condition
-    )
-    assert (
-        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA == github.sha"
-        in condition
-    )
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_" not in workflow
+    assert "AUTHORIZED_SOURCE_SHA" not in workflow
+    assert "AUTHORIZED_CODE_SHA" not in workflow
 
     validation_start = workflow.index(
         "- name: Validate exact manual-dispatch inputs"
@@ -223,14 +220,22 @@ def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_
     )
     validation = workflow[validation_start:code_checkout]
     assert validation_start < code_checkout < source_checkout
-    assert "AUTHORIZED_SOURCE_SHA:" in validation
-    assert "AUTHORIZED_CODE_SHA:" in validation
-    assert 'test "$AUTHORIZED_SOURCE_SHA" = "$SOURCE_SHA"' in validation
-    assert 'test "$AUTHORIZED_CODE_SHA" = "$CODE_SHA"' in validation
+    assert "SOURCE_SHA:" in validation
+    assert "CODE_SHA:" in validation
+    assert "DISPATCH_REF:" in validation
+    assert "CONFIRM_READ_ONLY:" in validation
+    assert "[0-9a-f]{40}" in validation
 
-    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA" in readme
-    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA" in readme
-    assert "the real-materials job is skipped; no" in readme
-    assert "They are a reusable authorization for this exact source/code pair" in readme
-    assert "delete or clear both" in readme
-    assert "verify that a subsequent manual dispatch is skipped" in readme
+    source_step = workflow[source_checkout:workflow.index(
+        "- name: Verify pinned code and source checkouts", source_checkout
+    )]
+    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "permissions: {}" in workflow
+    assert "contents: read" in workflow
+    assert "issues: write" not in workflow
+
+    assert "standing authorization" in readme.lower()
+    assert "per-run SHA authorization pair" in readme
+    assert "source tree is never changed" in readme
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_" not in readme
+    assert "delete or clear both" not in readme
