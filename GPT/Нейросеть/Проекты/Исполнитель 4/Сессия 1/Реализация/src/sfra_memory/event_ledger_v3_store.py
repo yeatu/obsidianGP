@@ -79,6 +79,11 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy_activation_preserves_review_snapshot,
 )
+from .taxonomy_lineage import (
+    TaxonomyLineageError,
+    assignment_taxonomy_reference,
+    prepare_assignment_taxonomy_transition_predecessor,
+)
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageError,
@@ -1829,6 +1834,7 @@ def _preflight_taxonomy_snapshot_event_references(
 
     timeline_digest = content_digest(initial_bytes)
     timeline_path = TAXONOMY_INITIAL_PATH
+    timeline_parent_taxonomy: dict[str, Any] | None = None
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
@@ -2059,6 +2065,8 @@ def _preflight_taxonomy_snapshot_event_references(
                         ) from None
 
                 referenced_paths.add(taxonomy_path)
+                if event_type == "facet_taxonomy_proposed":
+                    timeline_parent_taxonomy = timeline_taxonomy
                 timeline_taxonomy = snapshot
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
@@ -2218,9 +2226,22 @@ def _preflight_taxonomy_snapshot_event_references(
                                 transition_validator = validate_assignment_reopen_transition
                             else:
                                 transition_validator = validate_assignment_review_transition
+                            if assignment_taxonomy_reference(predecessor) == assignment_taxonomy_reference(payload_record):
+                                transition_predecessor = predecessor
+                            else:
+                                if timeline_parent_taxonomy is None:
+                                    raise TaxonomyLineageError(
+                                        "cross-version assignment transition has no exact taxonomy parent in EventLedger replay"
+                                    )
+                                transition_predecessor = prepare_assignment_taxonomy_transition_predecessor(
+                                    predecessor,
+                                    payload_record,
+                                    timeline_parent_taxonomy,
+                                    timeline_taxonomy,
+                                )
                             transition_validator(
                                 payload_record,
-                                [predecessor],
+                                [transition_predecessor],
                                 actor_type=actor.get("actor_type"),
                                 actor_id=actor.get("actor_id"),
                                 event_created_at=event.get("created_at"),
@@ -2239,7 +2260,7 @@ def _preflight_taxonomy_snapshot_event_references(
                                 "confirmed", "rejected", "disputed", "superseded",
                             }:
                                 facet_assignment_reviews_verified += 1
-                    except (FacetAssignmentLineageError, FacetValidationError) as exc:
+                    except (FacetAssignmentLineageError, FacetValidationError, TaxonomyLineageError) as exc:
                         raise MemoryStoreError(
                             f"candidate facet-assignment lineage replay failed: {exc}"
                         ) from None

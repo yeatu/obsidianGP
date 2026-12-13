@@ -58,6 +58,12 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
+from .taxonomy_lineage import (
+    TaxonomyLineageError,
+    assignment_taxonomy_reference,
+    prepare_assignment_taxonomy_transition_predecessor,
+    read_taxonomy_snapshot_for_assignment_reference,
+)
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1010,6 +1016,20 @@ class MemoryStore:
                     raise FacetValidationError(
                         "an assignment can have only one successor"
                     )
+                if assignment_taxonomy_reference(predecessor) == assignment_taxonomy_reference(assignment):
+                    transition_predecessor = predecessor
+                else:
+                    previous_taxonomy = read_taxonomy_snapshot_for_assignment_reference(
+                        self._read_exact_candidate_file,
+                        head,
+                        predecessor,
+                    )
+                    transition_predecessor = prepare_assignment_taxonomy_transition_predecessor(
+                        predecessor,
+                        assignment,
+                        previous_taxonomy,
+                        taxonomy,
+                    )
                 if assignment.get("state") == "superseded":
                     transition_validator = validate_assignment_supersession_transition
                 elif assignment.get("state") == "proposed":
@@ -1018,13 +1038,13 @@ class MemoryStore:
                     transition_validator = validate_assignment_review_transition
                 transition_validator(
                     assignment,
-                    [predecessor],
+                    [transition_predecessor],
                     actor_type=actor_type,
                     actor_id=actor_id,
                     event_created_at=event_created_at,
                 )
             return cardinality_one
-        except (FacetValidationError, FacetAssignmentLineageError) as exc:
+        except (FacetValidationError, FacetAssignmentLineageError, TaxonomyLineageError) as exc:
             raise MemorySchemaError(
                 f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
             ) from None

@@ -62,6 +62,12 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
+from .taxonomy_lineage import (
+    TaxonomyLineageError,
+    assignment_taxonomy_reference,
+    prepare_assignment_taxonomy_transition_predecessor,
+    read_taxonomy_snapshot_for_assignment_reference,
+)
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .store import GitDataPort
 from .entity_registry import (
@@ -1456,12 +1462,29 @@ class MemoryReader:
             tuple[str, str, str],
             str,
         ] = {}
-        cardinality_one_facets = {
-            item.get("facet_id")
-            for item in taxonomy.get("facets", [])
-            if isinstance(item, Mapping) and item.get("cardinality") == "one"
-        }
         result: list[tuple[str, dict[str, Any]]] = []
+        assignment_taxonomy_cache: dict[tuple[str, int, str | None], dict[str, Any]] = {}
+
+        def taxonomy_for_assignment(assignment_record: Mapping[str, Any]) -> dict[str, Any]:
+            try:
+                key = assignment_taxonomy_reference(assignment_record)
+                cached = assignment_taxonomy_cache.get(key)
+                if cached is not None:
+                    return cached
+                exact_taxonomy = read_taxonomy_snapshot_for_assignment_reference(
+                    self._read_exact_file,
+                    head,
+                    assignment_record,
+                    fallback=taxonomy,
+                )
+            except TaxonomyLineageError as exc:
+                raise MemoryReadError(
+                    f"candidate assignment taxonomy snapshot cannot be resolved: {exc}"
+                ) from None
+            if len(assignment_taxonomy_cache) >= 8:
+                assignment_taxonomy_cache.pop(next(iter(assignment_taxonomy_cache)))
+            assignment_taxonomy_cache[key] = exact_taxonomy
+            return exact_taxonomy
         validated_successors: set[str] = set()
         observed_edges = 0
         observed_reviews = 0
@@ -1479,7 +1502,15 @@ class MemoryReader:
             cardinality_index_key = None
             cardinality_context: tuple[Mapping[str, Any], ...] = ()
             facet_id = assignment.get("facet_id")
-            if isinstance(facet_id, str) and facet_id in cardinality_one_facets:
+            assignment_taxonomy = taxonomy_for_assignment(assignment)
+            assignment_facet = next(
+                (
+                    item for item in assignment_taxonomy.get("facets", [])
+                    if isinstance(item, Mapping) and item.get("facet_id") == facet_id
+                ),
+                None,
+            )
+            if isinstance(assignment_facet, Mapping) and assignment_facet.get("cardinality") == "one":
                 cardinality_key = (
                     facet_id,
                     target["target_type"],
@@ -1519,7 +1550,7 @@ class MemoryReader:
             try:
                 validate_facet_assignment(
                     assignment,
-                    taxonomy,
+                    assignment_taxonomy,
                     existing_assignments=cardinality_context,
                 )
             except FacetValidationError:
@@ -1537,7 +1568,24 @@ class MemoryReader:
                 raise MemoryReadError(
                     "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
                 )
-            transition_context = () if predecessor is None else (predecessor,)
+            if predecessor is None:
+                transition_context = ()
+            else:
+                transition_predecessor = predecessor
+                if assignment_taxonomy_reference(predecessor) != assignment_taxonomy_reference(assignment):
+                    predecessor_taxonomy = taxonomy_for_assignment(predecessor)
+                    try:
+                        transition_predecessor = prepare_assignment_taxonomy_transition_predecessor(
+                            predecessor,
+                            assignment,
+                            predecessor_taxonomy,
+                            assignment_taxonomy,
+                        )
+                    except TaxonomyLineageError as exc:
+                        raise MemoryReadError(
+                            f"candidate assignment crosses an incompatible taxonomy boundary: {exc}"
+                        ) from None
+                transition_context = (transition_predecessor,)
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,

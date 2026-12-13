@@ -13297,3 +13297,196 @@ def test_v3_reader_rejects_unlinked_same_value_cardinality_assignment() -> None:
             current_catalogue,
             current_taxonomy,
         )
+
+
+
+def _append_v3_direct_parent_taxonomy_assignment_transition(
+    *,
+    change_facet_definition: bool = False,
+):
+    """Build v1 → reviewed/active v2 taxonomy and one typed assignment successor."""
+    port = _candidate_port()
+    v1_digest = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    v1_assignment = _v3_assignment_with_taxonomy(
+        v1_digest,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T06:00:00Z",
+    )
+    v1_result = store.append_record_v3(
+        **_v3_assignment_args(v1_assignment, "taxonomy-lineage-v1-assignment")
+    )
+
+    v1_bytes = port.read_file(v1_result.commit_sha, "memory/v1/taxonomy/core-v1.json")
+    assert v1_bytes is not None
+    v1_taxonomy = json.loads(v1_bytes)
+    v2_time = "2026-12-13T06:01:00Z"
+    v2_proposal = dict(v1_taxonomy)
+    if change_facet_definition:
+        facet = next(item for item in v2_proposal["facets"] if item.get("facet_id") == "artifact.kind")
+        facet["definition"] = facet["definition"] + " Changed semantics are not continuity."
+    v2_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": v2_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": v1_digest,
+        },
+        "description": "Synthetic v2 taxonomy with exact v1 parent.",
+        "review": None,
+    })
+    proposed_taxonomy = store.propose_taxonomy_v3(
+        v2_proposal,
+        event_id=(
+            "taxonomy-lineage-v2-incompatible-proposal"
+            if change_facet_definition
+            else "taxonomy-lineage-v2-compatible-proposal"
+        ),
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=v2_time,
+    )
+    reviewed_at = "2026-12-13T06:02:00Z"
+    activated = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-reviewer",
+        reviewed_at=reviewed_at,
+        event_id=(
+            "taxonomy-lineage-v2-incompatible-activation"
+            if change_facet_definition
+            else "taxonomy-lineage-v2-compatible-activation"
+        ),
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=reviewed_at,
+    )
+    assert activated.object_sha256 is not None
+    v2_assignment = _v3_assignment_with_taxonomy(
+        activated.object_sha256,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T06:03:00Z",
+        supersedes=v1_assignment["assignment_id"],
+    )
+    return port, store, v1_assignment, v1_result, proposed_taxonomy, activated, v2_assignment
+
+
+def test_v3_cardinality_one_assignment_continues_across_exact_unchanged_taxonomy_parent() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.facet_engine import filter_candidates_by_facets
+
+    port, store, v1_assignment, v1_result, _proposal, activated, v2_assignment = (
+        _append_v3_direct_parent_taxonomy_assignment_transition()
+    )
+    v2_result = store.append_record_v3(
+        **_v3_assignment_args(
+            v2_assignment,
+            "taxonomy-lineage-v2-assignment-successor",
+        )
+    )
+    assert v2_result.sequence == activated.sequence + 1
+    assert v2_result.commit_sha == port.head
+
+    # A subsequent v3 proposal invokes candidate taxonomy EventLedger/lineage
+    # preflight over the cross-version successor edge as well as the public Auditor.
+    v2_active_bytes = port.read_file(
+        v2_result.commit_sha,
+        activated.object_path,
+    )
+    assert v2_active_bytes is not None
+    v2_active = json.loads(v2_active_bytes)
+    v3_time = "2026-12-13T06:04:00Z"
+    v3_proposal = dict(v2_active)
+    v3_proposal.update({
+        "version": 3,
+        "status": "review",
+        "created_at": v3_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "sha256": activated.object_sha256,
+        },
+        "description": "Synthetic v3 proposal after a v1-to-v2 assignment continuation.",
+        "review": None,
+    })
+    v3_result = store.propose_taxonomy_v3(
+        v3_proposal,
+        event_id="taxonomy-lineage-v3-preflight-after-cross-version-assignment",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=v3_time,
+    )
+    assert v3_result.sequence == v2_result.sequence + 1
+    assert v3_result.commit_sha == port.head
+
+    audited = audit_event_ledger_stream(
+        port,
+        v3_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == v3_result.sequence
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.taxonomy_snapshots_verified == 4
+
+    reader = MemoryReader(port)
+    reader_head, catalogue = reader._snapshot(v3_result.commit_sha, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(reader_head, catalogue)
+    assignments = reader._candidate_v2_facet_assignments(
+        reader_head,
+        catalogue,
+        current_taxonomy,
+    )
+    assert {digest for digest, _record in assignments} == {
+        v1_result.object_sha256,
+        v2_result.object_sha256,
+    }
+    candidate = {"facet_assignments": [record for _digest, record in assignments]}
+    validated_successors = reader._validated_assignment_successor_ids[reader_head]
+    assert v1_assignment["assignment_id"] in validated_successors
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        taxonomy=current_taxonomy,
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+
+
+def test_v3_cardinality_one_cross_version_transition_rejects_changed_facet_definition() -> None:
+    from sfra_memory.store import MemorySchemaError
+
+    port, store, _v1_assignment, _v1_result, _proposal, activated, v2_assignment = (
+        _append_v3_direct_parent_taxonomy_assignment_transition(
+            change_facet_definition=True,
+        )
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="cross-version assignment requires an unchanged exact facet definition",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                v2_assignment,
+                "taxonomy-lineage-v2-incompatible-assignment-successor",
+            )
+        )
+    assert port.head == before_head == activated.commit_sha
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots

@@ -53,6 +53,11 @@ from .facet_engine import (
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
 )
+from .taxonomy_lineage import (
+    TaxonomyLineageError,
+    assignment_taxonomy_reference,
+    prepare_assignment_taxonomy_transition_predecessor,
+)
 from .entity_registry_stream import (
     EntityRegistryStreamAudit,
     EntityRegistryStreamAuditError,
@@ -2649,6 +2654,9 @@ def audit_event_ledger_stream(
     timeline_taxonomy: dict[str, Any] | None = None
     timeline_taxonomy_digest: str | None = None
     timeline_taxonomy_path: str | None = None
+    # The exact immediately preceding taxonomy snapshot is retained across
+    # activation so cross-version assignment successors can prove direct parentage.
+    timeline_parent_taxonomy: dict[str, Any] | None = None
     timeline_facet_index_digest: str | None = None
     timeline_facet_index: dict[str, Mapping[str, Any]] = {}
 
@@ -3035,6 +3043,8 @@ def audit_event_ledger_stream(
                             "taxonomy activation changed the exact reviewed snapshot"
                         ) from None
 
+                if event_type == "facet_taxonomy_proposed":
+                    timeline_parent_taxonomy = timeline_taxonomy
                 timeline_taxonomy = snapshot
                 timeline_taxonomy_digest = payload_sha
                 timeline_taxonomy_path = snapshot_path
@@ -3330,14 +3340,27 @@ def audit_event_ledger_stream(
                                 transition_validator = validate_assignment_reopen_transition
                             else:
                                 transition_validator = validate_assignment_review_transition
+                            if assignment_taxonomy_reference(predecessor) == assignment_taxonomy_reference(payload_record):
+                                transition_predecessor = predecessor
+                            else:
+                                if timeline_parent_taxonomy is None or timeline_taxonomy is None:
+                                    raise TaxonomyLineageError(
+                                        "cross-version assignment transition has no exact event-time parent taxonomy"
+                                    )
+                                transition_predecessor = prepare_assignment_taxonomy_transition_predecessor(
+                                    predecessor,
+                                    payload_record,
+                                    timeline_parent_taxonomy,
+                                    timeline_taxonomy,
+                                )
                             transition_validator(
                                 payload_record,
-                                [predecessor],
+                                [transition_predecessor],
                                 actor_type=actor.get("actor_type"),
                                 actor_id=actor.get("actor_id"),
                                 event_created_at=event.get("created_at"),
                             )
-                        except FacetValidationError as exc:
+                        except (FacetValidationError, TaxonomyLineageError) as exc:
                             raise EventLedgerStreamAuditError(
                                 f"facet-assignment successor event {sequence} has invalid provenance or predecessor: {exc}"
                             ) from exc
