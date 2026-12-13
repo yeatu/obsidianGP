@@ -126,6 +126,9 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
                 raise MemoryWriteRequestError(
                     "inbox root path must not contain symlinks"
                 )
+        root_info = root_abs.stat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise MemoryWriteRequestError("inbox root is not a directory")
         root_resolved = root.resolve(strict=True)
         candidate = path if path.is_absolute() else Path.cwd() / path
         try:
@@ -140,13 +143,22 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             raise MemoryWriteRequestError(
                 "inbox input path contains an unsafe component"
             )
+
         current = root_abs
-        for part in relative.parts:
+        expected_parent_directories = []
+        for part in relative.parts[:-1]:
             current = current / part
-            if current.is_symlink():
+            info = current.lstat()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 raise MemoryWriteRequestError(
-                    "inbox input must not traverse symlinks"
+                    "inbox input parent is not a regular directory"
                 )
+            expected_parent_directories.append(info)
+
+        current = current / relative.parts[-1]
+        expected_file = current.lstat()
+        if not stat.S_ISREG(expected_file.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
         resolved = current.resolve(strict=True)
         try:
             resolved.relative_to(root_resolved)
@@ -188,11 +200,35 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             os.close(root_descriptor)
             root_descriptor = next_descriptor
 
+        opened_root = os.fstat(root_descriptor)
+        if (
+            not stat.S_ISDIR(opened_root.st_mode)
+            or (opened_root.st_dev, opened_root.st_ino)
+            != (root_info.st_dev, root_info.st_ino)
+        ):
+            raise MemoryWriteRequestError(
+                "inbox root changed after path preflight"
+            )
+
         current_directory = root_descriptor
-        for part in relative.parts[:-1]:
+        for part, expected_directory in zip(
+            relative.parts[:-1],
+            expected_parent_directories,
+            strict=True,
+        ):
             next_descriptor = os.open(
                 part, directory_flags, dir_fd=current_directory
             )
+            opened_directory = os.fstat(next_descriptor)
+            if (
+                not stat.S_ISDIR(opened_directory.st_mode)
+                or (opened_directory.st_dev, opened_directory.st_ino)
+                != (expected_directory.st_dev, expected_directory.st_ino)
+            ):
+                os.close(next_descriptor)
+                raise MemoryWriteRequestError(
+                    "inbox input parent changed after path preflight"
+                )
             if owned_parent_descriptor is not None:
                 os.close(owned_parent_descriptor)
             owned_parent_descriptor = next_descriptor
@@ -202,6 +238,26 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             relative.parts[-1], file_flags, dir_fd=current_directory
         )
         before = os.fstat(descriptor)
+        expected_file_signature = (
+            expected_file.st_dev,
+            expected_file.st_ino,
+            expected_file.st_mode,
+            expected_file.st_size,
+            expected_file.st_mtime_ns,
+            expected_file.st_ctime_ns,
+        )
+        opened_file_signature = (
+            before.st_dev,
+            before.st_ino,
+            before.st_mode,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        if opened_file_signature != expected_file_signature:
+            raise MemoryWriteRequestError(
+                "inbox input changed after path preflight"
+            )
         if not stat.S_ISREG(before.st_mode):
             raise MemoryWriteRequestError(
                 "inbox input is not a regular file"
