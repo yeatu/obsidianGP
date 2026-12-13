@@ -11376,3 +11376,96 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
             commit_sha=appended_successor.commit_sha,
         )
 
+
+
+def test_v3_auditor_assignment_predecessor_reads_scale_linearly_with_long_successor_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    assignment_count = 64
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    def created_at(sequence: int) -> str:
+        return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
+
+    previous = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at=created_at(0),
+    )
+    appended = [
+        store.append_record_v3(
+            **_v3_assignment_args(
+                previous,
+                "store-v3-lineage-read-budget-000",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+    ]
+
+    for sequence in range(1, assignment_count):
+        current = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value="artifact.kind.one",
+            created_at=created_at(sequence),
+            supersedes=previous["assignment_id"],
+        )
+        appended.append(
+            store.append_record_v3(
+                **_v3_assignment_args(
+                    current,
+                    f"store-v3-lineage-read-budget-{sequence:03d}",
+                    actor_type="system",
+                    actor_id="synthetic-rule-engine",
+                )
+            )
+        )
+        previous = current
+
+    assignment_object_paths = {
+        event_payload_object_path(result.object_sha256)
+        for result in appended
+    }
+    assert len(assignment_object_paths) == assignment_count
+
+    # Count exact immutable assignment-object fetches during Auditor replay.
+    # B+ node, EventRecord and sidecar reads are deliberately excluded.
+    original_budgeted_read = port.read_file_streaming_with_budget
+    assignment_object_reads: list[str] = []
+
+    def track_budgeted_read(commit_sha, path, *, tree_get_budget):
+        if path in assignment_object_paths:
+            assignment_object_reads.append(path)
+        return original_budgeted_read(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file_streaming_with_budget = track_budgeted_read
+
+    audit = audit_event_ledger_stream(
+        port,
+        appended[-1].commit_sha,
+        page_size=16,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == assignment_count
+    assert audit.facet_assignment_events_verified == assignment_count
+    assert audit.facet_assignment_reviews_verified == 0
+    # Each event reads its own immutable assignment plus a constant number of
+    # immediate-predecessor references (cardinality validation and transition
+    # provenance). The fixed allowance covers final first/current-root checks.
+    # A full predecessor-chain rescan would exceed this bound by a wide margin.
+    assert 0 < len(assignment_object_reads) <= 4 * assignment_count + 8
+    assert max(
+        assignment_object_reads.count(path)
+        for path in assignment_object_paths
+    ) <= 4
