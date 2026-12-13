@@ -7,7 +7,7 @@ This status block is the current implementation checkpoint. The detailed 12 Dece
 ### Payload and Reader foundations on main
 
 - **#1013 — V3 Store / Reader / Auditor integration:** merged. The bounded V3 payload Reader and public Store/Auditor integration are part of main.
-- **#1014 — aggregate Auditor REST GET budget and B+ replay bounds:** merged at `d0653dbc301f12a216b4f4725dacfdb22269578e`. Exact-head Foundation and Synthetic Producer Integration both passed (runs [#49044066969](https://github.com/yeatu/obsidianGP/actions/runs/49044066969) and [#49044067046](https://github.com/yeatu/obsidianGP/actions/runs/49044067046)). It adds invocation-wide GitHub REST GET and Tree GET accounting, exact-snapshot validation, bounded B+ traversal/point lookup and the public 65,537-event / 1,025-page replay regression.
+- **#1014 — aggregate Auditor REST GET budget and B+ replay bounds:** merged (PR HEAD `d0653dbc301f12a216b4f4725dacfdb22269578e`, merge commit `d6c40a775c82462a0574e3080235edd72c60dc05`). Exact-head Foundation and Synthetic Producer Integration both passed (runs [#49044066969](https://github.com/yeatu/obsidianGP/actions/runs/49044066969) and [#49044067046](https://github.com/yeatu/obsidianGP/actions/runs/49044067046)). It adds invocation-wide GitHub REST GET and Tree GET accounting, exact-snapshot validation, bounded B+ traversal/point lookup and the public 65,537-event / 1,025-page replay regression.
 - **#1020 — compact transcript JSON escape pairs across chunk boundaries:** merged.
 - Payload inventory, location-descriptor and physical-chunk reconciliation are exact-commit and digest-bound. The Auditor uses bounded traversal and a disk-backed SQLite reconciliation index rather than a corpus-sized in-memory identity set.
 
