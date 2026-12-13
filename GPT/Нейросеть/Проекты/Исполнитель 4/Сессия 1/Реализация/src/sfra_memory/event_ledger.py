@@ -2976,6 +2976,15 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "taxonomy activation does not review the exact preceding review snapshot"
                         )
+                    try:
+                        validate_taxonomy_activation_preserves_review_snapshot(
+                            timeline_taxonomy,
+                            snapshot,
+                        )
+                    except FacetValidationError:
+                        raise EventLedgerStreamAuditError(
+                            "taxonomy activation changed the exact reviewed snapshot"
+                        ) from None
 
                 timeline_taxonomy = snapshot
                 timeline_taxonomy_digest = payload_sha
@@ -2988,15 +2997,6 @@ def audit_event_ledger_stream(
                     raise EventLedgerStreamAuditError(
                         "event record_kind is missing or unsupported"
                     )
-                    try:
-                        validate_taxonomy_activation_preserves_review_snapshot(
-                            timeline_taxonomy,
-                            snapshot,
-                        )
-                    except FacetValidationError:
-                        raise EventLedgerStreamAuditError(
-                            "taxonomy activation changed the exact reviewed snapshot"
-                        ) from None
 
                 if event_type not in _EVENT_TYPES_BY_RECORD_KIND[record_kind]:
                     raise EventLedgerStreamAuditError(
