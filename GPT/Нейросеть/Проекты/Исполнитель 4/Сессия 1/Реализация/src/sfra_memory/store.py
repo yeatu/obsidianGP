@@ -1416,7 +1416,7 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = dict(taxonomy)
+        candidate = _copy_bounded_write_mapping(taxonomy, label="taxonomy")
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
         if candidate.get("created_at") != created_at:
