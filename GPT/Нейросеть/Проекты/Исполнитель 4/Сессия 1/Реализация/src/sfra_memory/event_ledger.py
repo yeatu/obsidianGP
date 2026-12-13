@@ -3411,7 +3411,7 @@ def audit_event_ledger_stream(
                     # The sidecar stores one predecessor edge per immutable
                     # successor assignment, even if later EventRecords repeat it.
                     # Count only the first EventRecord for that assignment ID.
-                    if first_id_reference.sequence == sequence:
+                    if predecessor_id is not None and first_id_reference.sequence == sequence:
                         facet_assignment_successor_edges_verified += 1
                         if assignment_state in {"confirmed", "rejected", "disputed", "superseded"}:
                             facet_assignment_reviews_verified += 1
