@@ -1788,11 +1788,20 @@ def _preflight_taxonomy_snapshot_event_references(
     )
     entity_registry_audit = EntityRegistryStreamAudit()
     manifest_part_references = 0
+    # Do not let the Store helper rescan the full EventLedger merely to
+    # prove that a missing sidecar has no assignment history. This preflight
+    # already visits every EventRecord under the same work bound: an empty
+    # in-memory index makes the first unindexed assignment fail at its exact
+    # sequence, while a present sidecar is still opened from this commit.
     lineage_index = store._load_candidate_facet_assignment_lineage(
         commit_sha,
         writer._pair,
-        incoming_record_kind="facet_assignment",
+        incoming_record_kind="knowledge_record",
     )
+    if lineage_index is None:
+        lineage_index = FacetAssignmentLineageIndex.create_empty(
+            commit_sha=commit_sha,
+        )
     if not isinstance(lineage_index, FacetAssignmentLineageIndex):
         raise MemoryStoreError(
             "candidate taxonomy replay requires the exact facet-assignment lineage sidecar"
