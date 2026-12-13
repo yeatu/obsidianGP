@@ -1741,6 +1741,38 @@ class MemoryReader:
         snapshots: dict[str, dict[str, Any]] = {
             current_digest: dict(current_taxonomy),
         }
+
+        def add_review_sibling(
+            active_taxonomy: Mapping[str, Any],
+        ) -> None:
+            if active_taxonomy.get("status") != "active":
+                raise MemoryReadError("candidate historical active taxonomy status is invalid")
+            review_taxonomy = dict(active_taxonomy)
+            review_taxonomy["status"] = "review"
+            review_taxonomy["review"] = None
+            try:
+                review_bytes = canonical_json_bytes(review_taxonomy)
+                validate_taxonomy(review_taxonomy)
+            except (FacetValidationError, TypeError, ValueError, RecursionError):
+                raise MemoryReadError("candidate historical review taxonomy cannot be reconstructed") from None
+            review_digest = content_digest(review_bytes)
+            review_version = active_taxonomy.get("version")
+            review_path = (
+                f"{MEMORY_ROOT}taxonomy/{current_id}-v{review_version}-review-"
+                f"{review_digest.split(':', 1)[1]}.json"
+            )
+            stored_review_bytes = self._read_exact_file(head, review_path)
+            if stored_review_bytes != review_bytes:
+                raise MemoryReadError(
+                    "candidate historical review snapshot does not match its activated taxonomy"
+                )
+            if review_digest in snapshots:
+                raise MemoryReadError("candidate taxonomy ancestry contains a repeated review snapshot digest")
+            snapshots[review_digest] = review_taxonomy
+
+        if current_version > 1 and current_taxonomy.get("status") == "active":
+            add_review_sibling(current_taxonomy)
+
         child = dict(current_taxonomy)
         for _ in range(1_000):
             child_version = child.get("version")
@@ -1807,6 +1839,8 @@ class MemoryReader:
             if parent_digest in snapshots:
                 raise MemoryReadError("candidate taxonomy ancestry contains a repeated snapshot digest")
             snapshots[parent_digest] = parent
+            if parent_version > 1:
+                add_review_sibling(parent)
             child = parent
 
         raise MemoryReadError("candidate taxonomy ancestry exceeds its bounded history limit")
