@@ -5113,7 +5113,6 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
 
 
 @pytest.mark.parametrize("state", ["superseded", "proposed"])
-@pytest.mark.parametrize("state", ["superseded", "proposed"])
 def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
     state: str,
 ) -> None:
@@ -5166,15 +5165,6 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     assert after_lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
 
 
-@pytest.mark.parametrize(
-    "stale_field",
-    [
-        "event_count",
-        "assignment_event_count",
-        "event_ledger_root_sha256",
-        "lineage_root_content",
-    ],
-)
 @pytest.mark.parametrize(
     "stale_field",
     [
