@@ -654,7 +654,10 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     final_ids = set()
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
-        parsed = parse_markdown(read_markdown_file(source_file), relative_path)
+        parsed = parse_markdown(
+            read_markdown_file(source_file, max_bytes=_MAX_MARKDOWN_DOCUMENT_BYTES),
+            relative_path,
+        )
         nodes = list(parsed.iter_nodes())
         base_ids = {
             node.local_key: deterministic_node_id(namespace, node)
