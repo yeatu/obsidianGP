@@ -278,9 +278,10 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
-            # Interaction transcript streaming accepts dict subclasses, but
-            # never dispatches to their Python overrides. Read only the
-            # underlying built-in dict storage through dict.* methods.
+            if type(item) is not dict:
+                raise CanonicalizationError(
+                    "object must use a built-in JSON object"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
@@ -306,8 +307,11 @@ def _iter_canonical_json_bytes(
             yield emit(b"{")
             pending.append(("dict-next", item, keys, 0))
         elif isinstance(item, list):
-            # As above, use list.__len__/list.__getitem__ below so hostile
-            # __iter__ or __getitem__ overrides cannot affect serialization.
+            if type(item) is not list:
+                raise CanonicalizationError(
+                    "array must use a built-in JSON array"
+                )
+            # Use base-list access for the accepted built-in container.
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
@@ -316,7 +320,11 @@ def _iter_canonical_json_bytes(
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count))
         elif isinstance(item, tuple):
-            # Tuple subclasses are serialized from their native tuple storage.
+            if type(item) is not tuple:
+                raise CanonicalizationError(
+                    "sequence must use a built-in JSON tuple"
+                )
+            # Tuple is a supported canonical sequence value.
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
