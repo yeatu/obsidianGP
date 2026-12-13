@@ -141,6 +141,9 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             pending.append(("value", item, (current_path, f"[{index}]"), depth + 1))
             continue
 
+        if kind != "value":
+            raise AssertionError("unknown Unicode preflight task")
+        _kind, current, current_path, depth = task
         if isinstance(current, str):
             if not unicodedata.is_normalized("NFC", current):
                 location = _format_unicode_path(current_path)
