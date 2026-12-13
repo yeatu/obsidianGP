@@ -1267,6 +1267,30 @@ class EventLedgerStreamAuditError(EventLedgerIndexError):
 
 
 
+def _build_taxonomy_facet_index(
+    taxonomy: Mapping[str, Any],
+) -> dict[str, Mapping[str, Any]]:
+    """Build one immutable-snapshot facet lookup for the streaming Auditor."""
+    facets = taxonomy.get("facets")
+    if not isinstance(facets, list):
+        raise EventLedgerStreamAuditError(
+            "event-time taxonomy facets are not a canonical array"
+        )
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for facet in facets:
+        if not isinstance(facet, Mapping):
+            raise EventLedgerStreamAuditError(
+                "event-time taxonomy contains a malformed facet definition"
+            )
+        facet_id = facet.get("facet_id")
+        if not isinstance(facet_id, str) or not facet_id or facet_id in indexed:
+            raise EventLedgerStreamAuditError(
+                "event-time taxonomy contains a missing or duplicate facet ID"
+            )
+        indexed[facet_id] = facet
+    return indexed
+
+
 def _encode_event_ledger_audit_cursor(payload: Mapping[str, Any]) -> str:
     """Encode a canonical, untrusted Mode A replay cursor."""
     raw = canonical_json_bytes(dict(payload))
@@ -2620,6 +2644,21 @@ def audit_event_ledger_stream(
     timeline_taxonomy: dict[str, Any] | None = None
     timeline_taxonomy_digest: str | None = None
     timeline_taxonomy_path: str | None = None
+    timeline_facet_index_digest: str | None = None
+    timeline_facet_index: dict[str, Mapping[str, Any]] = {}
+
+    def facet_for_event_time_taxonomy(facet_id: Any) -> Mapping[str, Any] | None:
+        nonlocal timeline_facet_index_digest, timeline_facet_index
+        if not isinstance(facet_id, str) or not facet_id:
+            return None
+        if timeline_taxonomy is None or timeline_taxonomy_digest is None:
+            raise EventLedgerStreamAuditError(
+                "event-time taxonomy is unavailable for facet-assignment validation"
+            )
+        if timeline_facet_index_digest != timeline_taxonomy_digest:
+            timeline_facet_index = _build_taxonomy_facet_index(timeline_taxonomy)
+            timeline_facet_index_digest = timeline_taxonomy_digest
+        return timeline_facet_index.get(facet_id)
     taxonomy_snapshot_paths: set[str] = set()
     taxonomy_snapshots_verified = 0
     taxonomy_snapshot_file_count: int | None = None
@@ -3186,12 +3225,8 @@ def audit_event_ledger_stream(
                             f"facet-assignment event {sequence} lineage membership failed: {exc}"
                         ) from exc
 
-                    facet = next(
-                        (
-                            item for item in timeline_taxonomy.get("facets", [])
-                            if item.get("facet_id") == payload_record.get("facet_id")
-                        ),
-                        None,
+                    facet = facet_for_event_time_taxonomy(
+                        payload_record.get("facet_id")
                     )
                     if not isinstance(facet, Mapping):
                         raise EventLedgerStreamAuditError(
