@@ -267,8 +267,6 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
-            if type(item) is not dict:
-                raise CanonicalizationError("objects must use built-in dict containers")
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
@@ -294,8 +292,6 @@ def _iter_canonical_json_bytes(
             yield emit(b"{")
             pending.append(("dict-next", item, keys, 0))
         elif isinstance(item, list):
-            if type(item) is not list:
-                raise CanonicalizationError("arrays must use built-in list containers")
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
@@ -304,8 +300,6 @@ def _iter_canonical_json_bytes(
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count))
         elif isinstance(item, tuple):
-            if type(item) is not tuple:
-                raise CanonicalizationError("sequences must use built-in tuple containers")
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
