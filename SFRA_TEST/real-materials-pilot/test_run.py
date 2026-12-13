@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
+import pytest
 import runpy
 
 
@@ -10,6 +12,30 @@ _RUNNER_NAMESPACE = runpy.run_path(str(_RUNNER))
 extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
+list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
+
+
+def test_list_markdown_files_rejects_nested_file_symlink(tmp_path: Path) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    outside_file = tmp_path / "outside.md"
+    outside_file.write_text("must not be read", encoding="utf-8")
+    (source_root / "linked.md").symlink_to(outside_file)
+
+    with pytest.raises(PilotFailure, match="symbolic link"):
+        list_markdown_files(source_root)
+
+
+def test_list_markdown_files_rejects_nested_directory_symlink(tmp_path: Path) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (outside_dir / "outside.md").write_text("must not be read", encoding="utf-8")
+    (source_root / "linked-dir").symlink_to(outside_dir, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="symbolic link"):
+        list_markdown_files(source_root)
 
 
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
