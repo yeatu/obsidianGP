@@ -198,6 +198,19 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     code_preflight = workflow[verify_code:setup]
     assert "test \"$(git rev-parse HEAD)\" = \"$CODE_SHA\"" in code_preflight
     assert 'test ! -e "ГП"' in code_preflight
+    provenance_start = workflow.index(
+        "- name: Verify source SHA belongs to canonical main history"
+    )
+    provenance = workflow[provenance_start:source_checkout]
+    assert provenance_start < source_checkout
+    assert "if: github.event_name == 'workflow_dispatch'" in provenance
+    assert "actions/github-script@v7" in provenance
+    assert '"GET /repos/{owner}/{repo}/compare/{base}...{head}"' in provenance
+    assert "base: sourceSha" in provenance
+    assert 'head: "main"' in provenance
+    assert 'data.behind_by !== 0' in provenance
+    assert "data.base_commit?.sha !== sourceSha" in provenance
+
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
