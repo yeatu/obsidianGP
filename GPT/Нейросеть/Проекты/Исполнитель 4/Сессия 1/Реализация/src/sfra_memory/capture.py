@@ -442,9 +442,6 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 state snapshot is incomplete")
     if not callable(verify_state):
         raise CaptureError("trusted E1 verify_state callback is required")
-    verified = verify_state(root)
-    if not isinstance(verified, Mapping):
-        raise CaptureError("E1 verifier did not return a manifest mapping")
     try:
         manifest_bytes = _read_regular_file(
             manifest_path,
@@ -454,6 +451,14 @@ def build_e1_index_snapshot_request(
     except MemoryWriteRequestError:
         raise CaptureError("E1 manifest is unsafe or exceeds the configured size limit") from None
     try:
+        database_bytes = _read_regular_file(
+            database_path,
+            root,
+            max_bytes=MAX_PAYLOAD_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError("E1 database is unsafe or exceeds the configured size limit") from None
+    try:
         manifest = json.loads(
             manifest_bytes.decode("utf-8", errors="strict"),
             object_pairs_hook=_reject_duplicate_manifest_pairs,
@@ -462,9 +467,11 @@ def build_e1_index_snapshot_request(
         raise CaptureError(
             "E1 manifest is not valid UTF-8 JSON or exceeds parser bounds"
         ) from None
+    verified = verify_state(root)
+    if not isinstance(verified, Mapping):
+        raise CaptureError("E1 verifier did not return a manifest mapping")
     if not isinstance(manifest, dict) or dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
-    database_bytes = database_path.read_bytes()
     database_digest = content_digest(database_bytes)
     if manifest.get("database_sha256") != database_digest:
         raise CaptureError("E1 database bytes do not match the verified manifest")

@@ -2475,6 +2475,245 @@ def test_v2_writer_keeps_new_nodes_in_the_existing_one_level_sharded_layout():
     assert page["items"] == [result.object_sha256]
 
 
+
+
+
+def test_v3_high_level_record_mapping_copy_stops_at_member_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS",
+        3,
+    )
+
+    class OversizedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated_keys: list[str] = []
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            for index in range(100):
+                key = f"field-{index}"
+                self.iterated_keys.append(key)
+                yield key
+
+        def __len__(self) -> int:
+            raise AssertionError("bounded mapping copy must not trust caller-reported length")
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            return len(self.read_keys)
+
+    source = OversizedMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    # The iterator yields one look-ahead key so the helper can detect overflow,
+    # but it never reads or retains that key's value.
+    assert source.iterated_keys == ["field-0", "field-1", "field-2", "field-3"]
+    assert source.read_keys == ["field-0", "field-1", "field-2"]
+
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected_reads"),
+    [
+        (("field", "field"), ["field"]),
+        ((1,), []),
+    ],
+)
+def test_v3_high_level_record_mapping_copy_rejects_duplicate_and_non_string_keys(
+    keys,
+    expected_reads,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class InvalidMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield from keys
+
+        def __len__(self) -> int:
+            raise AssertionError("bounded mapping copy must not trust caller-reported length")
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "value"
+
+    source = InvalidMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    assert source.read_keys == expected_reads
+
+
+def test_v3_high_level_record_mapping_copy_rejects_duplicate_serialized_str_subclass_keys() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class AdversarialString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    first = AdversarialString("field")
+    second = AdversarialString("field")
+
+    class DuplicateSerializedKeyMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self) -> int:
+            raise AssertionError("bounded mapping copy must not trust caller-reported length")
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "value"
+
+    source = DuplicateSerializedKeyMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    # The second key is rejected from its canonical textual identity before
+    # invoking caller-controlled __getitem__ a second time.
+    assert source.read_keys == [first]
+
+
+def test_v3_high_level_record_mapping_bounds_str_subclass_key_copy_before_materialization() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class OversizedString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    oversized_key = OversizedString("x" * store_module.MAX_BLOB_BYTES)
+
+    class OversizedKeyMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield oversized_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "value"
+
+    source = OversizedKeyMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    assert source.read_keys == []
+
+
+def test_streaming_encoder_rejects_duplicate_serialized_str_subclass_keys_in_nested_objects() -> None:
+    import sfra_memory.store as store_module
+
+    class AdversarialString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    first = AdversarialString("nested-field")
+    second = AdversarialString("nested-field")
+    nested = {first: "first", second: "second"}
+
+    # The top-level record copy is intentionally shallow. The streaming
+    # encoder must therefore enforce unique serialized key names at every
+    # nested object boundary, not only on its copied root mapping.
+    with pytest.raises(
+        store_module.CanonicalizationError,
+        match="object has duplicate serialized keys",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                {"nested": nested},
+                maximum_bytes=1024,
+            )
+        )
+
+
+def test_streaming_encoder_rejects_oversized_integer_before_decimal_materialization(
+    monkeypatch,
+) -> None:
+    import sys
+    import sfra_memory.store as store_module
+
+    get_limit = getattr(sys, "get_int_max_str_digits", None)
+    set_limit = getattr(sys, "set_int_max_str_digits", None)
+    if not callable(get_limit) or not callable(set_limit):
+        pytest.skip("runtime does not expose the configurable integer string conversion limit")
+
+    previous_limit = get_limit()
+    conversion_attempts: list[object] = []
+    try:
+        # Remove CPython's unrelated decimal-conversion guard so this test proves
+        # that the streaming encoder rejects the value using bit_length alone.
+        set_limit(0)
+
+        original_dumps = json.dumps
+
+        class InstrumentedJson:
+            @staticmethod
+            def dumps(value, *args, **kwargs):
+                if type(value) is int:
+                    conversion_attempts.append(value.bit_length())
+                    raise AssertionError("json.dumps must not materialize the oversized integer")
+                return original_dumps(value, *args, **kwargs)
+
+        # Replace only the Store module's JSON dependency. Do not mutate the
+        # process-global json module used by unrelated tests or worker threads.
+        monkeypatch.setattr(store_module, "json", InstrumentedJson)
+        oversized_integer = 10 ** 100_000
+
+        with pytest.raises(
+            MemoryStoreError,
+            match="synthetic integer byte limit",
+        ):
+            list(
+                store_module._iter_canonical_json_bytes(
+                    {"value": oversized_integer},
+                    maximum_bytes=512,
+                    maximum_bytes_error="synthetic integer byte limit",
+                )
+            )
+
+        assert conversion_attempts == []
+    finally:
+        set_limit(previous_limit)
+
+
 def test_v2_high_level_interaction_rejects_deeply_nested_entries_before_commit() -> None:
     port = make_v2_fake_port()
     original_head = port.head

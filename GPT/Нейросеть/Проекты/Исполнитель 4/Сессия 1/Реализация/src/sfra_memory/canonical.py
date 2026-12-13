@@ -13,9 +13,27 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
+def _format_path(path_node: tuple[Any, str]) -> str:
+    """Materialize a linked JSON path only when an error needs to report it."""
+    segments: list[str] = []
+    current: tuple[Any, str] | None = path_node
+    while current is not None:
+        parent, segment = current
+        segments.append(segment)
+        current = parent
+    segments.reverse()
+    return "".join(segments)
+
+
 def _check_unicode(value: Any, path: str = "$") -> None:
-    """Validate nested strings and keys without consuming Python call-stack depth."""
-    pending: list[tuple[str, Any, str]] = [("value", value, path)]
+    """Validate nested strings and keys without consuming Python call-stack depth.
+
+    Paths are parent-linked nodes rather than repeatedly concatenated strings.
+    This keeps a deeply nested value's retained diagnostic state O(depth);
+    the complete path is rendered only if a validation error is raised.
+    """
+    root_path: tuple[Any, str] = (None, path)
+    pending: list[tuple[str, Any, tuple[Any, str]]] = [("value", value, root_path)]
     visited_containers: set[int] = set()
     while pending:
         kind, current, current_path = pending.pop()
@@ -28,10 +46,10 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             pending.append(("mapping", iterator, current_path))
             if not isinstance(key, str):
                 raise CanonicalizationError(
-                    f"{current_path} has a non-string object key"
+                    f"{_format_path(current_path)} has a non-string object key"
                 )
-            pending.append(("value", item, f"{current_path}.{key}"))
-            pending.append(("value", key, f"{current_path}.<key>"))
+            pending.append(("value", item, (current_path, f".{key}")))
+            pending.append(("value", key, (current_path, ".<key>")))
             continue
         if kind == "sequence":
             iterator = current
@@ -40,17 +58,17 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             except StopIteration:
                 continue
             pending.append(("sequence", iterator, current_path))
-            pending.append(("value", item, f"{current_path}[{index}]"))
+            pending.append(("value", item, (current_path, f"[{index}]")))
             continue
 
         if isinstance(current, str):
             if current != unicodedata.normalize("NFC", current):
                 raise CanonicalizationError(
-                    f"{current_path} must use Unicode NFC normalization"
+                    f"{_format_path(current_path)} must use Unicode NFC normalization"
                 )
             if any(unicodedata.category(char) == "Cs" for char in current):
                 raise CanonicalizationError(
-                    f"{current_path} contains an unpaired surrogate"
+                    f"{_format_path(current_path)} contains an unpaired surrogate"
                 )
         elif isinstance(current, Mapping):
             identity = id(current)

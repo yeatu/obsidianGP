@@ -20,6 +20,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.write_request import MAX_PAYLOAD_BYTES
 
 
 def _source_binding(**extra):
@@ -476,3 +477,32 @@ def test_e1_snapshot_adapter_bounds_manifest_bytes_before_reading(tmp_path) -> N
             source_binding=_source_binding(),
             verify_state=lambda _root: {},
         )
+
+def test_e1_snapshot_adapter_bounds_database_bytes_before_verification(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_text("{}", encoding="utf-8")
+    database_path = state / "structure.sqlite3"
+    with database_path.open("wb") as handle:
+        handle.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    verifier_called = False
+
+    def verify_state(_root):
+        nonlocal verifier_called
+        verifier_called = True
+        return {}
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 database is unsafe or exceeds the configured size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-database",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=verify_state,
+        )
+
+    # The size gate runs before handing the state directory to the verifier.
+    assert verifier_called is False

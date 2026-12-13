@@ -70,3 +70,36 @@ def test_canonical_json_detects_cycles_after_iterative_preflight() -> None:
         match="cannot be encoded as canonical UTF-8 JSON",
     ):
         canonical_json_bytes(root)
+
+def test_canonical_json_defers_deep_diagnostic_path_materialization(monkeypatch) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    depth = 2_500
+    root: dict[object, object] = {}
+    current = root
+    for _ in range(depth):
+        child: dict[object, object] = {}
+        current["nested"] = child
+        current = child
+    current[1] = "invalid key"
+
+    rendered_path_depths: list[int] = []
+    original_format_path = canonical_module._format_path
+
+    def observe_linked_path(path_node):
+        node_count = 0
+        node = path_node
+        while node is not None:
+            node, _segment = node
+            node_count += 1
+        rendered_path_depths.append(node_count)
+        return original_format_path(path_node)
+
+    monkeypatch.setattr(canonical_module, "_format_path", observe_linked_path)
+
+    with pytest.raises(CanonicalizationError, match="non-string object key"):
+        canonical_module._check_unicode(root)
+
+    # One parent-linked segment per nesting level plus the root. The path
+    # string is joined once at the point where the error needs to report it.
+    assert rendered_path_depths == [depth + 1]

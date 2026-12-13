@@ -240,27 +240,33 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
-    class MutatingEntry(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.content_reads = 0
-
-        def __getitem__(self, key):
-            value = dict.__getitem__(self, key)
-            if key == "content":
-                self.content_reads += 1
-                if self.content_reads > 1:
-                    # Same encoded byte length, different transcript bytes.
-                    return "y" * len(value)
-            return value
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
     entry = dict(interaction["entries"][0])
     entry["content"] = "x" * 300_000
-    interaction["entries"] = [MutatingEntry(entry)]
+    interaction["entries"] = [entry]
+    original_encoder = store_module._iter_canonical_json_bytes
+    encoder_passes = 0
+
+    def mutate_before_second_pass(values, *, maximum_bytes=None):
+        nonlocal encoder_passes
+        encoder_passes += 1
+        if encoder_passes == 2:
+            # Mutate the underlying built-in dict storage, not a subclass
+            # override that the canonical encoder deliberately bypasses.
+            current = values[0]["content"]
+            values[0]["content"] = "y" * len(current)
+        yield from original_encoder(values, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_before_second_pass,
+    )
 
     with pytest.raises(
         MemoryStoreError,
@@ -274,12 +280,11 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
             created_at=interaction["created_at"],
         )
 
-    assert interaction["entries"][0].content_reads == 2
+    assert encoder_passes == 2
+    assert interaction["entries"][0]["content"] == "y" * 300_000
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
-
-
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
 
@@ -677,6 +682,12 @@ def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_root
     assert len(port.snapshots) == 2
     snapshot = port.snapshots[result.commit_sha]
     assert result.object_path in snapshot
+    stored_record = json.loads(snapshot[result.object_path])
+    assert stored_record["interaction_id"] == logical_record_id(
+        stored_record,
+        "interaction_id",
+    )
+    assert snapshot[result.object_path] == canonical_json_bytes(stored_record)
     assert result.object_path == (
         f"memory/v1/objects/sha256/{result.object_sha256.split(':', 1)[1]}.json"
     )
@@ -819,6 +830,350 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
 
     assert port.head == before == first.commit_sha
     assert len(port.snapshots) == 2
+
+def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated = 0
+
+        def __iter__(self):
+            for index in range(5):
+                self.iterated += 1
+                yield f"k{index:x}"
+
+        def __getitem__(self, key):
+            return 0
+
+        def __len__(self):
+            return 1
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            record,
+            event_id="store-v3-high-level-interaction-mapping-bound",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert record.iterated == 4
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated = 0
+
+        def __iter__(self):
+            for index in range(5):
+                self.iterated += 1
+                yield f"k{index:x}"
+
+        def __getitem__(self, key):
+            return 0
+
+        def __len__(self):
+            return 1
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_artifact_payload_v3(
+            record,
+            b"synthetic artifact bytes",
+            event_id="store-v3-high-level-artifact-mapping-bound",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert record.iterated == 4
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_store_bounds_caller_record_mapping_before_copying():
+    from collections.abc import Mapping
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated = 0
+
+        def __iter__(self):
+            for index in range(60_000):
+                self.iterated += 1
+                yield f"field-{index}"
+
+        def __getitem__(self, key):
+            return 0
+
+        def __len__(self):
+            # A caller-controlled Mapping may under-report its size.
+            return 1
+
+    record = OversizedRecord()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-bounds-caller-record-mapping",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert record.iterated == 50_001
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_store_bounds_caller_payload_mapping_before_copying():
+    from collections.abc import Mapping
+
+    payload = b"synthetic artifact payload"
+    payload_digest = content_digest(payload)
+    payload_path = payload_chunk_path(
+        "artifacts",
+        payload_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=payload_digest,
+        byte_size=len(payload),
+        parts=[
+            PayloadChunkManifestPart(
+                path=payload_path,
+                sha256=payload_digest,
+                byte_size=len(payload),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+    )
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-11T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+
+    class OversizedMapping(Mapping):
+        def __init__(self):
+            self.iterated = 0
+
+        def __iter__(self):
+            for index in range(60_000):
+                self.iterated += 1
+                yield f"untrusted/{index}"
+
+        def __getitem__(self, key):
+            return b"x"
+
+        def __len__(self):
+            # Deliberately lie so a len()-only preflight cannot avoid testing
+            # the bounded iterator traversal.
+            return 1
+
+    additional = OversizedMapping()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object set exceeds its hard item limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="computation_artifact",
+            event_id="store-v3-bounds-additional-object-mapping",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+            additional_objects=additional,
+        )
+
+    assert additional.iterated == 50_001
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_store_rejects_duplicate_normalized_additional_payload_paths() -> None:
+    from collections.abc import Mapping
+
+    payload = b"synthetic artifact payload for duplicate normalized paths"
+    payload_digest = content_digest(payload)
+    payload_path = payload_chunk_path(
+        "artifacts",
+        payload_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=payload_digest,
+        byte_size=len(payload),
+        parts=[
+            PayloadChunkManifestPart(
+                path=payload_path,
+                sha256=payload_digest,
+                byte_size=len(payload),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+    )
+
+    class AdversarialString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    first = AdversarialString(payload_path)
+    second = AdversarialString(payload_path)
+
+    class DuplicatePathMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-11T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+    additional = DuplicatePathMapping()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object mapping contains a duplicate path",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="computation_artifact",
+            event_id="store-v3-duplicate-normalized-additional-payload-paths",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+            additional_objects=additional,
+        )
+
+    assert additional.read_keys == [first]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+    oversized_path = AdversarialString("x" * 129)
+
+    class OversizedPathMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield oversized_path
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    oversized = OversizedPathMapping()
+    oversized_port = _candidate_port()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload chunks must map bounded canonical paths",
+    ):
+        MemoryStore(oversized_port).append_record_v3(
+            record,
+            record_kind="computation_artifact",
+            event_id="store-v3-oversized-additional-payload-path",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+            additional_objects=oversized,
+        )
+
+    assert oversized.read_keys == []
+    assert oversized_port.commits == 0
+    assert len(oversized_port.snapshots) == 1
+
 
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     port = _candidate_port()
@@ -9995,6 +10350,8 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(m
         proposed.commit_sha,
         writer,
     )
+    # Chunked payload verification may clear this index inside an EventRecord;
+    # the replay boundary must still clear it at least once per EventRecord.
     assert len(cache_state_after_clear) - clear_count_before_second_replay >= writer.event_count
     assert len(referenced_paths) == 2
     assert replayed_taxonomy["version"] == 2
@@ -10931,3 +11288,577 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    import builtins
+
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    value = {f"field-{index}": 0 for index in range(64)}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        original_list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
+
+    assert key_list_materializations == 0
+
+def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materialization(monkeypatch):
+    import sys
+
+    from sfra_memory import store as store_module
+
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("CPython integer conversion digit guard is unavailable")
+
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        # The production process normally has a finite digit guard. Disable it
+        # to prove the encoder's own byte ceiling does not depend on that global
+        # interpreter setting before it can reject a very large integer.
+        sys.set_int_max_str_digits(0)
+        oversized = int("9" * (MAX_BLOB_BYTES + 128))
+        original_dumps = store_module.json.dumps
+
+        def reject_integer_materialization(value, *args, **kwargs):
+            if isinstance(value, int) and not isinstance(value, bool):
+                raise AssertionError(
+                    "oversized integer reached decimal-string materialization"
+                )
+            return original_dumps(value, *args, **kwargs)
+
+        monkeypatch.setattr(
+            store_module.json,
+            "dumps",
+            reject_integer_materialization,
+        )
+        with pytest.raises(
+            MemoryStoreError,
+            match="record exceeds the configured object size limit",
+        ):
+            list(
+                store_module._iter_canonical_json_bytes(
+                    oversized,
+                    maximum_bytes=MAX_BLOB_BYTES,
+                    maximum_bytes_error=(
+                        "record exceeds the configured object size limit"
+                    ),
+                )
+            )
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+
+def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    value = {"before": 1}
+    fragments = iter(store_module._iter_canonical_json_bytes(value))
+    assert next(fragments) == b"{"
+
+    # Replace one key without changing mapping cardinality after the sorted
+    # key snapshot was created. The active pass must fail closed.
+    value.pop("before")
+    value["after"] = 1
+    with pytest.raises(
+        CanonicalizationError,
+        match="object keys changed during canonical JSON serialization",
+    ):
+        list(fragments)
+
+
+def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    value = [1]
+    fragments = iter(store_module._iter_canonical_json_bytes(value))
+    assert next(fragments) == b"["
+
+    value.append(2)
+    with pytest.raises(
+        CanonicalizationError,
+        match="array changed size during canonical JSON serialization",
+    ):
+        list(fragments)
+
+
+
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization(monkeypatch):
+    import builtins
+
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single enormous key can exceed the entire object budget even when the
+    # member count is one; reject it without allocating the keys list.
+    value = {"k" * 1024: 0}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        original_list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
+
+    assert key_list_materializations == 0
+
+
+def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    depth = 3000
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(depth):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+    # Build the expected canonical byte stream independently. CPython's
+    # json.dumps intentionally has a much smaller recursion bound, so using
+    # canonical_json_bytes here would test that unrelated limit instead of the
+    # iterative streaming encoder.
+    expected_parts = [b'[{"entry_type":"message","nested":']
+    for index in reversed(range(depth)):
+        expected_parts.extend((
+            b'{"level":',
+            str(index).encode("ascii"),
+            b',"nested":',
+        ))
+    expected_parts.append(b'{"leaf":"canonical"}')
+    expected_parts.extend([b"}"] * depth)
+    expected_parts.append(b"}]")
+    expected = b"".join(expected_parts)
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == expected
+
+
+def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
+
+
+def test_v3_streaming_encoder_matches_canonical_json_for_string_key_subclasses():
+    from sfra_memory import store as store_module
+
+    class CanonicalKey(str):
+        def __len__(self):
+            raise AssertionError("string subclass __len__ must not be called")
+
+        def __iter__(self):
+            raise AssertionError("string subclass __iter__ must not be called")
+
+        def __lt__(self, other):
+            # Deliberately reverse the caller-visible ordering. The encoder
+            # must still use the builtin string value for canonical sorting.
+            return str.__gt__(self, other)
+
+    value = {
+        CanonicalKey("zeta"): 1,
+        CanonicalKey("alpha"): {"nested": "value"},
+    }
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == canonical_json_bytes({
+        "alpha": {"nested": "value"},
+        "zeta": 1,
+    })
+
+
+
+def test_v3_streaming_encoder_rejects_excessive_container_depth():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    nested = []
+    for _ in range(store_module._MAX_STREAMING_JSON_DEPTH + 1):
+        nested = [nested]
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="JSON nesting exceeds the configured streaming depth limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                nested,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
+
+
+
+def test_v3_streaming_encoder_allows_shared_acyclic_containers():
+    from sfra_memory import store as store_module
+
+    shared = {"nested": ["value", {"number": 7}]}
+    value = [shared, shared]
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == canonical_json_bytes(value)
+
+
+def test_v3_streaming_encoder_rejects_cyclic_list_containers():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic = []
+    cyclic.append(cyclic)
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="circular JSON container reference",
+    ):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=1024))
+
+def test_v3_high_level_interaction_normalizes_record_object_recursion_before_commit() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+
+    # Transcript sizing and logical-ID hashing are iterative, but final record
+    # materialization intentionally retains the shared canonical serializer's
+    # recursion boundary. It must fail closed before any candidate commit.
+    nested: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(1_500):
+        nested = {"value": nested}
+    interaction["entries"] = [{
+        "entry_type": "message",
+        "nested": nested,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-record-identity-recursion-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_normalizes_record_object_recursion_before_commit() -> None:
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    nested: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(1_500):
+        nested = {"value": nested}
+    record["entries"] = [{
+        "entry_type": "message",
+        "nested": nested,
+    }]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-direct-record-identity-recursion-before-commit",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_sorts_string_subclass_keys_by_builtin_value():
+    from sfra_memory import store as store_module
+
+    class OrderedKey(str):
+        def __lt__(self, other):
+            raise AssertionError("string subclass __lt__ must not control canonical key order")
+
+        def __str__(self):
+            raise AssertionError("string subclass __str__ must not control canonical key order")
+
+    value = {
+        OrderedKey("zeta"): 1,
+        OrderedKey("alpha"): 2,
+    }
+
+    assert b"".join(
+        store_module._iter_canonical_json_bytes(value)
+    ) == b'{"alpha":2,"zeta":1}'
+
+def test_v3_direct_record_append_preflights_object_size_before_canonical_materialization(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_writer
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["oversized_extension"] = "x" * (MAX_BLOB_BYTES + 1)
+
+    def unexpected_materialization(*_args, **_kwargs):
+        pytest.fail("oversized record reached the materializing canonical serializer")
+
+    monkeypatch.setattr(v3_writer, "canonical_json_bytes", unexpected_materialization)
+    monkeypatch.setattr(v3_writer, "logical_record_id", unexpected_materialization)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-oversized-record-preflight-before-canonical-bytes",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_rejects_logical_id_overhead_at_blob_boundary() -> None:
+    from sfra_memory.canonical import canonical_json_bytes
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["oversized_extension"] = ""
+    unsigned_size = len(canonical_json_bytes(record))
+    assert unsigned_size < MAX_BLOB_BYTES
+
+    # The unsigned identity payload is exactly at the Blob cap. Adding the
+    # fixed logical-ID member pushes the final EventRecord over the cap.
+    record["oversized_extension"] = "x" * (MAX_BLOB_BYTES - unsigned_size)
+    assert len(canonical_json_bytes(record)) == MAX_BLOB_BYTES
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-record-logical-id-overhead-exceeds-blob-cap",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_rejects_nested_mutation_between_id_and_serialization(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["synthetic_extension"] = {"value": "before"}
+    original_encoder = store_module._iter_canonical_json_bytes
+    mutation_seen = False
+
+    def mutate_before_serialization(value, **kwargs):
+        nonlocal mutation_seen
+        if (
+            isinstance(value, dict)
+            and "interaction_id" in value
+            and value.get("synthetic_extension", {}).get("value") == "before"
+            and not mutation_seen
+        ):
+            value["synthetic_extension"]["value"] = "after"
+            mutation_seen = True
+        yield from original_encoder(value, **kwargs)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_before_serialization,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record changed during canonical serialization",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-record-mutated-between-id-and-object-serialization",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert mutation_seen is True
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_direct_record_append_validates_detached_serialized_snapshot(monkeypatch) -> None:
+    port = _candidate_port()
+    record = sample_interaction(content="")
+    record["synthetic_extension"] = {"value": "before"}
+    store = MemoryStore(port)
+    original_validate = store._schema_validate
+    validated_values = []
+
+    def mutate_external_record_before_validation(
+        head,
+        schema_name,
+        validated_record,
+        *,
+        validate_facet_semantics=True,
+    ):
+        # Model the caller mutating its original nested object after immutable
+        # object bytes exist but before exact-commit schema validation starts.
+        record["synthetic_extension"]["value"] = "after"
+        validated_values.append(
+            validated_record["synthetic_extension"]["value"]
+        )
+        return original_validate(
+            head,
+            schema_name,
+            validated_record,
+            validate_facet_semantics=validate_facet_semantics,
+        )
+
+    monkeypatch.setattr(
+        store,
+        "_schema_validate",
+        mutate_external_record_before_validation,
+    )
+    result = store.append_record_v3(
+        record,
+        record_kind="interaction_record",
+        event_id="store-v3-detached-snapshot-before-schema-validation",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+        target_type="interaction",
+    )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert record["synthetic_extension"]["value"] == "after"
+    assert validated_values == ["before"]
+    assert stored["synthetic_extension"]["value"] == "before"
+
+
+def test_v3_direct_record_append_bounds_mutation_before_object_materialization(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["synthetic_extension"] = {"value": "before"}
+    original_encoder = store_module._iter_canonical_json_bytes
+    mutation_seen = False
+
+    def enlarge_before_serialization(value, **kwargs):
+        nonlocal mutation_seen
+        if (
+            isinstance(value, dict)
+            and "interaction_id" in value
+            and value.get("synthetic_extension", {}).get("value") == "before"
+            and not mutation_seen
+        ):
+            value["synthetic_extension"]["value"] = "x" * (MAX_BLOB_BYTES + 1)
+            mutation_seen = True
+        yield from original_encoder(value, **kwargs)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        enlarge_before_serialization,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-record-growth-before-bounded-materialization",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert mutation_seen is True
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+

@@ -600,3 +600,214 @@ def test_sensitive_value_scanner_still_rejects_secrets_in_deep_nested_values() -
 
     with pytest.raises(MemoryWriteRequestError, match="credential-like field"):
         _scan_sensitive_value(root)
+
+def test_regular_file_reader_fails_closed_without_race_safe_open_capabilities(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+
+    opened = False
+    original_open = write_request_module.os.open
+
+    def observe_open(*args, **kwargs):
+        nonlocal opened
+        opened = True
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(write_request_module, "_SUPPORTS_OPEN_DIR_FD", False)
+    monkeypatch.setattr(write_request_module.os, "open", observe_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="cannot be opened safely on this platform",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert opened is False
+
+
+def test_regular_file_reader_rejects_growth_after_size_preflight(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"1234")
+
+    original_fdopen = write_request_module.os.fdopen
+
+    def grow_before_read(descriptor, mode, *, closefd=True):
+        with target.open("ab") as writer:
+            writer.write(b"5678")
+        return original_fdopen(descriptor, mode, closefd=closefd)
+
+    monkeypatch.setattr(write_request_module.os, "fdopen", grow_before_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed while being read",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=4)
+
+
+def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    original_open = write_request_module.os.open
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        if Path(path) == Path("payload.bin") and kwargs.get("dir_fd") is not None:
+            target.unlink()
+            target.symlink_to(outside)
+        return original_open(path, flags, *args, **kwargs)
+
+    from pathlib import Path
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+def test_regular_file_reader_rejects_parent_directory_symlink_swap(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (nested / "payload.bin").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload.bin").write_bytes(b"outside")
+
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_parent_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == Path("nested") and kwargs.get("dir_fd") is not None and not swapped:
+            nested.rename(root / "nested-original")
+            nested.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_parent_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(
+            nested / "payload.bin",
+            root,
+            max_bytes=16,
+        )
+
+    assert swapped is True
+
+def test_regular_file_reader_fails_closed_without_safe_directory_descriptors(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"synthetic")
+
+    def unexpected_open(*_args, **_kwargs):
+        pytest.fail("path-based fallback must not open an inbox file")
+
+    monkeypatch.setattr(write_request_module, "_SUPPORTS_OPEN_DIR_FD", False)
+    monkeypatch.setattr(write_request_module.os, "open", unexpected_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input cannot be opened safely on this platform",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+@pytest.mark.parametrize(
+    ("missing_flag", "flag_value"),
+    [
+        ("O_NOFOLLOW", None),
+        ("O_NOFOLLOW", 0),
+        ("O_DIRECTORY", None),
+        ("O_DIRECTORY", 0),
+    ],
+)
+def test_openat_capability_requires_each_race_safe_flag(
+    missing_flag: str,
+    flag_value: int | None,
+) -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd={synthetic_open},
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+    )
+    if flag_value is None:
+        delattr(platform, missing_flag)
+    else:
+        setattr(platform, missing_flag, flag_value)
+
+    assert write_request_module._supports_open_dir_fd(platform) is False
+
+
+def test_openat_capability_requires_dir_fd_support_even_with_both_flags() -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd=set(),
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+    )
+    assert write_request_module._supports_open_dir_fd(platform) is False
+
+
+def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd={synthetic_open},
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+    )
+    assert write_request_module._supports_open_dir_fd(platform) is True
+

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
+import hashlib
 import json
 import re
 from importlib.resources import files as resource_files
@@ -18,7 +19,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
 from .audit_contract import (
     MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
     MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
@@ -134,6 +135,7 @@ _KIND_METADATA = {
 }
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
+_MAX_V3_INPUT_MAPPING_ITEMS = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,14 +579,49 @@ def _prepare_payload(
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
-    extras = dict(additional_objects or {})
-    if len(extras) > 50_000:
-        raise MemoryStoreError("additional payload object set exceeds its hard item limit")
-    for path, chunk in extras.items():
-        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
-            raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
-        if len(chunk) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
+    # Do not call dict(mapping) before enforcing the hard item ceiling. A
+    # caller-controlled Mapping may expose a very large or unbounded iterator;
+    # copy at most the permitted number of entries into the append plan.
+    extras: dict[str, bytes] = {}
+    if additional_objects is not None:
+        try:
+            iterator = iter(additional_objects)
+            for path in iterator:
+                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its hard item limit"
+                    )
+                if not isinstance(path, str) or str.__len__(path) > 106:
+                    raise MemoryStoreError(
+                        "additional payload chunks must map bounded canonical paths to non-empty bytes"
+                    )
+                # Canonical payload chunk paths are at most 106 code points.
+                # Reject longer caller strings before str.__str__ can create a
+                # full-size copy of an untrusted subclass.
+                # Use the exact builtin string value for path identity. str
+                # subclasses may override hashing/equality and otherwise make
+                # repeated textual paths appear distinct in a Python dict.
+                canonical_path = str.__str__(path)
+                if canonical_path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
+                chunk = additional_objects[path]
+                if not isinstance(chunk, bytes) or not chunk:
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                if len(chunk) > MAX_BLOB_BYTES:
+                    raise MemoryStoreError(
+                        "additional payload chunk exceeds the single-blob size limit"
+                    )
+                extras[canonical_path] = chunk
+        except MemoryStoreError:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "additional payload object mapping could not be enumerated safely"
+            ) from None
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
@@ -808,6 +845,7 @@ def append_record_v3(
         IdempotencyConflict,
         MemorySchemaError,
         MemoryStoreError,
+        _iter_canonical_json_bytes,
     )
 
     if (
@@ -850,13 +888,92 @@ def append_record_v3(
     store._parse_time(created_at)
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
-    supplied = dict(record)
-    computed_id = logical_record_id(supplied, id_field)
-    existing_id = supplied.get(id_field)
-    if existing_id is not None and existing_id != computed_id:
-        raise IdempotencyConflict("supplied logical ID does not match the record content")
-    supplied[id_field] = computed_id
-    object_bytes = canonical_json_bytes(supplied)
+    supplied: dict[str, Any] = {}
+    try:
+        # The public API accepts any Mapping, not only a pre-sized dict. Bound
+        # traversal before copying caller-controlled top-level entries.
+        for key in record:
+            if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if not isinstance(key, str) or key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            supplied[key] = record[key]
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping could not be enumerated safely"
+        ) from None
+    try:
+        # Compute the logical ID incrementally under the same 512 KiB object
+        # ceiling used by the final immutable Blob. Do not call
+        # logical_record_id(), which materializes an unbounded JSON byte string.
+        unsigned_record = {
+            key: value for key, value in supplied.items() if key != id_field
+        }
+        identity_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            unsigned_record,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            identity_digest.update(fragment)
+        computed_id = "sha256:" + identity_digest.hexdigest()
+
+        existing_id = supplied.get(id_field)
+        if existing_id is not None and existing_id != computed_id:
+            raise IdempotencyConflict("supplied logical ID does not match the record content")
+        supplied[id_field] = computed_id
+
+        # The caller may mutate nested containers after the identity pass.
+        # Materialize the final object through the same streaming encoder and
+        # enforce the Blob ceiling while bytes are produced, not after an
+        # unbounded canonical_json_bytes() allocation has already happened.
+        object_buffer = bytearray()
+        for fragment in _iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            object_buffer.extend(fragment)
+        object_bytes = bytes(object_buffer)
+
+        # The caller may mutate nested containers between the streaming ID
+        # preflight and final materialization. Re-derive the ID from the exact
+        # serialized bytes so the immutable object cannot carry a stale ID.
+        serialized_record = json.loads(object_bytes.decode("utf-8"))
+        serialized_unsigned = {
+            key: value for key, value in serialized_record.items() if key != id_field
+        }
+        serialized_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            serialized_unsigned,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            serialized_digest.update(fragment)
+        serialized_id = "sha256:" + serialized_digest.hexdigest()
+        if serialized_record.get(id_field) != serialized_id or serialized_id != computed_id:
+            raise MemoryStoreError(
+                "record changed during canonical serialization"
+            )
+        # From this point onward, validate and plan only against the detached
+        # object parsed from the exact immutable bytes. The original caller may
+        # still hold references to nested dict/list values in its input.
+        supplied = serialized_record
+    except (
+        CanonicalizationError,
+        json.JSONDecodeError,
+        RecursionError,
+        UnicodeDecodeError,
+    ):
+        raise MemoryStoreError(
+            "record cannot be canonically serialized within the configured bounds"
+        ) from None
     if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
         raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)

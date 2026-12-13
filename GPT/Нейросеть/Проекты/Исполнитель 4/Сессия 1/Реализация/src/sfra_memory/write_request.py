@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,6 +16,30 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+
+
+def _supports_open_dir_fd(os_module: Any = os) -> bool:
+    """Return whether fd-relative traversal can reject symlinks at every step."""
+    open_function = getattr(os_module, "open", None)
+    supported_dir_fd = getattr(os_module, "supports_dir_fd", ())
+    no_follow_flag = getattr(os_module, "O_NOFOLLOW", None)
+    directory_flag = getattr(os_module, "O_DIRECTORY", None)
+    try:
+        supports_dir_fd = open_function in supported_dir_fd
+    except TypeError:
+        supports_dir_fd = False
+    return (
+        getattr(os_module, "name", None) == "posix"
+        and callable(open_function)
+        and supports_dir_fd
+        and isinstance(no_follow_flag, int)
+        and no_follow_flag != 0
+        and isinstance(directory_flag, int)
+        and directory_flag != 0
+    )
+
+
+_SUPPORTS_OPEN_DIR_FD = _supports_open_dir_fd()
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
@@ -84,6 +110,13 @@ class MemoryWriteRequestError(ValueError):
 
 
 def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
+    # There is no safe path-based fallback: without fd-relative traversal and
+    # both no-follow flags, a checked path can be swapped for a symlink before
+    # open. Fail before opening any file.
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise MemoryWriteRequestError(
+            "inbox input cannot be opened safely on this platform"
+        )
     root_abs = root.absolute()
     root_resolved = root.resolve(strict=True)
     for parent in (root_abs, *root_abs.parents):
@@ -106,10 +139,62 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
     if not resolved.is_file():
         raise MemoryWriteRequestError("inbox input is not a regular file")
-    size = resolved.stat().st_size
-    if size <= 0 or size > max_bytes:
-        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
-    return resolved.read_bytes()
+
+    # On POSIX, pin the root and each child directory with openat/O_NOFOLLOW.
+    # This prevents a checked parent directory from being swapped for a
+    # symlink after the lexical/realpath checks and before the file is opened.
+    directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW
+    root_descriptor = None
+    owned_parent_descriptor = None
+    descriptor = None
+    try:
+        root_descriptor = os.open(root_abs.anchor, directory_flags)
+        for part in root_abs.parts[1:]:
+            next_descriptor = os.open(part, directory_flags, dir_fd=root_descriptor)
+            os.close(root_descriptor)
+            root_descriptor = next_descriptor
+        current_directory = root_descriptor
+        for part in relative.parts[:-1]:
+            next_descriptor = os.open(part, directory_flags, dir_fd=current_directory)
+            if owned_parent_descriptor is not None:
+                os.close(owned_parent_descriptor)
+            owned_parent_descriptor = next_descriptor
+            current_directory = next_descriptor
+        descriptor = os.open(relative.parts[-1], file_flags, dir_fd=current_directory)
+
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if before.st_size <= 0 or before.st_size > max_bytes:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+
+        after = os.fstat(descriptor)
+        if not stat.S_ISREG(after.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if (
+            before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise MemoryWriteRequestError("inbox input changed while being read")
+        if len(data) == 0 or len(data) > max_bytes or len(data) != after.st_size:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+        return data
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be opened or read safely") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if owned_parent_descriptor is not None:
+            os.close(owned_parent_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
 
 
 def _schema() -> dict[str, Any]:
