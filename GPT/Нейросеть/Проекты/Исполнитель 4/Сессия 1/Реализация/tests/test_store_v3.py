@@ -7161,6 +7161,90 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize(
+    "pass_number",
+    [1, 2],
+    ids=["size-and-digest-pass", "chunk-build-pass"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["mapping-delete", "sequence-shrink", "mapping-add", "sequence-append"],
+    ids=[
+        "mapping-key-deletion",
+        "sequence-shrink",
+        "mapping-key-addition",
+        "sequence-append",
+    ],
+)
+def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before_commit(
+    pass_number: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    if pass_number == 2:
+        monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(value, maximum_bytes=maximum_bytes)
+        if calls != pass_number:
+            yield from iterator
+            return
+
+        # The first fragment opens the entries array. For mapping mutations,
+        # the second fragment opens the first entry after its sorted key
+        # snapshot was captured. Suspend the actual encoder at that point so
+        # the caller-owned input changes mid-pass.
+        yield next(iterator)
+        if mutation_kind.startswith("mapping-"):
+            yield next(iterator)
+            if mutation_kind == "mapping-delete":
+                value[0].pop("speaker_id")
+            else:
+                value[0]["late_field"] = "added after key snapshot"
+        elif mutation_kind == "sequence-shrink":
+            value.clear()
+        else:
+            value.append(dict(value[0]))
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+    interaction = sample_interaction(content="bounded transcript mutation regression")
+
+    expected_error = (
+        "interaction transcript changed while bounded size and digest were being measured"
+        if pass_number == 1
+        else "interaction transcript changed while bounded chunks were being built"
+    )
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-transcript-mutation-{pass_number}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == pass_number
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
     from sfra_memory import store as store_module
 
