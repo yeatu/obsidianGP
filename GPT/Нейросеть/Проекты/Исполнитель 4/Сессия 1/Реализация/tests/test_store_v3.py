@@ -10130,3 +10130,152 @@ def test_taxonomy_activation_rejects_naive_or_malformed_timestamps(
 
 
 
+
+
+def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.facet_assignment_lineage import (
+        cardinality_group_key_for_assignment,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-superseded-first-proposal")
+    )
+
+    same_value_successor = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        origin="rule",
+        created_at="2026-12-13T02:01:00Z",
+        supersedes=first["assignment_id"],
+    )
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(
+            same_value_successor,
+            "store-v3-superseded-same-value-successor",
+            actor_type="system",
+            actor_id="synthetic-rule-engine",
+        )
+    )
+
+    supersession_time = "2026-12-13T02:02:00Z"
+    superseded = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="superseded",
+        origin="reviewer",
+        value="artifact.kind.one",
+        created_at=supersession_time,
+        supersedes=same_value_successor["assignment_id"],
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": supersession_time,
+            "outcome": "superseded",
+        },
+    )
+    superseded_result = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-superseded-owner-marker",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    reopened_time = "2026-12-13T02:03:00Z"
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.two",
+        created_at=reopened_time,
+        supersedes=superseded["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-superseded-reopen-with-new-value",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    assert [
+        first_result.sequence,
+        second_result.sequence,
+        superseded_result.sequence,
+        reopened_result.sequence,
+    ] == [1, 2, 3, 4]
+    assert all(
+        result.idempotent_replay is False
+        for result in (
+            first_result,
+            second_result,
+            superseded_result,
+            reopened_result,
+        )
+    )
+
+    sidecar = json.loads(
+        port.read_file(
+            reopened_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 4
+    assert lineage.assignment_id_count == 4
+    assert lineage.reviewed_successor_count == 3
+    assert lineage.cardinality_group_count == 1
+
+    group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
+    assert group_key is not None
+    # Sidecar-v1 keeps its first cardinality representative. The bounded
+    # successor root carries all later state changes and terminal markers.
+    representative = lineage.get_cardinality_representative(group_key)
+    assert representative is not None
+    assert representative.sequence == first_result.sequence
+    assert representative.assignment_sha256 == first_result.object_sha256
+
+    expected_edges = (
+        (first, second_result),
+        (same_value_successor, superseded_result),
+        (superseded, reopened_result),
+    )
+    for predecessor, successor_result in expected_edges:
+        reference = lineage.get_reviewed_successor_reference(
+            predecessor["assignment_id"]
+        )
+        assert reference is not None
+        assert reference.sequence == successor_result.sequence
+        assert reference.assignment_sha256 == successor_result.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        reopened_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 4
+    assert audit.facet_assignment_events_verified == 4
+    assert audit.facet_assignment_reviews_verified == 3
+    assert audit.orphan_facet_assignment_reference_count == 0
