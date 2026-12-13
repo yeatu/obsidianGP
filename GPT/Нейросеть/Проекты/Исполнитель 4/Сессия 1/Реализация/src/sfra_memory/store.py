@@ -761,6 +761,11 @@ class MemoryStore:
                         else None
                     ),
                     use_prior_reference=replay_reference is not None,
+                    event_sequence=(
+                        replay_reference[0]
+                        if replay_reference is not None
+                        else next_sequence
+                    ),
                 )
 
             has_predecessor = assignment.get("supersedes") is not None
