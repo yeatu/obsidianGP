@@ -10642,7 +10642,8 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     )
     assert lineage.assignment_event_count == 4
     assert lineage.assignment_id_count == 4
-    assert lineage.reviewed_successor_count == 3
+    assert lineage.successor_edge_count == 3
+    assert lineage.reviewed_successor_count == 1
     assert lineage.cardinality_group_count == 1
 
     group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
