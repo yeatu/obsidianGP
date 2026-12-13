@@ -2280,7 +2280,8 @@ def _preflight_taxonomy_snapshot_event_references(
 
     if (
         facet_assignment_events_verified != lineage_index.assignment_event_count
-        or facet_assignment_successor_edges_verified != lineage_index.reviewed_successor_count
+        or facet_assignment_successor_edges_verified != lineage_index.successor_edge_count
+        or facet_assignment_reviews_verified != lineage_index.reviewed_successor_count
         or facet_assignment_id_entries_verified != lineage_index.assignment_id_count
         or facet_assignment_cardinality_groups_verified != lineage_index.cardinality_group_count
         or last_facet_assignment_sequence != lineage_index.last_assignment_event_sequence
