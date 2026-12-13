@@ -595,6 +595,14 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
                     )
+                # Use the exact builtin string value for path identity. str
+                # subclasses may override hashing/equality and otherwise make
+                # repeated textual paths appear distinct in a Python dict.
+                canonical_path = str.__str__(path)
+                if canonical_path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
                 chunk = additional_objects[path]
                 if not isinstance(chunk, bytes) or not chunk:
                     raise MemoryStoreError(
@@ -604,11 +612,7 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload chunk exceeds the single-blob size limit"
                     )
-                if path in extras:
-                    raise MemoryStoreError(
-                        "additional payload object mapping contains a duplicate path"
-                    )
-                extras[path] = chunk
+                extras[canonical_path] = chunk
         except MemoryStoreError:
             raise
         except Exception:
