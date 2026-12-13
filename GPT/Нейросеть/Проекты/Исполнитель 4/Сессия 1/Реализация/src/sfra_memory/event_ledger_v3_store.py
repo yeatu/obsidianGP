@@ -2519,14 +2519,18 @@ def propose_taxonomy_v3(
 
             # Ask the existing bootstrap path to reject any assignment history
             # without a sidecar, or to open the exact sidecar if one exists.
+            # The exact taxonomy replay below already visits every EventRecord.
+            # Do not let the lineage helper rescan the history merely to prove
+            # that a missing sidecar has no assignments. An empty index fails
+            # closed at the first unindexed assignment encountered by replay.
             lineage_index = store._load_candidate_facet_assignment_lineage(
                 head,
                 writer._pair,
-                incoming_record_kind="facet_assignment",
+                incoming_record_kind="knowledge_record",
             )
             if lineage_index is None:
-                raise MemoryStoreError(
-                    "candidate taxonomy proposal cannot proceed without a lineage anchor"
+                lineage_index = FacetAssignmentLineageIndex.create_empty(
+                    commit_sha=head,
                 )
             if lineage_index.assignment_id_count != assignment_pointer["count"]:
                 raise MemoryStoreError(
@@ -2994,14 +2998,17 @@ def activate_taxonomy_v3(
                 raise MemoryStoreError(
                     "candidate v3 facet-assignment catalogue pointer is malformed"
                 )
+            # Activation replays every EventRecord below. Avoid a separate
+            # full history scan when no sidecar exists; the bounded replay will
+            # reject the first assignment that lacks its exact sequence ref.
             lineage_index = store._load_candidate_facet_assignment_lineage(
                 head,
                 writer._pair,
-                incoming_record_kind="facet_assignment",
+                incoming_record_kind="knowledge_record",
             )
             if lineage_index is None:
-                raise MemoryStoreError(
-                    "candidate taxonomy activation cannot proceed without a lineage anchor"
+                lineage_index = FacetAssignmentLineageIndex.create_empty(
+                    commit_sha=head,
                 )
             if lineage_index.assignment_id_count != assignment_pointer["count"]:
                 raise MemoryStoreError(
