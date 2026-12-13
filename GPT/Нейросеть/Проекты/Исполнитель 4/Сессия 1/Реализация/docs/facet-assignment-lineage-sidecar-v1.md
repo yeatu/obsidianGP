@@ -32,7 +32,7 @@ All four roots use the persisted `PersistentBPlusTree(kind="mapping")` format, e
 
 1. **Assignment event sequence → reference digest.** Every `facet_assignment` EventRecord must resolve through this mapping.
 2. **Assignment ID → first reference digest.** Repeated EventRecords may reference the same immutable assignment object. A different object under the same logical ID is rejected.
-3. **Predecessor assignment ID → successor reference digest.** Each predecessor may have at most one explicit successor. This mapping includes owner review decisions, owner supersession markers and proposal continuations. A second child is rejected even when the assignment bytes are identical but the event ID or sequence differs.
+3. **Predecessor assignment ID → successor reference digest.** Each predecessor may have at most one distinct successor assignment. This mapping includes owner review decisions, owner supersession markers and proposal continuations. A second child with a different assignment ID is rejected. A later EventRecord that repeats the exact same immutable successor assignment (same assignment ID and payload digest) reuses the original edge and does not increase edge/review counts or move the cardinality leaf.
 4. **Cardinality group → latest transition reference digest.** The key hashes canonical `[target_type, target_id, facet_id]` and intentionally excludes taxonomy ID/version. New roots point at the latest transition. Legacy v1 roots that still point at the first event remain readable and normalize to the current leaf on the next new transition.
 
 The sequence mapping uses a domain-separated SHA-256 key because the shared persisted mapping tree accepts only SHA-256 keys. The immutable reference retains the integer sequence for ordering and audit.
