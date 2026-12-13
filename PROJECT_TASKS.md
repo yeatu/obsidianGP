@@ -8,38 +8,48 @@
 
 # SFRA — оперативная панель проекта
 
-## Current state override — 2026-12-13 (live GitHub state supersedes the historical snapshot below)
+## Current state override — 2026-12-14 (live refs supersede all historical snapshots below)
 
-**Main:** `3f89f2eb50480ab2fafae18f953da0088d9cf029`.  
-**Working scope:** SFRA core only. GitHub Gateway implementation is paused by the user's current directive; do not pick up Gateway PRs/issues as implementation tasks.
+**Current main:** `abec624bfb77aead2a07e2170e3cdd4b12d6a7de` (Session 41).  
+**Working scope:** SFRA core only. GitHub Gateway implementation is paused by the user's directive; do not pick up Gateway PRs/issues.
 
-### Completed on main
+### Completed
 
-- **B1 literal Markdown task-marker parser:** PRs [#1092](https://github.com/yeatu/obsidianGP/pull/1092), [#1107](https://github.com/yeatu/obsidianGP/pull/1107), [#1109](https://github.com/yeatu/obsidianGP/pull/1109), [#1110](https://github.com/yeatu/obsidianGP/pull/1110) and [#1111](https://github.com/yeatu/obsidianGP/pull/1111) are merged. The fixes cover raw HTML false positives, nested raw-text/RCDATA elements, incomplete/multiline tag metadata, comment handling after raw-text closes, and split raw-text openers. Exact-head validation for #1111: **113 B1 tests passed**; synthetic Producer Integration, W1 round-trip, Synthetic Gold and E3 V2.1/V2.2 passed. The actual real-materials pilot was skipped by its authorization guard.
-- **SearchVault / gq-030:** PR [#911](https://github.com/yeatu/obsidianGP/pull/911) and follow-up [#1008](https://github.com/yeatu/obsidianGP/pull/1008) are merged; issue [#914](https://github.com/yeatu/obsidianGP/issues/914) is resolved.
-- **Superseded duplicate:** PR #1105 was closed unmerged after both of its Reader regression tests were verified byte-identical in current parent PR #1068. Coverage remains in the parent.
+- **B1 literal Markdown task-marker parser:** PRs [#1092](https://github.com/yeatu/obsidianGP/pull/1092), [#1107](https://github.com/yeatu/obsidianGP/pull/1107), [#1109](https://github.com/yeatu/obsidianGP/pull/1109), [#1110](https://github.com/yeatu/obsidianGP/pull/1110) and [#1111](https://github.com/yeatu/obsidianGP/pull/1111) are merged. Exact-head validation for #1111: **113 B1 tests passed**; synthetic Producer Integration, W1 round-trip, Synthetic Gold and E3 V2.1/V2.2 passed.
+- **SearchVault / gq-030:** PRs [#911](https://github.com/yeatu/obsidianGP/pull/911) and [#1008](https://github.com/yeatu/obsidianGP/pull/1008) are merged; [#914](https://github.com/yeatu/obsidianGP/issues/914) is resolved.
+- **Literal task-marker inventory, Issue #660:** completed by a pinned read-only source inspection at `debb15ebe8e884e4a0ec30b3d04df18352cf81e2`. The canonical `ГП/` tree contained 66 Markdown files; two paths were excluded by request and not read; all 64 eligible Markdown files were inspected successfully. Exact standalone markers produced **0 matches**, **0 included**, **0 deferred**. This was direct read-only GitHub source inspection, not a W1/SearchVault end-to-end transport acceptance run. No source files or persistent production state were changed.
+- **Standing source-read authority:** the owner update on [Issue #436](https://github.com/yeatu/obsidianGP/issues/436) authorizes all SFRA AI participants to read/list canonical `ГП/` for implementation, diagnostics, testing and read-only acceptance. No per-task, per-SHA or per-run re-authorization is required. This does **not** authorize source writes, persistent production-state access, live memory mutation, migration, taxonomy activation, W1 production activation, deployment, remote Issue/comment writes, credential changes or permission changes. Derived test artifacts must stay in temporary isolated workspaces and be removed.
+- **Shared operating rules:** SFRA collaboration regulation 2.1 and the shared AI working agreement are published on `main`; participants are peers and may independently take, implement and review core work.
 
-### Active V3 candidate chain (all candidate/synthetic; v1 remains authoritative)
+### Active V3 candidate work (synthetic only; v1 remains authoritative)
 
-| PR | Current HEAD | Base | Latest exact-head CI observed | State |
+| PR | Current exact HEAD | Base | Latest exact-head checks observed | State |
 |---|---|---|---|---|
-| [#1064](https://github.com/yeatu/obsidianGP/pull/1064) taxonomy/lineage integration | `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | `b7b94f97f11d8aef20138834ff1d930cde79b8cd` | Producer Integration SUCCESS; Foundation in progress | Draft |
-| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded transitions | `6a685fe728090c604ca42837bf46e3acbd8556ad` | #1064 HEAD above | Producer Integration SUCCESS; Foundation in progress | Ready for review |
-| [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript/capture hardening | `7129bd003b8df41e086ae54522471a1ce49b42b2` | #1064 HEAD above | Producer Integration SUCCESS; Foundation in progress | Draft |
+| [#1018](https://github.com/yeatu/obsidianGP/pull/1018) V3 Store / Interaction / Knowledge append | `4626d93cf01f20ee3da121db9b41761494242b05` | `main` | Foundation #49167162477 queued; Producer #49167162404 queued | Open, review required |
+| [#1064](https://github.com/yeatu/obsidianGP/pull/1064) taxonomy / lineage integration | `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | #1057 `b7b94f97f11d8aef20138834ff1d930cde79b8cd` | Foundation #49155894760 SUCCESS; Producer #49155894762 SUCCESS | Open, Draft |
+| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded / reopen transitions | `d90db2053b873e35c0bc3728bd8fcda10bfe76ec` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Foundation #49167698798 queued; Producer #49167698838 queued | Open, Draft |
+| [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript / capture hardening | `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | #1064 `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | Producer #49165139948 SUCCESS; Foundation #49165139910 in progress | Open, Draft |
+| [#1116](https://github.com/yeatu/obsidianGP/pull/1116) normalize inbox root-resolution failures | `8b0bfdf680d9f60c040da70fc45cbd2f3b997862` | #1108 `4501ac11b2dfcb75f50bbfa88e5566063202dce0` | Foundation #49167747275 queued; Producer #49167747234 queued | Open, Draft |
 
-PR #1108 includes iterative bounded canonical transcript encoding, explicit 4,096-container depth cap, early dictionary size/key-byte preflight, cycle and mutation checks, diagnostic-path bounds, E1 snapshot byte limits, and descriptor-based bounded reads. Its no-follow portability review was addressed by failing closed when the platform lacks the required race-safe directory-relative open capabilities; the corresponding review thread is resolved. Keep #1108 Draft until exact-head Foundation completes and Store/Reader/EventLedger review is independent and complete. Do not merge based on CI from an older SHA.
+#1116 adds a small fail-closed correction to #1108: missing inbox roots, dangling root symlinks and path-resolution symlink loops are normalized to `MemoryWriteRequestError`, with synthetic regression tests. Do not count queued checks as passing.
 
-PR #1018 and typed-assignment/taxonomy predecessors #1040/#1057 remain part of the candidate history; re-check each live PR head and exact-head CI before treating an earlier Foundation result as current evidence. No candidate PR authorizes live Store writes, migration or activation.
+PR #1108's bounded encoder includes iterative traversal, a 4,096-container depth ceiling, preflight for object size/key allocation and oversized integers, and a descriptor-based bounded file reader that fails closed without POSIX `dir_fd`, `O_NOFOLLOW` and `O_DIRECTORY` support. Its exact-head Foundation check remains in progress; keep the PR Draft until that check and independent Store/Reader/EventLedger review are complete.
 
-### Acceptance and safety gates
+PR #1068 preserves the legacy catalogue-backed V2 Reader path only for non-transition assignments in snapshots without EventLedger/lineage anchors; supersession/reopen transitions still require authenticated lineage. Its latest head changed after earlier CI runs, so only the exact-head queued checks above are relevant.
 
-- Issue [#660](https://github.com/yeatu/obsidianGP/issues/660) remains **NOT ACCEPTED** for real `ГП/` corpus review. The B1 merges above establish synthetic parser correctness only; they do not establish real-corpus task counts or post-fix retrieval quality.
-- The previous one-shot read-only pilot authorization recorded for PR #505 is historical and does not authorize a new post-fix pilot. A new, narrowly scoped owner authorization is required before any real Vault/source read. Until then, do not read the real corpus or claim inspected/included/deferred counts.
-- Live `sfra-memory` writes, migration, taxonomy/W1 production activation and deployment remain gated by their own approvals and exact-head checks. Candidate v3 does not replace authoritative v1.
-- User directive: do not implement GitHub Gateway. Gateway work remains paused.
+### Read-only pilot workflow
+
+- [#1115](https://github.com/yeatu/obsidianGP/pull/1115) removes per-run administrator SHA variables in favor of the standing owner authorization. It retains same-repository / `main` dispatch restrictions, explicit `confirm_read_only=true`, full source SHA validation, exact code SHA pinning, sparse checkout of `ГП/`, `contents: read`, and temporary-only derived artifacts.
+- PR #1115's PR-event harness run #49165214203 succeeded; the real-materials job was correctly **SKIPPED** on the pull-request event. This is not evidence of a manual pilot execution. The PR remains open; the code change has not been integrated into `main`.
+
+### Safety and integration gates
+
+- `sfra-memory` v1 remains authoritative. Candidate V2/V3 Store, Reader, taxonomy and lineage work is synthetic/candidate-only.
+- No live memory write, production database/sidecar access, migration, taxonomy activation, W1 production activation, deployment or credential/permission change is authorized by these candidate PRs.
+- Re-check exact PR HEAD, base, Foundation, Producer Integration and independent review before integration. CI from a superseded SHA is not evidence for the current branch.
+- Gateway implementation remains paused and out of scope.
 
 ---
-
 
 
 
