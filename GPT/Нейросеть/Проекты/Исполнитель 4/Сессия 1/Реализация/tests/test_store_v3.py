@@ -7161,6 +7161,99 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize(
+    "mutation_pass",
+    [1, 2],
+    ids=["after-measurement-before-chunk-build", "during-chunk-build"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["mapping-value", "sequence-item"],
+    ids=["same-size-mapping-value-update", "same-size-list-item-replacement"],
+)
+def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passes(
+    mutation_pass: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    interaction = sample_interaction(content="same-cardinality mutation regression")
+    original_speaker = interaction["entries"][0]["speaker_id"]
+    replacement_speaker = "x" * len(original_speaker)
+    assert replacement_speaker != original_speaker
+
+    def mutate_same_cardinality(entries: list[dict[str, Any]]) -> None:
+        if mutation_kind == "mapping-value":
+            entries[0]["speaker_id"] = replacement_speaker
+            return
+        replacement_entry = dict(entries[0])
+        replacement_entry["speaker_id"] = replacement_speaker
+        entries[0] = replacement_entry
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            **kwargs,
+        )
+        if calls != mutation_pass:
+            yield from iterator
+            return
+
+        if mutation_pass == 1:
+            # Finish the measured serialization using the original value,
+            # then mutate the caller-owned input before chunk construction.
+            # Cardinality is unchanged, so only the second-pass aggregate
+            # digest comparison can reject this race.
+            yield from iterator
+            mutate_same_cardinality(value)
+            return
+
+        # The second pass has already captured the top-level list length.
+        yield next(iterator)
+        if mutation_kind == "mapping-value":
+            # The first transcript entry's mapping key snapshot has also
+            # been captured, but its values have not yet been emitted.
+            yield next(iterator)
+        mutate_same_cardinality(value)
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript changed while bounded chunks were being built",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-same-cardinality-mutation-{mutation_pass}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert interaction["entries"][0]["speaker_id"] == replacement_speaker
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
     from sfra_memory import store as store_module
 
