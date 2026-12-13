@@ -2475,6 +2475,49 @@ def test_v2_writer_keeps_new_nodes_in_the_existing_one_level_sharded_layout():
     assert page["items"] == [result.object_sha256]
 
 
+
+def test_streaming_encoder_rejects_oversized_integer_before_decimal_materialization(
+    monkeypatch,
+) -> None:
+    import sys
+    import sfra_memory.store as store_module
+
+    get_limit = getattr(sys, "get_int_max_str_digits", None)
+    set_limit = getattr(sys, "set_int_max_str_digits", None)
+    if not callable(get_limit) or not callable(set_limit):
+        pytest.skip("runtime does not expose the configurable integer string conversion limit")
+
+    previous_limit = get_limit()
+    conversion_attempts: list[object] = []
+    try:
+        # Remove CPython's unrelated decimal-conversion guard so this test proves
+        # that the streaming encoder rejects the value using bit_length alone.
+        set_limit(0)
+
+        def forbid_decimal_materialization(*args, **kwargs):
+            conversion_attempts.append(args[0] if args else None)
+            raise AssertionError("json.dumps must not materialize the oversized integer")
+
+        monkeypatch.setattr(store_module.json, "dumps", forbid_decimal_materialization)
+        oversized_integer = 10 ** 100_000
+
+        with pytest.raises(
+            MemoryStoreError,
+            match="synthetic integer byte limit",
+        ):
+            list(
+                store_module._iter_canonical_json_bytes(
+                    {"value": oversized_integer},
+                    maximum_bytes=512,
+                    maximum_bytes_error="synthetic integer byte limit",
+                )
+            )
+
+        assert conversion_attempts == []
+    finally:
+        set_limit(previous_limit)
+
+
 def test_v2_high_level_interaction_rejects_deeply_nested_entries_before_commit() -> None:
     port = make_v2_fake_port()
     original_head = port.head
