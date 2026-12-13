@@ -1826,6 +1826,7 @@ class MemoryReader:
 
         if not digests:
             self._validated_assignment_successor_ids[head] = frozenset()
+            self._taxonomy_compatible_assignment_ids[head] = frozenset()
             while len(self._validated_assignment_successor_ids) > 8:
                 self._validated_assignment_successor_ids.pop(
                     next(iter(self._validated_assignment_successor_ids))
@@ -1899,6 +1900,46 @@ class MemoryReader:
         taxonomy_schema_validator = self._taxonomy_schema_validator_cache.get(head)
         if not taxonomy_timeline or taxonomy_schema_validator is None:
             raise MemoryReadError("candidate event-time taxonomy timeline is unavailable")
+        current_taxonomy_ref = catalogue.get("taxonomy")
+        if (
+            not isinstance(current_taxonomy_ref, Mapping)
+            or current_taxonomy_ref.get("taxonomy_id") != taxonomy.get("taxonomy_id")
+            or current_taxonomy_ref.get("version") != taxonomy.get("version")
+            or not isinstance(current_taxonomy_ref.get("sha256"), str)
+            or not _SHA256_RE.fullmatch(current_taxonomy_ref["sha256"])
+        ):
+            raise MemoryReadError("current taxonomy identity differs from the exact catalogue pointer")
+        current_taxonomy_sha256 = current_taxonomy_ref["sha256"]
+        if not taxonomy_timeline or taxonomy_timeline[-1][1] != current_taxonomy_sha256:
+            raise MemoryReadError("taxonomy timeline does not end at the exact catalogue snapshot")
+        taxonomy_entries_by_digest = {
+            entry[1]: entry for entry in taxonomy_timeline
+        }
+        taxonomy_snapshots_by_digest: dict[str, dict[str, Any]] = {
+            current_taxonomy_sha256: dict(taxonomy)
+        }
+
+        def load_taxonomy_snapshot(
+            taxonomy_id: str,
+            version: int,
+            digest: str,
+        ) -> Mapping[str, Any]:
+            cached = taxonomy_snapshots_by_digest.get(digest)
+            if cached is not None:
+                if cached.get("taxonomy_id") != taxonomy_id or cached.get("version") != version:
+                    raise MemoryReadError("taxonomy history digest is bound to another snapshot identity")
+                return cached
+            entry = taxonomy_entries_by_digest.get(digest)
+            if entry is None or entry[3] != taxonomy_id or entry[4] != version:
+                raise MemoryReadError("assignment taxonomy parent is absent from the verified EventLedger timeline")
+            snapshot = self._load_candidate_taxonomy_timeline_snapshot(
+                head,
+                entry,
+                taxonomy_schema_validator,
+            )
+            taxonomy_snapshots_by_digest[digest] = snapshot
+            return snapshot
+
         timeline_index = 0
         event_time_taxonomy_entry = taxonomy_timeline[0]
         event_time_taxonomy_digest: str | None = None
@@ -1927,6 +1968,7 @@ class MemoryReader:
         ] = {}
         result: list[tuple[str, dict[str, Any]]] = []
         validated_successors: set[str] = set()
+        taxonomy_compatible_assignment_ids: set[str] = set()
         observed_edges = 0
         observed_reviews = 0
         for sequence, digest, assignment, reference, event in staged:
@@ -1959,6 +2001,27 @@ class MemoryReader:
                 raise MemoryReadError(
                     "candidate facet assignment does not reference the taxonomy active at its EventRecord sequence"
                 )
+            taxonomy_snapshots_by_digest[event_time_taxonomy_entry[1]] = event_time_taxonomy
+            synthetic_current_assignment = dict(assignment)
+            synthetic_current_assignment["taxonomy"] = {
+                "taxonomy_id": taxonomy.get("taxonomy_id"),
+                "version": taxonomy.get("version"),
+                "taxonomy_sha256": current_taxonomy_sha256,
+            }
+            try:
+                validate_assignment_taxonomy_lineage(
+                    assignment,
+                    synthetic_current_assignment,
+                    taxonomy,
+                    current_taxonomy_sha256=current_taxonomy_sha256,
+                    load_taxonomy_snapshot=load_taxonomy_snapshot,
+                )
+            except FacetValidationError:
+                # A changed/removed facet remains immutable historical data,
+                # but it is no longer an assignment for the current taxonomy.
+                pass
+            else:
+                taxonomy_compatible_assignment_ids.add(assignment.get("assignment_id"))
 
             target = assignment["target"]
             assignment_id = assignment["assignment_id"]
@@ -1991,7 +2054,6 @@ class MemoryReader:
                         cardinality_key
                     )
                     predecessor_id_for_group = assignment.get("supersedes")
-                    taxonomy_version_reset = False
                     if prior_group_event is None:
                         if (
                             assignment.get("state") != "proposed"
@@ -2000,29 +2062,10 @@ class MemoryReader:
                             raise MemoryReadError(
                                 "candidate first cardinality-one assignment must be an unlinked proposal"
                             )
-                    else:
-                        prior_taxonomy = prior_group_event.get("taxonomy")
-                        taxonomy_version_reset = (
-                            isinstance(prior_taxonomy, Mapping)
-                            and prior_taxonomy.get("taxonomy_id") == assignment_taxonomy.get("taxonomy_id")
-                            and type(prior_taxonomy.get("version")) is int
-                            and type(assignment_taxonomy.get("version")) is int
-                            and assignment_taxonomy["version"] > prior_taxonomy["version"]
-                            and assignment.get("state") == "proposed"
-                            and predecessor_id_for_group is None
+                    elif predecessor_id_for_group != prior_group_event.get("assignment_id"):
+                        raise MemoryReadError(
+                            "candidate cardinality-one assignment must continue its exact predecessor across taxonomy versions"
                         )
-                        if (
-                            predecessor_id_for_group != prior_group_event.get("assignment_id")
-                            and not taxonomy_version_reset
-                        ):
-                            raise MemoryReadError(
-                                "candidate cardinality-one assignment does not continue its exact group predecessor"
-                            )
-                        if taxonomy_version_reset:
-                            # A new exact taxonomy revision begins an independent
-                            # assignment chain for this target/facet. It does not
-                            # supersede or mutate the previous revision's history.
-                            active_cardinality_representatives.pop(cardinality_key, None)
                     active_representative = active_cardinality_representatives.get(
                         cardinality_key
                     )
@@ -2059,11 +2102,26 @@ class MemoryReader:
                     "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
                 )
             transition_context = () if predecessor is None else (predecessor,)
+            taxonomy_continuity_validated = False
+            if predecessor is not None and predecessor.get("taxonomy") != assignment.get("taxonomy"):
+                try:
+                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                        predecessor,
+                        assignment,
+                        event_time_taxonomy,
+                        current_taxonomy_sha256=event_time_taxonomy_entry[1],
+                        load_taxonomy_snapshot=load_taxonomy_snapshot,
+                    )
+                except FacetValidationError:
+                    raise MemoryReadError(
+                        "candidate facet-assignment successor crosses incompatible taxonomy definitions"
+                    ) from None
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,
                 event,
                 transition_context,
+                taxonomy_continuity_validated=taxonomy_continuity_validated,
             )
             if (
                 has_successor_edge
@@ -2145,9 +2203,14 @@ class MemoryReader:
             )
 
         self._validated_assignment_successor_ids[head] = frozenset(validated_successors)
+        self._taxonomy_compatible_assignment_ids[head] = frozenset(taxonomy_compatible_assignment_ids)
         while len(self._validated_assignment_successor_ids) > 8:
             self._validated_assignment_successor_ids.pop(
                 next(iter(self._validated_assignment_successor_ids))
+            )
+        while len(self._taxonomy_compatible_assignment_ids) > 8:
+            self._taxonomy_compatible_assignment_ids.pop(
+                next(iter(self._taxonomy_compatible_assignment_ids))
             )
         return result
 
