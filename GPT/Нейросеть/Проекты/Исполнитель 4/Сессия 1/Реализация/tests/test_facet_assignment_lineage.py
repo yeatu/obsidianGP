@@ -361,6 +361,8 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         assignment_id=existing_id,
         cardinality_group_key=group_key,
     )
+    first_reference = index.get_assignment_reference(existing_id)
+    assert first_reference is not None
 
     # v1 compares values with Python equality, so 1 and 1.0 are equivalent.
     same_value = assignment(
@@ -412,12 +414,16 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         assignment_id=existing_id,
         cardinality_group_key=group_key,
     )
+    latest_reference = index.get_cardinality_representative(group_key)
+    assert latest_reference is not None
+    assert latest_reference.sequence == 2
     validate_cardinality_one_assignment(
         index,
         existing,
         cardinality_one=True,
         load_assignment=lambda digest: existing,
-        before_sequence=2,
+        prior_reference=first_reference,
+        use_prior_reference=True,
     )
 
     # Taxonomy version is intentionally absent from the v1 target+facet group key.
