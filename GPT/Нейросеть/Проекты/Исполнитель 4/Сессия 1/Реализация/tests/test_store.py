@@ -1277,6 +1277,44 @@ def test_bounded_json_copy_bounds_integer_subclass_before_materialization(
         store_module._copy_bounded_json_value(value, label="record")
 
 
+def test_bounded_json_copy_preflights_str_subclass_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class CallerString(str):
+        pass
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 5)
+    value = {"field": CallerString("x")}
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON UTF-8 byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
+def test_bounded_json_copy_uses_one_budget_for_strings_and_integer_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 5)
+    value = {
+        "a": "12",
+        "b": 1000,
+    }
+
+    # UTF-8 text contributes 1 + 2 + 1 bytes; the integer's decimal lower
+    # bound contributes four more, so the combined payload cannot fit.
+    with pytest.raises(
+        ValueError,
+        match="configured JSON integer byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
 def test_bounded_json_copy_rejects_circular_containers() -> None:
     import sfra_memory.store as store_module
 
