@@ -340,15 +340,12 @@ def test_builder_rejects_ignored_markdown_not_present_in_the_pinned_git_tree(
     tmp_path: Path,
 ) -> None:
     checkout, source, _ = _source_checkout(tmp_path)
-    (checkout / ".gitignore").write_text(
-        "/ГП/ignored.md\\n",
-        encoding="utf-8",
-    )
+    (checkout / ".gitignore").write_text("/ГП/ignored.md" + chr(10), encoding="utf-8")
     _git(checkout, "add", "--", ".gitignore")
     _git(checkout, "commit", "--no-gpg-sign", "-m", "Ignore synthetic source file")
 
     ignored_markdown = source / "ignored.md"
-    ignored_markdown.write_text("# Ignored local content\\n", encoding="utf-8")
+    ignored_markdown.write_text("# Ignored local content" + chr(10), encoding="utf-8")
     # Ordinary path-scoped git status reports a clean source tree because the
     # additional Markdown is ignored. The pinned Git tree is still authoritative.
     assert _git(
