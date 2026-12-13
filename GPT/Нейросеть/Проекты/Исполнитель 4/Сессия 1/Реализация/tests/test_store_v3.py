@@ -1105,6 +1105,76 @@ def test_v3_payload_mapping_rejects_duplicate_builtin_path_values_from_str_subcl
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+
+
+def test_v3_high_level_record_rejects_duplicate_canonical_str_subclass_keys() -> None:
+    class UntrustedKey(str):
+        def __hash__(self):
+            return id(self)
+
+        def __eq__(self, other):
+            return self is other
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not be invoked")
+
+    record = sample_interaction(content="synthetic")
+    record[UntrustedKey("format")] = "untrusted duplicate"
+    assert len(record) == len(sample_interaction(content="synthetic")) + 1
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            record,
+            event_id="store-v3-duplicate-canonical-record-key-high-level",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_direct_record_rejects_duplicate_canonical_str_subclass_keys() -> None:
+    class UntrustedKey(str):
+        def __hash__(self):
+            return id(self)
+
+        def __eq__(self, other):
+            return self is other
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not be invoked")
+
+    record = sample_interaction(content="synthetic")
+    record[UntrustedKey("format")] = "untrusted duplicate"
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-duplicate-canonical-record-key-direct",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
 def test_v3_high_level_artifact_rejects_bytes_subclass_before_size_check() -> None:
     class UntrustedBytes(bytes):
         def __len__(self):
