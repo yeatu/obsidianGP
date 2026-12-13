@@ -831,7 +831,7 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
     assert port.head == before == first.commit_sha
     assert len(port.snapshots) == 2
 
-def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
+def test_v3_store_bounds_caller_payload_mapping_before_copying():
     from collections.abc import Mapping
 
     payload = b"synthetic artifact payload"
