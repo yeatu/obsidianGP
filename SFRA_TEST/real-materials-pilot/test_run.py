@@ -328,3 +328,47 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     assert result["documents"] == 1
     assert result["nodes"] == 1
     assert result["final_unique_node_ids"] == 1
+
+
+def test_list_markdown_files_rejects_symlinked_source_root(tmp_path: Path) -> None:
+    outside_root = tmp_path / "outside"
+    outside_root.mkdir()
+    (outside_root / "outside.md").write_text("must not be read", encoding="utf-8")
+    source_root = tmp_path / "ГП"
+    source_root.symlink_to(outside_root, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="source root path contains a symbolic link"):
+        list_markdown_files(source_root)
+
+
+def test_list_markdown_files_rejects_symlinked_source_root_parent(tmp_path: Path) -> None:
+    outside_parent = tmp_path / "outside-parent"
+    source_root = outside_parent / "ГП"
+    source_root.mkdir(parents=True)
+    (source_root / "outside.md").write_text("must not be read", encoding="utf-8")
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(outside_parent, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="source root path contains a symbolic link"):
+        list_markdown_files(linked_parent / "ГП")
+
+
+def test_list_markdown_files_uses_stable_case_sensitive_tiebreak(tmp_path: Path) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    (source_root / "a.md").write_text("# lower\n", encoding="utf-8")
+    (source_root / "A.md").write_text("# upper\n", encoding="utf-8")
+
+    files = list_markdown_files(source_root)
+
+    assert [path.relative_to(source_root).as_posix() for path in files] == [
+        "A.md",
+        "a.md",
+    ]
+
+
+def test_list_markdown_files_rejects_missing_source_root(tmp_path: Path) -> None:
+    source_root = tmp_path / "missing" / "ГП"
+
+    with pytest.raises(PilotFailure, match="source root cannot be resolved safely"):
+        list_markdown_files(source_root)
