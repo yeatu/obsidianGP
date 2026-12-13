@@ -335,27 +335,32 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes():
-    class MutatingEntry(dict):
-        def __init__(self, value):
-            super().__init__(value)
-            self.content_reads = 0
-
-        def __getitem__(self, key):
-            value = dict.__getitem__(self, key)
-            if key == "content":
-                self.content_reads += 1
-                if self.content_reads > 1:
-                    # Same encoded byte length, different transcript bytes.
-                    return "y" * len(value)
-            return value
+def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
-    entry = dict(interaction["entries"][0])
-    entry["content"] = "x" * 300_000
-    interaction["entries"] = [MutatingEntry(entry)]
+    interaction["entries"][0]["content"] = "x" * 300_000
+    original_encoder = store_module._iter_canonical_json_bytes
+    encoder_calls = 0
+    mutation_seen = False
+
+    def mutate_before_chunking(value, **kwargs):
+        nonlocal encoder_calls, mutation_seen
+        encoder_calls += 1
+        if encoder_calls == 2:
+            # Change the real underlying dict between identity and chunking
+            # passes, preserving the encoded byte length.
+            interaction["entries"][0]["content"] = "y" * 300_000
+            mutation_seen = True
+        yield from original_encoder(value, **kwargs)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_before_chunking,
+    )
 
     with pytest.raises(
         MemoryStoreError,
@@ -369,10 +374,12 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
             created_at=interaction["created_at"],
         )
 
-    assert interaction["entries"][0].content_reads == 2
+    assert mutation_seen is True
+    assert encoder_calls == 2
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
 
 
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
@@ -6691,24 +6698,9 @@ def test_v3_high_level_artifact_bounds_nested_payload_metadata_mapping(monkeypat
     metadata = OversizedPayloadMetadata()
     port = _candidate_port()
     original_head = port.head
-    artifact = {
-        "format": "sfra.computation-artifact.v1",
-        "schema_version": 1,
-        "artifact_kind": "other",
-        "created_at": "2026-12-13T12:00:00Z",
-        "source_binding": {
-            "repository": "yeatu/obsidianGP",
-            "branch": "main",
-            "commit_sha": "a" * 40,
-            "scope": "synthetic/",
-        },
-        "producer": {
-            "component": "store-v3-test",
-            "version": "1.0",
-            "schema_version": 1,
-        },
-        "payload": metadata,
-    }
+    # Keep the outer mapping below the same bound so the regression
+    # reaches the nested payload metadata Mapping itself.
+    artifact = {"payload": metadata}
 
     with pytest.raises(
         MemoryStoreError,
