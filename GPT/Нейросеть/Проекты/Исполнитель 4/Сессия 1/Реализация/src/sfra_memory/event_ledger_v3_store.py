@@ -879,6 +879,26 @@ def append_record_v3(
         # the fixed logical-ID field. Keep the shared serializer here to retain
         # its exact historical depth and byte semantics for Readers/Auditors.
         object_bytes = canonical_json_bytes(supplied)
+
+        # The caller may mutate nested containers between the streaming ID
+        # preflight and final materialization. Re-derive the ID from the exact
+        # serialized bytes so the immutable object cannot carry a stale ID.
+        serialized_record = json.loads(object_bytes.decode("utf-8"))
+        serialized_unsigned = {
+            key: value for key, value in serialized_record.items() if key != id_field
+        }
+        serialized_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            serialized_unsigned,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            serialized_digest.update(fragment)
+        serialized_id = "sha256:" + serialized_digest.hexdigest()
+        if serialized_record.get(id_field) != serialized_id or serialized_id != computed_id:
+            raise MemoryStoreError(
+                "record changed during canonical serialization"
+            )
     except CanonicalizationError:
         raise MemoryStoreError(
             "record cannot be canonically serialized within the configured bounds"
