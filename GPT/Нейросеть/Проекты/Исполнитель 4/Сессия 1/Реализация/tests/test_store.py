@@ -1076,6 +1076,118 @@ def test_bounded_write_mapping_uses_builtin_dict_items_for_subclasses() -> None:
     assert copied == {"field-1": "one", "field-2": "two"}
 
 
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_v1_v2_record_writers_normalize_nested_dict_subclasses(
+    writer_version: str,
+) -> None:
+    class UntrustedDict(dict):
+        def __iter__(self):
+            raise AssertionError("nested dict __iter__ must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("nested dict __getitem__ must not run")
+
+        def __len__(self):
+            raise AssertionError("nested dict __len__ must not run")
+
+        def items(self):
+            raise AssertionError("nested dict items() must not run")
+
+        def get(self, key, default=None):
+            raise AssertionError("nested dict get() must not run")
+
+    record = sample_interaction()
+    record["entries"][0] = UntrustedDict(record["entries"][0])
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    method = store.append_record if writer_version == "v1" else store.append_record_v2
+
+    result = method(
+        record,
+        record_kind="interaction_record",
+        event_id=f"{writer_version}-nested-dict-subclass-record",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+        target_type="interaction",
+    )
+
+    assert result.commit_sha == port.head
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_propose_taxonomy_normalizes_nested_dict_subclasses_before_validation() -> None:
+    class UntrustedDict(dict):
+        def __iter__(self):
+            raise AssertionError("taxonomy child __iter__ must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("taxonomy child __getitem__ must not run")
+
+        def __len__(self):
+            raise AssertionError("taxonomy child __len__ must not run")
+
+        def items(self):
+            raise AssertionError("taxonomy child items() must not run")
+
+        def get(self, key, default=None):
+            raise AssertionError("taxonomy child get() must not run")
+
+    port = FakeGitDataPort()
+    current_taxonomy_sha = seed_candidate_assignment_environment(port)
+    candidate = candidate_assignment_taxonomy()
+    candidate.update({
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-13T12:00:00Z",
+        "parent_taxonomy": UntrustedDict({
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": current_taxonomy_sha,
+        }),
+        "review": None,
+    })
+    candidate["facets"] = [UntrustedDict(candidate["facets"][0])]
+
+    result = MemoryStore(port).propose_taxonomy(
+        candidate,
+        event_id="taxonomy-nested-dict-subclasses",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=candidate["created_at"],
+    )
+
+    assert result.commit_sha == port.head
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    with pytest.raises(
+        ValueError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        store_module._copy_bounded_json_value(
+            {"outer": {"first": 1, "second": 2, "third": 3}},
+            label="record",
+        )
+
+
+def test_bounded_json_copy_rejects_circular_containers() -> None:
+    import sfra_memory.store as store_module
+
+    record = {}
+    record["self"] = record
+    with pytest.raises(ValueError, match="record contains a circular JSON mapping"):
+        store_module._copy_bounded_json_value(record, label="record")
+
+
+
 def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
     from collections.abc import Mapping
     import sfra_memory.store as store_module
