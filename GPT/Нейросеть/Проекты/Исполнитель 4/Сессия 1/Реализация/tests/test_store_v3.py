@@ -12356,3 +12356,150 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
     )
     assert transition_context_sizes == [1] * (assignment_count - 1)
 
+
+
+def test_v3_auditor_shared_api_get_budget_scales_linearly_with_assignment_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    def audit_chain(assignment_count: int) -> tuple[int, int]:
+        port = _candidate_port()
+        taxonomy_sha = _seed_v3_assignment_environment(port)
+        store = MemoryStore(port)
+
+        def created_at(sequence: int) -> str:
+            return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
+
+        previous = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model",
+            value="artifact.kind.one",
+            created_at=created_at(0),
+        )
+        appended = [
+            store.append_record_v3(
+                **_v3_assignment_args(
+                    previous,
+                    "store-v3-shared-api-get-budget-000",
+                    actor_type="assistant",
+                    actor_id="synthetic-model",
+                )
+            )
+        ]
+        for sequence in range(1, assignment_count):
+            current = _v3_assignment_with_taxonomy(
+                taxonomy_sha,
+                state="proposed",
+                origin="rule",
+                value="artifact.kind.one",
+                created_at=created_at(sequence),
+                supersedes=previous["assignment_id"],
+            )
+            appended.append(
+                store.append_record_v3(
+                    **_v3_assignment_args(
+                        current,
+                        f"store-v3-shared-api-get-budget-{sequence:03d}",
+                        actor_type="system",
+                        actor_id="synthetic-rule-engine",
+                    )
+                )
+            )
+            previous = current
+
+        assignment_object_paths = {
+            event_payload_object_path(result.object_sha256)
+            for result in appended
+        }
+        assert len(assignment_object_paths) == assignment_count
+
+        # The synthetic adapter has no network. Model the real adapter's GET
+        # accounting explicitly: one cached commit GET, one blob GET per exact
+        # path, and one non-recursive Tree GET for each previously uncached
+        # directory. Tree GETs consume the same parent API budget through the
+        # GitTreeRequestBudget chain used by the production adapter.
+        port.network_backed = True
+        original_budgeted_read = port.read_file_streaming_with_budget
+        budgeted_api_gets = 0
+        exact_path_reads = 0
+        assignment_object_reads: list[str] = []
+        seen_commits: set[str] = set()
+        seen_tree_prefixes: set[tuple[str, ...]] = set()
+
+        def track_budgeted_read(
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            nonlocal budgeted_api_gets, exact_path_reads
+            if request_budget is None:
+                pytest.fail("network-backed exact reads must share the invocation API GET budget")
+
+            # GitHubGitDataPort caches the commit's root tree after its first
+            # direct commit GET within this pinned audit invocation.
+            if commit_sha not in seen_commits:
+                request_budget.consume()
+                seen_commits.add(commit_sha)
+                budgeted_api_gets += 1
+
+            # Model the uncached root/ancestor Tree GETs for this path.
+            # Repeated exact reads below an already visited directory reuse the
+            # same immutable tree-entry cache, just like the network adapter.
+            path_parts = tuple(path.split("/"))
+            for depth in range(len(path_parts)):
+                directory_prefix = path_parts[:depth]
+                if directory_prefix in seen_tree_prefixes:
+                    continue
+                tree_get_budget.consume()
+                seen_tree_prefixes.add(directory_prefix)
+                budgeted_api_gets += 1
+
+            # The terminal immutable blob fetch is a direct GitHub GET and
+            # therefore consumes the same invocation-wide API allowance.
+            request_budget.consume()
+            budgeted_api_gets += 1
+            exact_path_reads += 1
+            if path in assignment_object_paths:
+                assignment_object_reads.append(path)
+
+            return original_budgeted_read(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
+
+        port.read_file_streaming_with_budget = track_budgeted_read
+        audit = audit_event_ledger_stream(
+            port,
+            appended[-1].commit_sha,
+            page_size=16,
+            max_api_gets=4096,
+        )
+
+        assert audit.complete is True
+        assert audit.event_count == audit.verified_event_count == assignment_count
+        assert audit.facet_assignment_events_verified == assignment_count
+        assert audit.facet_assignment_reviews_verified == 0
+        assert audit.api_get_attempts == budgeted_api_gets
+        assert audit.api_get_attempts == (
+            len(seen_commits)
+            + len(seen_tree_prefixes)
+            + exact_path_reads
+        )
+        assert audit.api_get_attempts <= 4096
+        assert 0 < len(assignment_object_reads) <= 4 * assignment_count + 8
+        assert max(
+            assignment_object_reads.count(object_path)
+            for object_path in assignment_object_paths
+        ) <= 4
+        return audit.api_get_attempts, len(assignment_object_reads)
+
+    small_budgeted_reads, small_assignment_reads = audit_chain(16)
+    large_budgeted_reads, large_assignment_reads = audit_chain(64)
+
+    # Quadrupling the chain length must not trigger predecessor-chain rescans.
+    # A quadratic implementation would grow by roughly 16x, not by at most 5x.
+    assert large_budgeted_reads <= 5 * small_budgeted_reads
+    assert large_assignment_reads <= 5 * small_assignment_reads
