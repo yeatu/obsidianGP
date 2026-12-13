@@ -11284,3 +11284,37 @@ def test_v3_direct_record_append_preflights_object_size_before_canonical_materia
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+def test_v3_direct_record_append_rejects_logical_id_overhead_at_blob_boundary() -> None:
+    from sfra_memory.canonical import canonical_json_bytes
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["oversized_extension"] = ""
+    unsigned_size = len(canonical_json_bytes(record))
+    assert unsigned_size < MAX_BLOB_BYTES
+
+    # The unsigned identity payload is exactly at the Blob cap. Adding the
+    # fixed logical-ID member pushes the final EventRecord over the cap.
+    record["oversized_extension"] = "x" * (MAX_BLOB_BYTES - unsigned_size)
+    assert len(canonical_json_bytes(record)) == MAX_BLOB_BYTES
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-record-logical-id-overhead-exceeds-blob-cap",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
