@@ -9941,7 +9941,11 @@ def test_v3_assignment_event_type_must_match_payload_state_in_auditor_and_taxono
 
 
 def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeypatch) -> None:
-    from sfra_memory import store as store_module
+    from sfra_memory import (
+        event_ledger as event_ledger_module,
+        event_ledger_v3_store as v3_store_module,
+        store as store_module,
+    )
     from sfra_memory.event_ledger import (
         EventLedgerStreamAuditError,
         audit_event_ledger_stream,
@@ -9979,11 +9983,24 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         **_v3_assignment_args(second, "store-v3-cardinality-preflight-second")
     )
 
+    auditor_index_versions: list[int] = []
+    original_auditor_index_builder = event_ledger_module._build_taxonomy_facet_index
+
+    def counted_auditor_index_builder(taxonomy):
+        auditor_index_versions.append(taxonomy.get("version"))
+        return original_auditor_index_builder(taxonomy)
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_build_taxonomy_facet_index",
+        counted_auditor_index_builder,
+    )
     with pytest.raises(
         EventLedgerStreamAuditError,
         match="single-cardinality facet already has a different active value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
+    assert auditor_index_versions == [1]
 
     before_head = port.head
     before_commits = port.commits
@@ -10003,6 +10020,18 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         "review": None,
     })
 
+    preflight_index_versions: list[int] = []
+    original_preflight_index_builder = v3_store_module._build_taxonomy_facet_index
+
+    def counted_preflight_index_builder(taxonomy):
+        preflight_index_versions.append(taxonomy.get("version"))
+        return original_preflight_index_builder(taxonomy)
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "_build_taxonomy_facet_index",
+        counted_preflight_index_builder,
+    )
     with pytest.raises(
         MemoryStoreError,
         match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
@@ -10014,6 +10043,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
             actor_id="synthetic-reviewer",
             created_at="2026-12-13T02:02:00Z",
         )
+    assert preflight_index_versions == [1]
 
     assert port.head == before_head
     assert port.commits == before_commits
