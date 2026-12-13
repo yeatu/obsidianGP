@@ -1238,7 +1238,7 @@ def test_partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated
             f"synthetic/filler/{i}.md",
             "Независимая запись без ключевых слов запроса.",
         )
-        for i in range(23)
+        for i in range(25)
     )
     index.import_nodes(items)
 
