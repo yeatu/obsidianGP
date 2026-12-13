@@ -2142,7 +2142,9 @@ def _preflight_taxonomy_snapshot_event_references(
                             if prior_reference is None:
                                 cardinality_first_references[group_key] = assignment_reference
                                 facet_assignment_cardinality_groups_verified += 1
-                            cardinality_current_references[group_key] = assignment_reference
+                                cardinality_current_references[group_key] = assignment_reference
+                            elif first_assignment_reference.sequence == expected_sequence:
+                                cardinality_current_references[group_key] = assignment_reference
 
                         assignment_state = payload_record.get("state")
                         predecessor_id = payload_record.get("supersedes")
