@@ -4707,3 +4707,95 @@ def test_v1_v2_interaction_writers_bound_transcripts_before_materialization(
 
     assert port.head == original_head
     assert len(port.snapshots) == 1
+
+
+def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = FakeGitDataPort()
+    original_head = port.head
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "created_at": "2026-12-13T12:00:00Z",
+        "parent_taxonomy": None,
+        "description": "x" * (MAX_BLOB_BYTES + 1),
+        "facets": [],
+        "review": None,
+    }
+
+    def fail_materialization(*args, **kwargs):
+        raise AssertionError(
+            "oversized taxonomy must be rejected before canonical_json_bytes"
+        )
+
+    def fail_schema_validation(*args, **kwargs):
+        raise AssertionError(
+            "oversized taxonomy must be rejected before schema validation"
+        )
+
+    monkeypatch.setattr(store_module, "canonical_json_bytes", fail_materialization)
+    monkeypatch.setattr(
+        MemoryStore,
+        "_validate_taxonomy_snapshot",
+        fail_schema_validation,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy snapshot exceeds the configured object size limit",
+    ):
+        MemoryStore(port).propose_taxonomy(
+            taxonomy,
+            event_id="bounded-taxonomy-proposal",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=taxonomy["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = FakeGitDataPort()
+    store = MemoryStore(port)
+    current_ref = {}
+    taxonomy = {"description": "x" * (MAX_BLOB_BYTES + 1)}
+
+    def fail_materialization(*args, **kwargs):
+        raise AssertionError(
+            "oversized taxonomy transition must be rejected before canonical_json_bytes"
+        )
+
+    monkeypatch.setattr(store_module, "canonical_json_bytes", fail_materialization)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="taxonomy snapshot exceeds the configured object size limit",
+    ):
+        store._commit_taxonomy_transition(
+            head=port.head,
+            catalogue={"taxonomy": current_ref, "generation": 0},
+            ledger={"sequence": 0, "event_sha256": None},
+            expected_current_ref=current_ref,
+            taxonomy=taxonomy,
+            event_id="bounded-taxonomy-transition",
+            event_type="facet_taxonomy_activated",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+        )
+
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+

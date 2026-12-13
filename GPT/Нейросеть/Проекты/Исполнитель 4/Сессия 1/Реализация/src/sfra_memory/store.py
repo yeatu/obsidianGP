@@ -1500,9 +1500,11 @@ class MemoryStore:
             raise BranchConflict("current taxonomy pointer changed before transition")
         if catalogue.get("generation") != ledger.get("sequence"):
             raise MemoryStoreError("catalogue generation and event sequence diverged")
-        taxonomy_bytes = canonical_json_bytes(taxonomy)
-        if len(taxonomy_bytes) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("taxonomy snapshot exceeds the configured object size limit")
+        taxonomy_bytes = _bounded_canonical_json_bytes(
+            taxonomy,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="taxonomy snapshot exceeds the configured object size limit",
+        )
         taxonomy_digest = content_digest(taxonomy_bytes)
         taxonomy_id = taxonomy.get("taxonomy_id")
         version = taxonomy.get("version")
@@ -1627,12 +1629,25 @@ class MemoryStore:
         if type(version) is not int or version < 1:
             raise MemoryStoreError("taxonomy version must be a positive integer")
 
+        candidate_bytes = _bounded_canonical_json_bytes(
+            candidate,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="taxonomy snapshot exceeds the configured object size limit",
+        )
+        try:
+            candidate = json.loads(candidate_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError):
+            raise MemoryStoreError(
+                "taxonomy snapshot cannot be canonically serialized within the configured bounds"
+            ) from None
+        if type(candidate) is not dict:
+            raise MemoryStoreError("taxonomy snapshot did not serialize as a JSON object")
+        candidate_digest = content_digest(candidate_bytes)
+
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
             try:
                 self._validate_taxonomy_snapshot(head, candidate)
-                candidate_bytes = canonical_json_bytes(candidate)
-                candidate_digest = content_digest(candidate_bytes)
                 replay = self._replay_taxonomy_event(
                     head,
                     event_id=event_id,
