@@ -7183,4 +7183,36 @@ def test_v3_high_level_record_mapping_counts_utf8_bytes_before_value_lookup() ->
     assert len(oversized_key.encode("utf-8")) > store_module.MAX_BLOB_BYTES
     assert record.read_keys == []
 
+def test_v3_high_level_record_mapping_rejects_empty_key_after_budget_is_exhausted() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    first_key = "a" * (store_module.MAX_BLOB_BYTES - 6)
+
+    class ExhaustedBudgetKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield first_key
+            yield ""
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = ExhaustedBudgetKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    # The first key consumes the complete minimum JSON object budget.
+    # Even an empty next key still needs five structural bytes.
+    assert record.read_keys == [first_key]
+
 
