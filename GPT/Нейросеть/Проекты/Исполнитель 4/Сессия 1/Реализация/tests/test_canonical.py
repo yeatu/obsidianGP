@@ -108,3 +108,44 @@ def test_canonical_json_unicode_failure_preserves_nested_path_diagnostic() -> No
         match=r"\$\.outer\[0\]\.label must use Unicode NFC normalization",
     ):
         canonical_json_bytes(value)
+
+
+
+def test_canonical_json_deep_shared_large_keys_are_not_copied_per_level() -> None:
+    import tracemalloc
+
+    from sfra_memory.canonical import _check_unicode
+
+    shared_key = "k" * 100_000
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(300):
+        child: dict[str, object] = {}
+        current[shared_key] = child
+        current = child
+    current["leaf"] = "valid NFC text"
+
+    tracemalloc.start()
+    try:
+        _check_unicode(root)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Copying the full key into every rendered prefix requires about 30 MiB.
+    # The linked path should keep only the original shared key reference.
+    assert peak < 6 * 1024 * 1024
+
+
+def test_canonical_json_path_formatting_ignores_string_subclass_overrides() -> None:
+    class HostileFormatKey(str):
+        def __format__(self, _spec):
+            raise AssertionError("path construction must not format user key subclasses")
+
+    value = {HostileFormatKey("label"): "e\u0301"}
+
+    with pytest.raises(
+        CanonicalizationError,
+        match=r"\$\.label must use Unicode NFC normalization",
+    ):
+        canonical_json_bytes(value)
