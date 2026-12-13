@@ -308,3 +308,16 @@ def test_literal_task_marker_ignores_same_name_start_tags_inside_raw_text_elemen
             "- [ ] visible after raw-text close"
         )
         assert has_literal_task_marker(raw, markers) is True, tag
+
+
+
+def test_literal_task_marker_recognizes_raw_text_close_after_html_comment_spelling():
+    markers = ("- [ ]",)
+    for tag in ("script", "style", "textarea", "title", "iframe", "noframes"):
+        raw = (
+            f"<{tag}>\n"
+            "<!-- legacy comment-like raw text\n"
+            f"</{tag}>\n"
+            "- [ ] visible after raw-text close"
+        )
+        assert has_literal_task_marker(raw, markers) is True, tag

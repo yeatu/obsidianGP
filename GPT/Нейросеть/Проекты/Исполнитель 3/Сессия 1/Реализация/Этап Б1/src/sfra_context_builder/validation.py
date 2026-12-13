@@ -237,32 +237,36 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
             continue
 
         if html_block_tag is not None:
-            # Raw HTML blocks are not Markdown task lists. Track nested instances
-            # of the active tag, and strip comments before looking for a close so
-            # an example such as <!-- </div> --> cannot terminate the block.
-            visible_parts: list[str] = []
-            cursor = 0
-            in_container_comment = html_comment
-            while cursor < len(line):
-                if in_container_comment:
-                    comment_end = line.find("-->", cursor)
+            # Raw HTML blocks are not Markdown task lists. In ordinary block
+            # containers, comments hide tag-looking text such as <!-- </div> -->.
+            # Raw-text/RCDATA elements do not parse HTML comments in their
+            # contents, so their matching end tag must remain visible.
+            if html_block_tag in _RAW_TEXT_HTML_TAGS:
+                visible_line = line
+            else:
+                visible_parts: list[str] = []
+                cursor = 0
+                in_container_comment = html_comment
+                while cursor < len(line):
+                    if in_container_comment:
+                        comment_end = line.find("-->", cursor)
+                        if comment_end < 0:
+                            break
+                        cursor = comment_end + 3
+                        in_container_comment = False
+                        continue
+                    comment_start = line.find("<!--", cursor)
+                    if comment_start < 0:
+                        visible_parts.append(line[cursor:])
+                        break
+                    visible_parts.append(line[cursor:comment_start])
+                    comment_end = line.find("-->", comment_start + 4)
                     if comment_end < 0:
+                        in_container_comment = True
                         break
                     cursor = comment_end + 3
-                    in_container_comment = False
-                    continue
-                comment_start = line.find("<!--", cursor)
-                if comment_start < 0:
-                    visible_parts.append(line[cursor:])
-                    break
-                visible_parts.append(line[cursor:comment_start])
-                comment_end = line.find("-->", comment_start + 4)
-                if comment_end < 0:
-                    in_container_comment = True
-                    break
-                cursor = comment_end + 3
-            html_comment = in_container_comment
-            visible_line = "".join(visible_parts)
+                html_comment = in_container_comment
+                visible_line = "".join(visible_parts)
             events, incomplete = _html_tag_events(
                 visible_line, html_block_tag
             )
