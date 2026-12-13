@@ -378,6 +378,20 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     assert result["final_unique_node_ids"] == 1
 
 
+def test_list_markdown_files_rejects_parent_traversal_before_absolute(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "source"
+    root.mkdir()
+    traversal = tmp_path / "parent" / ".." / "source"
+
+    with pytest.raises(
+        PilotFailure,
+        match="source root path contains a parent traversal component",
+    ):
+        list_markdown_files(traversal)
+
+
 def test_list_markdown_files_rejects_symlinked_source_root(tmp_path: Path) -> None:
     outside_root = tmp_path / "outside"
     outside_root.mkdir()
@@ -435,6 +449,21 @@ def test_resolve_path_without_symlinks_rejects_symlinked_ancestor(
 
     with pytest.raises(PilotFailure, match="path contains a symbolic link"):
         resolve_path_without_symlinks(linked_parent / "checkout", label)
+
+
+def test_resolve_path_without_symlinks_rejects_parent_traversal_before_absolute(
+    tmp_path: Path,
+) -> None:
+    real_parent = tmp_path / "real-parent"
+    source = real_parent / "checkout"
+    source.mkdir(parents=True)
+    traversal = real_parent / "other" / ".." / "checkout"
+
+    with pytest.raises(
+        PilotFailure,
+        match="path contains a parent traversal component",
+    ):
+        resolve_path_without_symlinks(traversal, "source root")
 
 
 def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> None:
