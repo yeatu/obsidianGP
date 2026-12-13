@@ -14539,7 +14539,10 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
 
 def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
-    from sfra_memory.facet_assignment_lineage import cardinality_group_key_for_assignment
+    from sfra_memory.facet_assignment_lineage import (
+        FacetAssignmentLineageIndex,
+        cardinality_group_key_for_assignment,
+    )
     from sfra_memory.facet_engine import filter_candidates_by_facets
     from sfra_memory.reader import MemoryReader
 
