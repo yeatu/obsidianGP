@@ -418,7 +418,7 @@ def test_candidate_stream_audit_rejects_relation_with_missing_entity_endpoint():
 
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="Entity Registry record failed identity/bounds validation",
+        match="relation endpoint entities must appear earlier in the EventLedger",
     ):
         audit_event_ledger_stream(port, port.head, page_size=1)
 
