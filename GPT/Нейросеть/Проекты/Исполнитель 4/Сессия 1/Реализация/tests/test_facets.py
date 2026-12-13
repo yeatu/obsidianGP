@@ -352,3 +352,81 @@ def test_facet_filter_does_not_trust_unverified_supersedes_edges() -> None:
     )
     # Raw successor-shaped input is not proof of an owner-reviewed transition.
     assert [item["id"] for item in selected] == ["candidate"]
+
+
+def test_pending_proposal_does_not_hide_existing_confirmed_assignment() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed_id = "sha256:" + "a" * 64
+    confirmed["assignment_id"] = confirmed_id
+
+    pending = assignment(state="proposed")
+    pending_id = "sha256:" + "b" * 64
+    pending["assignment_id"] = pending_id
+    pending["supersedes"] = confirmed_id
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [confirmed, pending],
+    }
+    validated_successors = {pending_id}
+    query = [{"facet_id": "subject", "value": "person"}]
+
+    # A validated lineage edge proves that the proposal follows the confirmed
+    # record, but it does not turn the proposal into an owner review decision.
+    # Default confirmed retrieval must keep the previous reviewed assertion.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("proposed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+
+
+def test_rejected_successor_proposal_keeps_earlier_confirmed_assignment_effective() -> None:
+    confirmed = assignment(state="confirmed")
+    confirmed_id = "sha256:" + "a" * 64
+    confirmed["assignment_id"] = confirmed_id
+
+    pending = assignment(state="proposed")
+    pending_id = "sha256:" + "b" * 64
+    pending["assignment_id"] = pending_id
+    pending["supersedes"] = confirmed_id
+
+    rejected = assignment(state="rejected")
+    rejected_id = "sha256:" + "c" * 64
+    rejected["assignment_id"] = rejected_id
+    rejected["supersedes"] = pending_id
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [confirmed, pending, rejected],
+    }
+    validated_successors = {pending_id, rejected_id}
+    query = [{"facet_id": "subject", "value": "person"}]
+
+    # Rejecting an update proposal retires that proposal, not the previously
+    # confirmed assertion which the proposal never replaced.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("proposed",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        states=("rejected",),
+        validated_successor_assignment_ids=validated_successors,
+    ) == [candidate]
