@@ -3216,6 +3216,10 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
+            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
+                head,
+                frozenset(),
+            ),
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -3424,6 +3428,10 @@ class MemoryReader:
             taxonomy=taxonomy,
             include_descendants=include_descendants,
             validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                head,
+                frozenset(),
+            ),
+            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
                 head,
                 frozenset(),
             ),
@@ -4053,6 +4061,10 @@ class MemoryReader:
                     taxonomy=taxonomy,
                     include_descendants=include_descendants,
                     validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                        head,
+                        frozenset(),
+                    ),
+                    taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
                         head,
                         frozenset(),
                     ),
