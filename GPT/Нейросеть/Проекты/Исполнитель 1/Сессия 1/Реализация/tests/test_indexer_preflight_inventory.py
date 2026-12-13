@@ -264,7 +264,7 @@ def test_rooted_markdown_reader_rejects_parent_symlink_swap_after_preflight(
     with pytest.raises(ValueError, match="could not be read safely"):
         indexer.read_vault_markdown_file(vault, "nested/note.md")
 
-    assert source.read_text(encoding="utf-8") == "# In-vault source\\n"
+    assert (vault / "nested-original" / "note.md").read_text(encoding="utf-8") == "# In-vault source\\n"
     assert (outside / "note.md").read_text(encoding="utf-8") == "# Outside source\\n"
 
 
