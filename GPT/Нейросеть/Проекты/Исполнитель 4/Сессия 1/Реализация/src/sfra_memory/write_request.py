@@ -50,17 +50,28 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _scan_sensitive_value(value: Any) -> None:
-    """Reject credential fields and high-confidence credential material."""
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
-                raise MemoryWriteRequestError("record contains a credential-like field")
-            _scan_sensitive_value(child)
-    elif isinstance(value, list):
-        for child in value:
-            _scan_sensitive_value(child)
-    elif isinstance(value, str) and _SECRET_TEXT_RE.search(value):
-        raise MemoryWriteRequestError("record contains high-confidence credential material")
+    """Reject credential material with a bounded-stack traversal of nested values."""
+    pending = [value]
+    visited_containers: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, Mapping):
+            identity = id(current)
+            if identity in visited_containers:
+                continue
+            visited_containers.add(identity)
+            for key, child in current.items():
+                if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
+                    raise MemoryWriteRequestError("record contains a credential-like field")
+                pending.append(child)
+        elif isinstance(current, list):
+            identity = id(current)
+            if identity in visited_containers:
+                continue
+            visited_containers.add(identity)
+            pending.extend(current)
+        elif isinstance(current, str) and _SECRET_TEXT_RE.search(current):
+            raise MemoryWriteRequestError("record contains high-confidence credential material")
 
 
 def _scan_sensitive_bytes(payload: bytes) -> None:
