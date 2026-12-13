@@ -5696,6 +5696,30 @@ def test_v3_high_level_artifact_writer_fast_forward_retry_preserves_payload_maps
     }
 
 
+def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversal() -> None:
+    class UntrustedEntries(list):
+        def __iter__(self):
+            raise AssertionError("caller-controlled entry iterator must not be invoked")
+
+    record = sample_interaction()
+    record["entries"] = UntrustedEntries(record["entries"])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="interaction entries must be a list"):
+        MemoryStore(port).append_interaction_record_v3(
+            record,
+            event_id="store-v3-reject-custom-entry-iterator",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
     from collections.abc import Mapping
 
