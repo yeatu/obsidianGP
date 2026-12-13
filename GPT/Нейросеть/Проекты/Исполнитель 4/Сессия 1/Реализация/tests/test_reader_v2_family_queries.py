@@ -2446,3 +2446,39 @@ def test_explicit_invalid_commit_sha_never_falls_back_to_branch_head_before_read
 
     assert branch_head_calls == []
     assert port.calls == []
+
+
+@pytest.mark.parametrize(
+    ("family", "maximum"),
+    [
+        pytest.param("knowledge_records", 1000, id="knowledge"),
+        pytest.param("interaction_records", 1000, id="interactions"),
+        pytest.param("facet_assignments", 5000, id="facet-assignments"),
+        pytest.param("computation_artifacts", 5000, id="artifacts"),
+    ],
+)
+def test_read_catalogue_page_rejects_v2_family_over_bound_before_root_read(
+    family: str,
+    maximum: int,
+) -> None:
+    port = _v2_port(count=1)
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    pointer = catalogue["catalogue_indexes"][family]
+    pointer["count"] = maximum + 1
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+    root_path = pointer["path"]
+
+    # The strict catalogue schema permits a non-negative root count; the
+    # public page API must additionally enforce the per-family operational
+    # ceiling before it reads or traverses the pointed-to B+ root.
+    port.calls.clear()
+    with pytest.raises(
+        MemoryReadError,
+        match=rf"v2 catalogue {family} exceeds its configured family bound",
+    ):
+        MemoryReader(port).read_catalogue_page(
+            family,
+            commit_sha=COMMIT,
+        )
+
+    assert (COMMIT, root_path) not in port.calls

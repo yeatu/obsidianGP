@@ -669,6 +669,10 @@ class MemoryReader:
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
+            if count > families[family]:
+                raise MemoryReadError(
+                    f"v2 catalogue {family} exceeds its configured family bound"
+                )
             root_bytes = self._read_exact_file(head, root_path)
             if root_bytes is None or content_digest(root_bytes) != root_digest:
                 raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
