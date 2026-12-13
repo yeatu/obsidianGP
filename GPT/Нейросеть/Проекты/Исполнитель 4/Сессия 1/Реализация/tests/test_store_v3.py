@@ -8117,6 +8117,19 @@ def test_taxonomy_activation_preserves_every_reviewed_definition_and_value() -> 
                 tampered,
             )
 
+    # JSON number spellings are part of the immutable reviewed definition.
+    # Python equality considers 1 and 1.0 equal, but canonical JSON does not.
+    type_coerced = json.loads(json.dumps(active))
+    type_coerced["schema_version"] = 1.0
+    with pytest.raises(
+        FacetValidationError,
+        match="taxonomy activation changed the exact reviewed snapshot",
+    ):
+        validate_taxonomy_activation_preserves_review_snapshot(
+            reviewed,
+            type_coerced,
+        )
+
 
 def test_public_auditor_and_candidate_preflight_reject_changed_taxonomy_at_activation() -> None:
     from sfra_memory.event_ledger import (
