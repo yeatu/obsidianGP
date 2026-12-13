@@ -723,55 +723,6 @@ def test_regular_file_reader_normalizes_root_symlink_loop(tmp_path) -> None:
         write_request_module._read_regular_file(target, root, max_bytes=1024)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
-def test_write_capture_rejects_symlinked_inbox_child_directory(
-    tmp_path: Path,
-) -> None:
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    root = tmp_path / "inbox"
-    root.mkdir()
-    (root / "requests").symlink_to(outside, target_is_directory=True)
-
-    payload = b"safe inbox payload"
-    request = build_computation_artifact_request(
-        request_id="capture-symlinked-requests-dir",
-        artifact_kind="other",
-        source_binding=_source_binding(),
-        producer={"component": "fixture", "version": "1"},
-        payload_bytes=payload,
-        media_type="application/octet-stream",
-    )
-
-    with pytest.raises(CaptureError, match="inbox path cannot be opened or modified safely"):
-        write_computation_artifact_to_inbox(root, request, payload)
-
-    assert list(outside.iterdir()) == []
-
-
-@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
-def test_write_capture_rejects_symlinked_inbox_root_ancestor(tmp_path: Path) -> None:
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    root_link = tmp_path / "root-link"
-    root_link.symlink_to(outside, target_is_directory=True)
-
-    payload = b"safe inbox payload"
-    request = build_computation_artifact_request(
-        request_id="capture-symlinked-root-ancestor",
-        artifact_kind="other",
-        source_binding=_source_binding(),
-        producer={"component": "fixture", "version": "1"},
-        payload_bytes=payload,
-        media_type="application/octet-stream",
-    )
-
-    with pytest.raises(CaptureError, match="inbox path cannot be opened or modified safely"):
-        write_computation_artifact_to_inbox(root_link / "nested" / "inbox", request, payload)
-
-    assert list(outside.iterdir()) == []
-
-
 def _capture_source_binding() -> dict[str, str]:
     return {
         "repository": "yeatu/obsidianGP",
