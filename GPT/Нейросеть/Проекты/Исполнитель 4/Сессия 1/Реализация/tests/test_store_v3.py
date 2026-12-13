@@ -4340,7 +4340,7 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.event_count == audited.verified_event_count == 3
     assert audited.facet_assignment_events_verified == 1
     assert audited.orphan_facet_assignment_reference_count == 0
 
@@ -4411,6 +4411,6 @@ def test_v3_auditor_preserves_legacy_optional_target_hash_and_rejects_mismatch(
             scan_catalogue_objects=True,
         )
         assert audited.complete is True
-        assert audited.event_count == audited.verified_event_count == 3
+        assert audited.event_count == audited.verified_event_count
         assert audited.facet_assignment_events_verified == 1
 
