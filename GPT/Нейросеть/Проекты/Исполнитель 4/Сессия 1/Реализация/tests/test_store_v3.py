@@ -10649,3 +10649,50 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
         assert replayed.commit_sha == replay_head
     assert port.head == replay_head
     assert port.commits == 4
+
+    # Taxonomy proposal performs a separate bounded EventLedger/lineage
+    # preflight. It must replay this complete supersession/reopen history too.
+    current_taxonomy = json.loads(
+        port.read_file(
+            replay_head,
+            "memory/v1/taxonomy/core-v1.json",
+        )
+    )
+    proposal_time = "2026-12-13T02:05:00Z"
+    taxonomy_proposal = dict(current_taxonomy)
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal after assignment supersession history.",
+        "review": None,
+    })
+    taxonomy_result = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-proposal-after-supersession-chain",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert taxonomy_result.sequence == 5
+    assert taxonomy_result.commit_sha == port.head
+
+    taxonomy_audit = audit_event_ledger_stream(
+        port,
+        taxonomy_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert taxonomy_audit.complete is True
+    assert taxonomy_audit.event_count == taxonomy_audit.verified_event_count == 5
+    assert taxonomy_audit.facet_assignment_events_verified == 4
+    assert taxonomy_audit.facet_assignment_reviews_verified == 1
+    assert taxonomy_audit.orphan_facet_assignment_reference_count == 0
