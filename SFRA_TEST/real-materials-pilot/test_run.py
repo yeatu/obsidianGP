@@ -13,6 +13,31 @@ extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
+resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
+
+
+def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    tracked = source_root / "tracked.md"
+    ignored = source_root / "ignored.md"
+    tracked.write_text("# tracked" + chr(10), encoding="utf-8")
+    ignored.write_text("# ignored" + chr(10), encoding="utf-8")
+    pinned_sha = "a" * 40
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "git", lambda *_args: pinned_sha)
+
+    with pytest.raises(PilotFailure, match="differs from the pinned source Git tree"):
+        _RUNNER_NAMESPACE["validate_pinned_markdown_inventory"](
+            tmp_path,
+            source_root,
+            [tracked, ignored],
+            {"tracked.md"},
+            pinned_sha,
+        )
+
 
 
 def test_list_markdown_files_rejects_nested_file_symlink(tmp_path: Path) -> None:
@@ -36,6 +61,53 @@ def test_list_markdown_files_rejects_nested_directory_symlink(tmp_path: Path) ->
 
     with pytest.raises(PilotFailure, match="symbolic link"):
         list_markdown_files(source_root)
+
+
+def test_list_markdown_files_preflights_document_size_before_content_read(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    (source_root / "oversized.md").write_bytes(b"x" * 9)
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_MARKDOWN_DOCUMENT_BYTES", 8)
+
+    with pytest.raises(PilotFailure, match="configured byte limit"):
+        list_markdown_files(source_root)
+
+
+def test_list_markdown_files_stops_directory_scan_at_entry_budget(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    consumed: list[int] = []
+
+    class FakeEntry:
+        def __init__(self, index: int) -> None:
+            self.name = f"entry-{index}"
+            self.path = str(source_root / self.name)
+
+    class FakeScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(10):
+                consumed.append(index)
+                yield FakeEntry(index)
+
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_SOURCE_TREE_ENTRIES", 2)
+    monkeypatch.setattr(_RUNNER_NAMESPACE["os"], "scandir", lambda _path: FakeScan())
+
+    with pytest.raises(PilotFailure, match="configured entry limit"):
+        list_markdown_files(source_root)
+
+    assert consumed == [0, 1, 2]
 
 
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
@@ -328,3 +400,106 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     assert result["documents"] == 1
     assert result["nodes"] == 1
     assert result["final_unique_node_ids"] == 1
+
+
+def test_list_markdown_files_rejects_parent_traversal_before_absolute(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "source"
+    root.mkdir()
+    traversal = tmp_path / "parent" / ".." / "source"
+
+    with pytest.raises(
+        PilotFailure,
+        match="source root path contains a parent traversal component",
+    ):
+        list_markdown_files(traversal)
+
+
+def test_list_markdown_files_rejects_symlinked_source_root(tmp_path: Path) -> None:
+    outside_root = tmp_path / "outside"
+    outside_root.mkdir()
+    (outside_root / "outside.md").write_text("must not be read", encoding="utf-8")
+    source_root = tmp_path / "ГП"
+    source_root.symlink_to(outside_root, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="source root path contains a symbolic link"):
+        list_markdown_files(source_root)
+
+
+def test_list_markdown_files_rejects_symlinked_source_root_parent(tmp_path: Path) -> None:
+    outside_parent = tmp_path / "outside-parent"
+    source_root = outside_parent / "ГП"
+    source_root.mkdir(parents=True)
+    (source_root / "outside.md").write_text("must not be read", encoding="utf-8")
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(outside_parent, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="source root path contains a symbolic link"):
+        list_markdown_files(linked_parent / "ГП")
+
+
+def test_list_markdown_files_uses_stable_case_sensitive_tiebreak(tmp_path: Path) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    (source_root / "a.md").write_text("# lower\n", encoding="utf-8")
+    (source_root / "A.md").write_text("# upper\n", encoding="utf-8")
+
+    files = list_markdown_files(source_root)
+
+    assert [path.relative_to(source_root).as_posix() for path in files] == [
+        "A.md",
+        "a.md",
+    ]
+
+
+def test_list_markdown_files_rejects_missing_source_root(tmp_path: Path) -> None:
+    source_root = tmp_path / "missing" / "ГП"
+
+    with pytest.raises(PilotFailure, match="source root cannot be resolved safely"):
+        list_markdown_files(source_root)
+
+
+@pytest.mark.parametrize("label", ["source Git checkout", "source root"])
+def test_resolve_path_without_symlinks_rejects_symlinked_ancestor(
+    tmp_path: Path,
+    label: str,
+) -> None:
+    real_parent = tmp_path / "real-parent"
+    source = real_parent / "checkout"
+    source.mkdir(parents=True)
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="path contains a symbolic link"):
+        resolve_path_without_symlinks(linked_parent / "checkout", label)
+
+
+def test_resolve_path_without_symlinks_rejects_parent_traversal_before_absolute(
+    tmp_path: Path,
+) -> None:
+    real_parent = tmp_path / "real-parent"
+    source = real_parent / "checkout"
+    source.mkdir(parents=True)
+    traversal = real_parent / "other" / ".." / "checkout"
+
+    with pytest.raises(
+        PilotFailure,
+        match="path contains a parent traversal component",
+    ):
+        resolve_path_without_symlinks(traversal, "source root")
+
+
+def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="path contains a symbolic link"):
+        resolve_path_without_symlinks(linked, "source root")
+
+
+def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -> None:
+    with pytest.raises(PilotFailure, match="cannot be resolved safely"):
+        resolve_path_without_symlinks(tmp_path / "missing", "source root")
