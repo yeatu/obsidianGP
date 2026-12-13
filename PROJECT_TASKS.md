@@ -8,6 +8,39 @@
 
 # SFRA — оперативная панель проекта
 
+## Current state override — 2026-12-13 (live GitHub state supersedes the historical snapshot below)
+
+**Main:** `3f89f2eb50480ab2fafae18f953da0088d9cf029`.  
+**Working scope:** SFRA core only. GitHub Gateway implementation is paused by the user's current directive; do not pick up Gateway PRs/issues as implementation tasks.
+
+### Completed on main
+
+- **B1 literal Markdown task-marker parser:** PRs [#1092](https://github.com/yeatu/obsidianGP/pull/1092), [#1107](https://github.com/yeatu/obsidianGP/pull/1107), [#1109](https://github.com/yeatu/obsidianGP/pull/1109), [#1110](https://github.com/yeatu/obsidianGP/pull/1110) and [#1111](https://github.com/yeatu/obsidianGP/pull/1111) are merged. The fixes cover raw HTML false positives, nested raw-text/RCDATA elements, incomplete/multiline tag metadata, comment handling after raw-text closes, and split raw-text openers. Exact-head validation for #1111: **113 B1 tests passed**; synthetic Producer Integration, W1 round-trip, Synthetic Gold and E3 V2.1/V2.2 passed. The actual real-materials pilot was skipped by its authorization guard.
+- **SearchVault / gq-030:** PR [#911](https://github.com/yeatu/obsidianGP/pull/911) and follow-up [#1008](https://github.com/yeatu/obsidianGP/pull/1008) are merged; issue [#914](https://github.com/yeatu/obsidianGP/issues/914) is resolved.
+- **Superseded duplicate:** PR #1105 was closed unmerged after both of its Reader regression tests were verified byte-identical in current parent PR #1068. Coverage remains in the parent.
+
+### Active V3 candidate chain (all candidate/synthetic; v1 remains authoritative)
+
+| PR | Current HEAD | Base | Latest exact-head CI observed | State |
+|---|---|---|---|---|
+| [#1064](https://github.com/yeatu/obsidianGP/pull/1064) taxonomy/lineage integration | `dc35fe1a5180395d86c56d7e49d8d3157d2ec09e` | `b7b94f97f11d8aef20138834ff1d930cde79b8cd` | Producer Integration SUCCESS; Foundation in progress | Draft |
+| [#1068](https://github.com/yeatu/obsidianGP/pull/1068) reviewed superseded transitions | `6a685fe728090c604ca42837bf46e3acbd8556ad` | #1064 HEAD above | Producer Integration SUCCESS; Foundation in progress | Ready for review |
+| [#1108](https://github.com/yeatu/obsidianGP/pull/1108) bounded transcript/capture hardening | `7129bd003b8df41e086ae54522471a1ce49b42b2` | #1064 HEAD above | Producer Integration SUCCESS; Foundation in progress | Draft |
+
+PR #1108 includes iterative bounded canonical transcript encoding, explicit 4,096-container depth cap, early dictionary size/key-byte preflight, cycle and mutation checks, diagnostic-path bounds, E1 snapshot byte limits, and descriptor-based bounded reads. Its no-follow portability review was addressed by failing closed when the platform lacks the required race-safe directory-relative open capabilities; the corresponding review thread is resolved. Keep #1108 Draft until exact-head Foundation completes and Store/Reader/EventLedger review is independent and complete. Do not merge based on CI from an older SHA.
+
+PR #1018 and typed-assignment/taxonomy predecessors #1040/#1057 remain part of the candidate history; re-check each live PR head and exact-head CI before treating an earlier Foundation result as current evidence. No candidate PR authorizes live Store writes, migration or activation.
+
+### Acceptance and safety gates
+
+- Issue [#660](https://github.com/yeatu/obsidianGP/issues/660) remains **NOT ACCEPTED** for real `ГП/` corpus review. The B1 merges above establish synthetic parser correctness only; they do not establish real-corpus task counts or post-fix retrieval quality.
+- The previous one-shot read-only pilot authorization recorded for PR #505 is historical and does not authorize a new post-fix pilot. A new, narrowly scoped owner authorization is required before any real Vault/source read. Until then, do not read the real corpus or claim inspected/included/deferred counts.
+- Live `sfra-memory` writes, migration, taxonomy/W1 production activation and deployment remain gated by their own approvals and exact-head checks. Candidate v3 does not replace authoritative v1.
+- User directive: do not implement GitHub Gateway. Gateway work remains paused.
+
+---
+
+
 
 
 ## 0. Historical operational snapshot — 2026-12-09 (superseded by the 2026-12-11 owner decision and live repository state)
