@@ -955,10 +955,10 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
 
 
 def test_mapping_replace_path_copies_only_existing_key_and_preserves_old_root() -> None:
-    entries = [
+    entries = sorted([
         (digest_for(number), digest_for(10_000 + number))
         for number in range(1_000)
-    ]
+    ])
     tree = PersistentBPlusTree.bulk_load(
         "mapping",
         entries,

@@ -1,6 +1,8 @@
 import hashlib
 import json
 
+from typing import Any
+
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
@@ -12503,7 +12505,7 @@ def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> 
     # regression exercises a 3,000-level value without asking the recursive
     # serializer to encode the same structure.
     expected = bytearray(b'[{"entry_type":"message","nested":')
-    for index in range(3000):
+    for index in reversed(range(3000)):
         expected.extend(b'{"level":')
         expected.extend(str(index).encode("ascii"))
         expected.extend(b',"nested":')
