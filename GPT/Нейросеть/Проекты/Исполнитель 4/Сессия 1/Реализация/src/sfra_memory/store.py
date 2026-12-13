@@ -221,7 +221,10 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(
                         "interaction transcript exceeds the configured total size limit"
                     )
-            keys = list(item.keys())
+            # Iterate the bounded built-in dict storage directly. Calling an
+            # overridden keys()/__getitem__ on a dict subclass could fabricate
+            # an arbitrarily large key list after the member-count preflight.
+            keys = list(dict.keys(item))
             if any(not isinstance(key, str) for key in keys):
                 raise CanonicalizationError("object has a non-string key")
             try:
@@ -234,7 +237,7 @@ def _iter_canonical_json_bytes(
                     yield emit(b",")
                 yield from encode_string(key)
                 yield emit(b":")
-                yield from encode(item[key])
+                yield from encode(dict.__getitem__(item, key))
             yield emit(b"}")
         elif isinstance(item, (list, tuple)):
             yield emit(b"[")
