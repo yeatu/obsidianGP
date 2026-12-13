@@ -616,7 +616,7 @@ def preview_computation_artifact_batch(
     }
 
 
-def _capture_capture_stat_signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+def _capture_stat_signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return (
         info.st_dev,
         info.st_ino,
