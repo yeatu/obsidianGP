@@ -7409,6 +7409,26 @@ def test_v3_inline_interaction_append_rejects_hostile_list_without_iteration() -
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
+    from sfra_memory.canonical import (
+        CanonicalizationError,
+        _MAX_CANONICAL_JSON_NESTING_DEPTH,
+    )
+    from sfra_memory.store import _iter_canonical_json_bytes
+
+    value: list[object] = []
+    cursor = value
+    for _ in range(_MAX_CANONICAL_JSON_NESTING_DEPTH):
+        child: list[object] = []
+        cursor.append(child)
+        cursor = child
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="maximum JSON nesting depth",
+    ):
+        for _fragment in _iter_canonical_json_bytes(value):
+            pass
 
 @pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
 @pytest.mark.parametrize("mutation_kind", ["mapping", "sequence"], ids=["mapping-key-deletion", "sequence-shrink"])
@@ -7473,7 +7493,6 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
-
 
 @pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
 def test_v3_streaming_transcript_keeps_recursion_error_normalized(
