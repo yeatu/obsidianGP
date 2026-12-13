@@ -1834,6 +1834,78 @@ class MemoryReader:
                 )
             return []
 
+        event_head_probe = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
+        if event_head_probe is None:
+            # Older candidate-v2 snapshots may predate the authenticated
+            # EventLedger/lineage companion indexes. Preserve their historical
+            # read path, but never trust an unindexed supersedes edge to retire
+            # an earlier assignment: the facet filter receives an empty
+            # verified-successor set and therefore keeps the predecessor.
+            lineage_head_probe = self._read_exact_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
+            if lineage_head_probe is not None:
+                raise MemoryReadError(
+                    "candidate facet assignments have lineage state without an EventLedger HEAD"
+                )
+            legacy_prior: list[Mapping[str, Any]] = []
+            legacy_result: list[tuple[str, dict[str, Any]]] = []
+            legacy_taxonomy_compatible_ids: set[str] = set()
+            for digest in digests:
+                assignment = self._load_v2_catalogue_object(
+                    head,
+                    digest,
+                    label="v2 facet assignment object",
+                )
+                if (
+                    assignment.get("format") != "sfra.facet-assignment.v1"
+                    or type(assignment.get("schema_version")) is not int
+                    or assignment.get("schema_version") != 1
+                    or assignment.get("assignment_id") != logical_record_id(assignment, "assignment_id")
+                ):
+                    raise MemoryReadError(
+                        "v2 facet assignment canonical identity or schema is invalid"
+                    )
+                target = assignment.get("target")
+                if (
+                    not isinstance(target, Mapping)
+                    or not isinstance(target.get("target_type"), str)
+                    or not target.get("target_type")
+                    or not isinstance(target.get("target_id"), str)
+                    or not target.get("target_id")
+                ):
+                    raise MemoryReadError(
+                        "v2 facet assignment target identity is malformed"
+                    )
+                try:
+                    validate_facet_assignment(
+                        assignment,
+                        taxonomy,
+                        existing_assignments=legacy_prior,
+                    )
+                except FacetValidationError:
+                    raise MemoryReadError(
+                        "v2 facet assignment does not validate against its exact taxonomy"
+                    ) from None
+                legacy_prior.append(assignment)
+                legacy_result.append((digest, assignment))
+                legacy_taxonomy_compatible_ids.add(assignment["assignment_id"])
+
+            self._validated_assignment_successor_ids[head] = frozenset()
+            self._taxonomy_compatible_assignment_ids[head] = frozenset(
+                legacy_taxonomy_compatible_ids
+            )
+            while len(self._validated_assignment_successor_ids) > 8:
+                self._validated_assignment_successor_ids.pop(
+                    next(iter(self._validated_assignment_successor_ids))
+                )
+            while len(self._taxonomy_compatible_assignment_ids) > 8:
+                self._taxonomy_compatible_assignment_ids.pop(
+                    next(iter(self._taxonomy_compatible_assignment_ids))
+                )
+            return legacy_result
+
         provenance = self._load_candidate_assignment_event_context(head, len(digests))
 
         # The catalogue family is a B+ mapping keyed by object digest. Its
