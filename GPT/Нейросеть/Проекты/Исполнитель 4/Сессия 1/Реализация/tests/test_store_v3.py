@@ -12060,3 +12060,174 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+
+def test_v3_reader_uses_constant_size_assignment_transition_context_across_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    context_sizes: dict[str, list[int]] = {
+        "facet": [],
+        "review": [],
+        "supersession": [],
+        "reopen": [],
+    }
+
+    original_facet = reader_module.validate_facet_assignment
+    original_review = reader_module.validate_assignment_review_transition
+    original_supersession = reader_module.validate_assignment_supersession_transition
+    original_reopen = reader_module.validate_assignment_reopen_transition
+
+    def observe_facet(assignment, taxonomy, *, existing_assignments=()):
+        context = tuple(existing_assignments)
+        context_sizes["facet"].append(len(context))
+        return original_facet(
+            assignment,
+            taxonomy,
+            existing_assignments=context,
+        )
+
+    def observe_transition(name, original):
+        def wrapped(assignment, existing_assignments, **kwargs):
+            context = tuple(existing_assignments)
+            context_sizes[name].append(len(context))
+            return original(assignment, context, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(reader_module, "validate_facet_assignment", observe_facet)
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_review_transition",
+        observe_transition("review", original_review),
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_supersession_transition",
+        observe_transition("supersession", original_supersession),
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_reopen_transition",
+        observe_transition("reopen", original_reopen),
+    )
+
+    final_commit = port.head
+    group_count = 12
+    for index in range(group_count):
+        target_id = f"synthetic-cardinality-target-{index}"
+        proposal_time = f"2026-12-13T06:{index:02d}:00Z"
+        proposal = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            value="artifact.kind.one",
+            created_at=proposal_time,
+        )
+        proposal["target"]["target_id"] = target_id
+        proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+        proposed = store.append_record_v3(
+            **_v3_assignment_args(
+                proposal,
+                f"store-v3-reader-linear-context-proposal-{index}",
+            )
+        )
+        final_commit = proposed.commit_sha
+
+        reviewed_time = f"2026-12-13T07:{index:02d}:00Z"
+        confirmed = dict(proposal)
+        confirmed.update({
+            "state": "confirmed",
+            "origin": "reviewer",
+            "created_at": reviewed_time,
+            "supersedes": proposal["assignment_id"],
+            "review": {
+                "reviewer": "synthetic-owner",
+                "reviewed_at": reviewed_time,
+                "outcome": "confirmed",
+            },
+        })
+        confirmed["assignment_id"] = logical_record_id(confirmed, "assignment_id")
+        reviewed = store.append_record_v3(
+            **_v3_assignment_args(
+                confirmed,
+                f"store-v3-reader-linear-context-confirmed-{index}",
+                actor_type="user",
+                actor_id="synthetic-owner",
+            )
+        )
+        final_commit = reviewed.commit_sha
+
+        # Half the independent groups exercise the superseded/reopen path too.
+        if index % 2 == 0:
+            superseded_time = f"2026-12-13T08:{index:02d}:00Z"
+            superseded = dict(confirmed)
+            superseded.update({
+                "state": "superseded",
+                "origin": "reviewer",
+                "created_at": superseded_time,
+                "supersedes": confirmed["assignment_id"],
+                "review": {
+                    "reviewer": "synthetic-owner",
+                    "reviewed_at": superseded_time,
+                    "outcome": "rejected",
+                },
+            })
+            superseded["assignment_id"] = logical_record_id(
+                superseded,
+                "assignment_id",
+            )
+            retired = store.append_record_v3(
+                **_v3_assignment_args(
+                    superseded,
+                    f"store-v3-reader-linear-context-superseded-{index}",
+                    actor_type="user",
+                    actor_id="synthetic-owner",
+                )
+            )
+            final_commit = retired.commit_sha
+
+            reopened_time = f"2026-12-13T09:{index:02d}:00Z"
+            reopened = dict(superseded)
+            reopened.update({
+                "state": "proposed",
+                "origin": "model",
+                "value": "artifact.kind.two",
+                "created_at": reopened_time,
+                "supersedes": superseded["assignment_id"],
+                "review": None,
+            })
+            reopened["assignment_id"] = logical_record_id(reopened, "assignment_id")
+            reopened_result = store.append_record_v3(
+                **_v3_assignment_args(
+                    reopened,
+                    f"store-v3-reader-linear-context-reopen-{index}",
+                    actor_type="assistant",
+                    actor_id="synthetic-model",
+                )
+            )
+            final_commit = reopened_result.commit_sha
+
+    reader = MemoryReader(port)
+    read_head, catalogue = reader._snapshot(final_commit, allow_v2=True)
+    taxonomy = reader._load_current_taxonomy(read_head, catalogue)
+    loaded = reader._candidate_v2_facet_assignments(
+        read_head,
+        catalogue,
+        taxonomy,
+    )
+
+    expected_assignment_count = group_count * 2 + (group_count // 2) * 2
+    assert len(loaded) == expected_assignment_count
+    assert len(context_sizes["facet"]) == expected_assignment_count
+    assert len(context_sizes["review"]) == group_count
+    assert len(context_sizes["supersession"]) == group_count // 2
+    assert len(context_sizes["reopen"]) == group_count // 2
+    assert max(context_sizes["facet"], default=0) <= 1
+    assert max(context_sizes["review"], default=0) <= 1
+    assert max(context_sizes["supersession"], default=0) <= 1
+    assert max(context_sizes["reopen"], default=0) <= 1
