@@ -329,6 +329,7 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     assert result["nodes"] == 1
     assert result["final_unique_node_ids"] == 1
 
+
 def test_list_markdown_files_rejects_symlinked_source_root(tmp_path: Path) -> None:
     outside_root = tmp_path / "outside"
     outside_root.mkdir()
