@@ -7047,3 +7047,105 @@ def test_v3_payload_preparation_normalizes_string_subclass_paths_before_duplicat
     assert additional.lookups == [additional.first]
 
 
+def test_v3_high_level_record_mapping_bounds_aggregate_key_bytes_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    first_key = "a" * (300 * 1024)
+    second_key = "b" * (300 * 1024)
+
+    class OversizedKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield first_key
+            yield second_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = OversizedKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    # The first key fits by itself. The aggregate limit rejects the second
+    # key before its value is requested from the untrusted Mapping.
+    assert record.read_keys == [first_key]
+
+
+def test_v3_high_level_record_mapping_canonicalizes_string_subclass_keys_before_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class HostileKey(str):
+        def __hash__(self) -> int:
+            return id(self)
+
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    first = HostileKey("duplicate")
+    second = HostileKey("duplicate")
+
+    class DuplicateKeys(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key: str) -> str:
+            self.read_keys.append(key)
+            return "synthetic"
+
+    record = DuplicateKeys()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping has a non-string or duplicate top-level key",
+    ):
+        store_module._copy_v3_high_level_record_mapping(record)
+
+    # The second value lookup is skipped once its builtin serialized key
+    # collides with the first, despite attacker-defined hash/equality methods.
+    assert record.read_keys == [first]
+
+
+def test_v3_high_level_interaction_bypasses_dict_subclass_methods() -> None:
+    class UntrustedDict(dict):
+        def __iter__(self):
+            raise AssertionError("caller-controlled __iter__ must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("caller-controlled __getitem__ must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def items(self):
+            raise AssertionError("caller-controlled items() must not run")
+
+    record = UntrustedDict(sample_interaction(content="safe dict subclass input"))
+    port = _candidate_port()
+    result = MemoryStore(port).append_interaction_record_v3(
+        record,
+        event_id="store-v3-high-level-dict-subclass-input",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at="2026-12-14T12:00:00Z",
+    )
+
+    assert result.commit_sha == port.head
+    assert result.sequence == 1
+    assert port.commits == 1
