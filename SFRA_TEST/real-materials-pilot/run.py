@@ -662,25 +662,54 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     return results
 
 
-def validate_pinned_markdown_inventory(vault_root, markdown_files, tracked_markdown_paths):
-    """Reject any preflight document absent from the exact pinned Git tree."""
+def validate_pinned_markdown_inventory(
+    vault_git_root,
+    vault_root,
+    markdown_files,
+    tracked_markdown_paths,
+    expected_commit_sha,
+):
+    """Verify both HEAD and the enumerated paths before reading source text."""
     try:
+        initial_head = git(
+            vault_git_root,
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        )
+        if initial_head != expected_commit_sha:
+            raise PilotFailure(
+                "source checkout HEAD differs from the pinned commit before collision scan"
+            )
         actual_paths = frozenset(
             Path(item).relative_to(vault_root).as_posix()
             for item in markdown_files
         )
         expected_paths = frozenset(tracked_markdown_paths)
+        if (
+            len(actual_paths) != len(markdown_files)
+            or actual_paths != expected_paths
+        ):
+            raise PilotFailure(
+                "Markdown inventory differs from the pinned source Git tree"
+            )
+        final_head = git(
+            vault_git_root,
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        )
+        if final_head != expected_commit_sha:
+            raise PilotFailure(
+                "source checkout HEAD changed during Markdown inventory preflight"
+            )
+    except PilotFailure:
+        raise
     except (OSError, ValueError, TypeError):
         raise PilotFailure(
             "Markdown inventory cannot be matched to the pinned source Git tree"
         ) from None
-    if (
-        len(actual_paths) != len(markdown_files)
-        or actual_paths != expected_paths
-    ):
-        raise PilotFailure(
-            "Markdown inventory differs from the pinned source Git tree"
-        )
+
 
 
 def scan_node_id_collisions(vault_root, markdown_files=None):
@@ -820,9 +849,11 @@ def main():
     markdown_files = list_markdown_files(source_root)
     tracked_markdown = _tracked_markdown_inventory(source_git)
     validate_pinned_markdown_inventory(
+        source_git,
         source_root,
         markdown_files,
         tracked_markdown,
+        source_sha,
     )
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
     visible_paths = {
