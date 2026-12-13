@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from sfra_context_builder.validation import ContractValidationError, parse_search_batch, parse_search_request
+from sfra_context_builder.validation import (
+    ContractValidationError,
+    has_literal_task_marker,
+    parse_search_batch,
+    parse_search_request,
+)
 from conftest import make_batch, make_candidate, make_request
 
 
@@ -252,7 +257,7 @@ def test_literal_task_marker_tracks_adjacent_same_tag_blocks_on_one_line():
 def test_literal_task_marker_does_not_keep_closed_html_blocks_active(opening):
     from sfra_context_builder.validation import has_literal_task_marker
 
-    assert has_literal_task_marker(opening + "\\n- [ ] real Markdown task", ("- [ ] ",))
+    assert has_literal_task_marker(opening + "\n- [ ] real Markdown task", ("- [ ] ",))
 
 def test_literal_task_marker_does_not_treat_unquoted_attribute_slash_as_self_closing_tag():
     from sfra_context_builder.validation import has_literal_task_marker
