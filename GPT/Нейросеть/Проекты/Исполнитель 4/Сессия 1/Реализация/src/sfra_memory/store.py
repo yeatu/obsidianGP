@@ -361,6 +361,7 @@ def _iter_canonical_json_bytes(
     *,
     maximum_bytes: int | None = None,
     maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
+    initial_depth: int = 0,
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -375,6 +376,8 @@ def _iter_canonical_json_bytes(
         raise ValueError("maximum_bytes must be a non-negative integer or None")
     if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
         raise ValueError("maximum_bytes_error must be a non-empty string")
+    if type(initial_depth) is not int or initial_depth < 0:
+        raise ValueError("initial_depth must be a non-negative integer")
 
     emitted_bytes = 0
 
@@ -436,8 +439,7 @@ def _iter_canonical_json_bytes(
     # Use an explicit task stack instead of recursive encoder generator frames.
     # The shared canonical serializer supports deeper valid JSON than a chain of
     # nested Python generator frames; this encoder must preserve the same domain.
-    pending: list[tuple[Any, ...]] = [("value", value, 0)]
-    active_containers: set[int] = set()
+    pending: list[tuple[Any, ...]] = [("value", value, initial_depth)]    active_containers: set[int] = set()
     while pending:
         task = pending.pop()
         task_kind = task[0]
@@ -882,6 +884,76 @@ def _copy_v3_high_level_record_mapping(
     return copied
 
 
+class _InvalidInteractionEntry(ValueError):
+    """A transcript entry is not an exact JSON object."""
+
+
+def _iter_candidate_v3_interaction_entries_json(
+    entries: list[dict[str, Any]],
+    *,
+    maximum_bytes: int,
+    maximum_bytes_error: str,
+    invalid_entry_error: str | None = None,
+    array_mutation_error: str | None = None,
+) -> Iterator[bytes]:
+    """Stream a transcript array with per-entry validation and one byte budget.
+
+    The array delimiters, commas and entry documents share a single ceiling.
+    Each entry is serialized with depth 1 so nesting checks match the original
+    serialization of the complete top-level list.
+    """
+    if type(entries) is not list:
+        raise ValueError("interaction entries must be a list")
+    if type(maximum_bytes) is not int or maximum_bytes < 2:
+        raise MemoryStoreError(maximum_bytes_error)
+
+    item_count = list.__len__(entries)
+    emitted = 0
+
+    def emit(fragment: bytes) -> bytes:
+        nonlocal emitted
+        if len(fragment) > maximum_bytes - emitted:
+            raise MemoryStoreError(maximum_bytes_error)
+        emitted += len(fragment)
+        return fragment
+
+    def changed_array() -> None:
+        if array_mutation_error is not None:
+            raise MemoryStoreError(array_mutation_error)
+        raise CanonicalizationError(
+            "interaction entries changed size during bounded serialization"
+        )
+
+    yield emit(b"[")
+    for index in range(item_count):
+        if list.__len__(entries) != item_count:
+            changed_array()
+        entry = list.__getitem__(entries, index)
+        if type(entry) is not dict:
+            if invalid_entry_error is not None:
+                raise MemoryStoreError(invalid_entry_error)
+            raise _InvalidInteractionEntry(
+                "interaction entries must contain objects"
+            )
+        if index:
+            yield emit(b",")
+        # Keep room for the final closing bracket. The per-entry encoder also
+        # enforces the exact canonical-byte ceiling and early string preflight.
+        remaining = maximum_bytes - emitted - 1
+        if remaining < 0:
+            raise MemoryStoreError(maximum_bytes_error)
+        for fragment in _iter_canonical_json_bytes(
+            entry,
+            maximum_bytes=remaining,
+            maximum_bytes_error=maximum_bytes_error,
+            initial_depth=1,
+        ):
+            yield emit(fragment)
+    if list.__len__(entries) != item_count:
+        changed_array()
+    yield emit(b"]")
+
+
 def _candidate_v3_interaction_entries_identity(
     entries: list[dict[str, Any]],
 ) -> tuple[int, str]:
@@ -889,13 +961,15 @@ def _candidate_v3_interaction_entries_identity(
     total_bytes = 0
     digest = hashlib.sha256()
     try:
-        for fragment in _iter_bounded_canonical_json_bytes(
+        for fragment in _iter_candidate_v3_interaction_entries_json(
             entries,
             maximum_bytes=_MAX_ARTIFACT_BYTES,
             maximum_bytes_error="interaction transcript exceeds the configured total size limit",
         ):
             total_bytes += len(fragment)
             digest.update(fragment)
+    except _InvalidInteractionEntry:
+        raise ValueError("interaction entries must contain objects") from None
     except MemoryStoreError:
         raise
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
@@ -913,7 +987,13 @@ def _build_candidate_v3_interaction_manifest(
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Build bounded, distinct-size chunks from a second canonical serialization pass."""
     lengths = _candidate_v3_chunk_lengths(total_bytes)
-    fragments = iter(_iter_canonical_json_bytes(entries, maximum_bytes=total_bytes))
+    fragments = iter(_iter_candidate_v3_interaction_entries_json(
+        entries,
+        maximum_bytes=total_bytes,
+        maximum_bytes_error="interaction transcript changed while bounded chunks were being built",
+        invalid_entry_error="interaction transcript changed while bounded chunks were being built",
+        array_mutation_error="interaction transcript changed while bounded chunks were being built",
+    ))
     pending = b""
     pending_offset = 0
     aggregate = hashlib.sha256()
@@ -3542,8 +3622,6 @@ class MemoryStore:
         # ceiling.
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
-        if any(type(entry) is not dict for entry in entries):
-            raise ValueError("interaction entries must contain objects")
         if "transcript_payload" in interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
