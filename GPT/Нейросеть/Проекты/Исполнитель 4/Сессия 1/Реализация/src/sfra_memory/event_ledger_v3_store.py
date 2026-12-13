@@ -954,7 +954,12 @@ def append_record_v3(
                     "record exceeds the configured object member-key size limit"
                 )
             total_key_chars += key_chars
-            canonical_key = str.__str__(key)
+            try:
+                canonical_key = str.encode(key, "utf-8", "strict").decode("utf-8")
+            except UnicodeEncodeError:
+                raise MemoryStoreError(
+                    "record mapping keys must be canonical UTF-8 strings"
+                ) from None
             if canonical_key in supplied:
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
