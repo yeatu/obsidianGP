@@ -512,6 +512,7 @@ def filter_candidates_by_facets(
     states: Sequence[str] = ("confirmed",),
     taxonomy: Mapping[str, Any] | None = None,
     include_descendants: bool = False,
+    validated_successor_assignment_ids: Iterable[str] = (),
 ) -> list[Mapping[str, Any]]:
     """Filter candidates carrying materialized facet_assignments.
 
@@ -537,10 +538,16 @@ def filter_candidates_by_facets(
             else frozenset({query_facet})
         )
         wanted_value = query.get("value")
+        validated_ids = set(validated_successor_assignment_ids)
+        if any(not isinstance(value, str) or not value.startswith("sha256:") or len(value) != 71 for value in validated_ids):
+            raise ValueError("validated successor assignment IDs are invalid")
         consumed_assignment_ids = {
             item.get("supersedes")
             for item in assignments
-            if isinstance(item.get("supersedes"), str)
+            if (
+                item.get("assignment_id") in validated_ids
+                and isinstance(item.get("supersedes"), str)
+            )
         }
         return any(
             item.get("assignment_id") not in consumed_assignment_ids
