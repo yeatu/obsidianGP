@@ -223,63 +223,56 @@ def read_markdown_file(
 ) -> str:
     """Read UTF-8 while preserving line endings.
 
-    With no limit, retain the legacy CLI/indexer behavior. Callers handling
-    untrusted or preflighted source inventories can opt into a bounded,
-    no-follow read by supplying max_bytes.
+    With no limit, retain the legacy CLI/indexer behavior. Bounded reads walk
+    every absolute path component from a pinned filesystem-root descriptor;
+    O_NOFOLLOW therefore protects parent directories as well as the final file.
     """
-    path = Path(path)
+    path = Path(path).expanduser()
     if max_bytes is None:
         with path.open("r", encoding="utf-8", newline="") as handle:
             return handle.read()
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+    if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("max_bytes must be a non-negative integer")
+    if ".." in path.parts:
+        raise ValueError("Markdown source path must not contain parent traversal")
 
     no_follow_flag = getattr(os, "O_NOFOLLOW", None)
+    directory_flag = getattr(os, "O_DIRECTORY", None)
     non_blocking_flag = getattr(os, "O_NONBLOCK", None)
     if (
         os.name != "posix"
-        or isinstance(no_follow_flag, bool)
-        or not isinstance(no_follow_flag, int)
-        or no_follow_flag == 0
-        or isinstance(non_blocking_flag, bool)
-        or not isinstance(non_blocking_flag, int)
-        or non_blocking_flag == 0
+        or any(
+            isinstance(flag, bool) or not isinstance(flag, int) or flag == 0
+            for flag in (no_follow_flag, directory_flag, non_blocking_flag)
+        )
     ):
         raise ValueError(
             "platform does not support safe bounded Markdown file opening"
         )
 
+    candidate = path if path.is_absolute() else Path.cwd() / path
+    absolute = Path(os.path.abspath(os.fspath(candidate)))
+    components = absolute.parts[1:]
+    if not components or any(part in {"", ".", ".."} for part in components):
+        raise ValueError("Markdown source path is not a canonical absolute file path")
+
+    root_fd: int | None = None
     descriptor: int | None = None
     try:
-        before_path = path.lstat()
-        if not stat.S_ISREG(before_path.st_mode):
-            raise ValueError("Markdown source must be a regular file")
-        if before_path.st_size > max_bytes:
-            raise ValueError("Markdown document exceeds the configured byte limit")
-        flags = (
-            os.O_RDONLY
-            | no_follow_flag
-            | getattr(os, "O_CLOEXEC", 0)
-            | non_blocking_flag
-            | getattr(os, "O_BINARY", 0)
-        )
-        descriptor = os.open(path, flags)
+        # _open_canonical_root walks from / using O_DIRECTORY|O_NOFOLLOW.
+        # _open_beneath then pins every parent and the final file with openat.
+        root_fd = _open_canonical_root(Path("/"))
+        descriptor = _open_beneath(root_fd, components)
         before = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or _stat_signature(before) != _stat_signature(before_path)
-        ):
-            raise ValueError("Markdown source changed before it was read")
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Markdown source must be a regular file")
         if before.st_size > max_bytes:
             raise ValueError("Markdown document exceeds the configured byte limit")
 
         chunks: list[bytes] = []
         total = 0
-        while True:
-            chunk = os.read(
-                descriptor,
-                min(1024 * 1024, max_bytes + 1 - total),
-            )
+        while total <= max_bytes:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
             if not chunk:
                 break
             total += len(chunk)
@@ -288,17 +281,16 @@ def read_markdown_file(
             chunks.append(chunk)
 
         after = os.fstat(descriptor)
-        after_path = path.lstat()
-        if (
-            _stat_signature(before) != _stat_signature(after)
-            or _stat_signature(after) != _stat_signature(after_path)
-            or total != after.st_size
-        ):
+        if _stat_signature(before) != _stat_signature(after) or total != after.st_size:
             raise ValueError("Markdown source changed while it was read")
         return b"".join(chunks).decode("utf-8", errors="strict")
+    except (OSError, NotImplementedError):
+        raise ValueError("Markdown source could not be opened safely") from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
+        if root_fd is not None:
+            os.close(root_fd)
 
 
 def _file_hash(source: str) -> str:
