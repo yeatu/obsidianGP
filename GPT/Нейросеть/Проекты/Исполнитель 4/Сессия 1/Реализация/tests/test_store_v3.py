@@ -13174,3 +13174,48 @@ def test_v3_auditor_shared_api_get_budget_scales_linearly_with_assignment_chain(
     # A quadratic implementation would grow by roughly 16x, not by at most 5x.
     assert large_budgeted_reads <= 5 * small_budgeted_reads
     assert large_assignment_reads <= 5 * small_assignment_reads
+
+
+def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import event_ledger_v3_store as v3_store_module
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+    interaction = sample_interaction(content="identity-bound snapshot before mutation")
+    original_logical_record_id = v3_store_module.logical_record_id
+    mutation = {"applied": False}
+
+    def mutate_after_logical_id(record, id_field):
+        logical_id = original_logical_record_id(record, id_field)
+        if id_field == "interaction_id" and not mutation["applied"]:
+            mutation["applied"] = True
+            record["entries"][0]["content"] = (
+                "different content inserted after the logical ID was computed"
+            )
+        return logical_id
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "logical_record_id",
+        mutate_after_logical_id,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record changed while its logical ID and canonical object bytes were being prepared",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-record-identity-mutation",
+            actor_type="user",
+            actor_id="synthetic-identity-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert mutation["applied"] is True
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
