@@ -6669,3 +6669,64 @@ def test_v3_high_level_artifact_bounds_nested_payload_metadata_mapping(monkeypat
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_record_copy_does_not_rehash_builtin_dict_string_keys() -> None:
+    from sfra_memory import store as store_module
+
+    class HashOnceKey(str):
+        def __new__(cls, value: str):
+            instance = super().__new__(cls, value)
+            instance.hash_calls = 0
+            return instance
+
+        def __hash__(self) -> int:
+            self.hash_calls += 1
+            if self.hash_calls > 1:
+                raise AssertionError("caller-controlled key hash must not run twice")
+            return hash(str.__str__(self))
+
+    key = HashOnceKey("custom-field")
+    record = {key: "synthetic-value"}
+    assert key.hash_calls == 1
+
+    copied = store_module._copy_v3_high_level_record_mapping(record)
+
+    assert copied == {"custom-field": "synthetic-value"}
+    assert key.hash_calls == 1
+
+
+def test_v3_payload_preparation_does_not_rehash_builtin_dict_path_keys() -> None:
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    class HashOncePath(str):
+        def __new__(cls, value: str):
+            instance = super().__new__(cls, value)
+            instance.hash_calls = 0
+            return instance
+
+        def __hash__(self) -> int:
+            self.hash_calls += 1
+            if self.hash_calls > 1:
+                raise AssertionError("caller-controlled path hash must not run twice")
+            return hash(str.__str__(self))
+
+    path = HashOncePath("memory/v1/objects/synthetic.bin")
+    additional_objects = {path: b"synthetic-payload"}
+    assert path.hash_calls == 1
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="inline interaction cannot carry unreferenced payload chunks",
+    ):
+        writer_module._prepare_payload(
+            store=None,
+            head=HEAD_1,
+            writer=None,
+            record_kind="interaction_record",
+            supplied={},
+            additional_objects=additional_objects,
+        )
+
+    assert path.hash_calls == 1
+
