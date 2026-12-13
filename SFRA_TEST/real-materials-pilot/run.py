@@ -41,6 +41,50 @@ def sha256_text(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def list_markdown_files(vault_root: Path) -> list[Path]:
+    """Enumerate Markdown files without following symlinks or special files."""
+    root = vault_root.resolve(strict=True)
+    if not root.is_dir():
+        raise PilotFailure("source root is not a directory")
+
+    pending = [root]
+    markdown_files: list[Path] = []
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name.casefold())
+                for entry in entries:
+                    path = Path(entry.path)
+                    relative = path.relative_to(root).as_posix()
+                    try:
+                        if entry.is_symlink():
+                            raise PilotFailure(
+                                "source tree contains a symbolic link: " + relative
+                            )
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(path)
+                        elif entry.is_file(follow_symlinks=False):
+                            if path.suffix.lower() == ".md":
+                                markdown_files.append(path)
+                        else:
+                            raise PilotFailure(
+                                "source tree contains a non-regular filesystem entry: "
+                                + relative
+                            )
+                    except OSError:
+                        raise PilotFailure(
+                            "source tree changed during safe enumeration: " + relative
+                        ) from None
+        except OSError:
+            raise PilotFailure("source tree cannot be safely enumerated") from None
+
+    return sorted(
+        markdown_files,
+        key=lambda item: item.relative_to(root).as_posix().casefold(),
+    )
+
+
 def load_node_identity_inventory(database_path):
     """Read only the persisted source-path/Node-ID/Content-Hash tuples."""
     connection = sqlite3.connect(database_path)
@@ -556,20 +600,19 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     return results
 
 
-def scan_node_id_collisions(vault_root):
+def scan_node_id_collisions(vault_root, markdown_files=None):
     from collections import Counter
     from sfra_indexer import parse_markdown, read_markdown_file, source_address_node_ids
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
     collisions = []
+    if markdown_files is None:
+        markdown_files = list_markdown_files(vault_root)
     total_nodes = 0
     disambiguated_nodes = 0
     final_ids = set()
-    markdown_files = sorted(
-        (item for item in vault_root.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
-        key=lambda item: item.as_posix().casefold(),
-    )
+    markdown_files = list_markdown_files(vault_root)
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
         parsed = parse_markdown(read_markdown_file(source_file), relative_path)
@@ -678,11 +721,11 @@ def main():
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
-    collision_scan = scan_node_id_collisions(source_root)
+    markdown_files = list_markdown_files(source_root)
+    collision_scan = scan_node_id_collisions(source_root, markdown_files)
     visible_paths = {
         item.relative_to(source_root).as_posix()
-        for item in source_root.rglob("*")
-        if item.is_file() and item.suffix.lower() == ".md"
+        for item in markdown_files
     }
     if len(visible_paths) != collision_scan["documents"]:
         raise PilotFailure("full ГП Markdown source count changed during preflight")
