@@ -322,7 +322,10 @@ def _iter_canonical_json_bytes(
             if any(not isinstance(key, str) for key in keys):
                 raise CanonicalizationError("object has a non-string key")
             try:
-                keys.sort()
+                # A str subclass may override rich comparison. Sort by the
+                # builtin string value so caller-defined __lt__ cannot change
+                # the canonical key order.
+                keys.sort(key=str.__str__)
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
             yield emit(b"{")

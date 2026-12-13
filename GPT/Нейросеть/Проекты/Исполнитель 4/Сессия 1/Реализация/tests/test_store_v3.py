@@ -11106,6 +11106,11 @@ def test_v3_streaming_encoder_matches_canonical_json_for_string_key_subclasses()
         def __iter__(self):
             raise AssertionError("string subclass __iter__ must not be called")
 
+        def __lt__(self, other):
+            # Deliberately reverse the caller-visible ordering. The encoder
+            # must still use the builtin string value for canonical sorting.
+            return str.__gt__(self, other)
+
     value = {
         CanonicalKey("zeta"): 1,
         CanonicalKey("alpha"): {"nested": "value"},
@@ -11113,7 +11118,10 @@ def test_v3_streaming_encoder_matches_canonical_json_for_string_key_subclasses()
 
     assert b"".join(
         store_module._iter_canonical_json_bytes(value)
-    ) == canonical_json_bytes(value)
+    ) == canonical_json_bytes({
+        "alpha": {"nested": "value"},
+        "zeta": 1,
+    })
 
 
 
