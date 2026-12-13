@@ -406,6 +406,76 @@ def test_computation_artifact_payload_rejects_bytes_subclass_before_size_check()
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+
+def test_v2_computation_artifact_payload_rejects_bytes_subclass_before_size_check() -> None:
+    class UntrustedBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not be invoked")
+
+    port = make_v2_fake_port()
+    original_head = port.head
+    with pytest.raises(
+        ValueError,
+        match="artifact payload must be non-empty bytes",
+    ):
+        MemoryStore(port).append_artifact_payload_v2(
+            {},
+            UntrustedBytes(b"synthetic payload"),
+            event_id="v2-artifact-bytes-subclass-rejected",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_reject_bytes_subclasses_in_additional_objects(writer_version: str) -> None:
+    class UntrustedBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not be invoked")
+
+    payload = b"synthetic additional payload"
+    path = (
+        "memory/v1/interactions/chunks/"
+        + content_digest(payload).split(":", 1)[1]
+        + ".bin"
+    )
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-additional-bytes-subclass-rejected",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": {path: UntrustedBytes(payload)},
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="artifact chunks must be non-empty bounded byte strings",
+    ):
+        if writer_version == "v1":
+            store.append_record(**arguments)
+        else:
+            store.append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_reader_restores_saved_session_and_builds_compact_context():
     from sfra_memory.reader import MemoryReader
 
