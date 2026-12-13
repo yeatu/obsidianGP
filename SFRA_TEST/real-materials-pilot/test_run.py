@@ -265,3 +265,50 @@ def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin
     assert "source tree is never changed" in readme
     assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_" not in readme
     assert "delete or clear both" not in readme
+
+
+
+def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(monkeypatch, tmp_path: Path) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "one.md"
+    source_file.write_text("# one\n", encoding="utf-8")
+
+    node = SimpleNamespace(
+        local_key="one",
+        parent_key=None,
+        node_type="heading",
+        heading_path=("one",),
+        line_start=1,
+        line_end=1,
+        byte_start=0,
+        byte_end=6,
+        raw_text="# one\n",
+    )
+
+    class ParsedDocument:
+        def iter_nodes(self):
+            return iter((node,))
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.parse_markdown = lambda _text, _path: ParsedDocument()
+    indexer.read_markdown_file = lambda _path: "# one\n"
+    indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "final-node-id"}
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = lambda _namespace, _node: "base-node-id"
+    indexer.identity = identity
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    def unexpected_reenumeration(_root):
+        raise AssertionError("preflight Markdown inventory must be reused")
+
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "list_markdown_files", unexpected_reenumeration)
+    result = _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+    assert result["documents"] == 1
+    assert result["nodes"] == 1
+    assert result["final_unique_node_ids"] == 1
