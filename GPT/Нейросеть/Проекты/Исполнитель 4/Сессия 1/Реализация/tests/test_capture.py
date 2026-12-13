@@ -88,6 +88,37 @@ def test_write_to_inbox_rejects_dangling_symlink_root(tmp_path: Path) -> None:
     assert not real_root.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="FIFO substitution test requires POSIX")
+def test_existing_payload_reader_rejects_fifo_swap_without_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("non-blocking FIFO opens are unavailable")
+
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"safe")
+    original_open = capture_module.os.open
+    replaced = False
+
+    def replace_with_fifo_before_open(path_value, flags, *args, **kwargs):
+        nonlocal replaced
+        if Path(path_value) == target and not replaced:
+            target.unlink()
+            os.mkfifo(target)
+            replaced = True
+        return original_open(path_value, flags, *args, **kwargs)
+
+    monkeypatch.setattr(capture_module.os, "open", replace_with_fifo_before_open)
+
+    with pytest.raises(CaptureError, match="changed before reading"):
+        capture_module._read_existing_payload_bounded(target, b"safe")
+
+    assert replaced is True
+
+
 def test_write_to_inbox_rejects_oversized_existing_payload_before_read(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
