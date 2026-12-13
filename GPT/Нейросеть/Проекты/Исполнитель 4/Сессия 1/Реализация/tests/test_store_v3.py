@@ -21,8 +21,11 @@ from sfra_memory.facet_assignment_lineage import (
     FacetAssignmentLineageIndex,
 )
 from sfra_memory.payload_chunk_manifest import (
+    PayloadChunkManifestError,
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
 )
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
@@ -152,6 +155,46 @@ def _chunked_interaction_from_entries(entries):
         expected_media_type="application/vnd.sfra.interaction-entries+json",
     )
     return record, {part_path: transcript_bytes}
+
+
+
+def test_payload_chunk_verification_rejects_bytes_subclass_that_underreports_size() -> None:
+    class LyingBytes(bytes):
+        def __len__(self):
+            return 1
+
+    payload_bytes = b"synthetic artifact payload"
+    payload = LyingBytes(payload_bytes)
+    digest = content_digest(payload_bytes)
+    path = payload_chunk_path("artifacts", digest, SHA256_PREFIX_2_V1)
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=digest,
+        byte_size=1,
+        parts=[
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=1,
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+    )
+    parsed = parse_payload_chunk_manifest(
+        manifest,
+        namespace="artifacts",
+        expected_media_type="application/octet-stream",
+    )
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk bytes are missing, corrupt or inconsistent with the manifest",
+    ):
+        verify_payload_chunk_manifest(
+            parsed,
+            read_part=lambda _part: payload,
+        )
 
 
 def test_v3_streaming_canonical_encoder_matches_canonical_json_bytes():
