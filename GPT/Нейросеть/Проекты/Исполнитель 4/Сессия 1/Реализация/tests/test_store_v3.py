@@ -10910,18 +10910,6 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert final_cardinality_leaf is not None
     assert final_cardinality_leaf.sequence == reopened_result.sequence
     assert final_cardinality_leaf.assignment_sha256 == reopened_result.object_sha256
-    assert final_lineage.get_reviewed_successor_reference(rejected["assignment_id"]) == final_lineage.read_reference(
-        content_digest(
-            canonical_json_bytes({
-                "assignment_sha256": reopened_result.object_sha256,
-                "event_sha256": reopened_result.event_sha256,
-                "format": "sfra.memory.facet-assignment-lineage-ref.v1",
-                "schema_version": 1,
-                "sequence": reopened_result.sequence,
-            })
-        )
-    ) if False else True
-
     audit = audit_event_ledger_stream(
         port,
         reopened_result.commit_sha,
