@@ -118,17 +118,28 @@ The candidate test suite now covers:
 - EventLedger v2's own root and HEAD byte contracts remain unchanged; lineage versioning is isolated to the companion sidecar.
 - Sidecar presence does not authorize a taxonomy decision or production switch. The implementation remains synthetic-only until the project's independent gates are met.
 
-## Taxonomy-version boundary
+## Taxonomy-version and assignment-lineage boundary
 
-A facet assignment is immutable and bound to the exact taxonomy snapshot active at its EventRecord sequence. Reader replay resolves the taxonomy event timeline at that sequence; it must not validate the whole append-only assignment family against only the latest catalogue pointer.
+Every immutable assignment is bound to the exact taxonomy snapshot active at its EventRecord sequence. Reader replay resolves and verifies that event-time snapshot by its immutable digest. It does not validate the append-only assignment family by substituting the latest catalogue taxonomy for historical snapshots.
 
-A taxonomy version change starts an independent cardinality-one assignment chain for the same (target_type, target_id, facet_id) group. Its first assignment is an unlinked proposed record under the newer exact taxonomy snapshot. This replaces only the group's current cardinality representative; it does not create a supersedes edge across taxonomy versions, alter an older assignment, or discard the old assignment-ID/sequence lineage.
+A cardinality-one assignment lineage may continue across taxonomy snapshots only when the complete transition path is proven from exact immutable snapshots:
+
+- The predecessor assignment must carry a valid `taxonomy_sha256`; the successor must be bound to the exact taxonomy snapshot active at its own EventRecord sequence. Missing, null, malformed or mismatched digests cannot authorize a cross-snapshot transition.
+- For a version change, every intermediate taxonomy snapshot must be present in the verified EventLedger timeline. Each child must name the immediately preceding version and its exact SHA-256 digest in `parent_taxonomy`; skipped versions, guessed ancestry, ID/version-only matching and missing intermediate snapshots fail closed.
+- Every adjacent version edge is checked independently. The taxonomy ID remains stable, the assigned facet must exist in both snapshots, and all facet fields other than the value catalogue must remain identical. Existing value definitions cannot be removed or changed. A controlled assignment's exact value definition must also remain unchanged. Adding a new controlled value is permitted only if it does not alter any existing value or the assignment being continued.
+- The predecessor/successor lifecycle transition must still satisfy the ordinary assignment, EventRecord, actor and review rules. Taxonomy continuity does not itself authorize a review decision, a supersession, or a new assignment.
+
+There is one distinct same-version snapshot edge: an assignment pinned to a `status="review"` snapshot may continue into the corresponding `status="active"` snapshot only when activation preserves the exact reviewed snapshot. The activation must contain an approved review decision with valid timezone-aware timestamps, and canonical comparison must show that only `status` and the review-decision field changed. The corresponding owner-authenticated activation EventRecord is still required by EventLedger replay. Equal taxonomy ID/version alone is never enough to establish this edge.
+
+Digest-less historical assignments remain readable only where the caller can supply the exact same taxonomy ID/version snapshot as a legacy fallback. They cannot cross into a different snapshot or version. The V3 writer therefore rejects new assignments that do not pin the exact current taxonomy digest. Any backfill of old digest-less references requires a separately reviewed migration that can prove the exact historical snapshot; EventRecord order or a later taxonomy pointer is not a substitute.
 
 Consequences:
 
-- Historical assignments remain auditable and are validated against the taxonomy snapshot active at their original EventRecord sequence.
-- Queries use the current catalogue taxonomy, so an assignment from an older taxonomy version is not a match in the newer version even when facet_id is unchanged.
-- Cross-version supersedes edges are invalid. A new revision may change facet definitions or controlled values only through its own proposal/review lifecycle; no implicit value migration is inferred.
-- The cardinality B+ root retains one latest representative per target/facet group. A first unlinked proposal in a strictly newer revision resets that representative, while previous assignment references remain immutable and addressable.
+- Historical assignments remain immutable and auditable against their event-time taxonomy. A verified lineage may preserve their cardinality-one successor chain through compatible taxonomy revisions without rewriting old assignment objects.
+- A reused `facet_id` does not imply semantic continuity. Changes to the facet definition, cardinality, value type, applies-to scope, hierarchy or existing controlled-value definitions break the chain and require an explicit owner-reviewed migration/reset.
+- Query matching remains scoped to the current exact taxonomy version. Historical assignments are not silently rewritten or treated as new-version assertions; a current-version assignment must itself be present and pass its own Store, Reader and Auditor checks.
+- The cardinality B+ root retains the latest transition representative for each target/facet group. The root may advance across a version edge only after the exact ancestry and facet-continuity checks succeed. Prior assignment IDs, EventRecord sequences and immutable references remain addressable for audit.
 
-This boundary keeps taxonomy revisioning explicit and avoids pretending that a reused facet_id guarantees unchanged semantics.
+Synthetic regression coverage includes `test_v3_cardinality_one_assignment_continues_across_exact_unchanged_taxonomy_parent`, `test_v3_cardinality_one_assignment_continues_across_review_to_active_snapshot`, and `test_v3_cardinality_one_cross_version_transition_rejects_changed_facet_definition`. These tests exercise the Store, preflight, Auditor and Reader paths; they do not authorize a production migration or activation.
+
+This boundary permits continuity only when the exact taxonomy history proves unchanged meaning. It deliberately fails closed when the snapshot identity or facet semantics cannot be established.
