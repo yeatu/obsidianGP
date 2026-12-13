@@ -135,6 +135,11 @@ _KIND_METADATA = {
         None,
     ),
 }
+def _is_entity_or_relation_record_kind(value: Any) -> bool:
+    """Recognize only plain typed Registry discriminators from untrusted JSON."""
+    return type(value) is str and value in ("entity", "relation")
+
+
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 
@@ -853,7 +858,7 @@ def append_record_v3(
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if (
         record_kind == "knowledge_record"
-        and record.get("record_kind") in {"entity", "relation"}
+        and _is_entity_or_relation_record_kind(record.get("record_kind"))
         and target_type != record.get("record_kind")
     ):
         raise ValueError("entity/relation knowledge events require a matching target_type")
@@ -896,6 +901,14 @@ def append_record_v3(
     # All later schema/semantic validation must consume the same immutable
     # value represented by object_bytes, not the original mutable input tree.
     supplied = serialized_record
+    if (
+        record_kind == "knowledge_record"
+        and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
+        and target_type != supplied.get("record_kind")
+    ):
+        raise MemoryStoreError(
+            "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
+        )
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
@@ -1090,7 +1103,7 @@ def append_record_v3(
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
             if (
                 record_kind == "knowledge_record"
-                and supplied.get("record_kind") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
             ):
                 # An exact event/object replay is not sufficient when the
                 # current descendant's Entity Registry is damaged. Reconcile
@@ -1133,7 +1146,7 @@ def append_record_v3(
                 assignment_target = supplied.get("target")
                 if (
                     isinstance(assignment_target, Mapping)
-                    and assignment_target.get("target_type") in {"entity", "relation"}
+                    and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
                 ):
                     (
                         knowledge_index_pair,
@@ -1180,7 +1193,7 @@ def append_record_v3(
 
         if (
             record_kind == "knowledge_record"
-            and supplied.get("record_kind") in {"entity", "relation"}
+            and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         ):
             store._validate_candidate_entity_registry_append(
                 head,
@@ -1200,7 +1213,7 @@ def append_record_v3(
             assignment_target = supplied.get("target")
             if (
                 isinstance(assignment_target, Mapping)
-                and assignment_target.get("target_type") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
             ):
                 (
                     knowledge_index_pair,
@@ -1498,7 +1511,7 @@ def _validate_non_taxonomy_event_payload_reference(
         )
         or (
             record_kind == "knowledge_record"
-            and payload_record.get("record_kind") in {"entity", "relation"}
+            and payload__is_entity_or_relation_record_kind(record.get("record_kind"))
             and target.get("target_type") != payload_record.get("record_kind")
         )
     ):
@@ -2113,7 +2126,7 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "facet assignment relation target is missing from prior Entity Registry events"
                         )
-                    if assignment_target_type in {"entity", "relation"}:
+                    if _is_entity_or_relation_record_kind(assignment_target_type):
                         target_content_hash = assignment_target.get("content_hash")
                         # Legacy records may omit/null the optional hash. Every
                         # non-null value must identify an exact prior Registry
@@ -2267,7 +2280,7 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "facet assignment relation target is missing from prior Entity Registry events"
                         )
-                    if assignment_target_type in {"entity", "relation"}:
+                    if _is_entity_or_relation_record_kind(assignment_target_type):
                         target_content_hash = assignment_target.get("content_hash")
                         # Legacy records may omit/null the optional hash. Every
                         # non-null value must identify an exact prior Registry
@@ -2286,7 +2299,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"
-                    and payload_record.get("record_kind") in {"entity", "relation"}
+                    and payload__is_entity_or_relation_record_kind(record.get("record_kind"))
                 ):
                     try:
                         entity_registry_audit.add_knowledge_record(
