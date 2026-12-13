@@ -746,6 +746,10 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record mapping contains a non-canonical top-level key"
                 ) from None
+            if not unicodedata.is_normalized("NFC", canonical_key):
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                )
             if canonical_key in copied:
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
