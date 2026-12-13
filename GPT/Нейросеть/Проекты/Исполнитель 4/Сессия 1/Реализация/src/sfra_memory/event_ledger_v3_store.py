@@ -2178,6 +2178,60 @@ def _preflight_taxonomy_snapshot_event_references(
                         if first_assignment_reference.sequence == expected_sequence:
                             facet_assignment_id_entries_verified += 1
 
+                        # Resolve the exact predecessor and prove taxonomy
+                        # continuity before cardinality validation.
+                        assignment_state = payload_record.get("state")
+                        predecessor_id = payload_record.get("supersedes")
+                        predecessor_reference = None
+                        predecessor = None
+                        actor = None
+                        taxonomy_continuity_validated = False
+                        if predecessor_id is not None:
+                            predecessor_reference = lineage_index.get_assignment_reference(
+                                predecessor_id
+                            )
+                            if (
+                                predecessor_reference is None
+                                or predecessor_reference.sequence >= expected_sequence
+                            ):
+                                raise FacetAssignmentLineageError(
+                                    "facet-assignment predecessor is missing or not earlier than its successor"
+                                )
+                            predecessor = store._read_candidate_assignment_object(
+                                commit_sha,
+                                predecessor_reference.assignment_sha256,
+                                expected_assignment_id=predecessor_id,
+                            )
+                            actor = event.get("actor")
+                            if not isinstance(actor, Mapping):
+                                raise FacetAssignmentLineageError(
+                                    "facet-assignment successor event actor identity is invalid"
+                                )
+                            if predecessor.get("taxonomy") != payload_record.get("taxonomy"):
+                                def load_taxonomy_snapshot(
+                                    taxonomy_id: str,
+                                    version: int,
+                                    digest: str,
+                                ) -> Mapping[str, Any]:
+                                    snapshot = taxonomy_snapshots_by_digest.get(digest)
+                                    if (
+                                        not isinstance(snapshot, Mapping)
+                                        or snapshot.get("taxonomy_id") != taxonomy_id
+                                        or snapshot.get("version") != version
+                                    ):
+                                        raise FacetValidationError(
+                                            "predecessor taxonomy snapshot was not verified earlier in the EventLedger"
+                                        )
+                                    return snapshot
+
+                                taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                                    predecessor,
+                                    payload_record,
+                                    timeline_taxonomy,
+                                    current_taxonomy_sha256=timeline_digest,
+                                    load_taxonomy_snapshot=load_taxonomy_snapshot,
+                                )
+
                         facet = facet_for_event_time_taxonomy(
                             payload_record.get("facet_id")
                         )
@@ -2203,6 +2257,7 @@ def _preflight_taxonomy_snapshot_event_references(
                                 prior_reference=prior_reference,
                                 use_prior_reference=True,
                                 event_sequence=expected_sequence,
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
                             )
                             if prior_reference is None:
                                 cardinality_first_references[group_key] = assignment_reference
@@ -2211,54 +2266,7 @@ def _preflight_taxonomy_snapshot_event_references(
                             elif first_assignment_reference.sequence == expected_sequence:
                                 cardinality_current_references[group_key] = assignment_reference
 
-                        assignment_state = payload_record.get("state")
-                        predecessor_id = payload_record.get("supersedes")
-                        if predecessor_id is not None:
-                            predecessor_reference = lineage_index.get_assignment_reference(
-                                predecessor_id
-                            )
-                            if (
-                                predecessor_reference is None
-                                or predecessor_reference.sequence >= expected_sequence
-                            ):
-                                raise FacetAssignmentLineageError(
-                                    "facet-assignment predecessor is missing or not earlier than its successor"
-                                )
-                            predecessor = store._read_candidate_assignment_object(
-                                commit_sha,
-                                predecessor_reference.assignment_sha256,
-                                expected_assignment_id=predecessor_id,
-                            )
-                            actor = event.get("actor")
-                            if not isinstance(actor, Mapping):
-                                raise FacetAssignmentLineageError(
-                                    "facet-assignment successor event actor identity is invalid"
-                                )
-                            taxonomy_continuity_validated = False
-                            if predecessor.get("taxonomy") != payload_record.get("taxonomy"):
-                                def load_taxonomy_snapshot(
-                                    taxonomy_id: str,
-                                    version: int,
-                                    digest: str,
-                                ) -> Mapping[str, Any]:
-                                    snapshot = taxonomy_snapshots_by_digest.get(digest)
-                                    if (
-                                        not isinstance(snapshot, Mapping)
-                                        or snapshot.get("taxonomy_id") != taxonomy_id
-                                        or snapshot.get("version") != version
-                                    ):
-                                        raise FacetValidationError(
-                                            "predecessor taxonomy snapshot was not verified earlier in the EventLedger"
-                                        )
-                                    return snapshot
-
-                                taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
-                                    predecessor,
-                                    payload_record,
-                                    timeline_taxonomy,
-                                    current_taxonomy_sha256=timeline_digest,
-                                    load_taxonomy_snapshot=load_taxonomy_snapshot,
-                                )
+                        if predecessor is not None:
                             if assignment_state == "superseded":
                                 transition_validator = validate_assignment_supersession_transition
                             elif assignment_state == "proposed":
