@@ -201,7 +201,9 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
     for character in str.__iter__(value):
         codepoint = ord(character)
         if 0xD800 <= codepoint <= 0xDFFF:
-            raise _BoundedJsonPreflightError(f"{label} contains a string that is not valid UTF-8")
+            raise _BoundedJsonPreflightError(
+                f"{label} contains a string that is not valid UTF-8"
+            )
         if codepoint <= 0x7F:
             size += 1
         elif codepoint <= 0x7FF:
@@ -211,7 +213,9 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
         else:
             size += 4
         if size > maximum_bytes:
-            raise _BoundedJsonPreflightError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+            raise _BoundedJsonPreflightError(
+                f"{label} exceeds the configured JSON UTF-8 byte limit"
+            )
     return size
 
 def _bounded_integer_decimal_size(value: int, maximum_bytes: int, label: str) -> int:
