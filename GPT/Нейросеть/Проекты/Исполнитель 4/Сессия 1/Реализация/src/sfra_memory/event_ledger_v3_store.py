@@ -140,6 +140,11 @@ _KIND_METADATA = {
         None,
     ),
 }
+def _is_entity_or_relation_record_kind(value: Any) -> bool:
+    """Recognize only plain typed Registry discriminators from untrusted JSON."""
+    return type(value) is str and value in ("entity", "relation")
+
+
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 
@@ -858,7 +863,7 @@ def append_record_v3(
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
     if (
         record_kind == "knowledge_record"
-        and record.get("record_kind") in {"entity", "relation"}
+        and _is_entity_or_relation_record_kind(record.get("record_kind"))
         and target_type != record.get("record_kind")
     ):
         raise ValueError("entity/relation knowledge events require a matching target_type")
@@ -901,6 +906,14 @@ def append_record_v3(
     # All later schema/semantic validation must consume the same immutable
     # value represented by object_bytes, not the original mutable input tree.
     supplied = serialized_record
+    if (
+        record_kind == "knowledge_record"
+        and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
+        and target_type != supplied.get("record_kind")
+    ):
+        raise MemoryStoreError(
+            "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
+        )
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
@@ -1095,7 +1108,7 @@ def append_record_v3(
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
             if (
                 record_kind == "knowledge_record"
-                and supplied.get("record_kind") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
             ):
                 # An exact event/object replay is not sufficient when the
                 # current descendant's Entity Registry is damaged. Reconcile
@@ -1138,7 +1151,7 @@ def append_record_v3(
                 assignment_target = supplied.get("target")
                 if (
                     isinstance(assignment_target, Mapping)
-                    and assignment_target.get("target_type") in {"entity", "relation"}
+                    and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
                 ):
                     (
                         knowledge_index_pair,
@@ -1185,7 +1198,7 @@ def append_record_v3(
 
         if (
             record_kind == "knowledge_record"
-            and supplied.get("record_kind") in {"entity", "relation"}
+            and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         ):
             store._validate_candidate_entity_registry_append(
                 head,
@@ -1205,7 +1218,7 @@ def append_record_v3(
             assignment_target = supplied.get("target")
             if (
                 isinstance(assignment_target, Mapping)
-                and assignment_target.get("target_type") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
             ):
                 (
                     knowledge_index_pair,
@@ -1503,7 +1516,7 @@ def _validate_non_taxonomy_event_payload_reference(
         )
         or (
             record_kind == "knowledge_record"
-            and payload_record.get("record_kind") in {"entity", "relation"}
+            and _is_entity_or_relation_record_kind(payload_record.get("record_kind"))
             and target.get("target_type") != payload_record.get("record_kind")
         )
     ):
@@ -2121,7 +2134,7 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "facet assignment relation target is missing from prior Entity Registry events"
                         )
-                    if assignment_target_type in {"entity", "relation"}:
+                    if _is_entity_or_relation_record_kind(assignment_target_type):
                         target_content_hash = assignment_target.get("content_hash")
                         # Legacy records may omit/null the optional hash. Every
                         # non-null value must identify an exact prior Registry
@@ -2220,12 +2233,6 @@ def _preflight_taxonomy_snapshot_event_references(
                                 raise FacetAssignmentLineageError(
                                     "facet-assignment successor event actor identity is invalid"
                                 )
-                            if assignment_state == "superseded":
-                                transition_validator = validate_assignment_supersession_transition
-                            elif assignment_state == "proposed":
-                                transition_validator = validate_assignment_reopen_transition
-                            else:
-                                transition_validator = validate_assignment_review_transition
                             if assignment_taxonomy_reference(predecessor) == assignment_taxonomy_reference(payload_record):
                                 transition_predecessor = predecessor
                             else:
@@ -2239,6 +2246,12 @@ def _preflight_taxonomy_snapshot_event_references(
                                     timeline_parent_taxonomy,
                                     timeline_taxonomy,
                                 )
+                            if assignment_state == "superseded":
+                                transition_validator = validate_assignment_supersession_transition
+                            elif assignment_state == "proposed":
+                                transition_validator = validate_assignment_reopen_transition
+                            else:
+                                transition_validator = validate_assignment_review_transition
                             transition_validator(
                                 payload_record,
                                 [transition_predecessor],
@@ -2288,7 +2301,7 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "facet assignment relation target is missing from prior Entity Registry events"
                         )
-                    if assignment_target_type in {"entity", "relation"}:
+                    if _is_entity_or_relation_record_kind(assignment_target_type):
                         target_content_hash = assignment_target.get("content_hash")
                         # Legacy records may omit/null the optional hash. Every
                         # non-null value must identify an exact prior Registry
@@ -2307,7 +2320,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"
-                    and payload_record.get("record_kind") in {"entity", "relation"}
+                    and _is_entity_or_relation_record_kind(payload_record.get("record_kind"))
                 ):
                     try:
                         entity_registry_audit.add_knowledge_record(
@@ -2319,6 +2332,13 @@ def _preflight_taxonomy_snapshot_event_references(
                             f"candidate Entity Registry record failed identity/bounds validation: {exc}"
                         ) from None
 
+            # Taxonomy replay is atomic rather than page-resumable. Drop
+            # lazy payload-location B+ nodes after each EventRecord, matching
+            # the public Auditor's per-page cache discipline. Keep the cache
+            # warm for all parts in this one record's manifest, but never
+            # retain nodes across the full EventLedger history.
+            if payload_index is not None:
+                payload_index.clear_cache()
             previous_event_sha = event_sha
             expected_sequence += 1
             replayed_event_count += 1

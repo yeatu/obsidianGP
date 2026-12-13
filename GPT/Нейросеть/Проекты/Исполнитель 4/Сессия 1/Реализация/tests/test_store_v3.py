@@ -9775,6 +9775,7 @@ def test_v3_taxonomy_proposal_replays_chunked_artifact_payload_map_and_blobs_bef
 
 
 def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit() -> None:
+    from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
     from sfra_memory.event_ledger_v3_store import (
         _load_v3_writer,
         _preflight_taxonomy_snapshot_event_references,
@@ -9783,17 +9784,40 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
     initial_taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
-    interaction = sample_interaction(
-        content="valid non-taxonomy EventRecord must replay before taxonomy proposal"
-    )
+    interaction = sample_interaction(content="x" * 300_000)
     appended = store.append_interaction_record_v3(
         interaction,
-        event_id="store-v3-taxonomy-existing-interaction-replay",
+        event_id="store-v3-taxonomy-existing-chunked-interaction-replay",
         actor_type="user",
         actor_id="synthetic-reviewer",
         created_at=interaction["created_at"],
     )
     assert appended.commit_sha == port.head
+
+    cache_state_before_clear: list[tuple[int, int]] = []
+    cache_state_after_clear: list[tuple[int, int]] = []
+    resolve_cache_state: list[tuple[int, int]] = []
+    original_resolve = EventLedgerPayloadChunkIndex.resolve
+    original_clear_cache = EventLedgerPayloadChunkIndex.clear_cache
+
+    def track_resolve(self, *args, **kwargs):
+        result = original_resolve(self, *args, **kwargs)
+        resolve_cache_state.append(
+            (len(self._payload_chunks.nodes), len(self._payload_chunks.refs))
+        )
+        return result
+
+    def track_clear_cache(self):
+        cache_state_before_clear.append(
+            (len(self._payload_chunks.nodes), len(self._payload_chunks.refs))
+        )
+        original_clear_cache(self)
+        cache_state_after_clear.append(
+            (len(self._payload_chunks.nodes), len(self._payload_chunks.refs))
+        )
+
+    monkeypatch.setattr(EventLedgerPayloadChunkIndex, "resolve", track_resolve)
+    monkeypatch.setattr(EventLedgerPayloadChunkIndex, "clear_cache", track_clear_cache)
 
     initial_raw = port.read_file(
         appended.commit_sha,
@@ -9811,13 +9835,13 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
             "version": 1,
             "sha256": initial_taxonomy_sha,
         },
-        "description": "Synthetic proposal after a valid Interaction EventRecord.",
+        "description": "Synthetic proposal after a valid chunked Interaction EventRecord.",
         "review": None,
     })
 
     proposed = store.propose_taxonomy_v3(
         proposal,
-        event_id="store-v3-taxonomy-proposal-after-interaction",
+        event_id="store-v3-taxonomy-proposal-after-chunked-interaction",
         actor_type="user",
         actor_id="synthetic-reviewer",
         created_at=proposal_time,
@@ -9826,12 +9850,17 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
     assert proposed.commit_sha == port.head
     assert proposed.commit_sha != appended.commit_sha
     assert proposed.idempotent_replay is False
+    assert resolve_cache_state
+    assert any(nodes > 0 or refs > 0 for nodes, refs in resolve_cache_state)
+    assert cache_state_before_clear
+    assert all(state == (0, 0) for state in cache_state_after_clear)
     catalogue_raw = port.read_file(
         proposed.commit_sha,
         "memory/v1/catalogue/current.json",
     )
     assert catalogue_raw is not None
     writer = _load_v3_writer(store, proposed.commit_sha, json.loads(catalogue_raw))
+    clear_count_before_second_replay = len(cache_state_after_clear)
     (
         referenced_paths,
         replayed_taxonomy,
@@ -9842,6 +9871,7 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit()
         proposed.commit_sha,
         writer,
     )
+    assert len(cache_state_after_clear) - clear_count_before_second_replay == writer.event_count
     assert len(referenced_paths) == 2
     assert replayed_taxonomy["version"] == 2
     assert replayed_taxonomy["status"] == "review"
@@ -13300,6 +13330,305 @@ def test_v3_reader_rejects_unlinked_same_value_cardinality_assignment() -> None:
 
 
 
+def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
+    monkeypatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    group_count = 4
+    chain_length = 8
+    previous_by_group: dict[int, dict[str, Any]] = {}
+    total_assignments = 0
+
+    def append_assignment(group: int, chain_step: int) -> dict[str, Any]:
+        nonlocal total_assignments
+        target_id = f"artifact-reader-cardinality-group-{group}"
+        predecessor = previous_by_group.get(group)
+        created_at = f"2026-12-13T04:30:{total_assignments:02d}Z"
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model" if predecessor is None else "rule",
+            value="artifact.kind.one",
+            created_at=created_at,
+            supersedes=(
+                predecessor["assignment_id"]
+                if predecessor is not None
+                else None
+            ),
+        )
+        assignment["target"]["target_id"] = target_id
+        assignment["assignment_id"] = logical_record_id(
+            assignment,
+            "assignment_id",
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"store-v3-reader-multi-group-{total_assignments:03d}",
+                actor_type="assistant" if predecessor is None else "system",
+                actor_id="synthetic-model" if predecessor is None else "synthetic-rule-engine",
+            )
+        )
+        previous_by_group[group] = assignment
+        total_assignments += 1
+        return assignment
+
+    # Interleave independent chains so their active cardinality representatives
+    # coexist throughout replay. Passing every active assignment as validation
+    # context would grow with the number of target groups; the Reader must pass
+    # only the representative for the current (facet, target type, target ID).
+    for group in range(group_count):
+        append_assignment(group, 0)
+    for chain_step in range(1, chain_length):
+        for group in range(group_count):
+            append_assignment(group, chain_step)
+
+    assert total_assignments == group_count * chain_length
+
+    assignment_context_sizes: list[int] = []
+    transition_context_sizes: list[int] = []
+    original_validate_assignment = reader_module.validate_facet_assignment
+    original_validate_reopen = reader_module.validate_assignment_reopen_transition
+
+    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+        context = tuple(existing_assignments)
+        assignment_context_sizes.append(len(context))
+        assert len(context) <= 1
+        return original_validate_assignment(
+            assignment,
+            current_taxonomy,
+            existing_assignments=context,
+        )
+
+    def track_transition_context(
+        assignment,
+        existing_assignments,
+        *,
+        actor_type,
+        actor_id,
+        event_created_at,
+    ):
+        context = tuple(existing_assignments)
+        transition_context_sizes.append(len(context))
+        assert len(context) == 1
+        return original_validate_reopen(
+            assignment,
+            context,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_created_at=event_created_at,
+        )
+
+    monkeypatch.setattr(
+        reader_module,
+        "validate_facet_assignment",
+        track_assignment_context,
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_reopen_transition",
+        track_transition_context,
+    )
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(port.head, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    assignment_items = reader._candidate_v2_facet_assignments(
+        head,
+        current_catalogue,
+        current_taxonomy,
+    )
+
+    assert len(assignment_items) == total_assignments
+    assert assignment_context_sizes == (
+        [0] * group_count
+        + [1] * (total_assignments - group_count)
+    )
+    assert transition_context_sizes == [1] * (
+        group_count * (chain_length - 1)
+    )
+
+
+def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_snapshot() -> None:
+    from collections.abc import Mapping
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-snapshot-target/entity-a",
+        "Synthetic snapshot target Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-snapshot-target/entity-b",
+        "Synthetic snapshot target Entity B",
+    )
+    for record, event_id in (
+        (entity_a, "v3-snapshot-target-entity-a"),
+        (entity_b, "v3-snapshot-target-entity-b"),
+    ):
+        store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "immutable-target-snapshot"},
+    )
+
+    class SwitchingRecordMapping(Mapping):
+        """Return an Entity kind for the early guard, then a Relation snapshot."""
+
+        def __init__(self, early_record, serialized_record):
+            self._current = early_record
+            self._serialized_record = serialized_record
+            self.switched = False
+
+        def __getitem__(self, key):
+            return self._current[key]
+
+        def __iter__(self):
+            if not self.switched:
+                self._current = self._serialized_record
+                self.switched = True
+            return iter(self._current)
+
+        def __len__(self):
+            return len(self._current)
+
+    switching_record = SwitchingRecordMapping(entity_a, relation)
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord target type disagrees with immutable knowledge record snapshot",
+    ):
+        store.append_record_v3(
+            switching_record,
+            record_kind="knowledge_record",
+            event_id="v3-snapshot-target-type-race",
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=relation["created_at"],
+            target_type="entity",
+        )
+
+    assert switching_record.switched is True
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_writer_preserves_non_registry_knowledge_target_type() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+
+    schema_path = "memory/v1/schemas/knowledge-record.schema.json"
+    schema = json.loads(port.read_file(port.head, schema_path))
+    schema["properties"]["record_kind"]["enum"].append("document")
+    port.snapshots[port.head][schema_path] = canonical_json_bytes(schema)
+
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "document",
+        "created_at": "2026-12-13T03:00:00Z",
+        "source": None,
+        "body": {"label": "Synthetic document", "content": "Ordinary Knowledge target."},
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    result = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="knowledge_record",
+        event_id="v3-ordinary-knowledge-document-target",
+        actor_type="system",
+        actor_id="synthetic-document-writer",
+        created_at=record["created_at"],
+        target_type="document",
+    )
+
+    event_bytes = port.read_file(
+        result.commit_sha,
+        event_record_path(result.event_sha256),
+    )
+    assert event_bytes is not None
+    event = json.loads(event_bytes)
+    assert event["target"] == {
+        "target_type": "document",
+        "target_id": record["record_id"],
+    }
+
+
+def test_v3_writer_rejects_unhashable_knowledge_record_kind_without_type_error() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    record = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-unhashable-record-kind",
+        "Synthetic malformed Registry discriminator",
+    )
+    record["record_kind"] = []
+    record["record_id"] = logical_record_id(record, "record_id")
+    before_head = port.head
+    before_commits = port.commits
+
+    # Malformed JSON data must be rejected by the schema boundary, not by a
+    # raw Python set-membership TypeError in the early target discriminator.
+    with pytest.raises(MemorySchemaError):
+        store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id="v3-unhashable-knowledge-record-kind",
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+
+
 def _append_v3_direct_parent_taxonomy_assignment_transition(
     *,
     change_facet_definition: bool = False,
@@ -13490,3 +13819,4 @@ def test_v3_cardinality_one_cross_version_transition_rejects_changed_facet_defin
     assert port.head == before_head == activated.commit_sha
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
