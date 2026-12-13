@@ -60,6 +60,7 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
+    validate_taxonomy_evolution,
 )
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
 from .payload_chunk_manifest import (
@@ -985,6 +986,12 @@ class MemoryStore:
                 )
             ):
                 raise MemoryStoreError("taxonomy parent snapshot identity or status is inconsistent")
+            try:
+                validate_taxonomy_evolution(parent_taxonomy, child)
+            except FacetValidationError:
+                raise MemoryStoreError(
+                    "candidate taxonomy ancestry contains an incompatible stable facet evolution"
+                ) from None
             snapshots[parent_digest] = parent_taxonomy
             child = parent_taxonomy
             child_digest = parent_digest

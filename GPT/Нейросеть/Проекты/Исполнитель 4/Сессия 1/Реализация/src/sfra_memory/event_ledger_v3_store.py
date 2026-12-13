@@ -78,6 +78,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy_activation_preserves_review_snapshot,
+    validate_taxonomy_evolution,
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -2834,6 +2835,12 @@ def propose_taxonomy_v3(
                 raise MemoryStoreError(
                     "current taxonomy snapshot digest does not match the candidate catalogue"
                 )
+            try:
+                validate_taxonomy_evolution(current_taxonomy, candidate)
+            except FacetValidationError:
+                raise MemoryStoreError(
+                    "taxonomy proposal changes the meaning of an existing stable facet"
+                ) from None
 
             try:
                 expected_snapshot_count = _current_taxonomy_snapshot_count_for_auditor(
