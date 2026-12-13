@@ -9478,7 +9478,7 @@ def test_v3_taxonomy_replay_revalidates_typed_assignment_registry_targets(
         )
         metadata = event.get("metadata")
         if (
-            isinstance(metadata, Mapping)
+            isinstance(metadata, dict)
             and metadata.get("record_kind") == "facet_assignment"
         ):
             payload_record = dict(payload_record)
