@@ -2951,8 +2951,10 @@ class MemoryStore:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
         interaction = _copy_bounded_write_mapping(record, label="record")
         entries = interaction.get("entries")
-        if not isinstance(entries, list):
+        if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
+        if any(type(entry) is not dict for entry in entries):
+            raise ValueError("interaction entries must contain objects")
         try:
             entries_bytes = canonical_json_bytes(entries)
         except (RecursionError, ValueError):
