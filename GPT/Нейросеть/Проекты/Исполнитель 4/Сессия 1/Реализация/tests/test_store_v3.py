@@ -224,6 +224,58 @@ def test_v3_streaming_canonical_encoder_matches_canonical_json_bytes():
     assert b"".join(store_module._iter_canonical_json_bytes(value)) == expected
 
 
+
+def test_v3_streaming_encoder_does_not_rehash_string_subclass_mapping_keys() -> None:
+    from sfra_memory import store as store_module
+
+    class ChangingHashString(str):
+        def __new__(cls, value: str):
+            instance = super().__new__(cls, value)
+            instance.hash_calls = 0
+            return instance
+
+        def __hash__(self) -> int:
+            self.hash_calls += 1
+            return hash(str.__str__(self)) + self.hash_calls
+
+    key = ChangingHashString("untrusted")
+    value = {key: "safe"}
+    assert key.hash_calls == 1
+
+    encoded = b"".join(store_module._iter_canonical_json_bytes(value))
+
+    assert encoded == b'{"untrusted":"safe"}'
+    assert key.hash_calls == 1
+
+
+def test_v3_streaming_encoder_rejects_duplicate_canonical_string_subclass_keys() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    class DistinctHashString(str):
+        def __new__(cls, value: str, discriminator: int):
+            instance = super().__new__(cls, value)
+            instance.discriminator = discriminator
+            return instance
+
+        def __hash__(self) -> int:
+            return hash((str.__str__(self), self.discriminator))
+
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    first = DistinctHashString("duplicate", 1)
+    second = DistinctHashString("duplicate", 2)
+    value = {first: 1, second: 2}
+    assert len(value) == 2
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="object contains duplicate canonical string keys",
+    ):
+        list(store_module._iter_canonical_json_bytes(value))
+
+
 def test_v3_streaming_encoder_enforces_ceiling_after_json_escape_expansion():
     from sfra_memory import store as store_module
 
