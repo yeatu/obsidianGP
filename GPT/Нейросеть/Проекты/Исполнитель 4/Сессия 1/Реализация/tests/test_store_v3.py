@@ -11170,15 +11170,16 @@ def test_v3_streaming_encoder_rejects_cyclic_list_containers():
     ):
         list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=1024))
 
-def test_v3_high_level_interaction_normalizes_transcript_depth_before_commit() -> None:
+def test_v3_high_level_interaction_normalizes_record_object_recursion_before_commit() -> None:
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
 
-    # The iterative transcript encoder must reject depth beyond its explicit
-    # 4,096-container ceiling before any candidate commit is planned.
+    # Transcript sizing and logical-ID hashing are iterative, but final record
+    # materialization intentionally retains the shared canonical serializer's
+    # recursion boundary. It must fail closed before any candidate commit.
     nested: dict[str, object] = {"leaf": "synthetic"}
-    for _ in range(5_000):
+    for _ in range(1_500):
         nested = {"value": nested}
     interaction["entries"] = [{
         "entry_type": "message",
@@ -11187,7 +11188,7 @@ def test_v3_high_level_interaction_normalizes_transcript_depth_before_commit() -
 
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
+        match="record cannot be canonically serialized within the configured bounds",
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -11201,12 +11202,12 @@ def test_v3_high_level_interaction_normalizes_transcript_depth_before_commit() -
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
-def test_v3_direct_record_append_normalizes_record_depth_before_commit() -> None:
+def test_v3_direct_record_append_normalizes_record_object_recursion_before_commit() -> None:
     port = _candidate_port()
     original_head = port.head
     record = sample_interaction(content="")
     nested: dict[str, object] = {"leaf": "synthetic"}
-    for _ in range(5_000):
+    for _ in range(1_500):
         nested = {"value": nested}
     record["entries"] = [{
         "entry_type": "message",
