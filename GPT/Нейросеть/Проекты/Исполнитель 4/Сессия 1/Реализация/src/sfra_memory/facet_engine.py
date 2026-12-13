@@ -360,6 +360,38 @@ def _assert_facet_taxonomy_compatible(
         raise FacetValidationError("taxonomy evolution changed the meaning of a stable facet")
 
 
+def validate_taxonomy_evolution(
+    predecessor: Mapping[str, Any],
+    successor: Mapping[str, Any],
+) -> None:
+    """Require every pre-existing stable facet to retain its semantics."""
+    predecessor = _mapping(predecessor, "predecessor taxonomy")
+    successor = _mapping(successor, "successor taxonomy")
+    if (
+        predecessor.get("taxonomy_id") != successor.get("taxonomy_id")
+        or type(predecessor.get("version")) is not int
+        or type(successor.get("version")) is not int
+        or successor["version"] != predecessor["version"] + 1
+    ):
+        raise FacetValidationError("taxonomy evolution must extend the exact preceding version")
+    previous_facets = predecessor.get("facets")
+    successor_facets = successor.get("facets")
+    if not isinstance(previous_facets, list) or not isinstance(successor_facets, list):
+        raise FacetValidationError("taxonomy evolution facet collections are malformed")
+    successor_ids = [
+        item.get("facet_id") for item in successor_facets if isinstance(item, Mapping)
+    ]
+    if len(successor_ids) != len(successor_facets) or len(set(successor_ids)) != len(successor_ids):
+        raise FacetValidationError("successor taxonomy facet IDs are malformed or duplicated")
+    for previous_facet in previous_facets:
+        if not isinstance(previous_facet, Mapping):
+            raise FacetValidationError("predecessor taxonomy facet is malformed")
+        facet_id = previous_facet.get("facet_id")
+        if not isinstance(facet_id, str) or not facet_id:
+            raise FacetValidationError("predecessor taxonomy facet ID is malformed")
+        _assert_facet_taxonomy_compatible(predecessor, successor, facet_id)
+
+
 def validate_assignment_taxonomy_transition(
     predecessor: Mapping[str, Any],
     assignment: Mapping[str, Any],
