@@ -365,6 +365,7 @@ class MemoryReader:
             str,
             tuple[tuple[int, str, str, str, int, str], ...],
         ] = {}
+        self._taxonomy_schema_validator_cache: dict[str, Draft202012Validator] = {}
 
     def _remember_snapshot(self, head: str, catalogue: Mapping[str, Any]) -> None:
         catalogue_format = catalogue.get("format")
@@ -1402,18 +1403,25 @@ class MemoryReader:
         ):
             raise MemoryReadError("candidate taxonomy timeline has no exact EventLedger index")
 
-        schema_raw = self._read_exact_file(head, TAXONOMY_SCHEMA_PATH)
-        if not isinstance(schema_raw, bytes) or not schema_raw or len(schema_raw) > MAX_BLOB_BYTES:
-            raise MemoryReadError("candidate taxonomy schema is missing or oversized")
-        try:
-            schema = self._json_object(schema_raw, "candidate taxonomy schema")
-            Draft202012Validator.check_schema(schema)
-            schema_validator = Draft202012Validator(
-                schema,
-                format_checker=FormatChecker(),
-            )
-        except (SchemaError, TypeError, ValueError):
-            raise MemoryReadError("candidate taxonomy schema is invalid") from None
+        schema_validator = self._taxonomy_schema_validator_cache.get(head)
+        if schema_validator is None:
+            schema_raw = self._read_exact_file(head, TAXONOMY_SCHEMA_PATH)
+            if not isinstance(schema_raw, bytes) or not schema_raw or len(schema_raw) > MAX_BLOB_BYTES:
+                raise MemoryReadError("candidate taxonomy schema is missing or oversized")
+            try:
+                schema = self._json_object(schema_raw, "candidate taxonomy schema")
+                Draft202012Validator.check_schema(schema)
+                schema_validator = Draft202012Validator(
+                    schema,
+                    format_checker=FormatChecker(),
+                )
+            except (SchemaError, TypeError, ValueError):
+                raise MemoryReadError("candidate taxonomy schema is invalid") from None
+            self._taxonomy_schema_validator_cache[head] = schema_validator
+            while len(self._taxonomy_schema_validator_cache) > 8:
+                self._taxonomy_schema_validator_cache.pop(
+                    next(iter(self._taxonomy_schema_validator_cache))
+                )
 
         initial_raw = self._read_exact_file(head, TAXONOMY_INITIAL_PATH)
         if (
@@ -1810,6 +1818,24 @@ class MemoryReader:
                 )
             previous_sequence = sequence
 
+        assignment_events_by_sequence = {
+            sequence: event
+            for sequence, _digest, _assignment, _reference, event in staged
+        }
+        taxonomy_timeline = self._candidate_assignment_taxonomy_timeline(
+            head,
+            catalogue,
+            provenance,
+            assignment_events_by_sequence,
+        )
+        taxonomy_schema_validator = self._taxonomy_schema_validator_cache.get(head)
+        if not taxonomy_timeline or taxonomy_schema_validator is None:
+            raise MemoryReadError("candidate event-time taxonomy timeline is unavailable")
+        timeline_index = 0
+        event_time_taxonomy_entry = taxonomy_timeline[0]
+        event_time_taxonomy_digest: str | None = None
+        event_time_taxonomy: dict[str, Any] | None = None
+
         # Historical predecessors stay addressable in prior_by_id, but
         # validation receives at most the exact predecessor and the current
         # cardinality-one representative for this group's target/facet. This
@@ -1831,16 +1857,41 @@ class MemoryReader:
             tuple[str, str, str],
             str,
         ] = {}
-        cardinality_one_facets = {
-            item.get("facet_id")
-            for item in taxonomy.get("facets", [])
-            if isinstance(item, Mapping) and item.get("cardinality") == "one"
-        }
         result: list[tuple[str, dict[str, Any]]] = []
         validated_successors: set[str] = set()
         observed_edges = 0
         observed_reviews = 0
         for sequence, digest, assignment, reference, event in staged:
+            while (
+                timeline_index + 1 < len(taxonomy_timeline)
+                and taxonomy_timeline[timeline_index + 1][0] <= sequence
+            ):
+                timeline_index += 1
+            event_time_taxonomy_entry = taxonomy_timeline[timeline_index]
+            if event_time_taxonomy_entry[0] > sequence:
+                raise MemoryReadError(
+                    "candidate assignment predates the event-time taxonomy timeline"
+                )
+            if event_time_taxonomy_digest != event_time_taxonomy_entry[1]:
+                event_time_taxonomy = self._load_candidate_taxonomy_timeline_snapshot(
+                    head,
+                    event_time_taxonomy_entry,
+                    taxonomy_schema_validator,
+                )
+                event_time_taxonomy_digest = event_time_taxonomy_entry[1]
+            if event_time_taxonomy is None:
+                raise MemoryReadError("candidate assignment has no event-time taxonomy snapshot")
+            assignment_taxonomy = assignment.get("taxonomy")
+            if (
+                not isinstance(assignment_taxonomy, Mapping)
+                or assignment_taxonomy.get("taxonomy_id") != event_time_taxonomy_entry[3]
+                or assignment_taxonomy.get("version") != event_time_taxonomy_entry[4]
+                or assignment_taxonomy.get("taxonomy_sha256") != event_time_taxonomy_entry[1]
+            ):
+                raise MemoryReadError(
+                    "candidate facet assignment does not reference the taxonomy active at its EventRecord sequence"
+                )
+
             target = assignment["target"]
             assignment_id = assignment["assignment_id"]
             prior_digest = prior_digest_by_id.get(assignment_id)
@@ -1854,7 +1905,14 @@ class MemoryReader:
             cardinality_index_key = None
             cardinality_context: tuple[Mapping[str, Any], ...] = ()
             facet_id = assignment.get("facet_id")
-            if isinstance(facet_id, str) and facet_id in cardinality_one_facets:
+            event_time_facet = next(
+                (
+                    item for item in event_time_taxonomy.get("facets", [])
+                    if isinstance(item, Mapping) and item.get("facet_id") == facet_id
+                ),
+                None,
+            )
+            if isinstance(facet_id, str) and isinstance(event_time_facet, Mapping) and event_time_facet.get("cardinality") == "one":
                 cardinality_key = (
                     facet_id,
                     target["target_type"],
@@ -1865,6 +1923,7 @@ class MemoryReader:
                         cardinality_key
                     )
                     predecessor_id_for_group = assignment.get("supersedes")
+                    taxonomy_version_reset = False
                     if prior_group_event is None:
                         if (
                             assignment.get("state") != "proposed"
@@ -1873,10 +1932,29 @@ class MemoryReader:
                             raise MemoryReadError(
                                 "candidate first cardinality-one assignment must be an unlinked proposal"
                             )
-                    elif predecessor_id_for_group != prior_group_event.get("assignment_id"):
-                        raise MemoryReadError(
-                            "candidate cardinality-one assignment does not continue its exact group predecessor"
+                    else:
+                        prior_taxonomy = prior_group_event.get("taxonomy")
+                        taxonomy_version_reset = (
+                            isinstance(prior_taxonomy, Mapping)
+                            and prior_taxonomy.get("taxonomy_id") == assignment_taxonomy.get("taxonomy_id")
+                            and type(prior_taxonomy.get("version")) is int
+                            and type(assignment_taxonomy.get("version")) is int
+                            and assignment_taxonomy["version"] > prior_taxonomy["version"]
+                            and assignment.get("state") == "proposed"
+                            and predecessor_id_for_group is None
                         )
+                        if (
+                            predecessor_id_for_group != prior_group_event.get("assignment_id")
+                            and not taxonomy_version_reset
+                        ):
+                            raise MemoryReadError(
+                                "candidate cardinality-one assignment does not continue its exact group predecessor"
+                            )
+                        if taxonomy_version_reset:
+                            # A new exact taxonomy revision begins an independent
+                            # assignment chain for this target/facet. It does not
+                            # supersede or mutate the previous revision's history.
+                            active_cardinality_representatives.pop(cardinality_key, None)
                     active_representative = active_cardinality_representatives.get(
                         cardinality_key
                     )
@@ -1894,7 +1972,7 @@ class MemoryReader:
             try:
                 validate_facet_assignment(
                     assignment,
-                    taxonomy,
+                    event_time_taxonomy,
                     existing_assignments=cardinality_context,
                 )
             except FacetValidationError:
