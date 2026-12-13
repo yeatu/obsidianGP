@@ -2040,6 +2040,13 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "proposed taxonomy snapshot does not extend its exact preceding EventRecord timeline"
                         )
+
+                    try:
+                        validate_taxonomy_evolution(timeline_taxonomy, snapshot)
+                    except FacetValidationError:
+                        raise MemoryStoreError(
+                            "taxonomy proposal changes the meaning of an existing stable facet"
+                        ) from None
                 else:
                     prior_parent = timeline_taxonomy.get("parent_taxonomy")
                     new_parent = snapshot.get("parent_taxonomy")
