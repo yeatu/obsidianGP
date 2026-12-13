@@ -110,6 +110,10 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
+class _CanonicalJSONContainerMutationError(RuntimeError):
+    """A caller-owned JSON container changed cardinality during streaming."""
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
@@ -204,6 +208,10 @@ def _iter_canonical_json_bytes(
         if task_kind == "dict-next":
             _kind, mapping, keys, index, depth = task
             if index >= len(keys):
+                if dict.__len__(mapping) != len(keys):
+                    raise _CanonicalJSONContainerMutationError(
+                        "object changed size during canonical JSON serialization"
+                    )
                 active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
@@ -219,6 +227,13 @@ def _iter_canonical_json_bytes(
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count, depth = task
             if index >= item_count:
+                if (
+                    sequence_kind == "list"
+                    and list.__len__(sequence) != item_count
+                ):
+                    raise _CanonicalJSONContainerMutationError(
+                        "array changed size during canonical JSON serialization"
+                    )
                 active_containers.remove(id(sequence))
                 yield emit(b"]")
                 continue
@@ -361,6 +376,10 @@ def _candidate_v3_interaction_entries_identity(
             digest.update(fragment)
     except MemoryStoreError:
         raise
+    except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded size and digest were being measured"
+        ) from None
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
@@ -391,6 +410,10 @@ def _build_candidate_v3_interaction_manifest(
             return None
         except MemoryStoreError:
             raise
+        except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
+            raise MemoryStoreError(
+                "interaction transcript changed while bounded chunks were being built"
+            ) from None
         except (RecursionError, TypeError, ValueError, UnicodeError):
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
