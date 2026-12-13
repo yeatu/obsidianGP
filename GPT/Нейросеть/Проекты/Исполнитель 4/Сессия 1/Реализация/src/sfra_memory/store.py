@@ -2982,7 +2982,11 @@ class MemoryStore:
         """Persist a candidate V3 interaction, externalizing large transcripts."""
         interaction = _copy_v3_high_level_record_mapping(record)
         entries = interaction.get("entries")
-        if not isinstance(entries, list):
+        # The bounded encoder deliberately uses builtin list access rather
+        # than caller-defined iteration. Reject subclasses before any traversal
+        # so an overridden or unbounded __iter__ cannot run ahead of its byte
+        # ceiling.
+        if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
         if any(not isinstance(entry, dict) for entry in entries):
             raise ValueError("interaction entries must contain objects")
