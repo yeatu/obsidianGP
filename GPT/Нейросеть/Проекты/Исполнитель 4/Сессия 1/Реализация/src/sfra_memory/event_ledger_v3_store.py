@@ -135,6 +135,7 @@ _KIND_METADATA = {
 }
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
+_MAX_V3_INPUT_MAPPING_ITEMS = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,7 +587,7 @@ def _prepare_payload(
         try:
             iterator = iter(additional_objects)
             for path in iterator:
-                if len(extras) >= 50_000:
+                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
                     raise MemoryStoreError(
                         "additional payload object set exceeds its hard item limit"
                     )
@@ -880,7 +881,26 @@ def append_record_v3(
     store._parse_time(created_at)
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
-    supplied = dict(record)
+    supplied: dict[str, Any] = {}
+    try:
+        # The public API accepts any Mapping, not only a pre-sized dict. Bound
+        # traversal before copying caller-controlled top-level entries.
+        for key in record:
+            if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if not isinstance(key, str) or key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            supplied[key] = record[key]
+    except MemoryStoreError:
+        raise
+    except Exception:
+        raise MemoryStoreError(
+            "record mapping could not be enumerated safely"
+        ) from None
     try:
         # Compute the logical ID incrementally under the same 512 KiB object
         # ceiling used by the final immutable Blob. Do not call
