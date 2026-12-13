@@ -172,7 +172,13 @@ def _assignment(entity_id: str, *, target_type: str = "entity", facet_id: str = 
     return value
 
 
-def _registry_port(records, assignments=(), *, bad_object_digest=False):
+def _registry_port(
+    records,
+    assignments=(),
+    *,
+    bad_object_digest=False,
+    recompute_assignment_ids=True,
+):
     port = ExactCommitRegistryPort()
     taxonomy = _taxonomy()
     taxonomy_bytes = canonical_json_bytes(taxonomy)
@@ -189,7 +195,8 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
     assignment_digests: list[str] = []
     for assignment in assignments:
         assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
-        assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+        if recompute_assignment_ids:
+            assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
         raw = canonical_json_bytes(assignment)
         digest = content_digest(raw)
         assignment_digests.append(digest)
@@ -465,7 +472,11 @@ def test_v2_entity_registry_rejects_assignment_with_wrong_logical_identity():
     entity = _entity_record("fixture/person/bad-assignment", "Synthetic Person")
     assignment = _assignment(entity["body"]["entity"]["entity_id"])
     assignment["assignment_id"] = "sha256:" + "f" * 64
-    port = _registry_port([entity], [assignment])
+    port = _registry_port(
+        [entity],
+        [assignment],
+        recompute_assignment_ids=False,
+    )
 
     with pytest.raises(MemoryReadError, match="canonical form or logical identity"):
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
