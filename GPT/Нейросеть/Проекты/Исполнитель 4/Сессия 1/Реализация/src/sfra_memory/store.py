@@ -734,11 +734,22 @@ def _copy_v3_high_level_record_mapping(
     )
     copied: dict[str, Any] = {}
     try:
-        for key in record:
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        for item in iterator:
             if len(copied) >= item_limit:
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+                item_value = None
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
@@ -748,7 +759,9 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            copied[canonical_key] = record[key]
+            if not is_builtin_dict:
+                item_value = record[key]
+            copied[canonical_key] = item_value
     except MemoryStoreError:
         raise
     except Exception:

@@ -872,7 +872,7 @@ def append_record_v3(
                 key, item_value = item
             else:
                 key = item
-                item_value = record[key]
+                item_value = None
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
@@ -882,6 +882,8 @@ def append_record_v3(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
+            if not is_builtin_dict:
+                item_value = record[key]
             supplied[canonical_key] = item_value
     except MemoryStoreError:
         raise
