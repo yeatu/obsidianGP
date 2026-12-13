@@ -600,3 +600,54 @@ def test_sensitive_value_scanner_still_rejects_secrets_in_deep_nested_values() -
 
     with pytest.raises(MemoryWriteRequestError, match="credential-like field"):
         _scan_sensitive_value(root)
+
+def test_regular_file_reader_rejects_growth_after_size_preflight(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"1234")
+
+    original_fdopen = write_request_module.os.fdopen
+
+    def grow_before_read(descriptor, mode, *, closefd=True):
+        with target.open("ab") as writer:
+            writer.write(b"5678")
+        return original_fdopen(descriptor, mode, closefd=closefd)
+
+    monkeypatch.setattr(write_request_module.os, "fdopen", grow_before_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed while being read",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=4)
+
+
+def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(tmp_path, monkeypatch) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    original_open = write_request_module.os.open
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        if Path(path) == target:
+            target.unlink()
+            target.symlink_to(outside)
+        return original_open(path, flags, *args, **kwargs)
+
+    from pathlib import Path
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
