@@ -16,6 +16,8 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+
+
 def _supports_open_dir_fd(os_module: Any = os) -> bool:
     """Return whether fd-relative traversal can reject symlinks at every step."""
     open_function = getattr(os_module, "open", None)
