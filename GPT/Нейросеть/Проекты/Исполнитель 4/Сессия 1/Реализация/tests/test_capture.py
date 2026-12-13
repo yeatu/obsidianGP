@@ -1257,7 +1257,7 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sfra_memory.capture as capture_module
-    from sfra_memory.capture import CaptureError, build_computation_artifact_request, _source_binding
+    from sfra_memory.capture import CaptureError, build_computation_artifact_request
 
     monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
 
