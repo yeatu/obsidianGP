@@ -407,8 +407,14 @@ class MemoryReader:
         event_digest = head.get("event_sha256")
         previous_digest = head.get("previous_event_sha256")
         root_digest = head.get("root_sha256")
+        try:
+            canonical_head = canonical_json_bytes(head)
+        except (RecursionError, TypeError, ValueError):
+            raise MemoryReadError(
+                "EventLedger HEAD cannot be represented as canonical JSON"
+            ) from None
         if (
-            canonical_json_bytes(head) != head_bytes
+            canonical_head != head_bytes
             or set(head) != required
             or head.get("format") != "sfra.memory.event-ledger-head.v2"
             or type(head.get("schema_version")) is not int
@@ -447,7 +453,13 @@ class MemoryReader:
         ):
             raise MemoryReadError("EventLedger root is missing or fails its exact SHA-256 reference")
         root = self._json_object(root_bytes, "EventLedger root descriptor")
-        if canonical_json_bytes(root) != root_bytes or root.get("event_count") != event_count:
+        try:
+            canonical_root = canonical_json_bytes(root)
+        except (RecursionError, TypeError, ValueError):
+            raise MemoryReadError(
+                "EventLedger root cannot be represented as canonical JSON"
+            ) from None
+        if canonical_root != root_bytes or root.get("event_count") != event_count:
             raise MemoryReadError("EventLedger root is non-canonical or disagrees with HEAD event_count")
         try:
             index = EventLedgerPayloadChunkIndex.from_root_descriptor(
@@ -1394,8 +1406,14 @@ class MemoryReader:
                 ):
                     raise MemoryReadError("v2 knowledge object is missing, oversized or corrupt")
                 record = self._json_object(raw, "v2 knowledge object")
+                try:
+                    canonical_record = canonical_json_bytes(record)
+                except (RecursionError, TypeError, ValueError):
+                    raise MemoryReadError(
+                        "v2 knowledge object cannot be represented as canonical JSON"
+                    ) from None
                 if (
-                    canonical_json_bytes(record) != raw
+                    canonical_record != raw
                     or record.get("format") != "sfra.knowledge-record.v1"
                     or record.get("record_id") != logical_record_id(record, "record_id")
                 ):
@@ -1504,8 +1522,14 @@ class MemoryReader:
                     ):
                         raise MemoryReadError("v2 facet assignment object is missing, oversized or corrupt")
                     assignment = self._json_object(assignment_raw, "v2 facet assignment object")
+                    try:
+                        canonical_assignment = canonical_json_bytes(assignment)
+                    except (RecursionError, TypeError, ValueError):
+                        raise MemoryReadError(
+                            "v2 facet assignment object cannot be represented as canonical JSON"
+                        ) from None
                     if (
-                        canonical_json_bytes(assignment) != assignment_raw
+                        canonical_assignment != assignment_raw
                         or assignment.get("format") != "sfra.facet-assignment.v1"
                         or type(assignment.get("schema_version")) is not int
                         or assignment.get("schema_version") != 1

@@ -2607,3 +2607,108 @@ def test_candidate_v2_reader_normalizes_canonical_serialization_recursion(
         )
 
     assert port.calls == [(COMMIT, path)]
+
+
+@pytest.mark.parametrize(
+    "target_format",
+    [
+        pytest.param("sfra.knowledge-record.v1", id="knowledge-object"),
+        pytest.param("sfra.facet-assignment.v1", id="facet-assignment-object"),
+    ],
+)
+def test_candidate_v2_entity_registry_normalizes_record_serialization_recursion(
+    target_format: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = _v2_port(count=1)
+    original_canonicalize = reader_module.canonical_json_bytes
+
+    def fail_record_canonicalize(value):
+        if isinstance(value, dict) and value.get("format") == target_format:
+            raise RecursionError("synthetic registry object serialization depth overflow")
+        return original_canonicalize(value)
+
+    monkeypatch.setattr(
+        reader_module,
+        "canonical_json_bytes",
+        fail_record_canonicalize,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match=rf"{'v2 knowledge object' if target_format == 'sfra.knowledge-record.v1' else 'v2 facet assignment object'} cannot be represented as canonical JSON",
+    ):
+        MemoryReader(port).resolve_entity("synthetic-missing-entity", commit_sha=COMMIT)
+
+    assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_reads", "message"),
+    [
+        pytest.param(
+            "sfra.memory.event-ledger-head.v2",
+            1,
+            "EventLedger HEAD cannot be represented as canonical JSON",
+            id="event-ledger-head",
+        ),
+        pytest.param(
+            "sfra.memory.event-ledger-root.synthetic",
+            2,
+            "EventLedger root cannot be represented as canonical JSON",
+            id="event-ledger-root",
+        ),
+    ],
+)
+def test_candidate_v2_reader_normalizes_event_ledger_descriptor_recursion(
+    target: str,
+    expected_reads: int,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_HEAD_PATH,
+        event_ledger_root_path,
+    )
+
+    port = ExactCommitFamilyPort()
+    reader = MemoryReader(port)
+    reader._snapshot_meta[COMMIT] = ("sfra.memory.catalogue.v2", 1)
+
+    root = {
+        "format": "sfra.memory.event-ledger-root.synthetic",
+        "event_count": 1,
+    }
+    root_bytes = canonical_json_bytes(root)
+    root_digest = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_digest)
+    head = {
+        "event_count": 1,
+        "event_id_key": "sha256:" + "a" * 64,
+        "event_sha256": "sha256:" + "b" * 64,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_digest,
+        "schema_version": 2,
+        "sequence": 1,
+    }
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+    port.files[root_path] = root_bytes
+
+    original_canonicalize = reader_module.canonical_json_bytes
+
+    def fail_descriptor_canonicalize(value):
+        if isinstance(value, dict) and value.get("format") == target:
+            raise RecursionError("synthetic EventLedger descriptor serialization overflow")
+        return original_canonicalize(value)
+
+    monkeypatch.setattr(
+        reader_module,
+        "canonical_json_bytes",
+        fail_descriptor_canonicalize,
+    )
+    with pytest.raises(MemoryReadError, match=message):
+        reader._load_payload_chunk_index(COMMIT)
+
+    assert len(port.calls) == expected_reads
+    assert all(commit_sha == COMMIT for commit_sha, _path in port.calls)
