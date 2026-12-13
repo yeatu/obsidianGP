@@ -566,3 +566,37 @@ def test_write_request_transcript_parser_normalizes_json_parser_bounds(tmp_path)
             authenticated_actor="yeatu",
         )
     assert store.calls == []
+
+
+def test_sensitive_value_scanner_handles_deep_nested_values_without_recursion() -> None:
+    from sfra_memory.write_request import _scan_sensitive_value
+
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(3000):
+        child: dict[str, object] = {}
+        current["nested"] = child
+        current = child
+
+    # Cyclic Python mappings can appear in direct API use even though persisted
+    # JSON cannot represent them. They must not make the preflight loop forever.
+    current["cycle"] = root
+    _scan_sensitive_value(root)
+
+
+def test_sensitive_value_scanner_still_rejects_secrets_in_deep_nested_values() -> None:
+    from sfra_memory.write_request import (
+        MemoryWriteRequestError,
+        _scan_sensitive_value,
+    )
+
+    root: dict[str, object] = {}
+    current = root
+    for _ in range(1500):
+        child: dict[str, object] = {}
+        current["nested"] = child
+        current = child
+    current["api_key"] = "synthetic-secret-marker"
+
+    with pytest.raises(MemoryWriteRequestError, match="credential-like field"):
+        _scan_sensitive_value(root)
