@@ -3563,6 +3563,7 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     assignment["target"].update({
         "target_type": "relation",
         "target_id": relation["body"]["relation"]["relation_id"],
+        "content_hash": appended_relation.object_sha256,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     appended_assignment = store.append_record_v3(
@@ -4143,6 +4144,7 @@ def test_v3_assignment_idempotent_replay_revalidates_current_entity_registry() -
     assignment["target"].update({
         "target_type": "entity",
         "target_id": entity["body"]["entity"]["entity_id"],
+        "content_hash": target_result.object_sha256,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     assignment_args = _v3_assignment_args(
@@ -7010,7 +7012,10 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert event_head["sequence"] == 1
     assert lineage_head["event_count"] == 1
     assert lineage_head["assignment_event_count"] == 1
-    assert lineage_head["cardinality_group_count"] == 1
+    lineage_root = json.loads(
+        final_snapshot[lineage_head["lineage_root_path"]]
+    )
+    assert lineage_root["cardinality_group_count"] == 1
     assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
 
     losing_object_sha = content_digest(canonical_json_bytes(losing_assignment))
@@ -7037,3 +7042,69 @@ def test_v3_competing_cardinality_one_assignment_reloads_lineage_before_retry() 
     assert audited.facet_assignment_events_verified == 1
     assert audited.facet_assignment_cardinality_groups_verified == 1
     assert audited.orphan_facet_assignment_reference_count == 0
+
+
+def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
+    from sfra_memory import store as store_module
+
+    class TrackedKeysDict(dict):
+        def __init__(self, value):
+            super().__init__(value)
+            self.keys_called = False
+
+        def keys(self):
+            self.keys_called = True
+            return super().keys()
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    entry = TrackedKeysDict({f"field-{index}": 0 for index in range(64)})
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-member-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert entry.keys_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(3000):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+    expected = canonical_json_bytes(value)
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == expected
+
+
+def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))

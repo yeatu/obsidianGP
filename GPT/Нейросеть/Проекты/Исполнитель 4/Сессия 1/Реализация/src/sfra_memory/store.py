@@ -178,7 +178,64 @@ def _iter_canonical_json_bytes(
             yield emit("".join(fragments).encode("utf-8", errors="strict"))
         yield emit(b'"')
 
-    def encode(item: Any) -> Iterator[bytes]:
+    # Use an explicit task stack instead of recursive encoder generator frames.
+    # The shared canonical serializer supports deeper valid JSON than a chain of
+    # nested Python generator frames; this encoder must preserve the same domain.
+    pending: list[tuple[Any, ...]] = [("value", value)]
+    active_containers: set[int] = set()
+    while pending:
+        task = pending.pop()
+        task_kind = task[0]
+
+        if task_kind == "emit":
+            yield emit(task[1])
+            continue
+
+        if task_kind == "string":
+            yield from encode_string(task[1])
+            continue
+
+        if task_kind == "dict-next":
+            _kind, mapping, keys, index = task
+            if index >= len(keys):
+                active_containers.remove(id(mapping))
+                yield emit(b"}")
+                continue
+            key = keys[index]
+            pending.append(("dict-next", mapping, keys, index + 1))
+            pending.append(("value", dict.__getitem__(mapping, key)))
+            pending.append(("emit", b":"))
+            pending.append(("string", key))
+            if index:
+                pending.append(("emit", b","))
+            continue
+
+        if task_kind == "sequence-next":
+            _kind, sequence, index, sequence_kind, item_count = task
+            if index >= item_count:
+                active_containers.remove(id(sequence))
+                yield emit(b"]")
+                continue
+            if sequence_kind == "list":
+                child = list.__getitem__(sequence, index)
+            else:
+                child = tuple.__getitem__(sequence, index)
+            pending.append((
+                "sequence-next",
+                sequence,
+                index + 1,
+                sequence_kind,
+                item_count,
+            ))
+            pending.append(("value", child))
+            if index:
+                pending.append(("emit", b","))
+            continue
+
+        if task_kind != "value":
+            raise AssertionError("unknown canonical JSON encoder task")
+
+        item = task[1]
         if item is None:
             yield emit(b"null")
         elif item is True:
@@ -210,32 +267,54 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
-            keys = list(item.keys())
-            if any(not isinstance(key, str) for key in keys):
-                raise CanonicalizationError("object has a non-string key")
+            if type(item) is not dict:
+                raise CanonicalizationError("objects must use built-in dict containers")
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
+            if maximum_bytes is not None:
+                # A non-empty canonical object with N distinct string keys
+                # needs at least 6*N bytes: quoted keys, colons, one-byte
+                # minimum values, commas and outer braces. Reject before
+                # allocating/sorting the separate keys list.
+                member_count = dict.__len__(item)
+                minimum_object_bytes = 2 if member_count == 0 else 6 * member_count
+                if minimum_object_bytes > maximum_bytes - emitted_bytes:
+                    raise MemoryStoreError(
+                        "interaction transcript exceeds the configured total size limit"
+                    )
+            keys = list(dict.keys(item))
+            if any(type(key) is not str for key in keys):
+                raise CanonicalizationError("object keys must be plain strings")
             try:
                 keys.sort()
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
             yield emit(b"{")
-            for index, key in enumerate(keys):
-                if index:
-                    yield emit(b",")
-                yield from encode_string(key)
-                yield emit(b":")
-                yield from encode(item[key])
-            yield emit(b"}")
-        elif isinstance(item, (list, tuple)):
+            pending.append(("dict-next", item, keys, 0))
+        elif isinstance(item, list):
+            if type(item) is not list:
+                raise CanonicalizationError("arrays must use built-in list containers")
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
+            item_count = list.__len__(item)
             yield emit(b"[")
-            for index, child in enumerate(item):
-                if index:
-                    yield emit(b",")
-                yield from encode(child)
-            yield emit(b"]")
+            pending.append(("sequence-next", item, 0, "list", item_count))
+        elif isinstance(item, tuple):
+            if type(item) is not tuple:
+                raise CanonicalizationError("sequences must use built-in tuple containers")
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
+            item_count = tuple.__len__(item)
+            yield emit(b"[")
+            pending.append(("sequence-next", item, 0, "tuple", item_count))
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
-
-    yield from encode(value)
 
 
 def _candidate_v3_interaction_entries_identity(
