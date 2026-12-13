@@ -2476,6 +2476,51 @@ def test_v2_writer_keeps_new_nodes_in_the_existing_one_level_sharded_layout():
 
 
 
+
+
+def test_v3_high_level_record_mapping_copy_stops_at_member_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS",
+        3,
+    )
+
+    class OversizedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated_keys: list[str] = []
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            for index in range(100):
+                key = f"field-{index}"
+                self.iterated_keys.append(key)
+                yield key
+
+        def __len__(self) -> int:
+            raise AssertionError("bounded mapping copy must not trust caller-reported length")
+
+        def __getitem__(self, key: str) -> int:
+            self.read_keys.append(key)
+            return len(self.read_keys)
+
+    source = OversizedMapping()
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        store_module._copy_v3_high_level_record_mapping(source)
+
+    # The iterator yields one look-ahead key so the helper can detect overflow,
+    # but it never reads or retains that key's value.
+    assert source.iterated_keys == ["field-0", "field-1", "field-2", "field-3"]
+    assert source.read_keys == ["field-0", "field-1", "field-2"]
+
+
 def test_streaming_encoder_rejects_oversized_integer_before_decimal_materialization(
     monkeypatch,
 ) -> None:
