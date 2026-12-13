@@ -354,8 +354,11 @@ def _validate_checkout(
 
 
 def _prepare_workspace(workspace_root: Path, vault_git_root: Path) -> Path:
-    if workspace_root.is_symlink():
-        raise EphemeralSnapshotError("The temporary workspace must not be a symlink")
+    _reject_symlink_components(
+        workspace_root,
+        label="The temporary workspace path",
+        diagnostic_code="EPHEMERAL_WORKSPACE_ERROR",
+    )
     workspace = workspace_root.resolve()
     checkout = vault_git_root.resolve()
     if workspace == checkout or checkout in workspace.parents:
