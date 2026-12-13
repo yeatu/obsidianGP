@@ -993,13 +993,32 @@ class MemoryReader:
         return assignment
 
     @staticmethod
-    @staticmethod
     def _assignment_targets_record(
         assignment: Mapping[str, Any],
         record: Mapping[str, Any],
     ) -> bool:
         target = assignment.get("target")
         if not isinstance(target, Mapping):
+            return False
+        record_kind = record.get("record_kind")
+        body = record.get("body")
+        if record_kind == "entity":
+            entity = body.get("entity") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "entity"
+                and isinstance(entity, Mapping)
+                and target.get("target_id") == entity.get("entity_id")
+            )
+        if record_kind == "relation":
+            relation = body.get("relation") if isinstance(body, Mapping) else None
+            return (
+                target.get("target_type") == "relation"
+                and isinstance(relation, Mapping)
+                and target.get("target_id") == relation.get("relation_id")
+            )
+        # Entity/Relation assignment targets are backed by the typed Registry,
+        # not by arbitrary nested keys on a generic Knowledge record.
+        if target.get("target_type") in {"entity", "relation"}:
             return False
         if "artifact_id" in record:
             payload = record.get("payload")
@@ -1017,16 +1036,22 @@ class MemoryReader:
                 target.get("target_type") == "interaction"
                 and target.get("target_id") == record.get("interaction_id")
             )
-        target_id = target.get("target_id")
-        candidates = {record.get("record_id")}
         body = record.get("body")
         if isinstance(body, Mapping):
             entity = body.get("entity")
+            if isinstance(entity, Mapping):
+                return (
+                    target.get("target_type") == "entity"
+                    and target.get("target_id") == entity.get("entity_id")
+                )
             relation = body.get("relation")
-            if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
-                candidates.add(entity["entity_id"])
-            if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
-                candidates.add(relation["relation_id"])
+            if isinstance(relation, Mapping):
+                return (
+                    target.get("target_type") == "relation"
+                    and target.get("target_id") == relation.get("relation_id")
+                )
+        target_id = target.get("target_id")
+        candidates = {record.get("record_id")}
         source = record.get("source")
         if isinstance(source, Mapping):
             candidates.update({
@@ -1247,7 +1272,7 @@ class MemoryReader:
         # belongs to one knowledge target. Reject orphaned or ambiguous targets
         # instead of silently hiding them from search and review.
         knowledge_target_types = {
-            "document", "node", "passage", "entity", "claim", "fact",
+            "document", "node", "passage", "entity", "relation", "claim", "fact",
             "event", "decision", "plan", "question",
         }
         for assignment_digest, assignment in catalogue_assignments.items():
