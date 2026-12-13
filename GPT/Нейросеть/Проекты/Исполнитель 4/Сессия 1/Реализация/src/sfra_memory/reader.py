@@ -2052,8 +2052,6 @@ class MemoryReader:
                     != current_taxonomy_ref.get("taxonomy_id")
                     or assignment_taxonomy_ref.get("version")
                     != current_taxonomy_ref.get("version")
-                    or assignment_taxonomy_ref.get("taxonomy_sha256")
-                    != current_taxonomy_ref.get("sha256")
                 ):
                     # Validate historical records above, but this public
                     # current-taxonomy listing must not present them as
