@@ -157,3 +157,85 @@ def test_literal_task_marker_ignores_html_comments_and_raw_html_code_or_quote_bl
     assert has_literal_task_marker(commented_fence, markers)
     assert not has_literal_task_marker("<!-- note --> - [ ] not a standalone line", markers)
 
+
+
+@pytest.mark.parametrize("tag", ["div", "section", "article", "main", "p", "h2", "tbody", "li"])
+def test_literal_task_marker_ignores_raw_html_block_containers(tag):
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    markers = ("- [ ] ", "TODO:")
+    raw_text = (
+        f"<{tag}>\n"
+        "- [ ] this is raw HTML, not a Markdown task\n"
+        "TODO: this is raw HTML, not a Markdown task\n"
+        f"</{tag}>"
+    )
+
+    assert not has_literal_task_marker(raw_text, markers)
+    assert has_literal_task_marker(raw_text + "\n- [ ] actual Markdown task", markers)
+
+
+def test_literal_task_marker_keeps_nested_raw_html_blocks_opaque():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    markers = ("- [ ] ", "TODO:")
+    nested = (
+        "<div>\n"
+        "<div>\n"
+        "- [ ] hidden in inner block\n"
+        "</div>\n"
+        "TODO: still hidden in outer block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(nested, markers)
+    assert has_literal_task_marker(nested + "\n- [ ] visible after outer close", markers)
+
+
+def test_literal_task_marker_does_not_close_raw_html_block_inside_comment():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    raw_text = (
+        "<div>\n"
+        "<!-- </div> -->\n"
+        "- [ ] remains inside raw HTML\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ] ",))
+
+
+def test_literal_task_marker_does_not_close_raw_html_block_on_tag_text_inside_attribute():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    raw_text = (
+        "<div>\n"
+        '<span data-close="</div>">attribute example</span>\n'
+        "- [ ] remains inside raw HTML\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ] ",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] outside the HTML block",
+        ("- [ ] ",),
+    )
+
+
+def test_literal_task_marker_tracks_adjacent_same_tag_blocks_on_one_line():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    adjacent = (
+        "<div>\n"
+        "- [ ] hidden in first block\n"
+        "</div><div>\n"
+        "- [ ] hidden in second block\n"
+        "</div>\n"
+        "- [ ] visible after both blocks"
+    )
+
+    assert has_literal_task_marker(adjacent, ("- [ ] ",))
+    assert not has_literal_task_marker(
+        adjacent.replace("- [ ] visible after both blocks", ""),
+        ("- [ ] ",),
+    )
