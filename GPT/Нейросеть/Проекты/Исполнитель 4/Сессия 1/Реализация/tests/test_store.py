@@ -1051,6 +1051,31 @@ def test_e1_e2_b1_capture_adapters_round_trip_through_store_and_reader(tmp_path)
 
 
 
+
+def test_bounded_write_mapping_uses_builtin_dict_items_for_subclasses() -> None:
+    import sfra_memory.store as store_module
+
+    class UntrustedDict(dict):
+        def __iter__(self):
+            raise AssertionError("caller-controlled __iter__ must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("caller-controlled __getitem__ must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def items(self):
+            raise AssertionError("caller-controlled items() must not run")
+
+        def get(self, key, default=None):
+            raise AssertionError("caller-controlled get() must not run")
+
+    record = UntrustedDict({"field-1": "one", "field-2": "two"})
+    copied = store_module._copy_bounded_write_mapping(record, label="record")
+    assert copied == {"field-1": "one", "field-2": "two"}
+
+
 def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
     from collections.abc import Mapping
     import sfra_memory.store as store_module
