@@ -42,6 +42,7 @@ from .facet_assignment_lineage import (
     FacetAssignmentLineageIndex,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    validate_facet_assignment_lineage_version_pair,
 )
 from .facet_engine import (
     FacetValidationError,
@@ -647,6 +648,10 @@ class MemoryStore:
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            validate_facet_assignment_lineage_version_pair(
+                sidecar_head,
+                root_bytes,
+            )
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
