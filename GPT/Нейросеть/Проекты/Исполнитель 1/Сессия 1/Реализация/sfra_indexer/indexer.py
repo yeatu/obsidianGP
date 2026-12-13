@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from typing import Sequence
+from typing import Iterable
 
 from .cloud_index_verifier import (
     MAX_MARKDOWN_DOCUMENTS,
@@ -48,7 +48,7 @@ class _SourceFile:
 
 def _source_inventory(
     vault: Path,
-    markdown_files: Sequence[str | Path] | None,
+    markdown_files: Iterable[str | Path] | None,
 ) -> tuple[_SourceFile, ...]:
     """Validate a pinned Markdown inventory and preflight its resource envelope."""
     raw_paths: list[Path] = []
@@ -296,7 +296,7 @@ def index_vault(
     *,
     node_id_strategy: str = "incremental-uuid4-v1",
     source_identity: str | None = None,
-    markdown_files: Sequence[str | Path] | None = None,
+    markdown_files: Iterable[str | Path] | None = None,
 ) -> IndexResult:
     """Index Markdown files into an external SQLite sidecar.
 
