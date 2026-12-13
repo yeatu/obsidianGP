@@ -11549,6 +11549,55 @@ def test_v3_direct_record_append_rejects_nested_mutation_between_id_and_serializ
     assert len(port.snapshots) == 1
 
 
+def test_v3_direct_record_append_validates_detached_serialized_snapshot(monkeypatch) -> None:
+    port = _candidate_port()
+    record = sample_interaction(content="")
+    record["synthetic_extension"] = {"value": "before"}
+    store = MemoryStore(port)
+    original_validate = store._schema_validate
+    validated_values = []
+
+    def mutate_external_record_before_validation(
+        head,
+        schema_name,
+        validated_record,
+        *,
+        validate_facet_semantics=True,
+    ):
+        # Model the caller mutating its original nested object after immutable
+        # object bytes exist but before exact-commit schema validation starts.
+        record["synthetic_extension"]["value"] = "after"
+        validated_values.append(
+            validated_record["synthetic_extension"]["value"]
+        )
+        return original_validate(
+            head,
+            schema_name,
+            validated_record,
+            validate_facet_semantics=validate_facet_semantics,
+        )
+
+    monkeypatch.setattr(
+        store,
+        "_schema_validate",
+        mutate_external_record_before_validation,
+    )
+    result = store.append_record_v3(
+        record,
+        record_kind="interaction_record",
+        event_id="store-v3-detached-snapshot-before-schema-validation",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+        target_type="interaction",
+    )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert record["synthetic_extension"]["value"] == "after"
+    assert validated_values == ["before"]
+    assert stored["synthetic_extension"]["value"] == "before"
+
+
 def test_v3_direct_record_append_bounds_mutation_before_object_materialization(monkeypatch) -> None:
     from sfra_memory import store as store_module
 
