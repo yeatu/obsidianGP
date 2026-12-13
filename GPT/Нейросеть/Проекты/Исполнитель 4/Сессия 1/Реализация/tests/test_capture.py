@@ -810,3 +810,71 @@ def test_e1_snapshot_adapter_verifies_and_bundles_only_the_captured_bytes(
         assert archive.read("state/manifest.json") == manifest_bytes
         assert archive.read("state/structure.sqlite3") == database
     assert request["record"]["source_binding"]["snapshot_id"] == content_digest(database)
+
+
+def test_write_to_inbox_rejects_oversized_existing_payload_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    payload = b"expected payload"
+    root = tmp_path / "inbox"
+    request = build_computation_artifact_request(
+        request_id="capture-existing-payload-oversized",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    payload_path = root / "payloads" / f"{hashlib.sha256(payload).hexdigest()}.bin"
+    payload_path.parent.mkdir(parents=True)
+    payload_path.write_bytes(b"x" * (len(payload) + 1))
+
+    read_called = False
+
+    def reject_read(_descriptor: int, _byte_count: int) -> bytes:
+        nonlocal read_called
+        read_called = True
+        raise AssertionError("oversized existing payload must fail before os.read")
+
+    monkeypatch.setattr(write_request_module.os, "read", reject_read)
+
+    with pytest.raises(
+        CaptureError,
+        match="existing content-addressed payload is unsafe or does not match",
+    ):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert read_called is False
+    assert not (root / "requests" / "capture-existing-payload-oversized.json").exists()
+
+
+def test_write_to_inbox_rejects_symlinked_existing_payload(
+    tmp_path: Path,
+) -> None:
+    payload = b"expected payload"
+    root = tmp_path / "inbox"
+    request = build_computation_artifact_request(
+        request_id="capture-existing-payload-symlink",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(payload)
+    payload_path = root / "payloads" / f"{hashlib.sha256(payload).hexdigest()}.bin"
+    payload_path.parent.mkdir(parents=True)
+    payload_path.symlink_to(outside)
+
+    with pytest.raises(
+        CaptureError,
+        match="existing content-addressed payload is unsafe or does not match",
+    ):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert outside.read_bytes() == payload
+    assert not (root / "requests" / "capture-existing-payload-symlink.json").exists()
