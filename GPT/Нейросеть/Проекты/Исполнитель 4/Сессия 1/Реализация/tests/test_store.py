@@ -1225,7 +1225,7 @@ def test_bounded_json_copy_caps_aggregate_utf8_bytes_before_string_normalization
 ) -> None:
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_UTF8_BYTES", maximum_bytes)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", maximum_bytes)
 
     with pytest.raises(
         ValueError,
@@ -1244,7 +1244,7 @@ def test_bounded_json_copy_counts_nested_keys_and_values_in_one_utf8_budget(
 
     # Keys and values together total 10 UTF-8 bytes: "a" + "b" + "123" +
     # "c" + "1234". Each individual string fits; the aggregate does not.
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_UTF8_BYTES", 9)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 9)
     value = {
         CallerString("a"): {
             "b": CallerString("123"),
@@ -1267,7 +1267,7 @@ def test_bounded_json_copy_bounds_integer_subclass_before_materialization(
     class CallerInteger(int):
         pass
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_NUMBER_BYTES", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 3)
     value = {"sequence": [CallerInteger(10**20)]}
 
     with pytest.raises(
