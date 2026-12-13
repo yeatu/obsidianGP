@@ -50,6 +50,7 @@ from .facet_assignment_lineage import (
     facet_assignment_predecessor_key,
     facet_assignment_sequence_key,
     validate_facet_assignment_lineage_head,
+    validate_facet_assignment_lineage_version_pair,
 )
 from .facet_engine import (
     FacetValidationError,
@@ -1042,9 +1043,15 @@ class MemoryReader:
             or content_digest(lineage_root_raw) != lineage_head["lineage_root_sha256"]
         ):
             raise MemoryReadError("candidate facet-assignment lineage root is missing or corrupt")
-        lineage_root = self._json_object(lineage_root_raw, "facet-assignment lineage root")
-        if canonical_json_bytes(lineage_root) != lineage_root_raw:
-            raise MemoryReadError("candidate facet-assignment lineage root is not canonical JSON")
+        try:
+            lineage_root = validate_facet_assignment_lineage_version_pair(
+                lineage_head,
+                lineage_root_raw,
+            )
+        except FacetAssignmentLineageError:
+            raise MemoryReadError(
+                "candidate facet-assignment lineage HEAD/root schema versions do not match"
+            ) from None
 
         root_format = lineage_root.get("format")
         root_version = lineage_root.get("schema_version")
