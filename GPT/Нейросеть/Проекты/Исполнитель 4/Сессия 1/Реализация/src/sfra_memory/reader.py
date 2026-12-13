@@ -66,6 +66,7 @@ from .facet_engine import (
     validate_assignment_reopen_transition,
     validate_assignment_review_transition,
     validate_assignment_supersession_transition,
+    validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
@@ -358,6 +359,7 @@ class MemoryReader:
         # consume their predecessors during facet filtering. This cache is pinned
         # to immutable commit SHAs and kept to the same small snapshot bound.
         self._validated_assignment_successor_ids: dict[str, frozenset[str]] = {}
+        self._taxonomy_compatible_assignment_ids: dict[str, frozenset[str]] = {}
         # A compact exact-commit timeline: (first sequence, snapshot digest,
         # path, taxonomy ID, version, status). Taxonomy contents are loaded
         # lazily as the assignment stream advances through those revisions.
@@ -1313,6 +1315,8 @@ class MemoryReader:
         assignment_sha256: str,
         event: Mapping[str, Any],
         prior_assignments: Sequence[Mapping[str, Any]],
+        *,
+        taxonomy_continuity_validated: bool = False,
     ) -> bool:
         """Validate a typed assignment against its exact EventRecord transition."""
         assignment_id = assignment.get("assignment_id")
@@ -1343,6 +1347,7 @@ class MemoryReader:
                     actor_type=actor.get("actor_type"),
                     actor_id=actor.get("actor_id"),
                     event_created_at=event["created_at"],
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
             elif state == "superseded":
                 validate_assignment_supersession_transition(
@@ -1351,6 +1356,7 @@ class MemoryReader:
                     actor_type=actor.get("actor_type"),
                     actor_id=actor.get("actor_id"),
                     event_created_at=event["created_at"],
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
             elif state == "proposed" and predecessor_id is not None:
                 validate_assignment_reopen_transition(
@@ -1359,6 +1365,7 @@ class MemoryReader:
                     actor_type=actor.get("actor_type"),
                     actor_id=actor.get("actor_id"),
                     event_created_at=event["created_at"],
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
         except FacetValidationError:
             raise MemoryReadError("candidate facet-assignment successor lacks valid provenance or transition semantics") from None
@@ -1730,6 +1737,67 @@ class MemoryReader:
         ):
             raise MemoryReadError("candidate event-time taxonomy identity disagrees with its timeline entry")
         return taxonomy
+
+    def _load_candidate_taxonomy_snapshot(
+        self,
+        head: str,
+        taxonomy_ref: Mapping[str, Any],
+        *,
+        cache: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Load a digest-pinned taxonomy snapshot from one exact memory commit."""
+        taxonomy_id = taxonomy_ref.get("taxonomy_id")
+        version = taxonomy_ref.get("version")
+        digest = taxonomy_ref.get("taxonomy_sha256")
+        if (
+            not isinstance(taxonomy_id, str)
+            or not taxonomy_id
+            or type(version) is not int
+            or version < 1
+            or not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest)
+        ):
+            raise MemoryReadError("candidate assignment taxonomy reference is malformed")
+        if cache is not None and digest in cache:
+            snapshot = cache[digest]
+            if snapshot.get("taxonomy_id") != taxonomy_id or snapshot.get("version") != version:
+                raise MemoryReadError("candidate taxonomy digest is reused for another snapshot identity")
+            return snapshot
+
+        hex_digest = digest.split(":", 1)[1]
+        paths: list[str] = []
+        if taxonomy_id == "sfra.core" and version == 1:
+            paths.append(TAXONOMY_INITIAL_PATH)
+        for status in ("active", "review", "draft", "retired"):
+            paths.append(
+                f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{status}-{hex_digest}.json"
+            )
+        for path in paths:
+            raw = self._read_exact_file(head, path)
+            if (
+                not isinstance(raw, bytes)
+                or not raw
+                or len(raw) > MAX_BLOB_BYTES
+                or content_digest(raw) != digest
+            ):
+                continue
+            try:
+                snapshot = self._json_object(raw, "candidate assignment taxonomy snapshot")
+                if canonical_json_bytes(snapshot) != raw:
+                    raise ValueError("taxonomy snapshot is not canonical")
+                validate_taxonomy(snapshot)
+            except (FacetValidationError, TypeError, ValueError):
+                continue
+            if (
+                snapshot.get("taxonomy_id") != taxonomy_id
+                or type(snapshot.get("version")) is not int
+                or snapshot["version"] != version
+            ):
+                continue
+            if cache is not None:
+                cache[digest] = snapshot
+            return snapshot
+        raise MemoryReadError("candidate assignment taxonomy snapshot is missing or corrupt at its exact digest")
 
     def _candidate_v2_facet_assignments(
         self,
