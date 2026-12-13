@@ -498,6 +498,58 @@ def test_duplicate_successor_event_reuses_the_original_predecessor_edge(
     assert index.reviewed_successor_count == int(review_decision)
 
 
+def test_duplicate_successor_rejects_a_different_cardinality_group() -> None:
+    index = make_index()
+    parent_id = sha(b"duplicate-other-group-parent-id")
+    parent_sha = sha(b"duplicate-other-group-parent-object")
+    original_group = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-duplicate-other-group",
+        "role",
+    )
+    other_group = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-duplicate-other-group",
+        "status",
+    )
+    successor_id = sha(b"duplicate-other-group-successor-id")
+    successor_sha = sha(b"duplicate-other-group-successor-object")
+
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"duplicate-other-group-parent-event"),
+        assignment_sha256=parent_sha,
+        assignment_id=parent_id,
+        cardinality_group_key=original_group,
+    )
+    index.append_assignment_event(
+        sequence=2,
+        event_sha256=sha(b"duplicate-other-group-first-event"),
+        assignment_sha256=successor_sha,
+        assignment_id=successor_id,
+        predecessor_assignment_id=parent_id,
+        cardinality_group_key=original_group,
+    )
+
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="only one reviewed successor",
+    ):
+        index.append_assignment_event(
+            sequence=3,
+            event_sha256=sha(b"duplicate-other-group-second-event"),
+            assignment_sha256=successor_sha,
+            assignment_id=successor_id,
+            predecessor_assignment_id=parent_id,
+            cardinality_group_key=other_group,
+        )
+
+    assert index.get_reviewed_successor_reference(parent_id).sequence == 2
+    assert index.get_cardinality_representative(original_group).sequence == 2
+    assert index.assignment_event_count == 2
+    assert index.successor_edge_count == 1
+
+
 def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
     index = make_index()
     root_bytes = index.root_descriptor()

@@ -782,12 +782,23 @@ class FacetAssignmentLineageIndex:
                         existing_successor_sha
                     )
                     if existing_successor_reference == prior_reference:
+                        # A repeated EventRecord may reference the same immutable
+                        # cardinality-one assignment. Reuse the first edge only
+                        # while that exact assignment remains the current group
+                        # representative; never create a second edge or move the
+                        # representative to this later event sequence.
+                        if (
+                            cardinality_group_key is None
+                            or self.cardinality_groups.get(cardinality_group_key)
+                            != prior_assignment_ref
+                        ):
+                            raise FacetAssignmentLineageConflict(
+                                "a proposed assignment can have only one reviewed successor"
+                            )
+                    else:
                         raise FacetAssignmentLineageConflict(
-                            "a proposed assignment can have only one reviewed successor"
+                            "duplicate assignment predecessor edge points to a different event"
                         )
-                    raise FacetAssignmentLineageConflict(
-                        "duplicate assignment predecessor edge points to a different event"
-                    )
                 elif review_decision:
                     # Legacy v1 sidecars could omit proposal-continuation edges,
                     # but an owner-review edge was always indexed.
