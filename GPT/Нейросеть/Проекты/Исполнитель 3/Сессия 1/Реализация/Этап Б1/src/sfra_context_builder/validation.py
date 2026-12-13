@@ -265,6 +265,7 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
                 if html_block_depth <= 0:
                     html_block_tag = None
                     html_block_depth = 0
+                    html_nested_raw_text_tag = None
             continue
 
         if html_block_tag is not None:
