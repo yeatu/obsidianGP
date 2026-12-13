@@ -1211,6 +1211,54 @@ def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) ->
         )
 
 
+@pytest.mark.parametrize(
+    ("value", "maximum_bytes"),
+    [
+        ({"field": "123456"}, 10),
+        ({"field": "🧪🧪"}, 10),
+    ],
+)
+def test_bounded_json_copy_caps_aggregate_utf8_bytes_before_string_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+    value,
+    maximum_bytes: int,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_UTF8_BYTES", maximum_bytes)
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON UTF-8 byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
+def test_bounded_json_copy_counts_nested_keys_and_values_in_one_utf8_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class CallerString(str):
+        pass
+
+    # Keys and values together total 9 UTF-8 bytes: "a" + "1234" +
+    # "b" + "123". Each individual string fits; the aggregate does not.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_UTF8_BYTES", 8)
+    value = {
+        CallerString("a"): {
+            "b": CallerString("123"),
+        },
+        "another": "1234",
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="exceeds the configured JSON UTF-8 byte limit",
+    ):
+        store_module._copy_bounded_json_value(value, label="record")
+
+
 def test_bounded_json_copy_rejects_circular_containers() -> None:
     import sfra_memory.store as store_module
 
