@@ -1310,7 +1310,7 @@ class MemoryReader:
                 ):
                     raise MemoryReadError("facet assignment target does not match its knowledge record")
 
-        result_by_digest: dict[str, list[dict[str, Any]]] = {
+        result_by_digest: dict[str, list[dict[str, Any]]] = {}
         matched_assignment_owners: dict[str, str] = {}
         for digest, record in loaded_records:
             target_ids = {record["record_id"]}
