@@ -16,20 +16,28 @@ list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
 
-def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(tmp_path: Path) -> None:
+def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     source_root = tmp_path / "ГП"
     source_root.mkdir()
     tracked = source_root / "tracked.md"
     ignored = source_root / "ignored.md"
-    tracked.write_text("# tracked\\n", encoding="utf-8")
-    ignored.write_text("# ignored\\n", encoding="utf-8")
+    tracked.write_text("# tracked" + chr(10), encoding="utf-8")
+    ignored.write_text("# ignored" + chr(10), encoding="utf-8")
+    pinned_sha = "a" * 40
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "git", lambda *_args: pinned_sha)
 
     with pytest.raises(PilotFailure, match="differs from the pinned source Git tree"):
         _RUNNER_NAMESPACE["validate_pinned_markdown_inventory"](
+            tmp_path,
             source_root,
             [tracked, ignored],
             {"tracked.md"},
+            pinned_sha,
         )
+
 
 
 def test_list_markdown_files_rejects_nested_file_symlink(tmp_path: Path) -> None:
