@@ -89,6 +89,58 @@ def test_write_to_inbox_rejects_dangling_symlink_root(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="FIFO substitution test requires POSIX")
+def test_write_to_inbox_rejects_parent_symlink_swap_before_file_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    payload = b"synthetic payload"
+    request = build_computation_artifact_request(
+        request_id="parent-symlink-swap",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    original_open = capture_module.os.open
+    swapped = False
+
+    def swap_payload_directory_after_preflight(path_value, flags, *args, **kwargs):
+        nonlocal swapped
+        if (
+            Path(path_value) == Path(inbox.anchor)
+            and kwargs.get("dir_fd") is None
+            and not swapped
+        ):
+            payloads.rename(inbox / "payloads-original")
+            payloads.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return original_open(path_value, flags, *args, **kwargs)
+
+    monkeypatch.setattr(
+        capture_module.os,
+        "open",
+        swap_payload_directory_after_preflight,
+    )
+
+    with pytest.raises(CaptureError, match="could not be created safely"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    digest = hashlib.sha256(payload).hexdigest()
+    assert swapped is True
+    assert not (outside / f"{digest}.bin").exists()
+    assert not (inbox / "requests" / "parent-symlink-swap.json").exists()
+
+
+
 def test_existing_payload_reader_rejects_fifo_swap_without_blocking(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

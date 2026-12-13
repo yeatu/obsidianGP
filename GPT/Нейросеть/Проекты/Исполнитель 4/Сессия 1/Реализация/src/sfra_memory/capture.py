@@ -26,6 +26,7 @@ from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
+    _SUPPORTS_OPEN_DIR_FD,
     _parse_json_object,
     _read_regular_file,
     _scan_sensitive_bytes,
@@ -425,7 +426,7 @@ def build_computation_artifact_request(
     artifact_kind = str.__str__(artifact_kind)
     if artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
-    if type(payload_bytes) is not bytes or not payload_bytes:
+    if not isinstance(payload_bytes, bytes) or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -487,7 +488,7 @@ def preview_computation_artifact(
     """
     if not isinstance(request, Mapping):
         raise CaptureError("request must be a mapping")
-    if type(payload_bytes) is not bytes or not payload_bytes:
+    if not isinstance(payload_bytes, bytes) or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -732,22 +733,246 @@ def _read_existing_payload_bounded(path: Path, expected: bytes) -> bytes:
             os.close(descriptor)
 
 
-def _write_new_file(path: Path, content: bytes) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
+def _write_new_file(path: Path, content: bytes, *, root: Path) -> None:
+    """Create a new inbox file using a pinned, no-follow directory chain."""
+    if type(content) is not bytes:
+        raise CaptureError("inbox output must be immutable bytes")
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise CaptureError(
+            "inbox output cannot be created safely on this platform"
+        )
+
+    if ".." in root.parts or ".." in path.parts:
+        raise CaptureError("inbox output path contains an unsafe component")
+    root_abs = root.absolute()
+    candidate = path if path.is_absolute() else Path.cwd() / path
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except Exception:
+        relative = candidate.absolute().relative_to(root_abs)
+    except ValueError:
+        raise CaptureError("inbox output path is outside the configured root") from None
+    if not relative.parts or any(
+        component in {"", ".", ".."} for component in relative.parts
+    ):
+        raise CaptureError("inbox output path contains an unsafe component")
+
+    try:
+        root_info = root_abs.stat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise CaptureError("inbox root is not a regular directory")
+
+        expected_parent_directories = []
+        current_path = root_abs
+        for part in relative.parts[:-1]:
+            current_path = current_path / part
+            info = current_path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise CaptureError("inbox output parent is not a regular directory")
+            expected_parent_directories.append(info)
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox output path could not be inspected safely") from None
+
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+    )
+    file_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | os.O_NOFOLLOW
+    )
+    root_descriptor: int | None = None
+    owned_parent_descriptor: int | None = None
+    descriptor: int | None = None
+    leaf = relative.parts[-1]
+    created_identity: tuple[int, int] | None = None
+
+    def remove_created_file_if_still_owned(parent_fd: int) -> None:
+        if descriptor is None or created_identity is None:
+            return
         try:
-            path.unlink()
+            current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) == created_identity:
+                os.unlink(leaf, dir_fd=parent_fd)
         except OSError:
             pass
+
+    def verify_parent_path(expected_parent_fd: int) -> None:
+        verification_root: int | None = None
+        verification_parent: int | None = None
+        try:
+            verification_root = os.open(root_abs.anchor, directory_flags)
+            for part in root_abs.parts[1:]:
+                next_descriptor = os.open(
+                    part,
+                    directory_flags,
+                    dir_fd=verification_root,
+                )
+                os.close(verification_root)
+                verification_root = next_descriptor
+            opened_root = os.fstat(verification_root)
+            if (
+                not stat.S_ISDIR(opened_root.st_mode)
+                or (opened_root.st_dev, opened_root.st_ino)
+                != (root_info.st_dev, root_info.st_ino)
+            ):
+                raise CaptureError("inbox root changed while creating a file")
+
+            current_directory = verification_root
+            for part, expected_directory in zip(
+                relative.parts[:-1],
+                expected_parent_directories,
+                strict=True,
+            ):
+                next_descriptor = os.open(
+                    part,
+                    directory_flags,
+                    dir_fd=current_directory,
+                )
+                opened_directory = os.fstat(next_descriptor)
+                if (
+                    not stat.S_ISDIR(opened_directory.st_mode)
+                    or (opened_directory.st_dev, opened_directory.st_ino)
+                    != (expected_directory.st_dev, expected_directory.st_ino)
+                ):
+                    os.close(next_descriptor)
+                    raise CaptureError(
+                        "inbox output parent changed while creating a file"
+                    )
+                if verification_parent is not None:
+                    os.close(verification_parent)
+                verification_parent = next_descriptor
+                current_directory = next_descriptor
+
+            expected = os.fstat(expected_parent_fd)
+            observed = os.fstat(current_directory)
+            if (expected.st_dev, expected.st_ino) != (
+                observed.st_dev,
+                observed.st_ino,
+            ):
+                raise CaptureError(
+                    "inbox output parent changed while creating a file"
+                )
+        except CaptureError:
+            raise
+        except OSError:
+            raise CaptureError(
+                "inbox output parent could not be revalidated safely"
+            ) from None
+        finally:
+            if verification_parent is not None:
+                os.close(verification_parent)
+            if verification_root is not None:
+                os.close(verification_root)
+
+    try:
+        # Resolve the root again from its filesystem anchor. Every component
+        # is opened relative to an already-pinned directory with O_NOFOLLOW.
+        root_descriptor = os.open(root_abs.anchor, directory_flags)
+        for part in root_abs.parts[1:]:
+            next_descriptor = os.open(
+                part,
+                directory_flags,
+                dir_fd=root_descriptor,
+            )
+            os.close(root_descriptor)
+            root_descriptor = next_descriptor
+
+        opened_root = os.fstat(root_descriptor)
+        if (
+            not stat.S_ISDIR(opened_root.st_mode)
+            or (opened_root.st_dev, opened_root.st_ino)
+            != (root_info.st_dev, root_info.st_ino)
+        ):
+            raise CaptureError("inbox root changed after path preflight")
+
+        current_directory = root_descriptor
+        for part, expected_directory in zip(
+            relative.parts[:-1],
+            expected_parent_directories,
+            strict=True,
+        ):
+            next_descriptor = os.open(
+                part,
+                directory_flags,
+                dir_fd=current_directory,
+            )
+            opened_directory = os.fstat(next_descriptor)
+            if (
+                not stat.S_ISDIR(opened_directory.st_mode)
+                or (opened_directory.st_dev, opened_directory.st_ino)
+                != (expected_directory.st_dev, expected_directory.st_ino)
+            ):
+                os.close(next_descriptor)
+                raise CaptureError("inbox output parent changed after path preflight")
+            if owned_parent_descriptor is not None:
+                os.close(owned_parent_descriptor)
+            owned_parent_descriptor = next_descriptor
+            current_directory = next_descriptor
+
+        verify_parent_path(current_directory)
+        descriptor = os.open(
+            leaf,
+            file_flags,
+            0o600,
+            dir_fd=current_directory,
+        )
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != 0:
+            raise CaptureError("inbox output was not created as a new regular file")
+        created_identity = (before.st_dev, before.st_ino)
+
+        offset = 0
+        view = memoryview(content)
+        while offset < len(view):
+            written = os.write(descriptor, view[offset:])
+            if written <= 0:
+                raise OSError("short write while creating inbox file")
+            offset += written
+        os.fsync(descriptor)
+
+        verify_parent_path(current_directory)
+        after = os.fstat(descriptor)
+        current_path = os.stat(
+            leaf,
+            dir_fd=current_directory,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or after.st_size != len(content)
+            or (after.st_dev, after.st_ino) != created_identity
+            or not stat.S_ISREG(current_path.st_mode)
+            or (current_path.st_dev, current_path.st_ino) != created_identity
+            or current_path.st_size != len(content)
+        ):
+            raise CaptureError("inbox output changed while being written")
+    except CaptureError:
+        if owned_parent_descriptor is not None:
+            remove_created_file_if_still_owned(owned_parent_descriptor)
+        elif root_descriptor is not None:
+            remove_created_file_if_still_owned(root_descriptor)
         raise
+    except OSError:
+        if owned_parent_descriptor is not None:
+            remove_created_file_if_still_owned(owned_parent_descriptor)
+        elif root_descriptor is not None:
+            remove_created_file_if_still_owned(root_descriptor)
+        raise CaptureError("inbox output could not be created safely") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if owned_parent_descriptor is not None:
+            os.close(owned_parent_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
 
 
 def write_computation_artifact_to_inbox(
@@ -800,9 +1025,9 @@ def write_computation_artifact_to_inbox(
         if existing_payload != payload_bytes:
             raise CaptureError("existing content-addressed payload does not match")
     else:
-        _write_new_file(payload_path, payload_bytes)
+        _write_new_file(payload_path, payload_bytes, root=root)
     request_bytes += b"\n"
-    _write_new_file(request_path, request_bytes)
+    _write_new_file(request_path, request_bytes, root=root)
     return request_path, payload_path
 
 
