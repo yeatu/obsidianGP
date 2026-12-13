@@ -469,3 +469,100 @@ def test_taxonomy_action_cannot_be_smuggled_into_other_record_kinds(tmp_path):
     root, path = make_request(tmp_path, request)
     with pytest.raises(MemoryWriteRequestError, match="v1 contract"):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_write_request_parser_normalizes_request_json_bounds(tmp_path, raw: bytes) -> None:
+    root = tmp_path / "inbox" / "v1"
+    (root / "requests").mkdir(parents=True)
+    path = root / "requests" / "parser-bound.json"
+    path.write_bytes(raw)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="write request is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=FakeStore(),
+            authenticated_actor="yeatu",
+        )
+
+
+def test_write_request_schema_loader_normalizes_recursive_schema_walker_failures(
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic write-request schema recursion overflow")
+
+    monkeypatch.setattr(
+        write_request_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="write request schema is missing or invalid",
+    ):
+        write_request_module._schema()
+
+
+def test_write_request_transcript_parser_normalizes_json_parser_bounds(tmp_path) -> None:
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "interaction-parser-bound",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {"created_at": "2026-12-09T12:00:00Z", "entries": []},
+    }
+    root, path = make_request(tmp_path, request)
+    payload = (
+        b'[{"entry_id":"turn-1","value":'
+        + b"[" * 1500
+        + b"0"
+        + b"]" * 1500
+        + b"}]"
+    )
+    digest = content_digest(payload)
+    payload_file = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.parent.mkdir()
+    payload_file.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    store = FakeStore()
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="interaction transcript payload is not valid JSON or exceeds parser bounds",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+    assert store.calls == []

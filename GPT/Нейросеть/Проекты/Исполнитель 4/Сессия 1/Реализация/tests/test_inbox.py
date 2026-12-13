@@ -100,3 +100,19 @@ def test_plan_rejects_unexpected_paths_and_symlinks(tmp_path):
     (root / "requests" / "linked.json").symlink_to(target)
     with pytest.raises(InboxPlanError, match="symlink"):
         build_inbox_plan(root)
+
+
+def test_rejection_record_normalizes_excessive_json_nesting(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    directory = root / "rejections"
+    directory.mkdir()
+    nested = b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}"
+    path = directory / "bad.json"
+    assert len(nested) < 4096
+    path.write_bytes(nested)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        build_inbox_plan(root)
