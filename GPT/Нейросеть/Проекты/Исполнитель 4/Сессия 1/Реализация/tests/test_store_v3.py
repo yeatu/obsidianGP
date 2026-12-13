@@ -6963,3 +6963,45 @@ def test_v3_streaming_encoder_uses_bounded_builtin_dict_storage() -> None:
     assert actual == expected
     assert nested.keys_called is False
     assert nested.item_reads == 0
+
+
+def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def recursive_on_second_pass(value, *, maximum_bytes=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("synthetic second-pass recursion overflow")
+        yield from original_iter(value, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        recursive_on_second_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded second-pass regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-second-pass-recursion",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
