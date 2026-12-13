@@ -2541,6 +2541,8 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
+        if additional_objects is not None and not isinstance(additional_objects, Mapping):
+            raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = (
             _copy_bounded_write_mapping(additional_objects, label="additional objects")
             if additional_objects is not None
