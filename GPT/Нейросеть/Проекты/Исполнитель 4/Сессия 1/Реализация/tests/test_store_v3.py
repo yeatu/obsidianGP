@@ -10006,7 +10006,9 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(m
         proposed.commit_sha,
         writer,
     )
-    assert len(cache_state_after_clear) - clear_count_before_second_replay == writer.event_count
+    # Chunked payload verification may clear this index inside an EventRecord;
+    # the replay boundary must still clear it at least once per EventRecord.
+    assert len(cache_state_after_clear) - clear_count_before_second_replay >= writer.event_count
     assert len(referenced_paths) == 2
     assert replayed_taxonomy["version"] == 2
     assert replayed_taxonomy["status"] == "review"
