@@ -268,7 +268,9 @@ def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin
 
 
 
-def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(monkeypatch, tmp_path: Path) -> None:
+def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
+    monkeypatch, tmp_path: Path
+) -> None:
     import sys
     from types import ModuleType, SimpleNamespace
 
@@ -294,6 +296,7 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(monkeypatch
             return iter((node,))
 
     indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
     indexer.read_markdown_file = lambda _path: "# one\n"
     indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "final-node-id"}
