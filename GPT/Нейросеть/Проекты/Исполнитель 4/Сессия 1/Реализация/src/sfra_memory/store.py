@@ -1053,18 +1053,53 @@ class MemoryStore:
                         current_taxonomy_sha256=current_taxonomy_sha256,
                         load_taxonomy_snapshot=load_taxonomy_snapshot,
                     )
-                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
-                if successor_reference is not None and (
-                    replay_reference is None
-                    or (
-                        successor_reference.sequence,
-                        successor_reference.event_sha256,
-                        successor_reference.assignment_sha256,
-                    ) != replay_reference
+                # The successor index is pinned to the first EventRecord for an
+                # immutable assignment ID. A later EventRecord may reference that
+                # same payload again, so compare an existing edge with the first
+                # indexed reference rather than the duplicate event's new sequence.
+                current_assignment_reference = lineage.get_assignment_reference(
+                    assignment["assignment_id"]
+                )
+                exact_assignment_duplicate = False
+                if (
+                    current_assignment_reference is not None
+                    and current_assignment_reference.sequence < next_sequence
                 ):
-                    raise FacetValidationError(
-                        "an assignment can have only one successor"
+                    exact_assignment_duplicate = (
+                        current_assignment_reference.assignment_sha256
+                        == content_digest(canonical_json_bytes(dict(assignment)))
                     )
+
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None:
+                    expected_successor_reference = (
+                        current_assignment_reference
+                        if exact_assignment_duplicate
+                        else None
+                    )
+                    if expected_successor_reference is not None:
+                        matches_existing_edge = (
+                            successor_reference.sequence,
+                            successor_reference.event_sha256,
+                            successor_reference.assignment_sha256,
+                        ) == (
+                            expected_successor_reference.sequence,
+                            expected_successor_reference.event_sha256,
+                            expected_successor_reference.assignment_sha256,
+                        )
+                    else:
+                        matches_existing_edge = (
+                            replay_reference is not None
+                            and (
+                                successor_reference.sequence,
+                                successor_reference.event_sha256,
+                                successor_reference.assignment_sha256,
+                            ) == replay_reference
+                        )
+                    if not matches_existing_edge:
+                        raise FacetValidationError(
+                            "an assignment can have only one successor"
+                        )
                 if assignment.get("state") == "superseded":
                     transition_validator = validate_assignment_supersession_transition
                 elif assignment.get("state") == "proposed":
