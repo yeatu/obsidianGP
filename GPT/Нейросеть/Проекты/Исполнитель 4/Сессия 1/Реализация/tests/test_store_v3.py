@@ -11191,7 +11191,7 @@ def test_v3_streaming_auditor_reads_cardinality_assignment_objects_linearly_acro
             review={
                 "reviewer": "synthetic-owner",
                 "reviewed_at": supersession_time,
-                "outcome": "superseded",
+                "outcome": "rejected",
             },
         )
         superseded_result = store.append_record_v3(
