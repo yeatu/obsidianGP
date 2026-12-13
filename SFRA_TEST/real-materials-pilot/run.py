@@ -758,11 +758,13 @@ def main():
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-a", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-a",
+            markdown_files=markdown_files,
         )
         second = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-b", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-b",
+            markdown_files=markdown_files,
         )
         snapshot, snapshot2 = first.snapshot, second.snapshot
         snapshot.verify_current()
