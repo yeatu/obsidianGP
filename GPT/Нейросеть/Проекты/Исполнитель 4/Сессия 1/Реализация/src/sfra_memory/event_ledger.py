@@ -73,6 +73,7 @@ from .facet_assignment_lineage import (
     facet_assignment_sequence_key,
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+    validate_facet_assignment_lineage_version_pair,
 )
 from .github_gitdata import MEMORY_ROOT
 from .payload_chunk_manifest import (
@@ -2382,6 +2383,10 @@ def audit_event_ledger_stream(
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing, oversized or corrupt"
                 )
+            validate_facet_assignment_lineage_version_pair(
+                lineage_head,
+                lineage_root_bytes,
+            )
             lineage = FacetAssignmentLineageIndex.from_root_descriptor(
                 port,
                 commit_sha,
