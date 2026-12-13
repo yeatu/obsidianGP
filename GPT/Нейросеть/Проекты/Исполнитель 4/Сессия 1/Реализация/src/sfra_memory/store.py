@@ -140,12 +140,13 @@ def _copy_bounded_write_mapping(
                 key, item_value = item
             else:
                 key = item
-                item_value = value[key]
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            if not is_builtin_dict:
+                item_value = value[key]
             copied[canonical_key] = item_value
     except ValueError:
         raise
@@ -209,7 +210,6 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         key, child = entry
                     else:
                         key = entry
-                        child = item[key]
                     if not isinstance(key, str):
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
@@ -219,6 +219,8 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
+                    if not is_builtin_dict:
+                        child = item[key]
                     copied[canonical_key] = copy_item(child, depth + 1)
             finally:
                 active.remove(identity)
@@ -683,11 +685,21 @@ def _copy_v3_high_level_record_mapping(
         raise MemoryStoreError("candidate v3 record must be a mapping")
     copied: dict[str, Any] = {}
     try:
-        for key in record:
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        for item in iterator:
             if len(copied) >= _MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS:
                 raise MemoryStoreError(
                     "record exceeds the configured object member-count limit"
                 )
+            if is_builtin_dict:
+                key, value = item
+            else:
+                key = item
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
@@ -697,7 +709,9 @@ def _copy_v3_high_level_record_mapping(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
-            copied[canonical_key] = record[key]
+            if not is_builtin_dict:
+                value = record[key]
+            copied[canonical_key] = value
     except MemoryStoreError:
         raise
     except Exception:
