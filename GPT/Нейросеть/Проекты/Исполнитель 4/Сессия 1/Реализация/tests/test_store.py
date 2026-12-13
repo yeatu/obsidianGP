@@ -1516,6 +1516,55 @@ def test_high_level_v1_v2_wrappers_reject_duplicate_canonical_record_keys(
     assert port.commits == 0
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("entry_shape", ["list-subclass", "dict-subclass"])
+def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
+    writer_version: str,
+    entry_shape: str,
+) -> None:
+    class AdversarialEntries(list):
+        def __iter__(self):
+            raise AssertionError("caller-controlled transcript iterator must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled transcript length must not run")
+
+    class AdversarialEntry(dict):
+        def items(self):
+            raise AssertionError("caller-controlled transcript entry items() must not run")
+
+    record = sample_interaction()
+    if entry_shape == "list-subclass":
+        record["entries"] = AdversarialEntries(record["entries"])
+    else:
+        record["entries"] = [AdversarialEntry(record["entries"][0])]
+
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    method = (
+        store.append_interaction_record
+        if writer_version == "v1"
+        else store.append_interaction_record_v2
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="interaction entries must be",
+    ):
+        method(
+            record,
+            event_id=f"{writer_version}-reject-transcript-container-subclass-{entry_shape}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-13T12:00:00Z",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
 def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
     monkeypatch,
     writer_version: str,
