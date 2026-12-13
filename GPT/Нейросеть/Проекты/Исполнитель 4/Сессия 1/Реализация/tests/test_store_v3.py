@@ -1428,7 +1428,7 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
 
-    with pytest.raises(MemoryStoreError, match="candidate facet assignment failed"):
+    with pytest.raises(MemoryStoreError, match="synthetic .* failure"):
         store.append_record_v3(
             **_append_args(f"store-v3-writer-error-{failure_point}", record, chunks)
         )
