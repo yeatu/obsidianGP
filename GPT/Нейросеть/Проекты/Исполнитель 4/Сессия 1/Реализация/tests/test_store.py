@@ -26,7 +26,7 @@ from sfra_memory.capture import (
     build_e2_retrieval_result_request,
     write_computation_artifact_to_inbox,
 )
-from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.github_gitdata import BranchConflict, MAX_BLOB_BYTES
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -4874,3 +4874,90 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
     assert content_digest(transcript_bytes) == manifest["sha256"]
     decoded_entries = json.loads(transcript_bytes)
     assert decoded_entries[0]["attachments"] == [attachment]
+
+
+def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalization() -> None:
+    from sfra_memory.store import _copy_bounded_json_value
+
+    value = {
+        "first": "a" * 20,
+        "second": "b" * 20,
+    }
+    # Guaranteed canonical JSON lower bound is 65 bytes:
+    # braces + quoted keys + colons + quoted values + comma.
+    with pytest.raises(ValueError, match="configured JSON byte limit"):
+        _copy_bounded_json_value(
+            value,
+            label="record",
+            maximum_bytes=64,
+        )
+
+
+def test_bounded_json_copy_uses_utf8_codepoint_lower_bound_without_false_rejection() -> None:
+    from sfra_memory.store import _copy_bounded_json_value
+
+    value = {"text": "é" * 20}
+    copied = _copy_bounded_json_value(
+        value,
+        label="record",
+        maximum_bytes=30,
+    )
+    assert copied == value
+    assert type(copied["text"]) is str
+
+
+def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit() -> None:
+    port = FakeGitDataPort()
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "note",
+        "created_at": "2026-12-14T00:00:00Z",
+        "body": {"content": "x" * (MAX_BLOB_BYTES + 1)},
+    }
+
+    with pytest.raises(ValueError, match="configured JSON byte limit"):
+        MemoryStore(port).append_record(
+            record,
+            record_kind="knowledge_record",
+            event_id="bounded-copy-preflight-oversized-record",
+            actor_type="assistant",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="knowledge_record",
+        )
+
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalization(
+    monkeypatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    def unexpected_serialization(*_args, **_kwargs):
+        raise AssertionError("oversized transcript must fail during bounded copy")
+
+    monkeypatch.setattr(
+        store_module,
+        "_bounded_canonical_json_bytes",
+        unexpected_serialization,
+    )
+    port = FakeGitDataPort()
+    record = sample_interaction()
+    record["entries"][0]["content"] = "x" * (
+        store_module._MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES + 1
+    )
+
+    with pytest.raises(ValueError, match="configured JSON byte limit"):
+        MemoryStore(port).append_interaction_record(
+            record,
+            event_id="bounded-copy-preflight-oversized-transcript",
+            actor_type="user",
+            actor_id="synthetic-owner",
+            created_at=record["created_at"],
+        )
+
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
