@@ -12470,9 +12470,6 @@ def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_
         list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
 
 @pytest.mark.parametrize("failure_point", ["evolve", "validate"])
-
-
-@pytest.mark.parametrize("failure_point", ["evolve", "validate"])
 def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
     failure_point: str,
     monkeypatch,
