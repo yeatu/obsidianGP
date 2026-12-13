@@ -12196,3 +12196,126 @@ def test_v3_reader_and_auditor_reject_mixed_lineage_head_and_root_versions() -> 
         match="lineage HEAD/root validation failed",
     ):
         audit_event_ledger_stream(port, appended.commit_sha)
+
+
+
+
+def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
+    monkeypatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:10:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            first,
+            "store-v3-reader-bounded-context-first",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    previous = first
+    assignment_count = 17
+    for sequence in range(1, assignment_count):
+        current = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value="artifact.kind.one",
+            created_at=f"2026-12-13T04:{10 + sequence:02d}:00Z",
+            supersedes=previous["assignment_id"],
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                current,
+                f"store-v3-reader-bounded-context-{sequence:03d}",
+                actor_type="system",
+                actor_id="synthetic-rule-engine",
+            )
+        )
+        previous = current
+    assert result.sequence == assignment_count
+
+    assignment_context_sizes: list[int] = []
+    transition_context_sizes: list[int] = []
+    original_validate_assignment = reader_module.validate_facet_assignment
+    original_validate_reopen = reader_module.validate_assignment_reopen_transition
+
+    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+        context = tuple(existing_assignments)
+        assignment_context_sizes.append(len(context))
+        assert len(context) <= 1
+        return original_validate_assignment(
+            assignment,
+            current_taxonomy,
+            existing_assignments=context,
+        )
+
+    def track_transition_context(
+        assignment,
+        existing_assignments,
+        *,
+        actor_type,
+        actor_id,
+        event_created_at,
+    ):
+        context = tuple(existing_assignments)
+        transition_context_sizes.append(len(context))
+        assert len(context) == 1
+        return original_validate_reopen(
+            assignment,
+            context,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_created_at=event_created_at,
+        )
+
+    monkeypatch.setattr(
+        reader_module,
+        "validate_facet_assignment",
+        track_assignment_context,
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_reopen_transition",
+        track_transition_context,
+    )
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(result.commit_sha, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    assignment_items = reader._candidate_v2_facet_assignments(
+        head,
+        current_catalogue,
+        current_taxonomy,
+    )
+
+    assert len(assignment_items) == assignment_count
+    assert assignment_context_sizes == [0] + [1] * (assignment_count - 1)
+    assert transition_context_sizes == [1] * (assignment_count - 1)
+

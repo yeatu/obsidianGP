@@ -1355,7 +1355,7 @@ class MemoryReader:
         *,
         digests: Sequence[str] | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
-        """Load assignments in authenticated EventLedger order, never digest order."""
+        """Load assignments in authenticated EventLedger order with bounded context."""
         if digests is None:
             digests = self._catalogue_family_digests(
                 head,
@@ -1434,36 +1434,68 @@ class MemoryReader:
                 )
             previous_sequence = sequence
 
-        # Keep the complete immutable history for predecessor/provenance checks,
-        # but track only assignments whose cardinality-one slot is still active.
-        # A verified successor consumes its predecessor; terminal rejected or
-        # superseded records do not continue occupying the slot.
-        prior: list[Mapping[str, Any]] = []
+        # Historical predecessors stay addressable in prior_by_id, but
+        # validation receives at most the exact predecessor and the current
+        # cardinality-one representative for this group's target/facet. This
+        # keeps Python-side replay linear instead of repeatedly scanning or
+        # copying the entire history for every successor.
         prior_by_id: dict[str, Mapping[str, Any]] = {}
-        active_prior_by_id: dict[str, Mapping[str, Any]] = {}
+        active_cardinality_representatives: dict[
+            tuple[str, str, str],
+            Mapping[str, Any],
+        ] = {}
+        cardinality_one_facets = {
+            item.get("facet_id")
+            for item in taxonomy.get("facets", [])
+            if isinstance(item, Mapping) and item.get("cardinality") == "one"
+        }
         result: list[tuple[str, dict[str, Any]]] = []
         validated_successors: set[str] = set()
         observed_edges = 0
         observed_reviews = 0
         for sequence, digest, assignment, reference, event in staged:
+            target = assignment["target"]
+            cardinality_key = None
+            cardinality_context: tuple[Mapping[str, Any], ...] = ()
+            if assignment.get("facet_id") in cardinality_one_facets:
+                cardinality_key = (
+                    assignment["facet_id"],
+                    target["target_type"],
+                    target["target_id"],
+                )
+                active_representative = active_cardinality_representatives.get(
+                    cardinality_key
+                )
+                if active_representative is not None:
+                    cardinality_context = (active_representative,)
             try:
                 validate_facet_assignment(
                     assignment,
                     taxonomy,
-                    existing_assignments=tuple(active_prior_by_id.values()),
+                    existing_assignments=cardinality_context,
                 )
             except FacetValidationError:
                 raise MemoryReadError(
                     "v2 facet assignment does not validate against its exact taxonomy"
                 ) from None
 
+            predecessor_id = assignment.get("supersedes")
+            predecessor = (
+                prior_by_id.get(predecessor_id)
+                if isinstance(predecessor_id, str)
+                else None
+            )
+            if predecessor_id is not None and predecessor is None:
+                raise MemoryReadError(
+                    "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
+                )
+            transition_context = () if predecessor is None else (predecessor,)
             has_successor_edge = self._validate_candidate_assignment_event(
                 assignment,
                 digest,
                 event,
-                prior,
+                transition_context,
             )
-            predecessor_id = assignment.get("supersedes")
             if (
                 has_successor_edge
                 and assignment.get("state") == "proposed"
@@ -1474,11 +1506,6 @@ class MemoryReader:
                 )
             if has_successor_edge:
                 observed_edges += 1
-                predecessor = prior_by_id.get(predecessor_id)
-                if predecessor is None:
-                    raise MemoryReadError(
-                        "candidate facet-assignment predecessor is absent from the earlier exact EventLedger sequence"
-                    )
                 successor_reference_sha = provenance["successor_index"].get(
                     facet_assignment_predecessor_key(predecessor_id)
                 )
@@ -1502,16 +1529,18 @@ class MemoryReader:
                         "candidate facet-assignment successor reference is inconsistent"
                     )
                 validated_successors.add(assignment["assignment_id"])
-                # Only a lineage-verified successor can retire a predecessor
-                # from cardinality evaluation. Keep the predecessor in history
-                # so subsequent transitions can still prove its exact lineage.
-                active_prior_by_id.pop(predecessor_id, None)
+                # Only a lineage-verified successor can retire an active
+                # cardinality representative. Historical lookup is preserved.
+                if cardinality_key is not None:
+                    active_cardinality_representatives.pop(cardinality_key, None)
             if assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}:
                 observed_reviews += 1
-            if assignment.get("state") in {"proposed", "confirmed", "disputed"}:
-                active_prior_by_id[assignment["assignment_id"]] = assignment
+            if (
+                cardinality_key is not None
+                and assignment.get("state") in {"proposed", "confirmed", "disputed"}
+            ):
+                active_cardinality_representatives[cardinality_key] = assignment
 
-            prior.append(assignment)
             prior_by_id[assignment["assignment_id"]] = assignment
             result.append((digest, assignment))
 
