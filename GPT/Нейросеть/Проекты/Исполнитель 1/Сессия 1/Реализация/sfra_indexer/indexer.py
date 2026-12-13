@@ -80,6 +80,8 @@ def _source_inventory(
     seen: set[str] = set()
     total_bytes = 0
     for supplied_path in raw_paths:
+        if ".." in supplied_path.parts:
+            raise ValueError("Markdown inventory path contains parent traversal")
         path = supplied_path if supplied_path.is_absolute() else vault / supplied_path
         path = path.absolute()
         try:
@@ -167,7 +169,7 @@ def _read_source_markdown(
         finally:
             os.close(verify_fd)
         return b"".join(chunks).decode("utf-8", errors="strict")
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except Exception as exc:
         raise ValueError("source Markdown file could not be read safely") from exc
     finally:
         if descriptor is not None:
@@ -175,9 +177,58 @@ def _read_source_markdown(
 
 
 def read_markdown_file(path: Path) -> str:
-    """Read UTF-8 while preserving LF/CRLF instead of universal-newline conversion."""
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return handle.read()
+    """Read one bounded regular Markdown file without following a final symlink."""
+    path = Path(path)
+    descriptor: int | None = None
+    try:
+        before_path = path.lstat()
+        if not stat.S_ISREG(before_path.st_mode):
+            raise ValueError("Markdown source must be a regular file")
+        if before_path.st_size > MAX_MARKDOWN_DOCUMENT_BYTES:
+            raise ValueError("Markdown document exceeds the configured byte limit")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        descriptor = os.open(path, flags)
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or _stat_signature(before) != _stat_signature(before_path)
+        ):
+            raise ValueError("Markdown source changed before it was read")
+        if before.st_size > MAX_MARKDOWN_DOCUMENT_BYTES:
+            raise ValueError("Markdown document exceeds the configured byte limit")
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(
+                descriptor,
+                min(1024 * 1024, MAX_MARKDOWN_DOCUMENT_BYTES + 1 - total),
+            )
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_MARKDOWN_DOCUMENT_BYTES:
+                raise ValueError("Markdown document exceeds the configured byte limit")
+            chunks.append(chunk)
+
+        after = os.fstat(descriptor)
+        after_path = path.lstat()
+        if (
+            _stat_signature(before) != _stat_signature(after)
+            or _stat_signature(after) != _stat_signature(after_path)
+            or total != after.st_size
+        ):
+            raise ValueError("Markdown source changed while it was read")
+        return b"".join(chunks).decode("utf-8", errors="strict")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _file_hash(source: str) -> str:
@@ -266,7 +317,7 @@ def index_vault(
             if source_inventory is not None:
                 assert source_root_fd is not None
                 source = _read_source_markdown(vault, source_root_fd, item)
-                total_source_bytes += len(source.encode("utf-8"))
+                total_source_bytes += item.stat_info.st_size
                 if total_source_bytes > MAX_TOTAL_MARKDOWN_BYTES:
                     raise ValueError("source tree exceeds the configured Markdown byte limit")
             else:
