@@ -153,7 +153,7 @@ def _assignment(entity_id: str, *, target_type: str = "entity", facet_id: str = 
         },
         "taxonomy": {
             "taxonomy_id": "sfra.core",
-            "version": 2,
+            "version": 1,
             "taxonomy_sha256": None,
         },
         "facet_id": facet_id,
