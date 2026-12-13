@@ -32,6 +32,96 @@ def _check_unicode(value: Any, path: str = "$") -> None:
             _check_unicode(item, f"{path}[{index}]")
 
 
+_STRING_CHUNK_CHARACTERS = 1024
+
+
+def _iter_canonical_string_bytes(value: str):
+    """Yield one JSON string without allocating its complete escaped form."""
+    escapes = {
+        '"': r'\"',
+        "\\": r"\\\\",
+        "\b": r"\\b",
+        "\f": r"\\f",
+        "\n": r"\\n",
+        "\r": r"\\r",
+        "\t": r"\\t",
+    }
+    yield b'"'
+    buffer: list[str] = []
+    for character in value:
+        escaped = escapes.get(character)
+        if escaped is not None:
+            buffer.append(escaped)
+        elif ord(character) < 0x20:
+            buffer.append(f"\\u{ord(character):04x}")
+        else:
+            buffer.append(character)
+        if len(buffer) >= _STRING_CHUNK_CHARACTERS:
+            yield "".join(buffer).encode("utf-8", errors="strict")
+            buffer.clear()
+    if buffer:
+        yield "".join(buffer).encode("utf-8", errors="strict")
+    yield b'"'
+
+
+def _iter_canonical_value_bytes(value: Any):
+    """Recursively yield canonical UTF-8 JSON fragments."""
+    if value is None:
+        yield b"null"
+        return
+    if value is True:
+        yield b"true"
+        return
+    if value is False:
+        yield b"false"
+        return
+    if isinstance(value, str):
+        yield from _iter_canonical_string_bytes(value)
+        return
+    if isinstance(value, dict):
+        yield b"{"
+        for index, (key, item) in enumerate(sorted(value.items())):
+            if index:
+                yield b","
+            yield from _iter_canonical_string_bytes(key)
+            yield b":"
+            yield from _iter_canonical_value_bytes(item)
+        yield b"}"
+        return
+    if isinstance(value, (list, tuple)):
+        yield b"["
+        for index, item in enumerate(value):
+            if index:
+                yield b","
+            yield from _iter_canonical_value_bytes(item)
+        yield b"]"
+        return
+
+    # JSON's scalar encoder supplies the exact CPython formatting for integers
+    # and finite floats, and fails closed for unsupported values and NaN/Inf.
+    yield json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8", errors="strict")
+
+
+def iter_canonical_json_bytes(value: Any):
+    """Yield the exact canonical JSON representation in bounded byte pieces.
+
+    The output concatenates byte-for-byte to :func:`canonical_json_bytes`.
+    String escaping is chunked so one very large transcript entry does not
+    become a second full-size UTF-8/JSON allocation just to measure or split it.
+    """
+    _check_unicode(value)
+    try:
+        yield from _iter_canonical_value_bytes(value)
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
+
+
 def canonical_json_bytes(value: Any) -> bytes:
     """Serialize JSON deterministically without normalizing authored strings."""
     _check_unicode(value)
