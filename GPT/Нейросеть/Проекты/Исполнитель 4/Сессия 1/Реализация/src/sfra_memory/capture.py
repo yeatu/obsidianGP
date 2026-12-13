@@ -445,7 +445,14 @@ def build_e1_index_snapshot_request(
     verified = verify_state(root)
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
-    manifest_bytes = manifest_path.read_bytes()
+    try:
+        manifest_bytes = _read_regular_file(
+            manifest_path,
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError("E1 manifest is unsafe or exceeds the configured size limit") from None
     try:
         manifest = json.loads(
             manifest_bytes.decode("utf-8", errors="strict"),
