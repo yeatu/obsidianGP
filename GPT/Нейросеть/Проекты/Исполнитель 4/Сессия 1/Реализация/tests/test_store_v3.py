@@ -12198,7 +12198,7 @@ def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_or
             supersedes=first["assignment_id"],
         )
         candidate_sha = content_digest(canonical_json_bytes(candidate))
-        if candidate_sha < first_result.object_sha256:
+        if candidate_sha > first_result.object_sha256:
             successor = candidate
             successor_sha = candidate_sha
             break
