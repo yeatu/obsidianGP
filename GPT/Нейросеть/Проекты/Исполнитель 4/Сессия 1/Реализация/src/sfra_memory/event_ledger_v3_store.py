@@ -559,7 +559,6 @@ def _prepare_payload(
                     path, chunk = item
                 else:
                     path = item
-                    chunk = additional_objects[path]
                 if not isinstance(path, str):
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -573,6 +572,8 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -869,7 +870,6 @@ def append_record_v3(
                 key, item_value = item
             else:
                 key = item
-                item_value = record[key]
             if not isinstance(key, str):
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
@@ -879,6 +879,8 @@ def append_record_v3(
                 raise MemoryStoreError(
                     "record mapping has a non-string or duplicate top-level key"
                 )
+            if not is_builtin_dict:
+                item_value = record[key]
             supplied[canonical_key] = item_value
     except MemoryStoreError:
         raise
