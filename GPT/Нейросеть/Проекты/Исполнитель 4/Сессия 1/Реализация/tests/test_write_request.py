@@ -653,6 +653,8 @@ def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(tmp_pat
         write_request_module._read_regular_file(target, root, max_bytes=16)
 
 def test_regular_file_reader_rejects_parent_directory_symlink_swap(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
     import sfra_memory.write_request as write_request_module
 
     root = tmp_path / "checked"
