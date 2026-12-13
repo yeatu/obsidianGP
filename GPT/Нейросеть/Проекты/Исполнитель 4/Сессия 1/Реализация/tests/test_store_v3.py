@@ -4330,6 +4330,18 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
     assert replayed.event_sha256 == appended.event_sha256
 
     from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    selected = MemoryReader(port).query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert selected["memory_commit_sha"] == appended.commit_sha
+    assert selected["total_matches"] == 1
+    assert selected["results"][0]["record"]["record_id"] == original["record_id"]
+    assert selected["results"][0]["facet_assignments"] == [assignment]
 
     audited = audit_event_ledger_stream(
         port,
