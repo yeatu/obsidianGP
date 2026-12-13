@@ -1584,6 +1584,58 @@ def test_record_writers_reject_duplicate_serialized_additional_object_keys(
     assert port.commits == 0
 
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_reject_overlong_additional_object_path_before_value_lookup(
+    writer_version: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class OversizedPath(str):
+        def __len__(self):
+            raise AssertionError("caller-overridden __len__ must not run")
+
+    path = OversizedPath("x" * 1000)
+
+    class OverlongPathMapping(Mapping):
+        def __init__(self):
+            self.read_keys = []
+
+        def __iter__(self):
+            yield path
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            raise AssertionError("overlong path must fail before value lookup")
+
+    additional = OverlongPathMapping()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    store = MemoryStore(port)
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-overlong-additional-object-path",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional,
+    }
+
+    with pytest.raises(ValueError, match="key exceeds the configured byte limit"):
+        if writer_version == "v1":
+            store.append_record(**arguments)
+        else:
+            store.append_record_v2(**arguments)
+
+    assert additional.read_keys == []
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
 @pytest.mark.parametrize("operation", ["interaction", "artifact"])
