@@ -811,3 +811,75 @@ def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
     )
     assert write_request_module._supports_open_dir_fd(platform) is True
 
+
+
+@pytest.mark.parametrize("dangling_root", [False, True])
+def test_regular_file_reader_normalizes_missing_or_dangling_root(
+    tmp_path,
+    dangling_root: bool,
+) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    if dangling_root:
+        root.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+    target = root / "requests" / "request.json"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+
+def test_regular_file_reader_normalizes_value_error_from_openat(tmp_path, monkeypatch) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+
+    original_open = write_request_module.os.open
+
+    def invalid_open(path, flags, *args, **kwargs):
+        if path == "payload.bin" and kwargs.get("dir_fd") is not None:
+            raise ValueError("embedded null byte")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", invalid_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+def test_regular_file_reader_normalizes_nul_in_path(tmp_path) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "bad\x00name"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+
+def test_regular_file_reader_normalizes_root_symlink_loop(tmp_path) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    alternate = tmp_path / "alternate"
+    root.symlink_to(alternate, target_is_directory=True)
+    alternate.symlink_to(root, target_is_directory=True)
+    target = root / "requests" / "request.json"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)

@@ -117,28 +117,38 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         raise MemoryWriteRequestError(
             "inbox input cannot be opened safely on this platform"
         )
-    root_abs = root.absolute()
-    root_resolved = root.resolve(strict=True)
-    for parent in (root_abs, *root_abs.parents):
-        if parent.exists() and parent.is_symlink():
-            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
-    candidate = path if path.is_absolute() else Path.cwd() / path
     try:
-        relative = candidate.absolute().relative_to(root_abs)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input is outside the configured root") from None
-    current = root_abs
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
-    resolved = current.resolve(strict=True)
-    try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
-    if not resolved.is_file():
-        raise MemoryWriteRequestError("inbox input is not a regular file")
+        root_abs = root.absolute()
+        root_resolved = root.resolve(strict=True)
+        for parent in (root_abs, *root_abs.parents):
+            if parent.exists() and parent.is_symlink():
+                raise MemoryWriteRequestError("inbox root path must not contain symlinks")
+        candidate = path if path.is_absolute() else Path.cwd() / path
+        try:
+            relative = candidate.absolute().relative_to(root_abs)
+        except ValueError:
+            raise MemoryWriteRequestError("inbox input is outside the configured root") from None
+        current = root_abs
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                raise MemoryWriteRequestError("inbox input must not traverse symlinks")
+        resolved = current.resolve(strict=True)
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
+        if not resolved.is_file():
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        # Normalize missing roots, dangling symlinks, symlink loops and invalid
+        # path strings (for example, embedded NUL bytes) before
+        # exposing a platform-specific path exception to the request caller.
+        raise MemoryWriteRequestError(
+            "inbox input could not be opened or read safely"
+        ) from None
 
     # On POSIX, pin the root and each child directory with openat/O_NOFOLLOW.
     # This prevents a checked parent directory from being swapped for a
@@ -186,7 +196,9 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         if len(data) == 0 or len(data) > max_bytes or len(data) != after.st_size:
             raise MemoryWriteRequestError("inbox input size is outside the configured limit")
         return data
-    except OSError:
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, ValueError):
         raise MemoryWriteRequestError("inbox input could not be opened or read safely") from None
     finally:
         if descriptor is not None:
