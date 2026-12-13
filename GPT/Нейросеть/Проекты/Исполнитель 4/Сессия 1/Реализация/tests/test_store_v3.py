@@ -3096,6 +3096,86 @@ def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_v
     assert len(port.snapshots) == 5
 
 
+
+def test_v3_public_auditor_rejects_relation_before_later_endpoint_entity(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/auditor-relation-order-a",
+        "Synthetic relation-order endpoint A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/auditor-relation-order-b",
+        "Synthetic relation-order endpoint B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    first = append_knowledge(
+        entity_a,
+        "auditor-relation-order-entity-a",
+        "entity",
+    )
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-relation-order-regression"},
+    )
+
+    # Simulate a tampered historical append path that omitted the Store's
+    # endpoint-membership guard. The public Auditor must independently reject
+    # the relation even though its target Entity appears later in the final
+    # snapshot, after the relation event.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    relation_result = append_knowledge(
+        relation,
+        "auditor-relation-order-before-entity-b",
+        "relation",
+    )
+    later_entity = append_knowledge(
+        entity_b,
+        "auditor-relation-order-entity-b",
+        "entity",
+    )
+
+    assert (first.sequence, relation_result.sequence, later_entity.sequence) == (1, 2, 3)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="relation endpoint entities must appear earlier in the EventLedger",
+    ):
+        audit_event_ledger_stream(
+            port,
+            later_entity.commit_sha,
+            page_size=1,
+        )
+
 def test_v3_knowledge_idempotent_replay_rejects_corrupt_current_entity_registry() -> None:
     port = _candidate_port()
     _install_candidate_knowledge_schema(port)
