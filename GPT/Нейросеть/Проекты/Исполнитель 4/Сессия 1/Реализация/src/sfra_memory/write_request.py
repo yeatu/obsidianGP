@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -106,10 +108,44 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
     if not resolved.is_file():
         raise MemoryWriteRequestError("inbox input is not a regular file")
-    size = resolved.stat().st_size
-    if size <= 0 or size > max_bytes:
-        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
-    return resolved.read_bytes()
+
+    # Pin the checked file to one descriptor. O_NOFOLLOW closes the final-
+    # component symlink race; the byte cap is enforced by read(max_bytes + 1),
+    # not only by a pre-read stat that could become stale.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(resolved, flags)
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be opened safely") from None
+
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if before.st_size <= 0 or before.st_size > max_bytes:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+
+        after = os.fstat(descriptor)
+        if not stat.S_ISREG(after.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if (
+            before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise MemoryWriteRequestError("inbox input changed while being read")
+        if len(data) == 0 or len(data) > max_bytes or len(data) != after.st_size:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+        return data
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be read safely") from None
+    finally:
+        os.close(descriptor)
 
 
 def _schema() -> dict[str, Any]:
