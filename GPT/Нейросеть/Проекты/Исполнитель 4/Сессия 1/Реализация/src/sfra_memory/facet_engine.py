@@ -537,8 +537,17 @@ def filter_candidates_by_facets(
             else frozenset({query_facet})
         )
         wanted_value = query.get("value")
+        # A successor consumes its predecessor in the append-only assignment
+        # lineage. Queries expose only the current leaf of each chain; callers
+        # may still explicitly request a terminal marker while it has no child.
+        consumed_assignment_ids = {
+            item.get("supersedes")
+            for item in assignments
+            if isinstance(item.get("supersedes"), str)
+        }
         return any(
-            item.get("facet_id") in accepted_facets
+            item.get("assignment_id") not in consumed_assignment_ids
+            and item.get("facet_id") in accepted_facets
             and item.get("state") in allowed_states
             and (
                 taxonomy is None
