@@ -179,7 +179,6 @@ def _copy_bounded_write_mapping(
                 key, item_value = item
             else:
                 key = item
-                item_value = value[key]
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             key_bytes = _bounded_json_string_bytes(
@@ -196,6 +195,8 @@ def _copy_bounded_write_mapping(
             canonical_key = str.__str__(key)
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
+            if not is_builtin_dict:
+                item_value = value[key]
             copied[canonical_key] = item_value
     except ValueError:
         raise
