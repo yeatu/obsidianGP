@@ -2285,6 +2285,8 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
+        if additional_objects is not None and not isinstance(additional_objects, Mapping):
+            raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = (
             _copy_bounded_write_mapping(additional_objects, label="additional objects")
             if additional_objects is not None
@@ -2583,8 +2585,6 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-        if additional_objects is not None and not isinstance(additional_objects, Mapping):
-            raise ValueError("additional_objects must be a path-to-bytes mapping")
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin",
