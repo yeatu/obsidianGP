@@ -207,14 +207,16 @@ def test_relation_revision_chain_and_both_endpoints_must_resolve():
 
     missing_endpoint = EntityRegistryStreamAudit()
     missing_endpoint.add_knowledge_record(entity_a)
-    missing_endpoint.add_knowledge_record(
-        relation_record(
-            entity_a["body"]["entity"]["entity_id"],
-            "ent:" + "0" * 64,
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="relation endpoint entities must appear earlier in the EventLedger",
+    ):
+        missing_endpoint.add_knowledge_record(
+            relation_record(
+                entity_a["body"]["entity"]["entity_id"],
+                "ent:" + "0" * 64,
+            )
         )
-    )
-    with pytest.raises(EntityRegistryStreamAuditError, match="missing from this memory snapshot"):
-        missing_endpoint.validate()
 
 
 def test_invalid_entity_identity_descriptor_is_rejected_before_metadata_is_retained():
