@@ -15,24 +15,83 @@ class CanonicalizationError(ValueError):
 _UNICODE_KEY_PATH_SEGMENT = object()
 
 
+_MAX_UNICODE_DIAGNOSTIC_PATH_CHARS = 2048
+_UNICODE_PATH_TRUNCATION_PREFIX = "$…<path truncated>…"
+
+
 def _format_unicode_path(path: Any) -> str:
-    """Render a linked path only when validation needs to report an error."""
-    segments: list[str] = []
-    while path is not None:
+    """Render a bounded diagnostic path, preserving its deepest suffix."""
+    # A linked path avoids copying prefixes during the successful validation
+    # walk. Error reporting must be bounded too: a deep structure can reuse a
+    # very large key at every level, so rendering the entire path would merely
+    # move the old quadratic-memory problem into the exceptional code path.
+    remaining = (
+        _MAX_UNICODE_DIAGNOSTIC_PATH_CHARS
+        - len(_UNICODE_PATH_TRUNCATION_PREFIX)
+    )
+    segments: list[Any] = []
+    truncated = False
+    while path is not None and remaining > 0:
         parent, segment = path
         if (
             isinstance(segment, tuple)
             and len(segment) == 2
             and segment[0] is _UNICODE_KEY_PATH_SEGMENT
         ):
-            # Keep key objects by reference during a successful walk. Repeated
-            # large keys must not be copied once per nesting level.
             key = segment[1]
-            segments.append("." + "".join(str.__iter__(key)))
+            segment_length = str.__len__(key) + 1
+            if segment_length <= remaining:
+                # Retain the original key by reference until final rendering.
+                segments.append((_UNICODE_KEY_PATH_SEGMENT, key))
+                remaining -= segment_length
+            else:
+                # Keep only the tail of an overlong key. str.__getitem__ and
+                # str.__iter__ bypass subclass overrides and copy at most the
+                # remaining diagnostic budget.
+                key_tail_length = remaining - 1
+                if key_tail_length > 0:
+                    key_tail = str.__getitem__(
+                        key,
+                        slice(-key_tail_length, None),
+                    )
+                    segments.append("." + "".join(str.__iter__(key_tail)))
+                elif remaining > 0:
+                    key_tail = str.__getitem__(key, slice(-1, None))
+                    segments.append("".join(str.__iter__(key_tail)))
+                truncated = True
+                break
         else:
-            segments.append(segment)
+            segment_length = str.__len__(segment)
+            if segment_length <= remaining:
+                segments.append(segment)
+                remaining -= segment_length
+            else:
+                tail = str.__getitem__(segment, slice(-remaining, None))
+                segments.append("".join(str.__iter__(tail)))
+                truncated = True
+                break
         path = parent
-    return "".join(reversed(segments))
+
+    if path is not None:
+        truncated = True
+
+    rendered: list[str] = []
+    for segment in reversed(segments):
+        if (
+            isinstance(segment, tuple)
+            and len(segment) == 2
+            and segment[0] is _UNICODE_KEY_PATH_SEGMENT
+        ):
+            rendered.append(".")
+            rendered.append("".join(str.__iter__(segment[1])))
+        else:
+            rendered.append(segment)
+    suffix = "".join(rendered)
+    return (
+        _UNICODE_PATH_TRUNCATION_PREFIX + suffix
+        if truncated
+        else suffix
+    )
 
 
 def _check_unicode(value: Any, path: str = "$") -> None:
