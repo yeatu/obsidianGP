@@ -13,23 +13,78 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
+def _format_path(path_node: tuple[Any, str]) -> str:
+    """Materialize a linked JSON path only when an error needs to report it."""
+    segments: list[str] = []
+    current: tuple[Any, str] | None = path_node
+    while current is not None:
+        parent, segment = current
+        segments.append(segment)
+        current = parent
+    segments.reverse()
+    return "".join(segments)
+
+
 def _check_unicode(value: Any, path: str = "$") -> None:
-    if isinstance(value, str):
-        if value != unicodedata.normalize("NFC", value):
-            raise CanonicalizationError(f"{path} must use Unicode NFC normalization")
-        if any(unicodedata.category(char) == "Cs" for char in value):
-            raise CanonicalizationError(f"{path} contains an unpaired surrogate")
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
+    """Validate nested strings and keys without retaining quadratic path copies.
+
+    Diagnostic paths are parent-linked nodes. A deep valid value therefore
+    retains O(depth) path segments; the complete path is rendered only when
+    validation needs to report an error.
+    """
+    root_path: tuple[Any, str] = (None, path)
+    pending: list[tuple[str, Any, tuple[Any, str]]] = [
+        ("value", value, root_path)
+    ]
+    visited_containers: set[int] = set()
+    while pending:
+        kind, current, current_path = pending.pop()
+        if kind == "mapping":
+            iterator = current
+            try:
+                key, item = next(iterator)
+            except StopIteration:
+                continue
+            pending.append(("mapping", iterator, current_path))
             if not isinstance(key, str):
-                raise CanonicalizationError(f"{path} has a non-string object key")
-            _check_unicode(key, f"{path}.<key>")
-            _check_unicode(item, f"{path}.{key}")
-        return
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
-        for index, item in enumerate(value):
-            _check_unicode(item, f"{path}[{index}]")
+                raise CanonicalizationError(
+                    f"{_format_path(current_path)} has a non-string object key"
+                )
+            key_segment = str.__str__(key)
+            pending.append(("value", item, (current_path, f".{key_segment}")))
+            pending.append(("value", key, (current_path, ".<key>")))
+            continue
+        if kind == "sequence":
+            iterator = current
+            try:
+                index, item = next(iterator)
+            except StopIteration:
+                continue
+            pending.append(("sequence", iterator, current_path))
+            pending.append(("value", item, (current_path, f"[{index}]")))
+            continue
+
+        if isinstance(current, str):
+            if current != unicodedata.normalize("NFC", current):
+                raise CanonicalizationError(
+                    f"{_format_path(current_path)} must use Unicode NFC normalization"
+                )
+            if any(unicodedata.category(char) == "Cs" for char in current):
+                raise CanonicalizationError(
+                    f"{_format_path(current_path)} contains an unpaired surrogate"
+                )
+        elif isinstance(current, Mapping):
+            identity = id(current)
+            if identity not in visited_containers:
+                visited_containers.add(identity)
+                pending.append(("mapping", iter(current.items()), current_path))
+        elif isinstance(current, Sequence) and not isinstance(
+            current, (bytes, bytearray, str)
+        ):
+            identity = id(current)
+            if identity not in visited_containers:
+                visited_containers.add(identity)
+                pending.append(("sequence", iter(enumerate(current)), current_path))
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -43,7 +98,7 @@ def canonical_json_bytes(value: Any) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
 
 
