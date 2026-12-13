@@ -110,7 +110,6 @@ class _BoundedJsonPreflightError(MemoryStoreError, ValueError):
 
 _MAX_WRITE_MAPPING_ITEMS = 50_000
 _MAX_WRITE_RECORD_FIELDS = 256
-_MAX_WRITE_MAPPING_ITEMS = 50_000
 
 
 def _copy_bounded_write_mapping(
