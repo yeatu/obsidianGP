@@ -1131,6 +1131,43 @@ def test_v3_store_rejects_duplicate_normalized_additional_payload_paths() -> Non
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
+    oversized_path = AdversarialString("x" * 129)
+
+    class OversizedPathMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield oversized_path
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    oversized = OversizedPathMapping()
+    oversized_port = _candidate_port()
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload chunks must map bounded canonical paths",
+    ):
+        MemoryStore(oversized_port).append_record_v3(
+            record,
+            record_kind="computation_artifact",
+            event_id="store-v3-oversized-additional-payload-path",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+            additional_objects=oversized,
+        )
+
+    assert oversized.read_keys == []
+    assert oversized_port.commits == 0
+    assert len(oversized_port.snapshots) == 1
+
 
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     port = _candidate_port()
