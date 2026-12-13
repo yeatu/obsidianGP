@@ -928,3 +928,38 @@ def test_write_new_file_at_does_not_follow_existing_symlink_leaf(tmp_path: Path)
         os.close(directory_fd)
 
     assert outside.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="non-blocking descriptor-relative reads require POSIX")
+def test_regular_file_reader_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    from sfra_memory import write_request as module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    fifo = root / "payload.fifo"
+    os.mkfifo(fifo)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input is not a regular file",
+    ):
+        module._read_regular_file(fifo, root, max_bytes=1024)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="non-blocking descriptor-relative reads require POSIX")
+def test_regular_file_capability_check_requires_nonblocking_flag(monkeypatch, tmp_path: Path) -> None:
+    from sfra_memory import write_request as module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    monkeypatch.setattr(module.os, "O_NONBLOCK", None)
+    monkeypatch.setattr(module, "_SUPPORTS_OPEN_DIR_FD", module._supports_open_dir_fd())
+
+    assert module._SUPPORTS_OPEN_DIR_FD is False
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input cannot be opened safely on this platform",
+    ):
+        module._read_regular_file(target, root, max_bytes=1024)

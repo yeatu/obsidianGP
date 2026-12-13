@@ -24,6 +24,7 @@ def _supports_open_dir_fd(os_module: Any = os) -> bool:
     supported_dir_fd = getattr(os_module, "supports_dir_fd", ())
     no_follow_flag = getattr(os_module, "O_NOFOLLOW", None)
     directory_flag = getattr(os_module, "O_DIRECTORY", None)
+    non_blocking_flag = getattr(os_module, "O_NONBLOCK", None)
     try:
         supports_dir_fd = open_function in supported_dir_fd
     except TypeError:
@@ -35,7 +36,11 @@ def _supports_open_dir_fd(os_module: Any = os) -> bool:
         and isinstance(no_follow_flag, int)
         and no_follow_flag != 0
         and isinstance(directory_flag, int)
+        and not isinstance(directory_flag, bool)
         and directory_flag != 0
+        and isinstance(non_blocking_flag, int)
+        and not isinstance(non_blocking_flag, bool)
+        and non_blocking_flag != 0
     )
 
 
@@ -133,7 +138,10 @@ def _read_regular_file_at(
     try:
         descriptor = os.open(
             name,
-            os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_NOFOLLOW,
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | os.O_NOFOLLOW
+            | os.O_NONBLOCK,
             dir_fd=parent_fd,
         )
     except FileNotFoundError:
