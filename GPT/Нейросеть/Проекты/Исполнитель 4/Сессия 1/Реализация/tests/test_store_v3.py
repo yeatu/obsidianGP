@@ -1040,6 +1040,98 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying():
     assert len(port.snapshots) == 1
 
 
+def test_v3_store_rejects_duplicate_normalized_additional_payload_paths() -> None:
+    from collections.abc import Mapping
+
+    payload = b"synthetic artifact payload for duplicate normalized paths"
+    payload_digest = content_digest(payload)
+    payload_path = payload_chunk_path(
+        "artifacts",
+        payload_digest,
+        SHA256_PREFIX_2_V1,
+    )
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=payload_digest,
+        byte_size=len(payload),
+        parts=[
+            PayloadChunkManifestPart(
+                path=payload_path,
+                sha256=payload_digest,
+                byte_size=len(payload),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+    )
+
+    class AdversarialString(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    first = AdversarialString(payload_path)
+    second = AdversarialString(payload_path)
+
+    class DuplicatePathMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[object] = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    record = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-11T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {
+            "component": "store-v3-test",
+            "version": "1.0",
+            "schema_version": 1,
+        },
+        "payload": manifest,
+    }
+    additional = DuplicatePathMapping()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional payload object mapping contains a duplicate path",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="computation_artifact",
+            event_id="store-v3-duplicate-normalized-additional-payload-paths",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="artifact",
+            additional_objects=additional,
+        )
+
+    assert additional.read_keys == [first]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
     port = _candidate_port()
     payload_bytes = b"candidate-only artifact payload for v3 exact-location storage"
