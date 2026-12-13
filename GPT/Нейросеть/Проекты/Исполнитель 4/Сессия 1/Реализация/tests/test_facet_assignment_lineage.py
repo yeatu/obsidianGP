@@ -414,9 +414,10 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         assignment_id=existing_id,
         cardinality_group_key=group_key,
     )
-    latest_reference = index.get_cardinality_representative(group_key)
-    assert latest_reference is not None
-    assert latest_reference.sequence == 2
+    representative_reference = index.get_cardinality_representative(group_key)
+    assert representative_reference is not None
+    # A duplicate EventRecord is not a transition and does not move the root.
+    assert representative_reference.sequence == 1
     validate_cardinality_one_assignment(
         index,
         existing,
