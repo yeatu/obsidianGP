@@ -9522,6 +9522,154 @@ def test_v3_taxonomy_replay_revalidates_typed_assignment_registry_targets(
         assert replayed_digest == taxonomy_sha
 
 
+
+
+def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:02:00Z",
+    )
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "taxonomy-lineage-review-proposal")
+    )
+
+    review_time = "2026-12-13T00:03:00Z"
+    review = dict(proposal)
+    review.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    review["assignment_id"] = logical_record_id(review, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            review,
+            "taxonomy-lineage-review-decision",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+
+    catalogue_bytes = port.read_file(
+        reviewed.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_bytes is not None
+    writer = _load_v3_writer(
+        store,
+        reviewed.commit_sha,
+        json.loads(catalogue_bytes),
+    )
+    replayed = _preflight_taxonomy_snapshot_event_references(
+        store,
+        reviewed.commit_sha,
+        writer,
+    )
+    assert replayed[3] == taxonomy_sha
+
+    original = FacetAssignmentLineageIndex.get_reviewed_successor_reference
+
+    def missing_successor(self, predecessor_assignment_id):
+        # Preserve the exact pinned sidecar object while modelling one damaged
+        # reviewed-successor lookup, the relation the public Auditor requires.
+        original(self, predecessor_assignment_id)
+        return None
+
+    monkeypatch.setattr(
+        FacetAssignmentLineageIndex,
+        "get_reviewed_successor_reference",
+        missing_successor,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate reviewed assignment is not the exact unique successor indexed for its predecessor",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            reviewed.commit_sha,
+            writer,
+        )
+
+
+def test_taxonomy_replay_requires_cardinality_one_representative(monkeypatch) -> None:
+    from sfra_memory.event_ledger_v3_store import (
+        _preflight_taxonomy_snapshot_event_references,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(snapshot[catalogue_path])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:02:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(assignment, "taxonomy-lineage-cardinality-proposal")
+    )
+    catalogue_bytes = port.read_file(
+        appended.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_bytes is not None
+    writer = _load_v3_writer(
+        store,
+        appended.commit_sha,
+        json.loads(catalogue_bytes),
+    )
+
+    # A complete exact sidecar must first replay successfully.
+    assert _preflight_taxonomy_snapshot_event_references(
+        store,
+        appended.commit_sha,
+        writer,
+    )[3] == taxonomy_sha
+
+    monkeypatch.setattr(
+        FacetAssignmentLineageIndex,
+        "get_cardinality_representative",
+        lambda self, group_key: None,
+    )
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet-assignment cardinality lineage failed: cardinality-one assignment has no prior indexed representative",
+    ):
+        _preflight_taxonomy_snapshot_event_references(
+            store,
+            appended.commit_sha,
+            writer,
+        )
+
+
+
 def test_taxonomy_activation_snapshot_comparison_rejects_json_type_coercion() -> None:
     import copy
 
