@@ -26,6 +26,7 @@ from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
+    _SUPPORTS_OPEN_DIR_FD,
     _parse_json_object,
     _read_regular_file,
     _scan_sensitive_bytes,
@@ -732,30 +733,280 @@ def _read_existing_payload_bounded(path: Path, expected: bytes) -> bytes:
             os.close(descriptor)
 
 
-def _write_new_file(path: Path, content: bytes) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except Exception:
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        raise
+def _directory_identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
 
+
+def _open_directory_child(
+    parent_descriptor: int,
+    name: str,
+    *,
+    create: bool,
+) -> int:
+    """Open one directory component relative to a pinned parent descriptor."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise CaptureError("inbox directory component is unsafe")
+
+    try:
+        try:
+            before = os.stat(
+                name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            if not create:
+                raise CaptureError("inbox directory is missing") from None
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_descriptor)
+            except FileExistsError:
+                # A concurrent creator is acceptable only after the no-follow
+                # stat/open identity checks below.
+                pass
+            before = os.stat(
+                name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+
+        if not stat.S_ISDIR(before.st_mode):
+            raise CaptureError("inbox directory is not a regular directory")
+
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+        )
+        descriptor = os.open(name, flags, dir_fd=parent_descriptor)
+        try:
+            opened = os.fstat(descriptor)
+            after = os.stat(
+                name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+            identity = _directory_identity(before)
+            if (
+                not stat.S_ISDIR(opened.st_mode)
+                or _directory_identity(opened) != identity
+                or _directory_identity(after) != identity
+            ):
+                raise CaptureError(
+                    "inbox directory changed during descriptor-relative open"
+                )
+            return descriptor
+        except Exception:
+            os.close(descriptor)
+            raise
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox directory could not be opened safely") from None
+
+
+def _open_inbox_directory_chain(
+    root: Path,
+    *,
+    create: bool,
+) -> tuple[Path, int]:
+    """Open the complete inbox root without following any path component."""
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise CaptureError(
+            "inbox writes require descriptor-relative no-follow directory access"
+        )
+    if ".." in root.parts:
+        raise CaptureError("inbox root path contains an unsafe component")
+
+    absolute = root.absolute()
+    if not absolute.is_absolute() or ".." in absolute.parts:
+        raise CaptureError("inbox root path contains an unsafe component")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+    )
+    try:
+        descriptor = os.open(absolute.anchor, flags)
+        try:
+            for component in absolute.parts[1:]:
+                next_descriptor = _open_directory_child(
+                    descriptor,
+                    component,
+                    create=create,
+                )
+                os.close(descriptor)
+                descriptor = next_descriptor
+            return absolute, descriptor
+        except Exception:
+            os.close(descriptor)
+            raise
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox root could not be opened safely") from None
+
+
+def _verify_directory_link(
+    parent_descriptor: int,
+    name: str,
+    child_descriptor: int,
+) -> None:
+    """Ensure a pinned child directory is still reachable under its parent."""
+    try:
+        opened = os.fstat(child_descriptor)
+        current = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+    except OSError:
+        raise CaptureError("inbox directory changed during capture") from None
+    if (
+        not stat.S_ISDIR(current.st_mode)
+        or _directory_identity(current) != _directory_identity(opened)
+    ):
+        raise CaptureError("inbox directory changed during capture")
+
+
+def _verify_inbox_root_path(root: Path, root_descriptor: int) -> None:
+    """Re-resolve the root without symlinks and compare it to the pinned root."""
+    check_descriptor: int | None = None
+    try:
+        _absolute, check_descriptor = _open_inbox_directory_chain(
+            root,
+            create=False,
+        )
+        if _directory_identity(os.fstat(check_descriptor)) != _directory_identity(
+            os.fstat(root_descriptor)
+        ):
+            raise CaptureError("inbox root changed during capture")
+    finally:
+        if check_descriptor is not None:
+            os.close(check_descriptor)
+
+
+def _remove_created_file_if_owned(
+    parent_descriptor: int,
+    name: str,
+    identity: tuple[int, int] | None,
+) -> None:
+    if identity is None:
+        return
+    try:
+        current = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (current.st_dev, current.st_ino) == identity:
+            os.unlink(name, dir_fd=parent_descriptor)
+    except OSError:
+        pass
+
+
+def _write_new_file(
+    parent_descriptor: int,
+    name: str,
+    content: bytes,
+) -> None:
+    """Create a new regular file relative to a pinned directory descriptor."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or type(content) is not bytes
+    ):
+        raise CaptureError("new inbox file name or content is invalid")
+
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_CLOEXEC", 0)
+        | os.O_NOFOLLOW
+    )
+    descriptor: int | None = None
+    created_identity: tuple[int, int] | None = None
+    try:
+        descriptor = os.open(
+            name,
+            flags,
+            0o600,
+            dir_fd=parent_descriptor,
+        )
+        before = os.fstat(descriptor)
+        created_identity = (before.st_dev, before.st_ino)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != 0:
+            raise CaptureError("new inbox file is not a regular empty file")
+
+        view = memoryview(content)
+        written_total = 0
+        while written_total < len(view):
+            try:
+                written = os.write(descriptor, view[written_total:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise CaptureError("new inbox file write did not make progress")
+            written_total += written
+
+        os.fsync(descriptor)
+        after = os.fstat(descriptor)
+        path_info = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or after.st_size != len(content)
+            or (after.st_dev, after.st_ino) != created_identity
+            or not stat.S_ISREG(path_info.st_mode)
+            or (path_info.st_dev, path_info.st_ino) != created_identity
+            or path_info.st_size != len(content)
+        ):
+            raise CaptureError("new inbox file changed while being written")
+    except FileExistsError:
+        raise CaptureError("inbox file already exists; inbox is append-only") from None
+    except CaptureError:
+        _remove_created_file_if_owned(
+            parent_descriptor,
+            name,
+            created_identity,
+        )
+        raise
+    except OSError:
+        _remove_created_file_if_owned(
+            parent_descriptor,
+            name,
+            created_identity,
+        )
+        raise CaptureError("new inbox file could not be created safely") from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 def write_computation_artifact_to_inbox(
     inbox_root: str | Path,
     request: Mapping[str, Any],
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
-    """Append a request and payload locally; never overwrite an existing request."""
+    """Append request and payload files using pinned, no-follow directory handles."""
     normalized_request, request_bytes = _bounded_capture_json(
         request,
         label="write request",
@@ -765,46 +1016,121 @@ def write_computation_artifact_to_inbox(
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
     payload_ref = normalized_request["payload_ref"]
-    root = Path(inbox_root).expanduser()
-    _check_no_symlink_components(root)
-    root.mkdir(parents=True, exist_ok=True)
-    if root.is_symlink() or not root.is_dir():
-        raise CaptureError("inbox root is unsafe")
-    requests_dir = root / "requests"
-    payloads_dir = root / "payloads"
-    requests_dir.mkdir(exist_ok=True)
-    payloads_dir.mkdir(exist_ok=True)
-    for directory in (root, requests_dir, payloads_dir):
-        _check_no_symlink_components(directory)
-        if directory.is_symlink() or not directory.is_dir():
-            raise CaptureError("inbox directory is unsafe")
+    root_input = Path(inbox_root).expanduser()
+    root, root_descriptor = _open_inbox_directory_chain(
+        root_input,
+        create=True,
+    )
+    requests_descriptor: int | None = None
+    payloads_descriptor: int | None = None
+    request_name = f"{request_id}.json"
+    payload_name = f"{digest.split(':', 1)[1]}.bin"
+    request_path = root / "requests" / request_name
+    payload_path = root / "payloads" / payload_name
 
-    request_path = requests_dir / f"{request_id}.json"
-    payload_path = payloads_dir / f"{digest.split(':', 1)[1]}.bin"
-    if request_path.exists() or request_path.is_symlink():
-        raise CaptureError("request ID already exists; inbox is append-only")
-    relative = Path(str(payload_ref.get("path", "")))
-    if relative.is_absolute() or relative.parts != ("payloads", payload_path.name):
-        raise CaptureError("payload path is outside the content-addressed inbox layout")
-    if payload_path.exists() or payload_path.is_symlink():
+    try:
+        requests_descriptor = _open_directory_child(
+            root_descriptor,
+            "requests",
+            create=True,
+        )
+        payloads_descriptor = _open_directory_child(
+            root_descriptor,
+            "payloads",
+            create=True,
+        )
+
         try:
-            existing_payload = _read_regular_file(
-                payload_path,
-                root,
-                max_bytes=len(payload_bytes),
+            os.stat(
+                request_name,
+                dir_fd=requests_descriptor,
+                follow_symlinks=False,
             )
-        except MemoryWriteRequestError:
-            raise CaptureError(
-                "existing content-addressed payload is unsafe or does not match"
-            ) from None
-        if existing_payload != payload_bytes:
-            raise CaptureError("existing content-addressed payload does not match")
-    else:
-        _write_new_file(payload_path, payload_bytes)
-    request_bytes += b"\n"
-    _write_new_file(request_path, request_bytes)
-    return request_path, payload_path
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise CaptureError("request path could not be inspected safely") from None
+        else:
+            raise CaptureError("request ID already exists; inbox is append-only")
 
+        try:
+            existing_payload_info = os.stat(
+                payload_name,
+                dir_fd=payloads_descriptor,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            existing_payload_info = None
+        except OSError:
+            raise CaptureError(
+                "existing content-addressed payload could not be inspected safely"
+            ) from None
+
+        if existing_payload_info is None:
+            _verify_directory_link(
+                root_descriptor,
+                "payloads",
+                payloads_descriptor,
+            )
+            _write_new_file(
+                payloads_descriptor,
+                payload_name,
+                payload_bytes,
+            )
+        else:
+            if not stat.S_ISREG(existing_payload_info.st_mode):
+                raise CaptureError(
+                    "existing content-addressed payload is unsafe or does not match"
+                )
+            try:
+                existing_payload = _read_regular_file(
+                    payload_path,
+                    root,
+                    max_bytes=bytes.__len__(payload_bytes),
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError(
+                    "existing content-addressed payload is unsafe or does not match"
+                ) from None
+            if existing_payload != payload_bytes:
+                raise CaptureError(
+                    "existing content-addressed payload does not match"
+                )
+
+        _verify_directory_link(
+            root_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_directory_link(
+            root_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_inbox_root_path(root, root_descriptor)
+        _write_new_file(
+            requests_descriptor,
+            request_name,
+            request_bytes + b"\\n",
+        )
+        _verify_directory_link(
+            root_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_directory_link(
+            root_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_inbox_root_path(root, root_descriptor)
+        return request_path, payload_path
+    finally:
+        if payloads_descriptor is not None:
+            os.close(payloads_descriptor)
+        if requests_descriptor is not None:
+            os.close(requests_descriptor)
+        os.close(root_descriptor)
 
 def build_e1_index_snapshot_request(
     *,
