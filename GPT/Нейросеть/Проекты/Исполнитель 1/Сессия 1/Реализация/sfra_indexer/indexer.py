@@ -54,22 +54,34 @@ def _source_inventory(
     raw_paths: list[Path] = []
     if markdown_files is None:
         entries = 0
-        try:
-            for path in vault.rglob("*"):
+        pending = [vault]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as scan:
+                    children = sorted(
+                        scan,
+                        key=lambda entry: (entry.name.casefold(), entry.name),
+                    )
+            except OSError as exc:
+                raise ValueError("source tree could not be inspected safely") from exc
+            for entry in children:
                 entries += 1
                 if entries > MAX_SOURCE_TREE_ENTRIES:
                     raise ValueError("source tree exceeds the configured entry limit")
-                info = path.lstat()
-                if stat.S_ISLNK(info.st_mode):
-                    raise ValueError("source tree contains a symbolic link")
-                if stat.S_ISDIR(info.st_mode):
-                    continue
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("source tree contains a non-regular entry")
-                if path.suffix.lower() == ".md":
-                    raw_paths.append(path)
-        except OSError as exc:
-            raise ValueError("source tree could not be inspected safely") from exc
+                path = Path(entry.path)
+                try:
+                    if entry.is_symlink():
+                        raise ValueError("source tree contains a symbolic link")
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        raise ValueError("source tree contains a non-regular entry")
+                    if path.suffix.lower() == ".md":
+                        raw_paths.append(path)
+                except OSError as exc:
+                    raise ValueError("source tree changed during safe enumeration") from exc
     else:
         raw_paths = [Path(item) for item in markdown_files]
 
