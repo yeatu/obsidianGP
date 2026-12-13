@@ -13676,6 +13676,31 @@ def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ances
     )
     assert proposed.sequence == 2
 
+    # A proposal may be appended while the exact v2 taxonomy is in review.
+    # Use another target so this is a new cardinality-one group, not a
+    # cross-version successor transition.
+    review_assignment = _v3_assignment_with_taxonomy(
+        proposed.object_sha256,
+        created_at="2026-12-13T04:51:30Z",
+    )
+    review_assignment["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": proposed.object_sha256,
+    })
+    review_assignment["target"]["target_id"] = "artifact-2"
+    review_assignment["assignment_id"] = logical_record_id(
+        review_assignment,
+        "assignment_id",
+    )
+    review_assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            review_assignment,
+            "store-v3-reader-historical-review-taxonomy-assignment",
+        )
+    )
+    assert review_assigned.sequence == 3
+
     activated_at = "2026-12-13T04:52:00Z"
     activated = store.activate_taxonomy_v3(
         taxonomy_id="sfra.core",
@@ -13687,7 +13712,7 @@ def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ances
         actor_id="synthetic-owner",
         created_at=activated_at,
     )
-    assert activated.sequence == 3
+    assert activated.sequence == 4
 
     reader = MemoryReader(port)
     head, catalogue = reader._snapshot(activated.commit_sha, allow_v2=True)
@@ -13701,8 +13726,11 @@ def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ances
     assert ancestry[initial_taxonomy_sha]["status"] == "draft"
     assert ancestry[activated.object_sha256]["version"] == 2
     assert ancestry[activated.object_sha256]["status"] == "active"
+    assert ancestry[proposed.object_sha256]["version"] == 2
+    assert ancestry[proposed.object_sha256]["status"] == "review"
 
-    # The append-only assignment family still contains the v1 object. The
+    # The append-only assignment family still contains both v1 and v2-review
+    # objects. The
     # Reader must validate it against its exact v1 ancestor rather than trying
     # to reinterpret it with the v2 active taxonomy.
     historical_items = reader._candidate_v2_facet_assignments(
@@ -13710,12 +13738,20 @@ def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ances
         catalogue,
         current_taxonomy,
     )
-    assert len(historical_items) == 1
-    assert historical_items[0][1]["assignment_id"] == historical_assignment["assignment_id"]
-    assert historical_items[0][1]["taxonomy"] == {
+    assert len(historical_items) == 2
+    assignment_by_id = {
+        item["assignment_id"]: item
+        for _digest, item in historical_items
+    }
+    assert assignment_by_id[historical_assignment["assignment_id"]]["taxonomy"] == {
         "taxonomy_id": "sfra.core",
         "version": 1,
         "taxonomy_sha256": initial_taxonomy_sha,
+    }
+    assert assignment_by_id[review_assignment["assignment_id"]]["taxonomy"] == {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": proposed.object_sha256,
     }
 
     # The public listing is deliberately scoped to the current exact
@@ -13733,8 +13769,8 @@ def test_v3_reader_validates_historical_assignments_against_exact_taxonomy_ances
         scan_catalogue_objects=True,
     )
     assert audited.complete is True
-    assert audited.event_count == audited.verified_event_count == 3
-    assert audited.facet_assignment_events_verified == 1
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.facet_assignment_events_verified == 2
     assert audited.taxonomy_snapshots_verified == 3
     assert audited.orphan_taxonomy_snapshot_count == 0
     assert audited.orphan_facet_assignment_reference_count == 0
