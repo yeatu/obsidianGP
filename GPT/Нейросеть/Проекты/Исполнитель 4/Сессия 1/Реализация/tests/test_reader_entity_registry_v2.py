@@ -647,3 +647,27 @@ def test_v2_entity_registry_rejects_mismatched_typed_revision_content_hash(
         match=rf"v2 {target_type} facet assignment content hash does not match an immutable Registry revision",
     ):
         reader.list_entity_registry(commit_sha=COMMIT)
+
+
+def test_v2_query_knowledge_records_keeps_legacy_entity_assignment_on_latest_revision() -> None:
+    original = _entity_record(
+        "fixture/content-hash/legacy-query-entity",
+        "Synthetic Entity v1",
+    )
+    latest = _entity_record(
+        "fixture/content-hash/legacy-query-entity",
+        "Synthetic Entity v2",
+        supersedes=original["record_id"],
+    )
+    assignment = _assignment(original["body"]["entity"]["entity_id"])
+    port = _registry_port([original, latest], [assignment])
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+
+    records = MemoryReader(port)._list_knowledge_records_from_snapshot(
+        COMMIT,
+        catalogue,
+    )
+
+    by_record_id = {item["record"]["record_id"]: item for item in records}
+    assert by_record_id[original["record_id"]]["facet_assignments"] == []
+    assert by_record_id[latest["record_id"]]["facet_assignments"] == [assignment]
