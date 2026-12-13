@@ -349,6 +349,14 @@ def _iter_canonical_json_bytes(
                 keys.sort(key=str.__str__)
             except TypeError:
                 raise CanonicalizationError("object keys cannot be sorted canonically") from None
+            previous_key_text: str | None = None
+            for key in keys:
+                serialized_key = str.__str__(key)
+                if previous_key_text is not None and serialized_key == previous_key_text:
+                    raise CanonicalizationError(
+                        "object has duplicate serialized keys"
+                    )
+                previous_key_text = serialized_key
             yield emit(b"{")
             pending.append(("dict-next", item, keys, 0, depth))
         elif isinstance(item, list):
