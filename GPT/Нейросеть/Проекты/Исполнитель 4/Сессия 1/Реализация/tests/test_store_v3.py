@@ -11138,3 +11138,184 @@ def test_v3_streaming_auditor_reads_cardinality_assignment_objects_linearly_acro
     # resolved a bounded number of times. Restarting the chain walk for every
     # page would exceed this linear ceiling by a wide margin.
     assert len(assignment_object_reads) <= 4 * len(results) + 8
+
+
+
+def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-13T05:00:00Z"
+    taxonomy_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic active taxonomy for Reader successor provenance.",
+        "review": None,
+    })
+    store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-reader-successor-provenance-taxonomy-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    activated_at = "2026-12-13T05:01:00Z"
+    activated = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activated_at,
+        event_id="store-v3-reader-successor-provenance-taxonomy-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activated_at,
+    )
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-13T05:02:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "synthetic-reader-successor-provenance/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_result = store.append_artifact_payload_v3(
+        artifact,
+        b"synthetic artifact for Reader successor provenance",
+        event_id="store-v3-reader-successor-provenance-artifact",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.read_file(artifact_result.commit_sha, artifact_result.object_path)
+    )
+
+    assignment_time = "2026-12-13T05:03:00Z"
+    assignment = _v3_assignment_with_taxonomy(
+        activated.object_sha256,
+        state="confirmed",
+        origin="reviewer",
+        created_at=assignment_time,
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": assignment_time,
+            "outcome": "confirmed",
+        },
+    )
+    assignment["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated.object_sha256,
+    })
+    assignment["target"].update({
+        "target_id": artifact_result.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-reader-successor-provenance-confirmed-assignment",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    superseded_at = "2026-12-13T05:04:00Z"
+    superseded = dict(assignment)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": superseded_at,
+        "supersedes": assignment["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": superseded_at,
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+    appended_successor = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-reader-successor-provenance-superseded",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    assert appended_successor.sequence == assigned.sequence + 1
+
+    # A legitimate owner-authorized successor consumes the confirmed
+    # predecessor in facet queries.
+    valid_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("confirmed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_successor.commit_sha,
+    )
+    assert valid_result["results"] == []
+    assert valid_result["total_matches"] == 0
+
+    # Tamper only with the exact EventRecord actor delivered to the Reader.
+    # The assignment and lineage bytes remain intact, so the public query
+    # must reject unauthenticated provenance before predecessor suppression.
+    reader = MemoryReader(port)
+    original_read_event = reader._read_candidate_assignment_event
+
+    def tamper_successor_actor(head, provenance, candidate, candidate_sha256):
+        reference, event = original_read_event(
+            head,
+            provenance,
+            candidate,
+            candidate_sha256,
+        )
+        if candidate.get("assignment_id") == superseded["assignment_id"]:
+            event = dict(event)
+            event["actor"] = {
+                "actor_type": "assistant",
+                "actor_id": "synthetic-model",
+            }
+        return reference, event
+
+    monkeypatch.setattr(
+        reader,
+        "_read_candidate_assignment_event",
+        tamper_successor_actor,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="candidate facet-assignment successor lacks valid provenance or transition semantics",
+    ):
+        reader.query_memory_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+            states=("confirmed",),
+            families=("artifacts",),
+            limit=10,
+            commit_sha=appended_successor.commit_sha,
+        )
+
