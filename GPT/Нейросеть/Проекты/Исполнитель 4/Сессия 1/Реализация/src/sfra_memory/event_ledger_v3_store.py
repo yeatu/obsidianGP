@@ -3291,7 +3291,7 @@ def activate_taxonomy_v3(
                 },
                 "target": {
                     "target_type": "facet_taxonomy",
-                    "target_id": f"{taxonomy_id}@{version}",
+                    "target_id": f"{taxonomy_id}@v{version}",
                 },
                 "payload_sha256": taxonomy_digest,
                 "previous_event_sha256": previous_event_sha,
