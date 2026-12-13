@@ -629,6 +629,8 @@ def test_regular_file_reader_rejects_parent_directory_symlink_swap(
         ("O_NOFOLLOW", 0),
         ("O_DIRECTORY", None),
         ("O_DIRECTORY", 0),
+        ("O_NONBLOCK", None),
+        ("O_NONBLOCK", 0),
     ],
 )
 def test_openat_capability_requires_each_race_safe_flag(
@@ -648,6 +650,7 @@ def test_openat_capability_requires_each_race_safe_flag(
         supports_dir_fd={synthetic_open},
         O_NOFOLLOW=1,
         O_DIRECTORY=2,
+        O_NONBLOCK=4,
     )
     if flag_value is None:
         delattr(platform, missing_flag)
@@ -671,6 +674,7 @@ def test_openat_capability_requires_dir_fd_support_even_with_both_flags() -> Non
         supports_dir_fd=set(),
         O_NOFOLLOW=1,
         O_DIRECTORY=2,
+        O_NONBLOCK=4,
     )
     assert write_request_module._supports_open_dir_fd(platform) is False
 
@@ -689,6 +693,7 @@ def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
         supports_dir_fd={synthetic_open},
         O_NOFOLLOW=1,
         O_DIRECTORY=2,
+        O_NONBLOCK=4,
     )
     assert write_request_module._supports_open_dir_fd(platform) is True
 
@@ -747,3 +752,46 @@ def test_regular_file_reader_normalizes_symlink_loop_in_root(tmp_path) -> None:
         match="inbox root path must not contain symlinks|inbox input could not be inspected safely",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+
+def test_regular_file_reader_rejects_fifo_swap_after_path_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("non-blocking FIFO opens are unavailable on this platform")
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    original_open = write_request_module.os.open
+    replaced = False
+
+    def replace_with_fifo_before_open(path, flags, *args, **kwargs):
+        nonlocal replaced
+        if (
+            Path(path) == Path("payload.bin")
+            and kwargs.get("dir_fd") is not None
+            and not replaced
+        ):
+            target.unlink()
+            os.mkfifo(target)
+            replaced = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", replace_with_fifo_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input is not a regular file",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert replaced is True
