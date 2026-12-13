@@ -156,6 +156,52 @@ def test_builder_rejects_incomplete_caller_inventory_before_workspace_creation(
     assert not workspace.exists()
 
 
+def test_builder_enforces_entry_limit_before_materializing_directory_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    import sfra_web_adapter.ephemeral_snapshot as module
+
+    checkout, source, source_sha = _source_checkout(tmp_path)
+    consumed: list[int] = []
+
+    class FakeEntry:
+        def __init__(self, index: int) -> None:
+            self.name = f"entry-{index}"
+            self.path = str(source / self.name)
+
+    class FakeScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(10):
+                consumed.append(index)
+                yield FakeEntry(index)
+
+    monkeypatch.setattr(module, "_MAX_SOURCE_TREE_ENTRIES", 2)
+    monkeypatch.setattr(module.os, "scandir", lambda _path: FakeScan())
+    workspace = tmp_path / "runner-entry-limit"
+
+    with pytest.raises(
+        EphemeralSnapshotError,
+        match="configured entry limit",
+    ):
+        build_ephemeral_pinned_snapshot(
+            vault_git_root=checkout,
+            vault_root=source,
+            workspace_root=workspace,
+            source_commit_sha=source_sha,
+            workflow_run_id="synthetic-entry-limit",
+        )
+
+    assert consumed == [0, 1, 2]
+    assert not workspace.exists()
+
+
 def test_builds_exact_ephemeral_e1_sidecar_and_binds_existing_e3_snapshot(tmp_path: Path):
     checkout, source, source_sha, built = _build(tmp_path)
 
