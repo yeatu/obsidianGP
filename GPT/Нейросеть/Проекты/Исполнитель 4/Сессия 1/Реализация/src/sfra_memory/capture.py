@@ -608,7 +608,13 @@ def preview_computation_artifact_batch(
 def _check_no_symlink_components(path: Path) -> None:
     absolute = path.absolute()
     for parent in (absolute, *absolute.parents):
-        if parent.exists() and parent.is_symlink():
+        try:
+            mode = parent.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise CaptureError("inbox path could not be inspected safely") from None
+        if stat.S_ISLNK(mode):
             raise CaptureError("inbox path must not contain symlinks")
 
 
