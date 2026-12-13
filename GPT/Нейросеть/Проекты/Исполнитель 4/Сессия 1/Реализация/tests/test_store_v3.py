@@ -11170,16 +11170,15 @@ def test_v3_streaming_encoder_rejects_cyclic_list_containers():
     ):
         list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=1024))
 
-def test_v3_high_level_interaction_normalizes_record_identity_recursion_before_commit() -> None:
+def test_v3_high_level_interaction_normalizes_transcript_depth_before_commit() -> None:
     port = _candidate_port()
     original_head = port.head
     interaction = sample_interaction(content="")
 
-    # The streaming transcript encoder accepts this depth (its independent
-    # ceiling is 4,096), but canonical logical-record identity still uses the
-    # bounded recursive JSON serializer and must fail closed at this boundary.
+    # The iterative transcript encoder must reject depth beyond its explicit
+    # 4,096-container ceiling before any candidate commit is planned.
     nested: dict[str, object] = {"leaf": "synthetic"}
-    for _ in range(1_500):
+    for _ in range(5_000):
         nested = {"value": nested}
     interaction["entries"] = [{
         "entry_type": "message",
@@ -11188,7 +11187,7 @@ def test_v3_high_level_interaction_normalizes_record_identity_recursion_before_c
 
     with pytest.raises(
         MemoryStoreError,
-        match="record cannot be canonically serialized within the configured bounds",
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -11202,12 +11201,12 @@ def test_v3_high_level_interaction_normalizes_record_identity_recursion_before_c
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
-def test_v3_direct_record_append_normalizes_record_identity_recursion_before_commit() -> None:
+def test_v3_direct_record_append_normalizes_record_depth_before_commit() -> None:
     port = _candidate_port()
     original_head = port.head
     record = sample_interaction(content="")
     nested: dict[str, object] = {"leaf": "synthetic"}
-    for _ in range(1_500):
+    for _ in range(5_000):
         nested = {"value": nested}
     record["entries"] = [{
         "entry_type": "message",
@@ -11251,3 +11250,36 @@ def test_v3_streaming_encoder_sorts_string_subclass_keys_by_builtin_value():
     assert b"".join(
         store_module._iter_canonical_json_bytes(value)
     ) == b'{"alpha":2,"zeta":1}'
+
+def test_v3_direct_record_append_preflights_object_size_before_canonical_materialization(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_writer
+    from sfra_memory.github_gitdata import MAX_BLOB_BYTES
+
+    port = _candidate_port()
+    original_head = port.head
+    record = sample_interaction(content="")
+    record["oversized_extension"] = "x" * (MAX_BLOB_BYTES + 1)
+
+    def unexpected_materialization(*_args, **_kwargs):
+        pytest.fail("oversized record reached the materializing canonical serializer")
+
+    monkeypatch.setattr(v3_writer, "canonical_json_bytes", unexpected_materialization)
+    monkeypatch.setattr(v3_writer, "logical_record_id", unexpected_materialization)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-oversized-record-preflight-before-canonical-bytes",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
