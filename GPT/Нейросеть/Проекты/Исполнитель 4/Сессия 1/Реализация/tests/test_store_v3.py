@@ -10294,3 +10294,53 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     assert audit.facet_assignment_events_verified == 4
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
+
+    # Replays of every historical node remain idempotent after the chain has
+    # advanced. In particular, cardinality validation must use each replay's
+    # original EventLedger sequence, not the current HEAD sequence.
+    replay_head = port.head
+    replay_cases = (
+        (
+            first,
+            "store-v3-superseded-first-proposal",
+            "assistant",
+            "model",
+        ),
+        (
+            same_value_successor,
+            "store-v3-superseded-same-value-successor",
+            "system",
+            "synthetic-rule-engine",
+        ),
+        (
+            superseded,
+            "store-v3-superseded-owner-marker",
+            "user",
+            "synthetic-owner",
+        ),
+        (
+            reopened,
+            "store-v3-superseded-reopen-with-new-value",
+            "assistant",
+            "synthetic-model",
+        ),
+    )
+    for record, event_id, actor_type, actor_id in replay_cases:
+        replayed = store.append_record_v3(
+            **_v3_assignment_args(
+                record,
+                event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+            )
+        )
+        assert replayed.idempotent_replay is True
+        assert replayed.sequence == (
+            1 if record is first
+            else 2 if record is same_value_successor
+            else 3 if record is superseded
+            else 4
+        )
+        assert replayed.commit_sha == replay_head
+    assert port.head == replay_head
+    assert port.commits == 4
