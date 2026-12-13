@@ -45,6 +45,67 @@ _ARTIFACT_KINDS = {
 class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
 
+
+_MAX_CAPTURE_REFERENCE_ITEMS = 50_000
+
+
+def _copy_capture_mapping(value: Mapping[str, Any], *, label: str) -> dict[str, Any]:
+    """Copy caller-owned metadata mappings under the shared hard member cap."""
+    from .store import _copy_bounded_write_mapping
+
+    try:
+        return _copy_bounded_write_mapping(value, label=label)
+    except Exception:
+        raise CaptureError(f"{label} is not a safe bounded mapping") from None
+
+
+def _bounded_capture_json_payload(
+    value: Mapping[str, Any],
+    *,
+    label: str,
+    maximum_bytes: int = MAX_PAYLOAD_BYTES,
+) -> tuple[dict[str, Any], bytes]:
+    """Normalize and serialize capture JSON without exceeding the payload ceiling."""
+    from .store import _copy_bounded_json_value, _iter_canonical_json_bytes
+
+    try:
+        copied = _copy_bounded_json_value(value, label=label)
+        if type(copied) is not dict:
+            raise ValueError("capture payload must normalize to an object")
+        output = bytearray()
+        for fragment in _iter_canonical_json_bytes(
+            copied,
+            maximum_bytes=maximum_bytes,
+            maximum_bytes_error=f"{label} exceeds the configured size limit",
+        ):
+            output.extend(fragment)
+        return copied, bytes(output)
+    except Exception:
+        raise CaptureError(f"{label} is invalid or exceeds the configured payload limits") from None
+
+
+def _validate_capture_request_size(request: Mapping[str, Any]) -> None:
+    """Measure request JSON incrementally, enforcing the byte cap per emitted fragment."""
+    from .store import _iter_canonical_json_bytes
+
+    total_bytes = 0
+    maximum_bytes = MAX_REQUEST_BYTES - 1
+    try:
+        # Keep the serializer's fragment path, but perform the envelope ceiling
+        # here so internal lower-bound estimates for nested values cannot
+        # produce a false rejection. Large strings are still emitted in chunks.
+        for fragment in _iter_canonical_json_bytes(request):
+            if len(fragment) > maximum_bytes - total_bytes:
+                raise CaptureError("write request exceeds the configured size limit")
+            total_bytes += len(fragment)
+    except CaptureError:
+        raise
+    except Exception as exc:
+        raise CaptureError(
+            "write request cannot be canonically serialized "
+            f"({type(exc).__name__})"
+        ) from None
+
 def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -72,10 +133,10 @@ def _timestamp(value: str | None) -> str:
 def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise CaptureError("source_binding must be a mapping")
+    result = _copy_capture_mapping(value, label="source_binding")
     allowed = {"repository", "branch", "commit_sha", "scope", "source_inventory_sha256", "snapshot_id"}
-    if set(value) - allowed or not {"repository", "branch", "commit_sha", "scope"}.issubset(value):
+    if set(result) - allowed or not {"repository", "branch", "commit_sha", "scope"}.issubset(result):
         raise CaptureError("source_binding fields do not match the v1 contract")
-    result = dict(value)
     if not isinstance(result["repository"], str) or not result["repository"].strip():
         raise CaptureError("source_binding.repository must be non-empty")
     if result["branch"] != "main" or result["scope"] != "ГП/":
@@ -92,16 +153,18 @@ def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
 def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise CaptureError("producer must be a mapping")
+    result = _copy_capture_mapping(value, label="producer")
     allowed = {"component", "version", "schema_version", "configuration_sha256"}
-    if set(value) - allowed or not {"component", "version"}.issubset(value):
+    if set(result) - allowed or not {"component", "version"}.issubset(result):
         raise CaptureError("producer fields do not match the v1 contract")
-    result = dict(value)
     for field in ("component", "version"):
         if not isinstance(result[field], str) or not result[field].strip():
             raise CaptureError(f"producer.{field} must be non-empty")
     schema = result.get("schema_version")
     if schema is not None and (isinstance(schema, bool) or not isinstance(schema, (str, int))):
         raise CaptureError("producer.schema_version must be a string or integer")
+    if type(schema) is int and schema.bit_length() > 31:
+        raise CaptureError("producer.schema_version integer exceeds its configured bound")
     config_hash = result.get("configuration_sha256")
     if config_hash is not None and (not isinstance(config_hash, str) or not _SHA256_RE.fullmatch(config_hash)):
         raise CaptureError("producer.configuration_sha256 must be a SHA-256 digest")
@@ -113,8 +176,13 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
         raise CaptureError("node_refs must be a sequence")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str, str | None]] = set()
-    for item in values:
-        if not isinstance(item, Mapping) or set(item) - {"node_id", "content_hash", "role"}:
+    for index, raw_item in enumerate(values):
+        if index >= _MAX_CAPTURE_REFERENCE_ITEMS:
+            raise CaptureError("node_refs exceed the configured reference-count limit")
+        if not isinstance(raw_item, Mapping):
+            raise CaptureError("node_ref is malformed")
+        item = _copy_capture_mapping(raw_item, label="node_ref")
+        if set(item) - {"node_id", "content_hash", "role"}:
             raise CaptureError("node_ref is malformed")
         node_id = item.get("node_id")
         digest = item.get("content_hash")
@@ -136,11 +204,33 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
     return result
 
 
+def _append_projected_capture_ref(
+    refs: list[dict[str, str]],
+    *,
+    node_id: Any,
+    content_hash: Any,
+    role: str,
+    label: str,
+) -> None:
+    """Add one projected node reference without exceeding the shared hard cap."""
+    if len(refs) >= _MAX_CAPTURE_REFERENCE_ITEMS:
+        raise CaptureError(
+            f"{label} exceeds the configured reference-count limit"
+        )
+    refs.append({
+        "node_id": node_id,
+        "content_hash": content_hash,
+        "role": role,
+    })
+
+
 def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
     result: list[str] = []
-    for value in values:
+    for index, value in enumerate(values):
+        if index >= _MAX_CAPTURE_REFERENCE_ITEMS:
+            raise CaptureError(f"{label} exceeds the configured reference-count limit")
         if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
         if value not in result:
@@ -166,7 +256,7 @@ def build_computation_artifact_request(
         raise CaptureError("request_id is invalid")
     if artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -205,8 +295,7 @@ def build_computation_artifact_request(
             "media_type": media_type,
         },
     }
-    if len(canonical_json_bytes(request)) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    _validate_capture_request_size(request)
     return request
 
 
@@ -222,12 +311,16 @@ def preview_computation_artifact(
     """
     if not isinstance(request, Mapping):
         raise CaptureError("request must be a mapping")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
+    normalized, request_bytes = _bounded_capture_json_payload(
+        request,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
     try:
-        normalized = dict(request)
         Draft202012Validator(
             _schema(),
             format_checker=FormatChecker(),
@@ -269,13 +362,6 @@ def preview_computation_artifact(
     ):
         raise CaptureError("payload bytes do not match the content-addressed request reference")
 
-    try:
-        request_bytes = canonical_json_bytes(normalized)
-    except (TypeError, ValueError, UnicodeError):
-        raise CaptureError("write request cannot be represented as canonical JSON") from None
-    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
-
     source_binding = {
         key: binding[key]
         for key in ("repository", "branch", "commit_sha", "scope")
@@ -312,20 +398,24 @@ def preview_computation_artifact_batch(
     """Validate a bounded set of computation artifacts without writing or networking."""
     if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
         raise CaptureError("artifacts must be a sequence")
-    if not 1 <= len(artifacts) <= 100:
-        raise CaptureError("artifact batch must contain between 1 and 100 items")
 
     reports: list[dict[str, Any]] = []
     request_ids: set[str] = set()
     total_payload_bytes = 0
     counts: dict[str, int] = {}
     for index, item in enumerate(artifacts):
-        if (
-            not isinstance(item, (tuple, list))
-            or len(item) != 2
-        ):
+        if index >= 100:
+            raise CaptureError("artifact batch must contain between 1 and 100 items")
+        if type(item) not in (tuple, list):
             raise CaptureError(f"artifact batch item {index} must contain a request and payload")
-        request, payload = item
+        item_length = tuple.__len__(item) if type(item) is tuple else list.__len__(item)
+        if item_length != 2:
+            raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+        request, payload = (
+            (tuple.__getitem__(item, 0), tuple.__getitem__(item, 1))
+            if type(item) is tuple
+            else (list.__getitem__(item, 0), list.__getitem__(item, 1))
+        )
         report = preview_computation_artifact(request, payload)
         request_id = report["request_id"]
         if request_id in request_ids:
@@ -336,6 +426,8 @@ def preview_computation_artifact_batch(
         artifact_kind = report["artifact_kind"]
         counts[artifact_kind] = counts.get(artifact_kind, 0) + 1
 
+    if not reports:
+        raise CaptureError("artifact batch must contain between 1 and 100 items")
     canonical_items = canonical_json_bytes(reports)
     return {
         "format": "sfra.memory.capture-preview-batch.v1",
@@ -381,10 +473,15 @@ def write_computation_artifact_to_inbox(
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
     """Append a request and payload locally; never overwrite an existing request."""
-    report = preview_computation_artifact(request, payload_bytes)
+    normalized_request, request_bytes = _bounded_capture_json_payload(
+        request,
+        label="write request",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
+    report = preview_computation_artifact(normalized_request, payload_bytes)
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
-    payload_ref = request["payload_ref"]
+    payload_ref = normalized_request["payload_ref"]
     root = Path(inbox_root).expanduser()
     _check_no_symlink_components(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -407,13 +504,21 @@ def write_computation_artifact_to_inbox(
     if relative.is_absolute() or relative.parts != ("payloads", payload_path.name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
     if payload_path.exists():
-        if payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload_bytes:
+        if payload_path.is_symlink() or not payload_path.is_file():
+            raise CaptureError("existing content-addressed payload does not match")
+        try:
+            existing_payload = _read_regular_file(
+                payload_path,
+                root,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError("existing content-addressed payload does not match") from None
+        if existing_payload != payload_bytes:
             raise CaptureError("existing content-addressed payload does not match")
     else:
         _write_new_file(payload_path, payload_bytes)
-    request_bytes = canonical_json_bytes(dict(request)) + b"\n"
-    if len(request_bytes) > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
+    request_bytes += b"\n"
     _write_new_file(request_path, request_bytes)
     return request_path, payload_path
 
@@ -469,7 +574,20 @@ def build_e1_index_snapshot_request(
         raise CaptureError(
             "E1 manifest is not valid UTF-8 JSON or exceeds parser bounds"
         ) from None
-    verified = verify_state(root)
+    # Verify only the exact bounded bytes already read above. Passing the
+    # caller-owned state directory would reopen a TOCTOU window in which a
+    # manifest/database path could be replaced after preflight and followed by
+    # the verifier's ordinary path-based reads.
+    try:
+        with tempfile.TemporaryDirectory(prefix="sfra-e1-verify-") as verification_dir:
+            verification_root = Path(verification_dir)
+            verification_state = verification_root / "state"
+            verification_state.mkdir()
+            (verification_state / "manifest.json").write_bytes(manifest_bytes)
+            (verification_state / "structure.sqlite3").write_bytes(database_bytes)
+            verified = verify_state(verification_root)
+    except OSError:
+        raise CaptureError("bounded E1 verification snapshot could not be prepared") from None
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
     if not isinstance(manifest, dict) or dict(verified) != manifest:
@@ -597,10 +715,16 @@ def build_e2_retrieval_result_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an artifact request for a validated one-shot E2 retrieval report."""
-    if not isinstance(search_report, Mapping) or search_report.get("runtime") != "one-shot-memory":
+    if not isinstance(search_report, Mapping):
         raise CaptureError("E2 report does not match the one-shot runtime contract")
-    integrity = search_report.get("integrity")
-    search = search_report.get("search")
+    report, payload = _bounded_capture_json_payload(
+        search_report,
+        label="E2 retrieval report",
+    )
+    if report.get("runtime") != "one-shot-memory":
+        raise CaptureError("E2 report does not match the one-shot runtime contract")
+    integrity = report.get("integrity")
+    search = report.get("search")
     if not isinstance(integrity, Mapping) or integrity.get("ok") is not True:
         raise CaptureError("E2 report has no successful index integrity check")
     if not isinstance(search, Mapping) or not isinstance(search.get("results"), list):
@@ -609,12 +733,13 @@ def build_e2_retrieval_result_request(
     for hit in search["results"]:
         if not isinstance(hit, Mapping):
             raise CaptureError("E2 results must contain objects")
-        refs.append({
-            "node_id": hit.get("node_id"),
-            "content_hash": hit.get("content_hash"),
-            "role": "retrieved",
-        })
-    payload = canonical_json_bytes(dict(search_report))
+        _append_projected_capture_ref(
+            refs,
+            node_id=hit.get("node_id"),
+            content_hash=hit.get("content_hash"),
+            role="retrieved",
+            label="E2 retrieval references",
+        )
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="retrieval_result",
@@ -642,29 +767,44 @@ def build_b1_context_pack_request(
         raise CaptureError("B1 Context Pack must be a mapping")
     if not callable(validate_context_pack):
         raise CaptureError("B1 producer validator is required")
+    pack, payload = _bounded_capture_json_payload(
+        context_pack,
+        label="B1 Context Pack",
+    )
     try:
-        validate_context_pack(context_pack)
-    except Exception as exc:
-        raise CaptureError("B1 Context Pack failed producer validation") from exc
-    if context_pack.get("schema_version") != "sfra.context_pack.v1":
+        validate_context_pack(pack)
+    except Exception:
+        raise CaptureError("B1 Context Pack failed producer validation") from None
+    if pack.get("schema_version") != "sfra.context_pack.v1":
         raise CaptureError("B1 Context Pack schema version is unsupported")
 
     refs: list[dict[str, str]] = []
     for section, role in (("Included", "included"), ("Deferred", "deferred"), ("Known", "known")):
-        entries = context_pack.get(section, [])
+        entries = pack.get(section, [])
         if not isinstance(entries, list):
             raise CaptureError(f"B1 {section} section must be an array")
         for item in entries:
             if not isinstance(item, Mapping):
                 raise CaptureError(f"B1 {section} entries must be objects")
-            refs.append({"node_id": item.get("node_id"), "content_hash": item.get("content_hash"), "role": role})
-    for item in context_pack.get("Version Changes", []):
+            _append_projected_capture_ref(
+                refs,
+                node_id=item.get("node_id"),
+                content_hash=item.get("content_hash"),
+                role=role,
+                label="B1 Context Pack references",
+            )
+    for item in pack.get("Version Changes", []):
         if not isinstance(item, Mapping):
             raise CaptureError("B1 Version Changes entries must be objects")
         for field, role in (("known_hash", "version_known"), ("current_hash", "version_current")):
-            refs.append({"node_id": item.get("node_id"), "content_hash": item.get(field), "role": role})
+            _append_projected_capture_ref(
+                refs,
+                node_id=item.get("node_id"),
+                content_hash=item.get(field),
+                role=role,
+                label="B1 Context Pack references",
+            )
 
-    payload = canonical_json_bytes(dict(context_pack))
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="b1_context_pack",

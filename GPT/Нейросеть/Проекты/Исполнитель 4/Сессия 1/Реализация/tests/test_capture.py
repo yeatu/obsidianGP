@@ -568,3 +568,373 @@ def test_e2_snapshot_adapter_preflights_size_and_exact_bytes_type_before_sqlite(
             source_binding=_source_binding(),
             producer_version="synthetic",
         )
+
+
+def test_capture_builder_rejects_bytes_subclass_before_length_checks() -> None:
+    class LyingBytes(bytes):
+        def __len__(self) -> int:
+            return 1
+
+        def __bool__(self) -> bool:
+            return True
+
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        build_computation_artifact_request(
+            request_id="capture-bytes-subclass",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=LyingBytes(b"x" * (512 * 1024 + 1)),
+            media_type="application/octet-stream",
+        )
+
+
+def test_e2_retrieval_result_bounds_report_before_node_projection(monkeypatch) -> None:
+    import sfra_memory.capture as capture_module
+
+    def unexpected_projection(_values):
+        raise AssertionError("oversized report must fail before node projection")
+
+    monkeypatch.setattr(capture_module, "_node_refs", unexpected_projection)
+    report = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {"results": []},
+        "diagnostic": "x" * (MAX_PAYLOAD_BYTES + 1),
+    }
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 retrieval report is invalid or exceeds the configured payload limits",
+    ):
+        build_e2_retrieval_result_request(
+            request_id="capture-e2-oversized-report",
+            search_report=report,
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+        )
+
+
+def test_b1_context_pack_bounds_before_producer_validation() -> None:
+    validator_calls = []
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+        "oversized": "x" * (MAX_PAYLOAD_BYTES + 1),
+    }
+
+    def validator(_value):
+        validator_calls.append(True)
+
+    with pytest.raises(
+        CaptureError,
+        match="B1 Context Pack is invalid or exceeds the configured payload limits",
+    ):
+        build_b1_context_pack_request(
+            request_id="capture-b1-oversized-pack",
+            context_pack=pack,
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+            validate_context_pack=validator,
+        )
+
+    assert validator_calls == []
+
+
+def test_capture_node_reference_iterator_uses_only_one_bounded_lookahead() -> None:
+    from collections.abc import Sequence
+    import sfra_memory.capture as capture_module
+
+    class ManyReferences(Sequence):
+        def __init__(self):
+            self.read = 0
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index >= capture_module._MAX_CAPTURE_REFERENCE_ITEMS + 1:
+                raise IndexError
+            self.read += 1
+            return {
+                "node_id": f"node-{index}",
+                "content_hash": "sha256:" + "a" * 64,
+            }
+
+    refs = ManyReferences()
+    with pytest.raises(CaptureError, match="node_refs exceed the configured reference-count limit"):
+        capture_module._node_refs(refs)
+
+    # One extra item is the bounded look-ahead needed to detect overflow.
+    assert refs.read == capture_module._MAX_CAPTURE_REFERENCE_ITEMS + 1
+
+
+def test_preview_rejects_bytes_subclass_before_content_validation() -> None:
+    payload = b"safe"
+
+    class LyingBytes(bytes):
+        def __len__(self) -> int:
+            return 1
+
+        def __bool__(self) -> bool:
+            return True
+
+    request = build_computation_artifact_request(
+        request_id="preview-bytes-subclass",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        preview_computation_artifact(request, LyingBytes(payload))
+
+
+def test_preview_bounds_untrusted_request_mapping_before_schema_validation() -> None:
+    from collections.abc import Mapping
+
+    class OversizedRequest(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+            self.iterations = 0
+
+        def __iter__(self):
+            for index in range(60_000):
+                self.iterations += 1
+                yield f"untrusted-{index}"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.lookups += 1
+            return None
+
+    request = OversizedRequest()
+    with pytest.raises(CaptureError, match="write request is invalid or exceeds the configured payload limits"):
+        preview_computation_artifact(request, b"safe")
+
+    assert request.iterations == 50_001
+    assert request.lookups == 50_000
+
+
+def test_batch_preview_bounds_sequence_with_underreported_length() -> None:
+    from collections.abc import Sequence
+
+    payload = b"batch item"
+    request = build_computation_artifact_request(
+        request_id="batch-bounded",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    class ManyArtifacts(Sequence):
+        def __init__(self) -> None:
+            self.read = 0
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index):
+            if index >= 101:
+                raise IndexError
+            self.read += 1
+            return (request, payload)
+
+    artifacts = ManyArtifacts()
+    with pytest.raises(CaptureError, match="artifact batch must contain between 1 and 100 items"):
+        preview_computation_artifact_batch(artifacts)
+
+    assert artifacts.read == 101
+
+
+def test_write_inbox_rejects_oversized_existing_payload_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"same content-addressed bytes"
+    root = tmp_path / "inbox" / "v1"
+    request = build_computation_artifact_request(
+        request_id="capture-existing-oversized-payload",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    payload_path = (
+        root / "payloads" / f"{hashlib.sha256(payload).hexdigest()}.bin"
+    )
+    payload_path.parent.mkdir(parents=True)
+    with payload_path.open("wb") as payload_file:
+        payload_file.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    original_read_bytes = Path.read_bytes
+
+    def reject_existing_payload_read(path: Path) -> bytes:
+        if path == payload_path:
+            raise AssertionError("oversized existing payload must fail before read_bytes")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_existing_payload_read)
+
+    with pytest.raises(
+        CaptureError,
+        match="existing content-addressed payload does not match",
+    ):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+
+def test_capture_request_streaming_size_guard_rejects_oversized_metadata() -> None:
+    with pytest.raises(
+        CaptureError,
+        match="write request exceeds the configured size limit",
+    ):
+        build_computation_artifact_request(
+            request_id="capture-request-oversized-producer-version",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={
+                "component": "fixture",
+                "version": "x" * (512 * 1024),
+            },
+            payload_bytes=b"small payload",
+            media_type="application/octet-stream",
+            created_at="2026-12-09T18:00:00Z",
+        )
+
+
+def test_e2_retrieval_projection_enforces_reference_cap_before_builder(monkeypatch) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+
+    def unexpected_builder(_refs):
+        raise AssertionError("projection cap must reject before the shared builder")
+
+    monkeypatch.setattr(capture_module, "_node_refs", unexpected_builder)
+    report = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {
+            "results": [
+                {"node_id": f"node-{index}", "content_hash": "sha256:" + "a" * 64}
+                for index in range(3)
+            ]
+        },
+    }
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 retrieval references exceeds the configured reference-count limit",
+    ):
+        build_e2_retrieval_result_request(
+            request_id="capture-e2-reference-projection-bound",
+            search_report=report,
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+        )
+
+
+def test_b1_context_pack_projection_enforces_reference_cap_before_builder(monkeypatch) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+
+    def unexpected_builder(_refs):
+        raise AssertionError("projection cap must reject before the shared builder")
+
+    monkeypatch.setattr(capture_module, "_node_refs", unexpected_builder)
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [
+            {"node_id": f"node-{index}", "content_hash": "sha256:" + "a" * 64}
+            for index in range(3)
+        ],
+        "Deferred": [],
+        "Known": [],
+    }
+
+    with pytest.raises(
+        CaptureError,
+        match="B1 Context Pack references exceeds the configured reference-count limit",
+    ):
+        build_b1_context_pack_request(
+            request_id="capture-b1-reference-projection-bound",
+            context_pack=pack,
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+            validate_context_pack=lambda _value: None,
+        )
+
+
+def test_e1_verifier_receives_only_isolated_bounded_snapshot_bytes(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"exact bounded snapshot bytes"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+    seen_roots: list[Path] = []
+
+    def verifier(root: Path):
+        seen_roots.append(root)
+        assert root != tmp_path
+        assert root != state
+        assert (root / "state" / "manifest.json").read_bytes() == manifest_bytes
+        assert (root / "state" / "structure.sqlite3").read_bytes() == database
+        # Replacing the caller-owned files cannot alter the private snapshot
+        # or the bytes that will subsequently be bundled.
+        (state / "manifest.json").write_bytes(b"replacement manifest")
+        (state / "structure.sqlite3").write_bytes(b"replacement database")
+        return manifest
+
+    request, payload = build_e1_index_snapshot_request(
+        request_id="capture-e1-isolated-verifier",
+        state_dir=tmp_path,
+        source_binding=_source_binding(),
+        verify_state=verifier,
+        created_at="2026-12-09T18:00:00Z",
+    )
+
+    assert len(seen_roots) == 1
+    assert not seen_roots[0].exists()
+    with ZipFile(io.BytesIO(payload)) as archive:
+        assert archive.read("state/manifest.json") == manifest_bytes
+        assert archive.read("state/structure.sqlite3") == database
+    assert request["record"]["source_binding"]["snapshot_id"] == content_digest(database)
+
+
+def test_producer_schema_integer_is_bounded_before_request_serialization() -> None:
+    with pytest.raises(
+        CaptureError,
+        match="producer.schema_version integer exceeds its configured bound",
+    ):
+        build_computation_artifact_request(
+            request_id="capture-huge-schema-integer",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={
+                "component": "fixture",
+                "version": "1",
+                "schema_version": 1 << 1_000_000,
+            },
+            payload_bytes=b"small payload",
+            media_type="application/octet-stream",
+        )
