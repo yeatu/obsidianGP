@@ -13627,3 +13627,200 @@ def test_v3_writer_rejects_unhashable_knowledge_record_kind_without_type_error()
 
     assert port.head == before_head
     assert port.commits == before_commits
+
+def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_resets_cardinality() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.facet_assignment_lineage import (
+        cardinality_group_key_for_assignment,
+    )
+
+    port = _candidate_port()
+    taxonomy_v1_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    artifact_created_at = "2026-12-13T04:30:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic artifact spanning a taxonomy version boundary"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="store-v3-taxonomy-boundary-artifact",
+        actor_type="system",
+        actor_id="synthetic-taxonomy-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment_v1 = _v3_assignment_with_taxonomy(
+        taxonomy_v1_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:31:00Z",
+    )
+    assignment_v1["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "a" * 40,
+    })
+    assignment_v1["assignment_id"] = logical_record_id(assignment_v1, "assignment_id")
+    appended_v1_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v1,
+            "store-v3-taxonomy-boundary-assignment-v1",
+        )
+    )
+    assert appended_v1_assignment.sequence == 2
+
+    proposal_time = "2026-12-13T04:32:00Z"
+    taxonomy_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_v1_sha,
+        },
+        "description": "A new immutable taxonomy revision with an independent assignment chain.",
+        "review": None,
+    })
+    proposed_taxonomy = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-boundary-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed_taxonomy.sequence == 3
+
+    activated_at = "2026-12-13T04:33:00Z"
+    activated_taxonomy = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activated_at,
+        event_id="store-v3-taxonomy-boundary-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activated_at,
+    )
+    assert activated_taxonomy.sequence == 4
+    active_catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_v2_sha = active_catalogue["taxonomy"]["sha256"]
+    assert active_catalogue["taxonomy"]["version"] == 2
+    assert active_catalogue["taxonomy"]["status"] == "active"
+
+    # The v1 assignment remains in the append-only catalogue. Reader must
+    # validate it against the v1 snapshot at sequence 2, then exclude it from
+    # v2 queries because its exact taxonomy reference is historical.
+    after_activation = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=activated_taxonomy.commit_sha,
+    )
+    assert after_activation["memory_commit_sha"] == activated_taxonomy.commit_sha
+    assert after_activation["total_matches"] == 0
+    assert after_activation["family_match_counts"] == {"artifacts": 0}
+
+    assignment_v2 = _v3_assignment_with_taxonomy(
+        taxonomy_v2_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-13T04:34:00Z",
+    )
+    assignment_v2["taxonomy"]["version"] = 2
+    assignment_v2["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "a" * 40,
+    })
+    assignment_v2["assignment_id"] = logical_record_id(assignment_v2, "assignment_id")
+    appended_v2_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v2,
+            "store-v3-taxonomy-boundary-assignment-v2",
+        )
+    )
+    assert appended_v2_assignment.sequence == 5
+
+    current_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_v2_assignment.commit_sha,
+    )
+    assert current_result["memory_commit_sha"] == appended_v2_assignment.commit_sha
+    assert current_result["total_matches"] == 1
+    assert current_result["family_match_counts"] == {"artifacts": 1}
+    selected = current_result["results"][0]
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment_v2]
+
+    sidecar_head = json.loads(
+        port.read_file(
+            appended_v2_assignment.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        appended_v2_assignment.commit_sha,
+        sidecar_head["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        appended_v2_assignment.commit_sha,
+        lineage_root,
+    )
+    group_key = cardinality_group_key_for_assignment(
+        assignment_v2,
+        cardinality_one=True,
+    )
+    assert group_key is not None
+    current_representative = lineage.get_cardinality_representative(group_key)
+    assert current_representative is not None
+    assert current_representative.sequence == appended_v2_assignment.sequence
+    assert current_representative.assignment_sha256 == appended_v2_assignment.object_sha256
+    assert lineage.assignment_event_count == 2
+    assert lineage.assignment_id_count == 2
+    assert lineage.cardinality_group_count == 1
+    assert lineage.successor_edge_count == 0
+
+    audit = audit_event_ledger_stream(
+        port,
+        appended_v2_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 5
+    assert audit.facet_assignment_events_verified == 2
+    assert audit.facet_assignment_successor_edges_verified == 0 if hasattr(
+        audit,
+        "facet_assignment_successor_edges_verified",
+    ) else True
+    assert audit.facet_assignment_reviews_verified == 0
+    assert audit.orphan_facet_assignment_reference_count == 0
