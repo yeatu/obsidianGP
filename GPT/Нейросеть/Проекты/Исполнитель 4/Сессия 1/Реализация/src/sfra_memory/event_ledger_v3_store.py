@@ -1847,7 +1847,12 @@ def _preflight_taxonomy_snapshot_event_references(
 
     timeline_digest = content_digest(initial_bytes)
     timeline_path = TAXONOMY_INITIAL_PATH
-    timeline_parent_taxonomy: dict[str, Any] | None = None
+    # Retain exact immutable taxonomy snapshots by digest. A successor may
+    # reference the review snapshot for vN even after activation has advanced
+    # the current timeline to the active snapshot for the same vN.
+    taxonomy_snapshots_by_digest: dict[str, dict[str, Any]] = {
+        timeline_digest: timeline_taxonomy,
+    }
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
@@ -2078,8 +2083,7 @@ def _preflight_taxonomy_snapshot_event_references(
                         ) from None
 
                 referenced_paths.add(taxonomy_path)
-                if event_type == "facet_taxonomy_proposed":
-                    timeline_parent_taxonomy = timeline_taxonomy
+                taxonomy_snapshots_by_digest[payload_sha] = snapshot
                 timeline_taxonomy = snapshot
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
@@ -2236,14 +2240,25 @@ def _preflight_taxonomy_snapshot_event_references(
                             if assignment_taxonomy_reference(predecessor) == assignment_taxonomy_reference(payload_record):
                                 transition_predecessor = predecessor
                             else:
-                                if timeline_parent_taxonomy is None:
+                                predecessor_taxonomy_ref = assignment_taxonomy_reference(
+                                    predecessor
+                                )
+                                predecessor_taxonomy_digest = predecessor_taxonomy_ref[2]
+                                exact_predecessor_taxonomy = (
+                                    taxonomy_snapshots_by_digest.get(
+                                        predecessor_taxonomy_digest
+                                    )
+                                    if predecessor_taxonomy_digest is not None
+                                    else None
+                                )
+                                if exact_predecessor_taxonomy is None or timeline_taxonomy is None:
                                     raise TaxonomyLineageError(
-                                        "cross-version assignment transition has no exact taxonomy parent in EventLedger replay"
+                                        "assignment transition lacks its exact predecessor taxonomy snapshot in EventLedger replay"
                                     )
                                 transition_predecessor = prepare_assignment_taxonomy_transition_predecessor(
                                     predecessor,
                                     payload_record,
-                                    timeline_parent_taxonomy,
+                                    exact_predecessor_taxonomy,
                                     timeline_taxonomy,
                                 )
                             if assignment_state == "superseded":
