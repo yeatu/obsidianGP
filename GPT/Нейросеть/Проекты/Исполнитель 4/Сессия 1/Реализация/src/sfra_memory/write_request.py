@@ -142,8 +142,9 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             raise MemoryWriteRequestError("inbox input is not a regular file")
     except MemoryWriteRequestError:
         raise
-    except (OSError, RuntimeError):
-        # Normalize missing roots, dangling symlinks and symlink loops before
+    except (OSError, RuntimeError, ValueError):
+        # Normalize missing roots, dangling symlinks, symlink loops and invalid
+        # path strings (for example, embedded NUL bytes) before
         # exposing a platform-specific path exception to the request caller.
         raise MemoryWriteRequestError(
             "inbox input could not be opened or read safely"
