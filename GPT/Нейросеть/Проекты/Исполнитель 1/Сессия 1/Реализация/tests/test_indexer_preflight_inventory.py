@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from sfra_indexer import index_vault
+from sfra_indexer import index_vault, read_vault_markdown_file
 import sfra_indexer.indexer as indexer
 
 
@@ -275,7 +275,7 @@ def test_rooted_markdown_reader_preserves_line_endings_and_rejects_outside_paths
     note = _write_note(vault, "note.md", "first\\r\\nsecond\\r")
     outside = _write_note(tmp_path, "outside.md", "outside")
 
-    assert indexer.read_vault_markdown_file(vault, "note.md") == "first\\r\\nsecond\\r"
+    assert read_vault_markdown_file(vault, "note.md") == "first\\r\\nsecond\\r"
     with pytest.raises(ValueError, match="outside the pinned Vault"):
         indexer.read_vault_markdown_file(vault, outside)
 
