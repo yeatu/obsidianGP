@@ -39,6 +39,7 @@ from .event_ledger import (
     _EVENT_TYPES_BY_RECORD_KIND,
     _TAXONOMY_SNAPSHOT_RE,
     EventLedgerIndexError,
+    _build_taxonomy_facet_index,
     _strict_json_object,
     _validated_event_record,
     event_id_key,
@@ -1806,6 +1807,22 @@ def _preflight_taxonomy_snapshot_event_references(
     cardinality_first_references: dict[str, Any] = {}
     cardinality_current_references: dict[str, Any] = {}
     last_facet_assignment_sequence: int | None = None
+    timeline_facet_index_digest: str | None = None
+    timeline_facet_index: dict[str, Mapping[str, Any]] = {}
+
+    def facet_for_event_time_taxonomy(facet_id: Any) -> Mapping[str, Any] | None:
+        nonlocal timeline_facet_index_digest, timeline_facet_index
+        if not isinstance(facet_id, str) or not facet_id:
+            return None
+        if timeline_facet_index_digest != timeline_digest:
+            try:
+                timeline_facet_index = _build_taxonomy_facet_index(timeline_taxonomy)
+            except EventLedgerIndexError as exc:
+                raise MemoryStoreError(
+                    f"candidate event-time taxonomy facet index is invalid: {exc}"
+                ) from None
+            timeline_facet_index_digest = timeline_digest
+        return timeline_facet_index.get(facet_id)
     from .entity_registry_stream import (
         EntityRegistryStreamAudit,
         EntityRegistryStreamAuditError,
@@ -2105,12 +2122,8 @@ def _preflight_taxonomy_snapshot_event_references(
                         if first_assignment_reference.sequence == expected_sequence:
                             facet_assignment_id_entries_verified += 1
 
-                        facet = next(
-                            (
-                                item for item in timeline_taxonomy.get("facets", [])
-                                if item.get("facet_id") == payload_record.get("facet_id")
-                            ),
-                            None,
+                        facet = facet_for_event_time_taxonomy(
+                            payload_record.get("facet_id")
                         )
                         if not isinstance(facet, Mapping):
                             raise FacetAssignmentLineageError(
