@@ -1511,7 +1511,7 @@ def _validate_non_taxonomy_event_payload_reference(
         )
         or (
             record_kind == "knowledge_record"
-            and payload__is_entity_or_relation_record_kind(record.get("record_kind"))
+            and _is_entity_or_relation_record_kind(payload_record.get("record_kind"))
             and target.get("target_type") != payload_record.get("record_kind")
         )
     ):
@@ -2299,7 +2299,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"
-                    and payload__is_entity_or_relation_record_kind(record.get("record_kind"))
+                    and _is_entity_or_relation_record_kind(payload_record.get("record_kind"))
                 ):
                     try:
                         entity_registry_audit.add_knowledge_record(
