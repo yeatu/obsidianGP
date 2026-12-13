@@ -1836,6 +1836,10 @@ class MemoryReader:
 
         event_head_probe = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
         if event_head_probe is None:
+            if catalogue.get("event_head") is not None:
+                raise MemoryReadError(
+                    "catalogue declares an EventLedger HEAD but the exact HEAD file is missing"
+                )
             # Older candidate-v2 snapshots may predate the authenticated
             # EventLedger/lineage companion indexes. Preserve their historical
             # read path, but never trust an unindexed supersedes edge to retire
