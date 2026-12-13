@@ -830,3 +830,16 @@ def test_regular_file_reader_normalizes_missing_or_dangling_root(
         match="inbox input could not be opened or read safely",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=1024)
+
+def test_regular_file_reader_normalizes_nul_in_path(tmp_path) -> None:
+    from sfra_memory import write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "bad\\x00name"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=1024)
