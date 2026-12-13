@@ -2011,6 +2011,19 @@ def _preflight_taxonomy_snapshot_event_references(
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
             else:
+                metadata = event.get("metadata")
+                record_kind = (
+                    metadata.get("record_kind")
+                    if isinstance(metadata, Mapping)
+                    else None
+                )
+                if (
+                    not isinstance(record_kind, str)
+                    or record_kind not in _EVENT_TYPES_BY_RECORD_KIND
+                ):
+                    raise MemoryStoreError(
+                        "candidate EventRecord record_kind is missing or unsupported"
+                    )
                 payload_record, observed_manifest_references = (
                     _validate_non_taxonomy_event_payload_reference(
                         store,
@@ -2026,45 +2039,6 @@ def _preflight_taxonomy_snapshot_event_references(
                     )
                 )
                 manifest_part_references += observed_manifest_references
-                if record_kind == "facet_assignment":
-                    assignment_target = payload_record.get("target")
-                    if not isinstance(assignment_target, Mapping):
-                        raise MemoryStoreError(
-                            "candidate facet assignment target is malformed"
-                        )
-                    assignment_target_type = assignment_target.get("target_type")
-                    assignment_target_id = assignment_target.get("target_id")
-                    if assignment_target_type == "entity" and not (
-                        isinstance(assignment_target_id, str)
-                        and entity_registry_audit.contains_entity(assignment_target_id)
-                    ):
-                        raise MemoryStoreError(
-                            "facet assignment entity target is missing from prior Entity Registry events"
-                        )
-                    if assignment_target_type == "relation" and not (
-                        isinstance(assignment_target_id, str)
-                        and entity_registry_audit.contains_relation(assignment_target_id)
-                    ):
-                        raise MemoryStoreError(
-                            "facet assignment relation target is missing from prior Entity Registry events"
-                        )
-                    if assignment_target_type in {"entity", "relation"}:
-                        target_content_hash = assignment_target.get("content_hash")
-                        # Legacy records may omit/null the optional hash. Every
-                        # non-null value must identify an exact prior Registry
-                        # revision, matching the public Auditor's event-time rule.
-                        if (
-                            target_content_hash is not None
-                            and not entity_registry_audit.contains_target_revision(
-                                assignment_target_type,
-                                assignment_target_id,
-                                target_content_hash,
-                            )
-                        ):
-                            raise MemoryStoreError(
-                                f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
-                            )
-                metadata = event.get("metadata")
                 if record_kind == "facet_assignment":
                     assignment_id = payload_record.get("assignment_id")
                     payload_sha = event.get("payload_sha256")
@@ -2187,6 +2161,43 @@ def _preflight_taxonomy_snapshot_event_references(
                         tree.nodes.clear()
                         tree.refs.clear()
 
+                    assignment_target = payload_record.get("target")
+                    if not isinstance(assignment_target, Mapping):
+                        raise MemoryStoreError(
+                            "candidate facet assignment target is malformed"
+                        )
+                    assignment_target_type = assignment_target.get("target_type")
+                    assignment_target_id = assignment_target.get("target_id")
+                    if assignment_target_type == "entity" and not (
+                        isinstance(assignment_target_id, str)
+                        and entity_registry_audit.contains_entity(assignment_target_id)
+                    ):
+                        raise MemoryStoreError(
+                            "facet assignment entity target is missing from prior Entity Registry events"
+                        )
+                    if assignment_target_type == "relation" and not (
+                        isinstance(assignment_target_id, str)
+                        and entity_registry_audit.contains_relation(assignment_target_id)
+                    ):
+                        raise MemoryStoreError(
+                            "facet assignment relation target is missing from prior Entity Registry events"
+                        )
+                    if assignment_target_type in {"entity", "relation"}:
+                        target_content_hash = assignment_target.get("content_hash")
+                        # Legacy records may omit/null the optional hash. Every
+                        # non-null value must identify an exact prior Registry
+                        # revision, matching the public Auditor's event-time rule.
+                        if (
+                            target_content_hash is not None
+                            and not entity_registry_audit.contains_target_revision(
+                                assignment_target_type,
+                                assignment_target_id,
+                                target_content_hash,
+                            )
+                        ):
+                            raise MemoryStoreError(
+                                f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
+                            )
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"
