@@ -817,3 +817,35 @@ def test_write_capture_rejects_symlinked_inbox_root_ancestor(tmp_path: Path) -> 
         write_computation_artifact_to_inbox(root_link / "nested" / "inbox", request, payload)
 
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_write_new_file_at_removes_only_its_partial_inode_after_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import write_request as module
+
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    original_write = module.os.write
+    calls = 0
+
+    def fail_after_partial_write(fd: int, data) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return original_write(fd, data[:1])
+        raise OSError("synthetic interrupted inbox write")
+
+    monkeypatch.setattr(module.os, "write", fail_after_partial_write)
+    try:
+        with pytest.raises(
+            MemoryWriteRequestError,
+            match="inbox file cannot be created safely",
+        ):
+            module._write_new_file_at(directory_fd, "partial.json", b"complete payload")
+
+        assert not (tmp_path / "partial.json").exists()
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        os.close(directory_fd)

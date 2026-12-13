@@ -177,6 +177,24 @@ def _write_new_file_at(parent_fd: int, name: str, content: bytes) -> None:
     if not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name:
         raise MemoryWriteRequestError("inbox file name is invalid")
     descriptor = None
+    created_identity: tuple[int, int] | None = None
+
+    def remove_partial_file() -> None:
+        # Remove only the exact inode created by this call. If another actor
+        # has replaced the directory entry, never unlink their replacement.
+        if descriptor is None or created_identity is None:
+            return
+        try:
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if (
+                current.st_dev == created_identity[0]
+                and current.st_ino == created_identity[1]
+            ):
+                os.unlink(name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+        except (FileNotFoundError, OSError, ValueError):
+            pass
+
     try:
         descriptor = os.open(
             name,
@@ -185,7 +203,9 @@ def _write_new_file_at(parent_fd: int, name: str, content: bytes) -> None:
             0o600,
             dir_fd=parent_fd,
         )
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        opened = os.fstat(descriptor)
+        created_identity = (opened.st_dev, opened.st_ino)
+        if not stat.S_ISREG(opened.st_mode):
             raise MemoryWriteRequestError("inbox output is not a regular file")
         view = memoryview(content)
         offset = 0
@@ -199,8 +219,10 @@ def _write_new_file_at(parent_fd: int, name: str, content: bytes) -> None:
     except FileExistsError:
         raise
     except MemoryWriteRequestError:
+        remove_partial_file()
         raise
     except (OSError, ValueError):
+        remove_partial_file()
         raise MemoryWriteRequestError("inbox file cannot be created safely") from None
     finally:
         if descriptor is not None:
