@@ -52,6 +52,7 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
+    validate_taxonomy_evolution,
 )
 from .entity_registry_stream import (
     EntityRegistryStreamAudit,
@@ -2999,6 +3000,13 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "taxonomy proposal does not extend the exact preceding taxonomy snapshot"
                         )
+
+                    try:
+                        validate_taxonomy_evolution(timeline_taxonomy, snapshot)
+                    except FacetValidationError:
+                        raise EventLedgerStreamAuditError(
+                            "taxonomy proposal changes the meaning of an existing stable facet"
+                        ) from None
                 else:
                     prior_parent = timeline_taxonomy.get("parent_taxonomy")
                     new_parent = snapshot.get("parent_taxonomy")
