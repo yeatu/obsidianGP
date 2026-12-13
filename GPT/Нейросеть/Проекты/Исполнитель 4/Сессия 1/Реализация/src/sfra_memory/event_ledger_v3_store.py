@@ -591,7 +591,7 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object set exceeds its hard item limit"
                     )
-                if not isinstance(path, str) or str.__len__(path) > 128:
+                if not isinstance(path, str) or str.__len__(path) > 106:
                     raise MemoryStoreError(
                         "additional payload chunks must map bounded canonical paths to non-empty bytes"
                     )
