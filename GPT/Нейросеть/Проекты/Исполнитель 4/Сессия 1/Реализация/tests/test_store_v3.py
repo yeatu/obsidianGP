@@ -13772,27 +13772,51 @@ def test_v3_cardinality_one_assignment_continues_across_exact_unchanged_taxonomy
     assert audited.taxonomy_snapshots_verified == 4
 
     reader = MemoryReader(port)
-    reader_head, catalogue = reader._snapshot(v3_result.commit_sha, allow_v2=True)
-    current_taxonomy = reader._load_current_taxonomy(reader_head, catalogue)
-    assignments = reader._candidate_v2_facet_assignments(
-        reader_head,
-        catalogue,
-        current_taxonomy,
+    # At the v3 HEAD, historical v1/v2 assignment objects remain readable and
+    # are checked against their own pinned taxonomy snapshots. They do not,
+    # however, become implicit v3 assignments merely because the facet ID is
+    # unchanged: query matching remains scoped to the current taxonomy version.
+    reader_head_v3, catalogue_v3 = reader._snapshot(v3_result.commit_sha, allow_v2=True)
+    current_taxonomy_v3 = reader._load_current_taxonomy(reader_head_v3, catalogue_v3)
+    assignments_v3 = reader._candidate_v2_facet_assignments(
+        reader_head_v3,
+        catalogue_v3,
+        current_taxonomy_v3,
     )
-    assert {digest for digest, _record in assignments} == {
+    assert {digest for digest, _record in assignments_v3} == {
         v1_result.object_sha256,
         v2_result.object_sha256,
     }
-    candidate = {"facet_assignments": [record for _digest, record in assignments]}
-    validated_successors = reader._validated_assignment_successor_ids[reader_head]
-    assert v1_assignment["assignment_id"] in validated_successors
+    candidate_v3 = {"facet_assignments": [record for _digest, record in assignments_v3]}
+    validated_successors_v3 = reader._validated_assignment_successor_ids[reader_head_v3]
+    assert v1_assignment["assignment_id"] in validated_successors_v3
     assert filter_candidates_by_facets(
-        [candidate],
+        [candidate_v3],
         [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
         states=("proposed",),
-        taxonomy=current_taxonomy,
-        validated_successor_assignment_ids=validated_successors,
-    ) == [candidate]
+        taxonomy=current_taxonomy_v3,
+        validated_successor_assignment_ids=validated_successors_v3,
+    ) == []
+
+    # At the active v2 HEAD, the v2 successor is the effective current
+    # cardinality-one value. This proves history continuity without bypassing
+    # the explicit taxonomy-version boundary.
+    reader_head_v2, catalogue_v2 = reader._snapshot(v2_result.commit_sha, allow_v2=True)
+    current_taxonomy_v2 = reader._load_current_taxonomy(reader_head_v2, catalogue_v2)
+    assignments_v2 = reader._candidate_v2_facet_assignments(
+        reader_head_v2,
+        catalogue_v2,
+        current_taxonomy_v2,
+    )
+    candidate_v2 = {"facet_assignments": [record for _digest, record in assignments_v2]}
+    validated_successors_v2 = reader._validated_assignment_successor_ids[reader_head_v2]
+    assert filter_candidates_by_facets(
+        [candidate_v2],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        taxonomy=current_taxonomy_v2,
+        validated_successor_assignment_ids=validated_successors_v2,
+    ) == [candidate_v2]
 
 
 def test_v3_cardinality_one_cross_version_transition_rejects_changed_facet_definition() -> None:
