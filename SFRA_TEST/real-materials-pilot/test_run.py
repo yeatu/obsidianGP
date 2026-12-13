@@ -6,7 +6,34 @@ import runpy
 
 
 _RUNNER = Path(__file__).with_name("run.py")
-extract_json_section = runpy.run_path(str(_RUNNER))["extract_json_section"]
+_RUNNER_NAMESPACE = runpy.run_path(str(_RUNNER))
+extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
+validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
+PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
+
+
+def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
+    valid = "0123456789abcdef0123456789abcdef01234567"
+    assert validate_full_commit_sha(valid, "source SHA") == valid
+
+
+def test_validate_full_commit_sha_rejects_non_commit_refs_and_malformed_values() -> None:
+    invalid_values = (
+        "",
+        None,
+        "main",
+        "refs/heads/main",
+        "0123456789abcdef0123456789abcdef0123456",
+        "0123456789abcdef0123456789abcdef012345678",
+        "A" * 40,
+        "g" * 40,
+    )
+    for value in invalid_values:
+        try:
+            validate_full_commit_sha(value, "source SHA")
+        except PilotFailure:
+            continue
+        raise AssertionError(f"non-commit value accepted: {value!r}")
 
 
 def test_extract_json_section_uses_fence_newline_not_escaped_json_newline() -> None:
@@ -39,3 +66,168 @@ def test_extract_json_section_handles_crlf_comment_lines() -> None:
     parsed = extract_json_section(comment, "SFRA source content v1")
 
     assert parsed == payload
+
+
+def test_pilot_workflow_sparse_checkouts_keep_source_out_of_harness_checkout() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (
+        repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+
+    code_step_start = workflow.index(
+        "- name: Check out only the pilot harness and accepted SFRA runtime paths"
+    )
+    source_step_start = workflow.index(
+        "- name: Check out canonical source at the exact source SHA",
+        code_step_start,
+    )
+    code_step = workflow[code_step_start:source_step_start]
+
+    assert "sparse-checkout:" in code_step
+    assert "sparse-checkout-cone-mode: true" in code_step
+    sparse_start = code_step.index("sparse-checkout:")
+    sparse_end = code_step.index("sparse-checkout-cone-mode:", sparse_start)
+    sparse_paths = code_step[sparse_start:sparse_end]
+    assert "ГП/" not in sparse_paths
+
+    required_paths = (
+        ".github/workflows",
+        "SFRA_TEST/real-materials-pilot",
+        "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация",
+        "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source",
+        "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1",
+        "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1",
+        "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2",
+        "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1",
+    )
+    for path in required_paths:
+        assert path in code_step
+
+    assert 'test ! -e "ГП"' in workflow
+    assert 'git sparse-checkout list' in workflow
+
+    harness_job_start = workflow.index("  harness-tests:")
+    harness_checkout_start = workflow.index(
+        "- name: Check out only the pilot harness and workflow contract",
+        harness_job_start,
+    )
+    harness_python_start = workflow.index(
+        "- name: Set up Python",
+        harness_checkout_start,
+    )
+    harness_checkout = workflow[harness_checkout_start:harness_python_start]
+    assert "sparse-checkout:" in harness_checkout
+    assert "sparse-checkout-cone-mode: true" in harness_checkout
+    assert ".github" in harness_checkout
+    assert "SFRA_TEST/real-materials-pilot" in harness_checkout
+    assert "ГП/" not in harness_checkout
+    assert 'test ! -e "ГП"' in harness_checkout
+
+def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (
+        repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+
+    code_checkout = workflow.index(
+        "- name: Check out only the pilot harness and accepted SFRA runtime paths"
+    )
+    verify_code = workflow.index(
+        "- name: Verify the pinned code checkout before manual source checkout",
+        code_checkout,
+    )
+    setup = workflow.index(
+        "- name: Set up Python before manual source checkout", verify_code
+    )
+    install = workflow.index(
+        "- name: Install accepted SFRA runtime packages before manual source checkout",
+        setup,
+    )
+    gq_gate = workflow.index(
+        "- name: Verify the accepted gq-030 E2 fix before reading real materials",
+        install,
+    )
+    source_checkout = workflow.index(
+        "- name: Check out canonical source at the exact source SHA", gq_gate
+    )
+
+    assert code_checkout < verify_code < setup < install < gq_gate < source_checkout
+    for step_start, step_end in (
+        (setup, install),
+        (install, gq_gate),
+        (gq_gate, source_checkout),
+    ):
+        step = workflow[step_start:step_end]
+        assert "if: github.event_name == 'workflow_dispatch'" in step
+
+    for test_name in (
+        "partial_fallback_keeps_unique_full_name_anchor_in_32_document_index",
+        "partial_fallback_rejects_exact_name_above_rare_anchor_threshold",
+        "partial_fallback_does_not_promote_unique_title_case_word_without_full_name",
+        "unique_name_anchor_suppresses_unrelated_exact_group_candidates",
+        "partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents",
+    ):
+        assert test_name in workflow
+
+    code_preflight = workflow[verify_code:setup]
+    assert "test \"$(git rev-parse HEAD)\" = \"$CODE_SHA\"" in code_preflight
+    assert 'test ! -e "ГП"' in code_preflight
+    source_step = workflow[source_checkout:workflow.index(
+        "- name: Verify pinned code and source checkouts", source_checkout
+    )]
+    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "issues: write" not in workflow
+    assert "permissions: {}" in workflow
+
+    # Preserve the historical PR #505 path; manual-only preflight steps
+    # must not silently alter the existing one-shot acceptance route.
+    historical_condition = workflow[
+        workflow.index("github.event.pull_request.number == 505"):
+        workflow.index("github.event_name == 'workflow_dispatch'", workflow.index("github.event.pull_request.number == 505"))
+    ]
+    assert "github.event.pull_request.base.ref == 'main'" in historical_condition
+
+
+def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_shas() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (
+        repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+    readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
+
+    condition_start = workflow.index("    if: >-", workflow.index("  real-materials-pilot:"))
+    condition_end = workflow.index("    runs-on:", condition_start)
+    condition = workflow[condition_start:condition_end]
+
+    # The self-attested checkbox is necessary but not sufficient. The job-level
+    # gate requires an administrator to authorize this exact source snapshot
+    # and the exact code commit that supplies the workflow.
+    assert "inputs.confirm_read_only == true" in condition
+    assert (
+        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA == inputs.source_sha"
+        in condition
+    )
+    assert (
+        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA == github.sha"
+        in condition
+    )
+
+    validation_start = workflow.index(
+        "- name: Validate exact manual-dispatch inputs"
+    )
+    code_checkout = workflow.index(
+        "- name: Check out only the pilot harness and accepted SFRA runtime paths"
+    )
+    source_checkout = workflow.index(
+        "- name: Check out canonical source at the exact source SHA"
+    )
+    validation = workflow[validation_start:code_checkout]
+    assert validation_start < code_checkout < source_checkout
+    assert "AUTHORIZED_SOURCE_SHA:" in validation
+    assert "AUTHORIZED_CODE_SHA:" in validation
+    assert 'test "$AUTHORIZED_SOURCE_SHA" = "$SOURCE_SHA"' in validation
+    assert 'test "$AUTHORIZED_CODE_SHA" = "$CODE_SHA"' in validation
+
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA" in readme
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA" in readme
+    assert "the real-materials job is skipped; no" in readme

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -15,6 +16,15 @@ from types import SimpleNamespace
 
 class PilotFailure(RuntimeError):
     pass
+
+
+_FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def validate_full_commit_sha(value: str, label: str) -> str:
+    if not isinstance(value, str) or _FULL_COMMIT_SHA_RE.fullmatch(value) is None:
+        raise PilotFailure(f"{label} must be a full lowercase 40-character commit SHA")
+    return value
 
 
 def git(root: Path, *args: str) -> str:
@@ -616,12 +626,18 @@ def main():
 
     source_git = args.source_git_root.resolve(strict=True)
     source_root = args.source_root.resolve(strict=True)
-    source_sha = os.environ["SFRA_SOURCE_SHA"]
-    code_sha = os.environ["SFRA_CODE_SHA"]
+    source_sha = validate_full_commit_sha(os.environ["SFRA_SOURCE_SHA"], "source SHA")
+    code_sha = validate_full_commit_sha(os.environ["SFRA_CODE_SHA"], "code SHA")
     run_id = os.environ["SFRA_RUN_ID"]
 
-    if len(source_sha) != 40 or len(code_sha) != 40:
-        raise PilotFailure("source/code SHA is not a full commit SHA")
+    code_git = Path.cwd().resolve(strict=True)
+    if git(code_git, "rev-parse", "HEAD") != code_sha:
+        raise PilotFailure("code checkout differs from pinned code SHA")
+    if git(code_git, "remote", "get-url", "origin") not in {
+        "https://github.com/yeatu/obsidianGP",
+        "https://github.com/yeatu/obsidianGP.git",
+    }:
+        raise PilotFailure("code origin is not the canonical repository")
     if git(source_git, "rev-parse", "HEAD") != source_sha:
         raise PilotFailure("source checkout differs from pinned base SHA")
     if source_root != source_git / "ГП":
