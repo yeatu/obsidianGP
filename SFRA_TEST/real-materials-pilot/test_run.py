@@ -27,7 +27,8 @@ def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(
     tracked.write_text("# tracked" + chr(10), encoding="utf-8")
     ignored.write_text("# ignored" + chr(10), encoding="utf-8")
     pinned_sha = "a" * 40
-    monkeypatch.setitem(_RUNNER_NAMESPACE, "git", lambda *_args: pinned_sha)
+    validator = _RUNNER_NAMESPACE["validate_pinned_markdown_inventory"]
+    monkeypatch.setitem(validator.__globals__, "git", lambda *_args: pinned_sha)
 
     with pytest.raises(PilotFailure, match="differs from the pinned source Git tree"):
         _RUNNER_NAMESPACE["validate_pinned_markdown_inventory"](
@@ -70,7 +71,7 @@ def test_list_markdown_files_preflights_document_size_before_content_read(
     source_root = tmp_path / "ГП"
     source_root.mkdir()
     (source_root / "oversized.md").write_bytes(b"x" * 9)
-    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_MARKDOWN_DOCUMENT_BYTES", 8)
+    monkeypatch.setitem(list_markdown_files.__globals__, "_MAX_MARKDOWN_DOCUMENT_BYTES", 8)
 
     with pytest.raises(PilotFailure, match="configured byte limit"):
         list_markdown_files(source_root)
@@ -89,6 +90,9 @@ def test_list_markdown_files_stops_directory_scan_at_entry_budget(
             self.name = f"entry-{index}"
             self.path = str(source_root / self.name)
 
+        def is_symlink(self) -> bool:
+            return False
+
     class FakeScan:
         def __enter__(self):
             return self
@@ -101,7 +105,7 @@ def test_list_markdown_files_stops_directory_scan_at_entry_budget(
                 consumed.append(index)
                 yield FakeEntry(index)
 
-    monkeypatch.setitem(_RUNNER_NAMESPACE, "_MAX_SOURCE_TREE_ENTRIES", 2)
+    monkeypatch.setitem(list_markdown_files.__globals__, "_MAX_SOURCE_TREE_ENTRIES", 2)
     monkeypatch.setattr(_RUNNER_NAMESPACE["os"], "scandir", lambda _path: FakeScan())
 
     with pytest.raises(PilotFailure, match="configured entry limit"):
@@ -383,7 +387,7 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     indexer = ModuleType("sfra_indexer")
     indexer.__path__ = []
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
-    indexer.read_markdown_file = lambda _path: "# one\n"
+    indexer.read_vault_markdown_file = lambda _root, _path: "# one\\n"
     indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "final-node-id"}
     identity = ModuleType("sfra_indexer.identity")
     identity.deterministic_node_id = lambda _namespace, _node: "base-node-id"
@@ -394,7 +398,8 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     def unexpected_reenumeration(_root):
         raise AssertionError("preflight Markdown inventory must be reused")
 
-    monkeypatch.setitem(_RUNNER_NAMESPACE, "list_markdown_files", unexpected_reenumeration)
+    scan_function = _RUNNER_NAMESPACE["scan_node_id_collisions"]
+    monkeypatch.setitem(scan_function.__globals__, "list_markdown_files", unexpected_reenumeration)
     result = _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
 
     assert result["documents"] == 1
