@@ -4604,3 +4604,348 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
+    state: str,
+) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-unsupported-predecessor-proposal")
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshot_count = len(port.snapshots)
+    before_snapshot = dict(port.snapshots[before_head])
+    sidecar = json.loads(before_snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    lineage_root_bytes = before_snapshot[sidecar["lineage_root_path"]]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        before_head,
+        lineage_root_bytes,
+    )
+    assert lineage.assignment_event_count == 1
+    assert lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
+
+    invalid = dict(proposal)
+    invalid["state"] = state
+    invalid["supersedes"] = proposal["assignment_id"]
+    invalid["assignment_id"] = logical_record_id(invalid, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate v3"):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                invalid,
+                f"store-v3-unsupported-predecessor-{state}",
+                actor_type="assistant",
+                actor_id="model",
+            )
+        )
+
+    assert port.head == before_head == proposed.commit_sha
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.snapshots[before_head] == before_snapshot
+    after_lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        before_head,
+        lineage_root_bytes,
+    )
+    assert after_lineage.assignment_event_count == 1
+    assert after_lineage.get_reviewed_successor_reference(proposal["assignment_id"]) is None
+
+
+def test_v3_store_rejects_lineage_sidecar_not_anchored_to_exact_event_ledger_head(
+    stale_field: str,
+) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(taxonomy_sha)
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, f"store-v3-stale-lineage-anchor-{stale_field}-proposal")
+    )
+    prior_sidecar = port.read_file(
+        proposed.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    assert prior_sidecar is not None
+
+    interaction = store.append_record_v3(
+        **_append_args(
+            f"store-v3-stale-lineage-anchor-{stale_field}-interaction",
+            sample_interaction("advance EventLedger while retaining assignment lineage"),
+        )
+    )
+    current_sidecar = port.read_file(
+        interaction.commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    )
+    current_event_head = port.read_file(interaction.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    assert current_sidecar is not None
+    assert current_event_head is not None
+    current_sidecar_object = json.loads(current_sidecar)
+    current_event_head_object = json.loads(current_event_head)
+    assert current_sidecar_object["event_count"] == 2
+    assert current_sidecar_object["event_ledger_root_sha256"] == current_event_head_object["root_sha256"]
+
+    # Build a new immutable descendant whose sidecar is individually valid
+    # JSON but is no longer anchored to the descendant's exact EventLedger.
+    stale_sidecar = dict(current_sidecar_object)
+    if stale_field == "event_count":
+        stale_sidecar["event_count"] = 1
+    elif stale_field == "assignment_event_count":
+        assert stale_sidecar["assignment_event_count"] == 1
+        # This remains schema-valid and within the EventLedger count (2), but
+        # disagrees with the immutable lineage B+ root's actual count (1).
+        stale_sidecar["assignment_event_count"] = 2
+    elif stale_field == "event_ledger_root_sha256":
+        expected_root = stale_sidecar["event_ledger_root_sha256"]
+        stale_sidecar["event_ledger_root_sha256"] = (
+            "sha256:" + ("0" * 64 if expected_root != "sha256:" + ("0" * 64) else "1" * 64)
+        )
+    stale_sidecar_bytes = canonical_json_bytes(stale_sidecar)
+    descendant_updates = {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: stale_sidecar_bytes}
+    if stale_field == "lineage_root_content":
+        # Keep the sidecar itself unchanged and replace only the immutable root
+        # blob at its canonical path, proving the SHA-256 content binding.
+        lineage_root_path = current_sidecar_object["lineage_root_path"]
+        original_root_bytes = port.read_file(interaction.commit_sha, lineage_root_path)
+        assert isinstance(original_root_bytes, bytes)
+        stale_sidecar_bytes = current_sidecar
+        descendant_updates = {lineage_root_path: original_root_bytes + b" "}
+    stale_descendant = port.commit_files(
+        descendant_updates,
+        expected_head=interaction.commit_sha,
+        message=f"synthetic descendant with stale lineage {stale_field}",
+    )
+    assert stale_descendant != interaction.commit_sha
+    assert port.read_file(interaction.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == current_sidecar
+    assert port.read_file(stale_descendant, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) == stale_sidecar_bytes
+    if stale_field == "lineage_root_content":
+        assert port.read_file(interaction.commit_sha, lineage_root_path) == original_root_bytes
+        assert port.read_file(stale_descendant, lineage_root_path) == original_root_bytes + b" "
+
+    # The independent public read-only Auditor must enforce the same exact
+    # EventLedger anchor, not merely the append path.
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="lineage HEAD/root validation failed",
+    ):
+        audit_event_ledger_stream(
+            port,
+            stale_descendant,
+            page_size=1,
+        )
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(MemoryStoreError, match="lineage sidecar failed exact-head validation"):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                f"store-v3-stale-lineage-anchor-{stale_field}-must-not-commit",
+                sample_interaction("reject stale assignment lineage anchor before writing"),
+            )
+        )
+    assert port.head == stale_descendant
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_writer_concurrent_same_idempotency_key_becomes_exact_replay() -> None:
+    event_id = "store-v3-concurrent-same-event"
+    record = sample_interaction("identical competing v3 interaction payload")
+
+    class ConcurrentSameV3EventPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.inject_competing_append = True
+            self.competing_result = None
+            self.commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            self.commit_attempts += 1
+            if self.inject_competing_append:
+                self.inject_competing_append = False
+                self.competing_result = MemoryStore(self).append_record_v3(
+                    **_append_args(event_id, record)
+                )
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ConcurrentSameV3EventPort())
+    replay = MemoryStore(port).append_record_v3(**_append_args(event_id, record))
+
+    assert port.competing_result is not None
+    assert port.competing_result.idempotent_replay is False
+    assert port.competing_result.sequence == 1
+    assert replay.idempotent_replay is True
+    assert replay.sequence == port.competing_result.sequence
+    assert replay.commit_sha == port.competing_result.commit_sha == port.head
+    assert replay.event_sha256 == port.competing_result.event_sha256
+    assert replay.object_sha256 == port.competing_result.object_sha256
+    assert port.commit_attempts == 2  # winner and stale attempt; replay commits nothing
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+    assert port.force_used is False
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        replay.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 1
+    assert audited.event_record_file_count == 1
+    assert audited.orphan_event_record_count == 0
+    assert audited.catalogue_object_files_verified == 1
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 1,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+
+
+def test_v3_writer_exhausts_retry_budget_without_partial_loser_commit() -> None:
+    class ContinuouslyCompetingV3AppendPort(FakeGitDataPort):
+        def __init__(self):
+            super().__init__()
+            self.races_remaining = 2
+            self.in_competitor_commit = False
+            self.competitor_results = []
+            self.original_commit_attempts = 0
+            self.competitor_commit_attempts = 0
+
+        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+            if self.in_competitor_commit:
+                self.competitor_commit_attempts += 1
+                return super().commit_files(
+                    updates,
+                    expected_head=expected_head,
+                    message=message,
+                    branch=branch,
+                )
+
+            self.original_commit_attempts += 1
+            if self.races_remaining:
+                winner_number = len(self.competitor_results) + 1
+                self.races_remaining -= 1
+                self.in_competitor_commit = True
+                try:
+                    winner = MemoryStore(self).append_record_v3(
+                        **_append_args(
+                            f"store-v3-retry-exhaustion-winner-{winner_number}",
+                            sample_interaction(
+                                f"concurrent v3 writer {winner_number} wins this retry"
+                            ),
+                        )
+                    )
+                    self.competitor_results.append(winner)
+                finally:
+                    self.in_competitor_commit = False
+
+            # Each competitor has advanced the real branch HEAD. The original
+            # v3 writer now reaches the normal exact-head guard with a stale SHA.
+            return super().commit_files(
+                updates,
+                expected_head=expected_head,
+                message=message,
+                branch=branch,
+            )
+
+    port = _candidate_port(ContinuouslyCompetingV3AppendPort())
+    losing_event_id = "store-v3-retry-exhaustion-loser"
+
+    with pytest.raises(
+        BranchConflict,
+        match="memory branch changed during each bounded candidate v3 write attempt",
+    ):
+        MemoryStore(port, max_retries=2).append_record_v3(
+            **_append_args(
+                losing_event_id,
+                sample_interaction("v3 writer must not partially persist this record"),
+            )
+        )
+
+    assert [result.sequence for result in port.competitor_results] == [1, 2]
+    assert [result.event_id for result in port.competitor_results] == [
+        "store-v3-retry-exhaustion-winner-1",
+        "store-v3-retry-exhaustion-winner-2",
+    ]
+    assert port.competitor_results[0].commit_sha != port.competitor_results[1].commit_sha
+    assert port.competitor_results[-1].commit_sha == port.head
+    assert port.original_commit_attempts == 2
+    assert port.competitor_commit_attempts == 2
+    assert port.races_remaining == 0
+    assert port.commits == 2
+    assert len(port.snapshots) == 3
+    assert port.force_used is False
+
+    snapshot = port.snapshots[port.head]
+    head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH])
+    assert head["event_count"] == 2
+    assert head["sequence"] == 2
+    assert head["event_sha256"] == port.competitor_results[-1].event_sha256
+    assert head["previous_event_sha256"] == port.competitor_results[0].event_sha256
+
+    persisted_events = [
+        json.loads(snapshot[event_record_path(result.event_sha256)])
+        for result in port.competitor_results
+    ]
+    assert [event["event_id"] for event in persisted_events] == [
+        result.event_id for result in port.competitor_results
+    ]
+    assert [event["sequence"] for event in persisted_events] == [1, 2]
+    assert persisted_events[1]["previous_event_sha256"] == content_digest(
+        canonical_json_bytes(persisted_events[0])
+    )
+    assert losing_event_id not in {event["event_id"] for event in persisted_events}
+
+    persisted_catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert persisted_catalogue["generation"] == 2
+    assert persisted_catalogue["event_head"]["sequence"] == 2
+    assert persisted_catalogue["event_head"]["event_id"] == persisted_events[1]["event_id"]
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == port.head
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.event_record_file_count == 2
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_payload_chunk_file_count is None
+    assert audited.catalogue_object_files_verified == 2
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 0,
+        "interaction_records": 2,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
