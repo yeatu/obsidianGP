@@ -935,3 +935,74 @@ def test_lineage_head_and_root_schema_versions_must_match(
             match="HEAD and root schema versions do not match",
         ):
             validate_facet_assignment_lineage_version_pair(head, raw_root)
+
+
+def test_duplicate_successor_replay_rejected_after_group_advances() -> None:
+    index = make_index()
+    parent_id = sha(b"stale-successor-parent-id")
+    parent_sha = sha(b"stale-successor-parent-object")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-stale-successor",
+        "role",
+    )
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"stale-successor-parent-event"),
+        assignment_sha256=parent_sha,
+        assignment_id=parent_id,
+        cardinality_group_key=group_key,
+    )
+
+    successor_id = sha(b"stale-successor-first-id")
+    successor_sha = sha(b"stale-successor-first-object")
+    first_successor_ref_event = sha(b"stale-successor-first-event")
+    assert index.append_assignment_event(
+        sequence=2,
+        event_sha256=first_successor_ref_event,
+        assignment_sha256=successor_sha,
+        assignment_id=successor_id,
+        predecessor_assignment_id=parent_id,
+        cardinality_group_key=group_key,
+        review_decision=True,
+    )
+    first_successor_reference = index.get_assignment_reference(successor_id)
+    assert first_successor_reference is not None
+    assert index.get_cardinality_representative(group_key) == first_successor_reference
+
+    latest_id = sha(b"stale-successor-latest-id")
+    latest_sha = sha(b"stale-successor-latest-object")
+    assert index.append_assignment_event(
+        sequence=3,
+        event_sha256=sha(b"stale-successor-latest-event"),
+        assignment_sha256=latest_sha,
+        assignment_id=latest_id,
+        predecessor_assignment_id=successor_id,
+        cardinality_group_key=group_key,
+        review_decision=True,
+    )
+    latest_reference = index.get_assignment_reference(latest_id)
+    assert latest_reference is not None
+    assert latest_reference.sequence == 3
+    assert index.get_cardinality_representative(group_key) == latest_reference
+
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="a proposed assignment can have only one reviewed successor",
+    ):
+        index.append_assignment_event(
+            sequence=4,
+            event_sha256=sha(b"stale-successor-replayed-old-event"),
+            assignment_sha256=successor_sha,
+            assignment_id=successor_id,
+            predecessor_assignment_id=parent_id,
+            cardinality_group_key=group_key,
+            review_decision=True,
+        )
+
+    assert index.get_reviewed_successor_reference(parent_id) == first_successor_reference
+    assert index.get_cardinality_representative(group_key) == latest_reference
+    assert index.assignment_event_count == 3
+    assert index.assignment_id_count == 3
+    assert index.successor_edge_count == 2
+    assert index.reviewed_successor_count == 2
