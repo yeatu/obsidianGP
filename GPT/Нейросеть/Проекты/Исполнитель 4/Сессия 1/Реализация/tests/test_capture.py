@@ -693,8 +693,15 @@ def test_preview_rejects_bytes_subclass_before_content_validation() -> None:
         preview_computation_artifact(request, LyingBytes(payload))
 
 
-def test_preview_bounds_untrusted_request_mapping_before_schema_validation() -> None:
+def test_preview_bounds_untrusted_request_mapping_before_schema_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    # Keep this regression focused on the item-count ceiling; the separate
+    # byte-preflight tests exercise the normal request-size budget.
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 4 * 1024 * 1024)
 
     class OversizedRequest(Mapping):
         def __init__(self) -> None:
@@ -725,14 +732,17 @@ def test_batch_preview_bounds_sequence_with_underreported_length() -> None:
     from collections.abc import Sequence
 
     payload = b"batch item"
-    request = build_computation_artifact_request(
-        request_id="batch-bounded",
-        artifact_kind="other",
-        source_binding=_source_binding(),
-        producer={"component": "fixture", "version": "1"},
-        payload_bytes=payload,
-        media_type="application/octet-stream",
-    )
+    requests = [
+        build_computation_artifact_request(
+            request_id=f"batch-bounded-{index}",
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1"},
+            payload_bytes=payload,
+            media_type="application/octet-stream",
+        )
+        for index in range(101)
+    ]
 
     class ManyArtifacts(Sequence):
         def __init__(self) -> None:
@@ -745,7 +755,7 @@ def test_batch_preview_bounds_sequence_with_underreported_length() -> None:
             if index >= 101:
                 raise IndexError
             self.read += 1
-            return (request, payload)
+            return (requests[index], payload)
 
     artifacts = ManyArtifacts()
     with pytest.raises(CaptureError, match="artifact batch must contain between 1 and 100 items"):
@@ -794,7 +804,7 @@ def test_write_inbox_rejects_oversized_existing_payload_before_reading(
 def test_capture_request_streaming_size_guard_rejects_oversized_metadata() -> None:
     with pytest.raises(
         CaptureError,
-        match="write request exceeds the configured size limit",
+        match="producer exceeds the configured size limit",
     ):
         build_computation_artifact_request(
             request_id="capture-request-oversized-producer-version",
@@ -1201,7 +1211,7 @@ def test_capture_mapping_rejects_oversized_key_before_value_lookup(
     supplied = UntrustedMapping()
     with pytest.raises(
         CaptureError,
-        match="source_binding is not a safe bounded mapping",
+        match="source_binding exceeds the configured size limit",
     ):
         _source_binding(supplied)
 
