@@ -7323,39 +7323,90 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
-def test_v3_high_level_interaction_append_uses_builtin_list_storage(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "inline_threshold",
+    [1, 1024 * 1024],
+    ids=["chunked-path", "inline-path"],
+)
+@pytest.mark.parametrize(
+    "container_location",
+    [
+        "entries-list",
+        "entry-object",
+        "nested-attachments-list",
+        "nested-attachment-object",
+    ],
+)
+def test_v3_interaction_container_subclasses_are_rejected_consistently(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_threshold: int,
+    container_location: str,
+) -> None:
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
-
-    class HostileList(list):
-        iteration_called = False
-        item_reads = 0
-
-        def __iter__(self):
-            self.iteration_called = True
-            raise AssertionError("streaming encoder must not dispatch to list subclass iteration")
-
-        def __getitem__(self, index):
-            self.item_reads += 1
-            raise AssertionError("streaming encoder must not dispatch to list subclass indexing")
-
-    interaction = sample_interaction(content="bounded list subclass regression")
-    entries = HostileList(interaction["entries"])
-    interaction["entries"] = entries
-    port = _candidate_port()
-
-    result = MemoryStore(port).append_interaction_record_v3(
-        interaction,
-        event_id="store-v3-hostile-list-traversal",
-        actor_type="user",
-        actor_id="synthetic-test",
-        created_at=interaction["created_at"],
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_INLINE_INTERACTION_BYTES",
+        inline_threshold,
     )
 
-    assert result.sequence == 1
-    assert entries.iteration_called is False
-    assert entries.item_reads == 0
+    class HostileList(list):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("container validation must not dispatch to list subclass iteration")
+
+        def __getitem__(self, index):
+            raise AssertionError("container validation must not dispatch to list subclass indexing")
+
+    class HostileDict(dict):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("container validation must not dispatch to dict subclass iteration")
+
+        def items(self):
+            raise AssertionError("container validation must not dispatch to dict subclass items")
+
+    interaction = sample_interaction(content="bounded subclass parity")
+    entry = dict(interaction["entries"][0])
+    if container_location == "entries-list":
+        interaction["entries"] = HostileList(interaction["entries"])
+    elif container_location == "entry-object":
+        interaction["entries"] = [HostileDict(entry)]
+    elif container_location == "nested-attachments-list":
+        entry["attachments"] = HostileList([
+            {"media_type": "image/png", "reference": "attachment:synthetic"}
+        ])
+        interaction["entries"] = [entry]
+    else:
+        entry["attachments"] = [HostileDict({
+            "media_type": "image/png",
+            "reference": "attachment:synthetic",
+        })]
+        interaction["entries"] = [entry]
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-container-subclass-{inline_threshold}-{container_location}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert HostileList.iteration_calls == 0
+    assert HostileDict.iteration_calls == 0
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
     from sfra_memory import store as store_module
@@ -7381,34 +7432,6 @@ def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None
 
     assert HostileStringKey.comparison_calls == 0
 
-def test_v3_inline_interaction_append_rejects_hostile_list_without_iteration() -> None:
-    from sfra_memory.canonical import CanonicalizationError
-
-    class HostileList(list):
-        iteration_calls = 0
-
-        def __iter__(self):
-            type(self).iteration_calls += 1
-            raise AssertionError("event routing must not dispatch to list subclass iteration")
-
-    interaction = sample_interaction(content="bounded inline subclass regression")
-    entries = HostileList(interaction["entries"])
-    interaction["entries"] = entries
-    port = _candidate_port()
-
-    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
-        MemoryStore(port).append_interaction_record_v3(
-            interaction,
-            event_id="store-v3-inline-hostile-list-routing",
-            actor_type="user",
-            actor_id="synthetic-test",
-            created_at=interaction["created_at"],
-        )
-
-    assert HostileList.iteration_calls == 0
-    assert port.commits == 0
-    assert len(port.snapshots) == 1
-
 def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
     from sfra_memory.canonical import (
         CanonicalizationError,
@@ -7431,7 +7454,21 @@ def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
             pass
 
 
-@pytest.mark.parametrize("mutation_kind", ["mapping", "sequence"], ids=["mapping-key-deletion", "sequence-shrink"])
+@pytest.mark.parametrize(
+    "pass_number",
+    [1, 2],
+    ids=["size-and-digest-pass", "chunk-build-pass"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["mapping-delete", "sequence-shrink", "mapping-add", "sequence-append"],
+    ids=[
+        "mapping-key-deletion",
+        "sequence-shrink",
+        "mapping-key-addition",
+        "sequence-append",
+    ],
+)
 def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before_commit(
     pass_number: int,
     mutation_kind: str,
@@ -7453,16 +7490,20 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
             yield from iterator
             return
 
-        # The first fragment is the entries array opener. For a mapping,
-        # the second fragment is emitted only after its sorted key snapshot
-        # has been captured. Mutate the caller-owned input while the encoder
-        # is suspended so it exercises a real first/second-pass race.
+        # The first fragment is the entries array opener. For mappings, the
+        # second fragment arrives after the key snapshot; for lists, the
+        # opener is emitted after the initial item count has been captured.
         yield next(iterator)
-        if mutation_kind == "mapping":
+        if mutation_kind.startswith("mapping-"):
             yield next(iterator)
-            value[0].pop("speaker_id")
-        else:
+            if mutation_kind == "mapping-delete":
+                value[0].pop("speaker_id")
+            else:
+                value[0]["late_field"] = "added after key snapshot"
+        elif mutation_kind == "sequence-shrink":
             value.clear()
+        else:
+            value.append(dict(value[0]))
         yield from iterator
 
     monkeypatch.setattr(
