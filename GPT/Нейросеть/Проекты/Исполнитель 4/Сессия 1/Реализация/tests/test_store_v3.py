@@ -7079,3 +7079,32 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(3000):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+    expected = canonical_json_bytes(value)
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == expected
+
+
+def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(CanonicalizationError, match="circular JSON container reference"):
+        list(store_module._iter_canonical_json_bytes(cyclic, maximum_bytes=20 * 1024 * 1024))
