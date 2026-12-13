@@ -345,7 +345,7 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
     entry["content"] = "x" * 300_000
     entries = [entry]
     interaction["entries"] = entries
-    original_encoder = store_module._iter_canonical_json_bytes
+    original_streamer = store_module._iter_candidate_v3_interaction_entries_json
     calls = 0
 
     def mutate_real_entry_between_passes(value, **kwargs):
@@ -353,13 +353,14 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
         if value is entries:
             calls += 1
             if calls == 2:
-                # Mutate the actual builtin dict without changing encoded length.
+                # Mutate the actual builtin dict without changing encoded length
+                # immediately before the second bounded stream (chunk building).
                 entry["content"] = "y" * len(entry["content"])
-        yield from original_encoder(value, **kwargs)
+        yield from original_streamer(value, **kwargs)
 
     monkeypatch.setattr(
         store_module,
-        "_iter_canonical_json_bytes",
+        "_iter_candidate_v3_interaction_entries_json",
         mutate_real_entry_between_passes,
     )
 
@@ -380,7 +381,6 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
-
 
 def test_v3_high_level_interaction_preflights_single_field_before_nfc_scan(monkeypatch):
     from sfra_memory import store as store_module
