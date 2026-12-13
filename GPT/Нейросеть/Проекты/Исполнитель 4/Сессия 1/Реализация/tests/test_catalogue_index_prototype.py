@@ -952,3 +952,43 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+def test_pinned_reader_rejects_noncanonical_content_addressed_root_and_nodes() -> None:
+    values = [digest_for(1)]
+    ordered, membership, root_bytes = build_catalogue_indexes(values)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="root descriptor is not canonical JSON",
+    ):
+        PersistentCatalogueIndexReader(
+            InMemoryPinnedReadPort({}),
+            "a" * 40,
+            b" " + root_bytes,
+        )
+
+    root = json.loads(root_bytes)
+    original_node = ordered.nodes[ordered.root.sha256]
+    noncanonical_node = b" " + original_node
+    noncanonical_digest = content_digest(noncanonical_node)
+    root["ordered_root"]["sha256"] = noncanonical_digest
+    updated_root_bytes = canonical_json_bytes(root)
+
+    files: dict[str, bytes] = {}
+    for digest, raw in membership.nodes.items():
+        files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+    files[
+        INDEX_NODE_PATH_PREFIX + noncanonical_digest.split(":", 1)[1] + ".json"
+    ] = noncanonical_node
+
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "b" * 40,
+        updated_root_bytes,
+    )
+    with pytest.raises(
+        CatalogueIndexError,
+        match="catalogue index node is not canonical JSON",
+    ):
+        reader.page(0, 1)
