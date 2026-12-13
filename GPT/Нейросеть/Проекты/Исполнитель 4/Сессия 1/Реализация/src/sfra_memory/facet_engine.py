@@ -422,13 +422,14 @@ def validate_assignment_reopen_transition(
     actor_id: str,
     event_created_at: str,
 ) -> None:
-    """Require a new proposal to explicitly continue after a terminal predecessor.
+    """Require a proposal successor to continue one exact assignment lineage.
 
-    A rejected or superseded assignment releases a cardinality-one slot. The
-    next proposal links to that terminal record so the append-only lineage
-    preserves the complete slot history without scanning the catalogue.
+    A repeated same-value proposal links to the current active assignment so
+    cardinality-one history remains a single bounded chain. After a rejected
+    or superseded terminal record, a new proposal may reopen the same slot with
+    a different value. In both cases the append-only predecessor edge is exact.
     """
-    assignment = _mapping(assignment, "reopened assignment")
+    assignment = _mapping(assignment, "successor proposal")
     if assignment.get("state") != "proposed" or assignment.get("supersedes") is None:
         return
 
@@ -446,7 +447,7 @@ def validate_assignment_reopen_transition(
         or assignment.get("review") is not None
     ):
         raise FacetValidationError(
-            "reopened facet proposal has invalid predecessor or proposal provenance"
+            "successor facet proposal has invalid predecessor or proposal provenance"
         )
 
     prior = [
@@ -457,9 +458,11 @@ def validate_assignment_reopen_transition(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
         None,
     )
-    if parent is None or parent.get("state") not in {"rejected", "superseded"}:
+    if parent is None or parent.get("state") not in {
+        "proposed", "confirmed", "disputed", "rejected", "superseded",
+    }:
         raise FacetValidationError(
-            "a new proposal may only follow an existing rejected or superseded assignment"
+            "successor proposal must reference an existing earlier assignment"
         )
     if (
         parent.get("target") != assignment.get("target")
@@ -467,11 +470,18 @@ def validate_assignment_reopen_transition(
         or parent.get("facet_id") != assignment.get("facet_id")
     ):
         raise FacetValidationError(
-            "reopened facet proposal must preserve the predecessor target, taxonomy and facet"
+            "successor proposal must preserve the predecessor target, taxonomy and facet"
+        )
+    if (
+        parent.get("state") in {"proposed", "confirmed", "disputed"}
+        and parent.get("value") != assignment.get("value")
+    ):
+        raise FacetValidationError(
+            "successor proposal cannot change an active cardinality-one value"
         )
     if any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError(
-            "a terminal assignment can have only one successor proposal"
+            "an assignment can have only one successor"
         )
 
 def facet_descendants(
