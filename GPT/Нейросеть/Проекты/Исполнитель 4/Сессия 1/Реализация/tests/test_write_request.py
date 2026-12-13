@@ -648,7 +648,7 @@ def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(tmp_pat
 
     with pytest.raises(
         MemoryWriteRequestError,
-        match="inbox input could not be opened safely",
+        match="inbox input could not be opened or read safely",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=16)
 
