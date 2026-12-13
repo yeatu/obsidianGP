@@ -2138,3 +2138,37 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert fake.calls == []
     assert api_budget.used == 1
     assert tree_budget.used == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"value":1,"value":1}',
+            id="duplicate-json-key",
+        ),
+    ],
+)
+def test_gitdata_response_parser_normalizes_ambiguous_and_over_limit_json(
+    monkeypatch,
+    raw: bytes,
+) -> None:
+    fake = FakeGitHubApi()
+    response = FakeResponse({})
+    response.raw = raw
+    monkeypatch.setattr(fake, "urlopen", lambda _request, timeout: response)
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        GitDataError,
+        match="GitHub returned an invalid JSON response or exceeded parser bounds",
+    ):
+        port._request("GET", "/synthetic/parser-bound")

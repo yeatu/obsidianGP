@@ -57,8 +57,10 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
         )
     except InboxPlanError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise InboxPlanError(
+            "rejection record is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
     if not isinstance(value, dict):
         raise InboxPlanError("rejection record must be a JSON object")
     expected_fields = {
