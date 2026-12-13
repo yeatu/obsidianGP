@@ -4363,6 +4363,72 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
     ["missing", "null", "mismatched", "valid"],
     ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash", "valid-entity-relation-revision"],
 )
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+@pytest.mark.parametrize(
+    "hash_case",
+    ["missing", "null", "mismatched"],
+    ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash"],
+)
+def test_v3_reader_binds_typed_registry_assignments_to_exact_revision(
+    target_type: str,
+    hash_case: str,
+    monkeypatch,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port, store, taxonomy_sha, target_record, target_id, correct_hash = (
+        _prepare_v3_typed_assignment_target(target_type)
+    )
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:06:00Z",
+    )
+    assignment["target"].update({
+        "target_type": target_type,
+        "target_id": target_id,
+    })
+    if hash_case == "mismatched":
+        assignment["target"]["content_hash"] = "sha256:" + ("f" * 64)
+    elif hash_case == "null":
+        assignment["target"]["content_hash"] = None
+    else:
+        assignment["target"].pop("content_hash", None)
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    # Model an immutable historical assignment that predates the V3 strict
+    # writer contract. The Reader must still enforce every non-null hash.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_entity_registry_append",
+        lambda *_args, **_kwargs: None,
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            f"content-hash-reader-{target_type}-{hash_case}",
+        )
+    )
+    reader = MemoryReader(port)
+
+    if hash_case == "mismatched":
+        with pytest.raises(
+            MemoryReadError,
+            match=rf"v2 {target_type} facet assignment content hash does not match an exact Registry revision",
+        ):
+            reader.list_entity_registry(commit_sha=appended.commit_sha)
+        return
+
+    snapshot = reader._entity_registry_snapshot(appended.commit_sha)
+    attached = [
+        item
+        for item in snapshot["item_by_record_id"].values()
+        if assignment in item["facet_assignments"]
+    ]
+    assert len(attached) == 1
+    assert attached[0]["record"]["record_id"] == target_record["record_id"]
+    assert attached[0]["object_sha256"] == correct_hash
+
+
 def test_v3_auditor_preserves_legacy_optional_target_hash_and_rejects_mismatch(
     target_type: str,
     hash_case: str,
