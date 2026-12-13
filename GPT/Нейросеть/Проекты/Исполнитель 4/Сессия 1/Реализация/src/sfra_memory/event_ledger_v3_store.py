@@ -696,14 +696,24 @@ def _prepare_payload(
                 raise MemoryStoreError(
                     "additional payload bytes conflict with the immutable indexed chunk"
                 )
-        if transcript_projector is not None and isinstance(chunk, bytes):
-            transcript_projector.feed(chunk)
         return chunk
+
+    def project_verified_manifest_part(part: Any, chunk: bytes) -> None:
+        # Project only after the manifest verifier has confirmed this exact
+        # part's declared size and SHA-256. The aggregate digest is still
+        # checked before the prepared payload can reach any commit planning.
+        if transcript_projector is not None:
+            transcript_projector.feed(chunk)
 
     try:
         verify_payload_chunk_manifest(
             parsed,
             read_part=read_manifest_part,
+            on_verified_part=(
+                project_verified_manifest_part
+                if transcript_projector is not None
+                else None
+            ),
         )
         if transcript_projector is not None:
             transcript_projector.finish()

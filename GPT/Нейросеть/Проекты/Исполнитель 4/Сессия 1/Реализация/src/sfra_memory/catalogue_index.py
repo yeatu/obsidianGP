@@ -608,9 +608,9 @@ class PersistentBPlusTree:
             or start < 0
             or type(limit) is not int
             or limit < 1
-            or limit > self.max_page_entries
+            or limit > MAX_PAGE_ENTRIES
         ):
-            raise CatalogueIndexError("page start/limit are invalid or exceed the root's bounded page size")
+            raise CatalogueIndexError("page start/limit are invalid or exceed the bounded page size")
         result: list[tuple[int | str, str]] = []
         self._collect(self.root, start, limit, result)
         return result
