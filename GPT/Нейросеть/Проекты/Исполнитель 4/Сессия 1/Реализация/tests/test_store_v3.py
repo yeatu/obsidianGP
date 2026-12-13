@@ -7793,6 +7793,95 @@ def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid
     assert actual == expected
 
 
+def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_snapshot() -> None:
+    from collections.abc import Mapping
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-snapshot-target/entity-a",
+        "Synthetic snapshot target Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-snapshot-target/entity-b",
+        "Synthetic snapshot target Entity B",
+    )
+    for record, event_id in (
+        (entity_a, "v3-snapshot-target-entity-a"),
+        (entity_b, "v3-snapshot-target-entity-b"),
+    ):
+        store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "immutable-target-snapshot"},
+    )
+
+    class SwitchingRecordMapping(Mapping):
+        """Return an Entity kind for the early guard, then a Relation snapshot."""
+
+        def __init__(self, early_record, serialized_record):
+            self._current = early_record
+            self._serialized_record = serialized_record
+            self.switched = False
+
+        def __getitem__(self, key):
+            return self._current[key]
+
+        def __iter__(self):
+            if not self.switched:
+                self._current = self._serialized_record
+                self.switched = True
+            return iter(self._current)
+
+        def __len__(self):
+            return len(self._current)
+
+    # The initial target check observes record_kind="entity". dict(record)
+    # then obtains the immutable input snapshot after the mapping switches to
+    # a valid Relation payload. The EventRecord target must be re-derived from
+    # that exact serialized snapshot rather than retaining the stale "entity".
+    switching_record = SwitchingRecordMapping(entity_a, relation)
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord target type disagrees with immutable knowledge record snapshot",
+    ):
+        store.append_record_v3(
+            switching_record,
+            record_kind="knowledge_record",
+            event_id="v3-snapshot-target-type-race",
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=relation["created_at"],
+            target_type="entity",
+        )
+
+    assert switching_record.switched is True
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
 def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
