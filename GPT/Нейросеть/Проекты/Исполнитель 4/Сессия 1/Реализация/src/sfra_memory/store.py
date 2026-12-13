@@ -182,6 +182,7 @@ def _iter_canonical_json_bytes(
     # The shared canonical serializer supports deeper valid JSON than a chain of
     # nested Python generator frames; this encoder must preserve the same domain.
     pending: list[tuple[Any, ...]] = [("value", value)]
+    active_containers: set[int] = set()
     while pending:
         task = pending.pop()
         task_kind = task[0]
@@ -197,6 +198,7 @@ def _iter_canonical_json_bytes(
         if task_kind == "dict-next":
             _kind, mapping, keys, index = task
             if index >= len(keys):
+                active_containers.remove(id(mapping))
                 yield emit(b"}")
                 continue
             key = keys[index]
@@ -211,6 +213,7 @@ def _iter_canonical_json_bytes(
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count = task
             if index >= item_count:
+                active_containers.remove(id(sequence))
                 yield emit(b"]")
                 continue
             if sequence_kind == "list":
@@ -266,6 +269,10 @@ def _iter_canonical_json_bytes(
         elif isinstance(item, dict):
             if type(item) is not dict:
                 raise CanonicalizationError("objects must use built-in dict containers")
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
             if maximum_bytes is not None:
                 # A non-empty canonical object with N distinct string keys
                 # needs at least 6*N bytes: quoted keys, colons, one-byte
@@ -289,12 +296,20 @@ def _iter_canonical_json_bytes(
         elif isinstance(item, list):
             if type(item) is not list:
                 raise CanonicalizationError("arrays must use built-in list containers")
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
             item_count = list.__len__(item)
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count))
         elif isinstance(item, tuple):
             if type(item) is not tuple:
                 raise CanonicalizationError("sequences must use built-in tuple containers")
+            identity = id(item)
+            if identity in active_containers:
+                raise CanonicalizationError("circular JSON container reference")
+            active_containers.add(identity)
             item_count = tuple.__len__(item)
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "tuple", item_count))
