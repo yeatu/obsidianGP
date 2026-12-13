@@ -1993,6 +1993,19 @@ def _preflight_taxonomy_snapshot_event_references(
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
             else:
+                metadata = event.get("metadata")
+                record_kind = (
+                    metadata.get("record_kind")
+                    if isinstance(metadata, Mapping)
+                    else None
+                )
+                if (
+                    not isinstance(record_kind, str)
+                    or record_kind not in _EVENT_TYPES_BY_RECORD_KIND
+                ):
+                    raise MemoryStoreError(
+                        "candidate EventRecord record_kind is missing or unsupported"
+                    )
                 payload_record, observed_manifest_references = (
                     _validate_non_taxonomy_event_payload_reference(
                         store,
@@ -2046,7 +2059,6 @@ def _preflight_taxonomy_snapshot_event_references(
                             raise MemoryStoreError(
                                 f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
                             )
-                metadata = event.get("metadata")
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"

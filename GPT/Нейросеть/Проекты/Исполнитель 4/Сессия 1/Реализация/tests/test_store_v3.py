@@ -9694,3 +9694,85 @@ def test_v3_taxonomy_proposal_replays_chunked_artifact_payload_map_and_blobs_bef
     assert port.head == damaged_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit() -> None:
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    interaction = sample_interaction(
+        content="valid non-taxonomy EventRecord must replay before taxonomy proposal"
+    )
+    appended = store.append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-taxonomy-existing-interaction-replay",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=interaction["created_at"],
+    )
+    assert appended.commit_sha == port.head
+
+    initial_raw = port.read_file(
+        appended.commit_sha,
+        "memory/v1/taxonomy/core-v1.json",
+    )
+    assert initial_raw is not None
+    proposal_time = "2026-12-13T06:30:00Z"
+    proposal = json.loads(initial_raw)
+    proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic proposal after a valid Interaction EventRecord.",
+        "review": None,
+    })
+
+    proposed = store.propose_taxonomy_v3(
+        proposal,
+        event_id="store-v3-taxonomy-proposal-after-interaction",
+        actor_type="user",
+        actor_id="synthetic-reviewer",
+        created_at=proposal_time,
+    )
+
+    assert proposed.commit_sha == port.head
+    assert proposed.commit_sha != appended.commit_sha
+    assert proposed.idempotent_replay is False
+    catalogue_raw = port.read_file(
+        proposed.commit_sha,
+        "memory/v1/catalogue/current.json",
+    )
+    assert catalogue_raw is not None
+    writer = _load_v3_writer(store, proposed.commit_sha, json.loads(catalogue_raw))
+    (
+        referenced_paths,
+        replayed_taxonomy,
+        replayed_path,
+        replayed_digest,
+    ) = _preflight_taxonomy_snapshot_event_references(
+        store,
+        proposed.commit_sha,
+        writer,
+    )
+    assert len(referenced_paths) == 2
+    assert replayed_taxonomy["version"] == 2
+    assert replayed_taxonomy["status"] == "review"
+    assert replayed_path == proposed.object_path
+    assert replayed_digest == proposed.object_sha256
+    assert port.read_file(
+        appended.commit_sha,
+        event_payload_object_path(
+            json.loads(
+                port.read_file(
+                    appended.commit_sha,
+                    event_record_path(appended.event_sha256),
+                )
+            )["payload_sha256"]
+        ),
+    ) is not None
