@@ -234,6 +234,21 @@ def read_markdown_file(
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
         raise ValueError("max_bytes must be a non-negative integer")
 
+    no_follow_flag = getattr(os, "O_NOFOLLOW", None)
+    non_blocking_flag = getattr(os, "O_NONBLOCK", None)
+    if (
+        os.name != "posix"
+        or isinstance(no_follow_flag, bool)
+        or not isinstance(no_follow_flag, int)
+        or no_follow_flag == 0
+        or isinstance(non_blocking_flag, bool)
+        or not isinstance(non_blocking_flag, int)
+        or non_blocking_flag == 0
+    ):
+        raise ValueError(
+            "platform does not support safe bounded Markdown file opening"
+        )
+
     descriptor: int | None = None
     try:
         before_path = path.lstat()
@@ -243,9 +258,9 @@ def read_markdown_file(
             raise ValueError("Markdown document exceeds the configured byte limit")
         flags = (
             os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
+            | no_follow_flag
             | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NONBLOCK", 0)
+            | non_blocking_flag
             | getattr(os, "O_BINARY", 0)
         )
         descriptor = os.open(path, flags)
