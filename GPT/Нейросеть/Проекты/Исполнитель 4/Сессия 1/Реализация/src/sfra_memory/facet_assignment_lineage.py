@@ -771,10 +771,33 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageConflict(
                     "reviewed assignment predecessor must occur at an earlier event sequence"
                 )
-            if self.reviewed_successors.get(predecessor_key) is not None:
-                raise FacetAssignmentLineageConflict(
-                    "a proposed assignment can have only one reviewed successor"
-                )
+            existing_successor_sha = self.reviewed_successors.get(predecessor_key)
+            if prior_assignment_ref is not None:
+                # Repeating an EventRecord for the same immutable successor
+                # object is another reference, not a second transition edge.
+                # Keep the edge pinned to the first event that introduced this
+                # assignment ID, and never increment its review count again.
+                if existing_successor_sha is not None:
+                    existing_successor_reference = self._read_reference(
+                        existing_successor_sha
+                    )
+                    if existing_successor_reference != prior_reference:
+                        raise FacetAssignmentLineageConflict(
+                            "duplicate assignment predecessor edge points to a different event"
+                        )
+                elif review_decision:
+                    # Legacy v1 sidecars could omit proposal-continuation edges,
+                    # but an owner-review edge was always indexed.
+                    raise FacetAssignmentLineageConflict(
+                        "duplicate reviewed assignment is missing its original predecessor edge"
+                    )
+                duplicate_predecessor_edge = True
+            else:
+                if existing_successor_sha is not None:
+                    raise FacetAssignmentLineageConflict(
+                        "a proposed assignment can have only one reviewed successor"
+                    )
+                duplicate_predecessor_edge = False
 
         if cardinality_group_key is not None:
             representative_sha = self.cardinality_groups.get(cardinality_group_key)
@@ -816,7 +839,7 @@ class FacetAssignmentLineageIndex:
             else:
                 new_roots.append(self.assignment_ids.root)
 
-            if predecessor_key is not None:
+            if predecessor_key is not None and not duplicate_predecessor_edge:
                 new_roots.append(
                     self._replacement_root(
                         self.reviewed_successors,
@@ -867,7 +890,11 @@ class FacetAssignmentLineageIndex:
         ) = new_roots
         self._new_references[reference_sha] = reference_bytes
         self.last_assignment_event_sequence = sequence
-        if predecessor_key is not None and review_decision:
+        if (
+            predecessor_key is not None
+            and not duplicate_predecessor_edge
+            and review_decision
+        ):
             self._review_decision_count += 1
         return True
 

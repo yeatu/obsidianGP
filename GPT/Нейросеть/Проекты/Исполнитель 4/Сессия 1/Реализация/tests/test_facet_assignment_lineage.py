@@ -436,6 +436,68 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
     ) == group_key
 
 
+@pytest.mark.parametrize("review_decision", [False, True])
+def test_duplicate_successor_event_reuses_the_original_predecessor_edge(
+    review_decision: bool,
+) -> None:
+    index = make_index()
+    parent_id = sha(b"duplicate-successor-parent-id")
+    parent_sha = sha(b"duplicate-successor-parent-object")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-duplicate-successor",
+        "role",
+    )
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"duplicate-successor-parent-event"),
+        assignment_sha256=parent_sha,
+        assignment_id=parent_id,
+        cardinality_group_key=group_key,
+    )
+
+    successor_id = sha(b"duplicate-successor-id")
+    successor_sha = sha(b"duplicate-successor-object")
+    first_event_sha = sha(b"duplicate-successor-first-event")
+    assert index.append_assignment_event(
+        sequence=2,
+        event_sha256=first_event_sha,
+        assignment_sha256=successor_sha,
+        assignment_id=successor_id,
+        predecessor_assignment_id=parent_id,
+        cardinality_group_key=group_key,
+        review_decision=review_decision,
+    )
+    first_successor_reference = index.get_reviewed_successor_reference(parent_id)
+    assert first_successor_reference is not None
+    assert first_successor_reference.sequence == 2
+    assert index.get_cardinality_representative(group_key) == first_successor_reference
+
+    duplicate_event_sha = sha(b"duplicate-successor-second-event")
+    assert index.append_assignment_event(
+        sequence=3,
+        event_sha256=duplicate_event_sha,
+        assignment_sha256=successor_sha,
+        assignment_id=successor_id,
+        predecessor_assignment_id=parent_id,
+        cardinality_group_key=group_key,
+        review_decision=review_decision,
+    )
+
+    assert index.verify_assignment_event(
+        sequence=3,
+        event_sha256=duplicate_event_sha,
+        assignment_sha256=successor_sha,
+        assignment_id=successor_id,
+    ).sequence == 3
+    assert index.get_reviewed_successor_reference(parent_id) == first_successor_reference
+    assert index.get_cardinality_representative(group_key) == first_successor_reference
+    assert index.assignment_event_count == 3
+    assert index.assignment_id_count == 2
+    assert index.successor_edge_count == 1
+    assert index.reviewed_successor_count == int(review_decision)
+
+
 def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
     index = make_index()
     root_bytes = index.root_descriptor()
