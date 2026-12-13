@@ -731,6 +731,83 @@ def test_regular_file_reader_rejects_parent_traversal_that_reenters_root(
     assert opened == []
 
 
+def test_regular_file_reader_rejects_regular_file_replacement_after_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    replacement = root / "replacement.bin"
+    replacement.write_bytes(b"evil")
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_regular_file(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == Path("payload.bin") and kwargs.get("dir_fd") is not None and not swapped:
+            target.unlink()
+            replacement.rename(target)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_regular_file)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed after path preflight",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert swapped is True
+
+
+def test_regular_file_reader_rejects_directory_replacement_after_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (nested / "payload.bin").write_bytes(b"safe")
+    replacement = root / "replacement"
+    replacement.mkdir()
+    (replacement / "payload.bin").write_bytes(b"evil")
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_directory(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == Path("nested") and kwargs.get("dir_fd") is not None and not swapped:
+            nested.rename(root / "nested-original")
+            replacement.rename(nested)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_directory)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input parent changed after path preflight",
+    ):
+        write_request_module._read_regular_file(
+            nested / "payload.bin",
+            root,
+            max_bytes=16,
+        )
+
+    assert swapped is True
+
+
 def test_regular_file_reader_normalizes_value_error_from_openat(
     tmp_path,
     monkeypatch,
