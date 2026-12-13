@@ -6890,7 +6890,11 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
     assert len(port.snapshots) == 1
 
 
-def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(monkeypatch) -> None:
+@pytest.mark.parametrize("failure_point", ["evolve", "validate"])
+def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
+    failure_point: str,
+    monkeypatch,
+) -> None:
     record, additional = _chunked_interaction()
     port = _candidate_port()
     store = MemoryStore(port)
@@ -6899,7 +6903,8 @@ def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_co
 
     class RecursiveEntryValidator:
         def validate(self, _item):
-            raise RecursionError("synthetic jsonschema entry recursion overflow")
+            if failure_point == "validate":
+                raise RecursionError("synthetic jsonschema entry recursion overflow")
 
     class RootSchemaValidator:
         def __init__(self, schema):
@@ -6907,6 +6912,8 @@ def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_co
 
         def evolve(self, *, schema):
             assert schema is self.schema["properties"]["entries"]["items"]
+            if failure_point == "evolve":
+                raise RecursionError("synthetic jsonschema validator evolution overflow")
             return RecursiveEntryValidator()
 
     def schema_validate(head, schema_name, supplied, **kwargs):
@@ -6919,11 +6926,11 @@ def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_co
 
     with pytest.raises(
         MemoryStoreError,
-        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+        match="chunked interaction transcript entry exceeds the schema recursion limit",
     ):
         store.append_record_v3(
             **_append_args(
-                "store-v3-recursive-entry-schema-validation",
+                f"store-v3-recursive-entry-schema-validation-{failure_point}",
                 record,
                 additional,
             )
