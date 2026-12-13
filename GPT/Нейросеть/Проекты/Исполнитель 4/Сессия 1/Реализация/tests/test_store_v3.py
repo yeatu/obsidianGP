@@ -4363,6 +4363,76 @@ def test_v3_typed_assignment_accepts_hash_of_prior_immutable_entity_revision() -
     ["missing", "null", "mismatched"],
     ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash"],
 )
+def test_v3_typed_relation_assignment_accepts_hash_of_prior_immutable_revision() -> None:
+    port, store, taxonomy_sha, original, relation_id, original_hash = (
+        _prepare_v3_typed_assignment_target("relation")
+    )
+    relation_body = original["body"]["relation"]
+    revised = _candidate_relation_record(
+        relation_body["relation_type"],
+        relation_body["source_entity_id"],
+        relation_body["target_entity_id"],
+        relation_body["qualifiers"],
+        supersedes=original["record_id"],
+    )
+    revised["created_at"] = "2026-12-13T00:03:00Z"
+    revised["record_id"] = logical_record_id(revised, "record_id")
+    latest = store.append_record_v3(
+        revised,
+        record_kind="knowledge_record",
+        event_id="content-hash-relation-revision",
+        actor_type="system",
+        actor_id="synthetic-content-hash-test",
+        created_at=revised["created_at"],
+        target_type="relation",
+    )
+    assert latest.object_sha256 != original_hash
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:04:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "relation",
+        "target_id": relation_id,
+        "content_hash": original_hash,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    args = _v3_assignment_args(assignment, "content-hash-prior-relation-revision")
+    appended = store.append_record_v3(**args)
+    assert appended.idempotent_replay is False
+    replayed = store.append_record_v3(**args)
+    assert replayed.idempotent_replay is True
+    assert replayed.commit_sha == appended.commit_sha
+    assert replayed.event_sha256 == appended.event_sha256
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    selected = MemoryReader(port).query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert selected["memory_commit_sha"] == appended.commit_sha
+    assert selected["total_matches"] == 1
+    assert selected["results"][0]["record"]["record_id"] == original["record_id"]
+    assert selected["results"][0]["facet_assignments"] == [assignment]
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+
+
 def test_v3_reader_binds_typed_registry_assignments_to_exact_revision(
     target_type: str,
     hash_case: str,
