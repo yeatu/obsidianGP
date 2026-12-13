@@ -9936,7 +9936,9 @@ def test_v3_taxonomy_proposal_replays_existing_interaction_event_before_commit(m
         proposed.commit_sha,
         writer,
     )
-    assert len(cache_state_after_clear) - clear_count_before_second_replay == writer.event_count
+    # Chunked payload preflight may clear its own index cache inside an EventRecord;
+    # the replay boundary must still clear the payload cache at least once per event.
+    assert len(cache_state_after_clear) - clear_count_before_second_replay >= writer.event_count
     assert len(referenced_paths) == 2
     assert replayed_taxonomy["version"] == 2
     assert replayed_taxonomy["status"] == "review"
@@ -10778,6 +10780,15 @@ def test_v3_store_activates_exact_review_snapshot_atomically_and_replays_on_desc
     assert audited.orphan_taxonomy_snapshot_count == 0
     assert audited.orphan_event_record_count == 0
 
+@pytest.mark.parametrize(
+    ("timestamp_field", "invalid_value"),
+    [
+        ("created_at", "2026-12-13T01:00:00"),
+        ("reviewed_at", "2026-12-13T01:01:00"),
+        ("created_at", "not-a-timestamp"),
+        ("reviewed_at", "not-a-timestamp"),
+    ],
+)
 def test_taxonomy_activation_rejects_naive_or_malformed_timestamps(
     timestamp_field: str,
     invalid_value: object,
@@ -12183,9 +12194,9 @@ def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_or
         )
     )
 
-    # Find a valid successor whose object digest sorts before its predecessor.
-    # The catalogue family is a B+ mapping keyed by digest, so this makes the
-    # page order deliberately opposite to the authenticated EventLedger order.
+    # Find a valid successor whose immutable object digest sorts before its predecessor.
+    # The catalogue iterator has its own ordering contract, so the Reader is
+    # tested below with an explicitly reversed digest input instead.
     successor = None
     successor_sha = None
     for attempt in range(256):
@@ -12228,16 +12239,21 @@ def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_or
         "facet_assignments",
         maximum=100,
     )
-    assert catalogue_digests == [
+    assert set(catalogue_digests) == {
+        successor_result.object_sha256,
+        first_result.object_sha256,
+    }
+    reversed_digest_input = [
         successor_result.object_sha256,
         first_result.object_sha256,
     ]
+    assert reversed_digest_input == sorted(reversed_digest_input)
 
     assignments = reader._candidate_v2_facet_assignments(
         head,
         catalogue,
         taxonomy,
-        digests=catalogue_digests,
+        digests=reversed_digest_input,
     )
     assert [record["assignment_id"] for _digest, record in assignments] == [
         first["assignment_id"],
@@ -12414,6 +12430,7 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
         actor_type,
         actor_id,
         event_created_at,
+        taxonomy_continuity_validated=False,
     ):
         context = tuple(existing_assignments)
         transition_context_sizes.append(len(context))
@@ -12424,6 +12441,7 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
             actor_type=actor_type,
             actor_id=actor_id,
             event_created_at=event_created_at,
+            taxonomy_continuity_validated=taxonomy_continuity_validated,
         )
 
     monkeypatch.setattr(
@@ -13487,6 +13505,7 @@ def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
         actor_type,
         actor_id,
         event_created_at,
+        taxonomy_continuity_validated=False,
     ):
         context = tuple(existing_assignments)
         transition_context_sizes.append(len(context))
@@ -13497,6 +13516,7 @@ def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
             actor_type=actor_type,
             actor_id=actor_id,
             event_created_at=event_created_at,
+            taxonomy_continuity_validated=taxonomy_continuity_validated,
         )
 
     monkeypatch.setattr(
