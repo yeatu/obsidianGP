@@ -1267,8 +1267,8 @@ def test_bounded_json_copy_bounds_integer_subclass_before_materialization(
     class CallerInteger(int):
         pass
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 3)
-    value = {"sequence": [CallerInteger(10**20)]}
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_CONTENT_BYTES", 4)
+    value = {"n": [CallerInteger(10**20)]}
 
     with pytest.raises(
         ValueError,
