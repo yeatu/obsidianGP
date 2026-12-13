@@ -268,6 +268,24 @@ def _iter_canonical_json_bytes(
         elif isinstance(item, str):
             yield from encode_string(item)
         elif isinstance(item, int):
+            if maximum_bytes is not None:
+                # Convert no large integer to decimal before proving its output
+                # can fit in the remaining byte budget. For b-bit integers,
+                # 2**(b-1) is the smallest magnitude; the rational below is a
+                # conservative lower approximation of log10(2), so this
+                # estimate never rejects a value merely because it might fit.
+                bit_length = int.bit_length(item)
+                minimum_decimal_digits = (
+                    1
+                    if bit_length == 0
+                    else ((bit_length - 1) * 30102999566)
+                    // 100000000000
+                    + 1
+                )
+                if int.__lt__(item, 0) is True:
+                    minimum_decimal_digits += 1
+                if minimum_decimal_digits > maximum_bytes - emitted_bytes:
+                    raise MemoryStoreError(maximum_bytes_error)
             try:
                 encoded = json.dumps(
                     item,
