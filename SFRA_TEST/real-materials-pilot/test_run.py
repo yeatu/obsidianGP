@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
+import pytest
 import runpy
 
 
@@ -10,6 +12,30 @@ _RUNNER_NAMESPACE = runpy.run_path(str(_RUNNER))
 extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
+list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
+
+
+def test_list_markdown_files_rejects_nested_file_symlink(tmp_path: Path) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    outside_file = tmp_path / "outside.md"
+    outside_file.write_text("must not be read", encoding="utf-8")
+    (source_root / "linked.md").symlink_to(outside_file)
+
+    with pytest.raises(PilotFailure, match="symbolic link"):
+        list_markdown_files(source_root)
+
+
+def test_list_markdown_files_rejects_nested_directory_symlink(tmp_path: Path) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (outside_dir / "outside.md").write_text("must not be read", encoding="utf-8")
+    (source_root / "linked-dir").symlink_to(outside_dir, target_is_directory=True)
+
+    with pytest.raises(PilotFailure, match="symbolic link"):
+        list_markdown_files(source_root)
 
 
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
@@ -172,6 +198,19 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     code_preflight = workflow[verify_code:setup]
     assert "test \"$(git rev-parse HEAD)\" = \"$CODE_SHA\"" in code_preflight
     assert 'test ! -e "ГП"' in code_preflight
+    provenance_start = workflow.index(
+        "- name: Verify source SHA belongs to canonical main history"
+    )
+    provenance = workflow[provenance_start:source_checkout]
+    assert provenance_start < source_checkout
+    assert "if: github.event_name == 'workflow_dispatch'" in provenance
+    assert "actions/github-script@v7" in provenance
+    assert '"GET /repos/{owner}/{repo}/compare/{base}...{head}"' in provenance
+    assert "base: sourceSha" in provenance
+    assert 'head: "main"' in provenance
+    assert 'data.behind_by !== 0' in provenance
+    assert "data.base_commit?.sha !== sourceSha" in provenance
+
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
@@ -188,7 +227,7 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     assert "github.event.pull_request.base.ref == 'main'" in historical_condition
 
 
-def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_shas() -> None:
+def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin_variables() -> None:
     repository_root = Path(__file__).resolve().parents[2]
     workflow = (
         repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
@@ -199,18 +238,15 @@ def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_
     condition_end = workflow.index("    runs-on:", condition_start)
     condition = workflow[condition_start:condition_end]
 
-    # The self-attested checkbox is necessary but not sufficient. The job-level
-    # gate requires an administrator to authorize this exact source snapshot
-    # and the exact code commit that supplies the workflow.
+    # The standing owner authorization removes per-SHA admin variables while
+    # preserving repository, main-branch and explicit read-only dispatch guards.
+    assert "github.repository == 'yeatu/obsidianGP'" in condition
+    assert "github.event_name == 'workflow_dispatch'" in condition
+    assert "github.ref == 'refs/heads/main'" in condition
     assert "inputs.confirm_read_only == true" in condition
-    assert (
-        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA == inputs.source_sha"
-        in condition
-    )
-    assert (
-        "vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA == github.sha"
-        in condition
-    )
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_" not in workflow
+    assert "AUTHORIZED_SOURCE_SHA" not in workflow
+    assert "AUTHORIZED_CODE_SHA" not in workflow
 
     validation_start = workflow.index(
         "- name: Validate exact manual-dispatch inputs"
@@ -223,14 +259,72 @@ def test_manual_dispatch_requires_admin_authorization_for_exact_source_and_code_
     )
     validation = workflow[validation_start:code_checkout]
     assert validation_start < code_checkout < source_checkout
-    assert "AUTHORIZED_SOURCE_SHA:" in validation
-    assert "AUTHORIZED_CODE_SHA:" in validation
-    assert 'test "$AUTHORIZED_SOURCE_SHA" = "$SOURCE_SHA"' in validation
-    assert 'test "$AUTHORIZED_CODE_SHA" = "$CODE_SHA"' in validation
+    assert "SOURCE_SHA:" in validation
+    assert "CODE_SHA:" in validation
+    assert "DISPATCH_REF:" in validation
+    assert "CONFIRM_READ_ONLY:" in validation
+    assert "[0-9a-f]{40}" in validation
 
-    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA" in readme
-    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA" in readme
-    assert "the real-materials job is skipped; no" in readme
-    assert "They are a reusable authorization for this exact source/code pair" in readme
-    assert "delete or clear both" in readme
-    assert "verify that a subsequent manual dispatch is skipped" in readme
+    source_step = workflow[source_checkout:workflow.index(
+        "- name: Verify pinned code and source checkouts", source_checkout
+    )]
+    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "permissions: {}" in workflow
+    assert "contents: read" in workflow
+    assert "issues: write" not in workflow
+
+    assert "standing authorization" in readme.lower()
+    assert "per-run SHA authorization pair" in readme
+    assert "source tree is never changed" in readme
+    assert "SFRA_W1_READONLY_PILOT_AUTHORIZED_" not in readme
+    assert "delete or clear both" not in readme
+
+
+
+def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "one.md"
+    source_file.write_text("# one\n", encoding="utf-8")
+
+    node = SimpleNamespace(
+        local_key="one",
+        parent_key=None,
+        node_type="heading",
+        heading_path=("one",),
+        line_start=1,
+        line_end=1,
+        byte_start=0,
+        byte_end=6,
+        raw_text="# one\n",
+    )
+
+    class ParsedDocument:
+        def iter_nodes(self):
+            return iter((node,))
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.parse_markdown = lambda _text, _path: ParsedDocument()
+    indexer.read_markdown_file = lambda _path: "# one\n"
+    indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "final-node-id"}
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = lambda _namespace, _node: "base-node-id"
+    indexer.identity = identity
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    def unexpected_reenumeration(_root):
+        raise AssertionError("preflight Markdown inventory must be reused")
+
+    monkeypatch.setitem(_RUNNER_NAMESPACE, "list_markdown_files", unexpected_reenumeration)
+    result = _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+    assert result["documents"] == 1
+    assert result["nodes"] == 1
+    assert result["final_unique_node_ids"] == 1
