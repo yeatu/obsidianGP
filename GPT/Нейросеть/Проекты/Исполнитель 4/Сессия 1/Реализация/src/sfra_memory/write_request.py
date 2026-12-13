@@ -283,6 +283,7 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         )
     try:
         root_abs = root.absolute()
+        # Reject symlinked roots and ancestors before opening any path.
         for parent in (root_abs, *root_abs.parents):
             if parent.is_symlink():
                 raise MemoryWriteRequestError("inbox root path must not contain symlinks")
@@ -312,8 +313,21 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             max_bytes=max_bytes,
         )
         if data is None:
-            raise MemoryWriteRequestError("inbox input could not be opened or read safely")
+            raise MemoryWriteRequestError(
+                "inbox input could not be opened or read safely"
+            )
         return data
+    except MemoryWriteRequestError as exc:
+        message = str(exc)
+        if message in {
+            "inbox input is not a regular file",
+            "inbox input size is outside the configured limit",
+            "inbox root path must not contain symlinks",
+        }:
+            raise
+        raise MemoryWriteRequestError(
+            "inbox input could not be opened or read safely"
+        ) from None
     finally:
         if owned_parent_descriptor is not None:
             os.close(owned_parent_descriptor)

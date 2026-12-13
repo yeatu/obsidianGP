@@ -1,6 +1,14 @@
 import json
+import os
+from pathlib import Path
 
 import pytest
+
+from sfra_memory.capture import (
+    CaptureError,
+    build_computation_artifact_request,
+    write_computation_artifact_to_inbox,
+)
 
 from sfra_memory.canonical import content_digest
 from sfra_memory.write_request import MemoryWriteRequestError, process_write_request
@@ -753,6 +761,102 @@ def test_write_capture_rejects_symlinked_inbox_root_ancestor(tmp_path: Path) -> 
         request_id="capture-symlinked-root-ancestor",
         artifact_kind="other",
         source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(CaptureError, match="inbox path cannot be opened or modified safely"):
+        write_computation_artifact_to_inbox(root_link / "nested" / "inbox", request, payload)
+
+    assert list(outside.iterdir()) == []
+
+
+def _capture_source_binding() -> dict[str, str]:
+    return {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_regular_file_reader_rejects_symlinked_parent_directory(tmp_path: Path) -> None:
+    from sfra_memory import write_request as module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "request.json").write_bytes(b"must not be read")
+    (root / "requests").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        module._read_regular_file(
+            root / "requests" / "request.json",
+            root,
+            max_bytes=1024,
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_regular_file_reader_fails_closed_without_open_dir_fd(monkeypatch, tmp_path: Path) -> None:
+    from sfra_memory import write_request as module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    (root / "request.json").write_bytes(b"safe")
+    monkeypatch.setattr(module, "_SUPPORTS_OPEN_DIR_FD", False)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input cannot be opened safely on this platform",
+    ):
+        module._read_regular_file(root / "request.json", root, max_bytes=1024)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_write_capture_rejects_symlinked_inbox_child_directory(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "inbox"
+    root.mkdir()
+    (root / "requests").symlink_to(outside, target_is_directory=True)
+
+    payload = b"safe inbox payload"
+    request = build_computation_artifact_request(
+        request_id="capture-symlinked-requests-dir",
+        artifact_kind="other",
+        source_binding=_capture_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(CaptureError, match="inbox path cannot be opened or modified safely"):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_write_capture_rejects_symlinked_inbox_root_ancestor(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root_link = tmp_path / "root-link"
+    root_link.symlink_to(outside, target_is_directory=True)
+
+    payload = b"safe inbox payload"
+    request = build_computation_artifact_request(
+        request_id="capture-symlinked-root-ancestor",
+        artifact_kind="other",
+        source_binding=_capture_source_binding(),
         producer={"component": "fixture", "version": "1"},
         payload_bytes=payload,
         media_type="application/octet-stream",
