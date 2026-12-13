@@ -3704,7 +3704,7 @@ def test_v3_store_requires_owner_review_for_supersession_and_allows_reopen() -> 
         "review": {
             "reviewer": "synthetic-owner",
             "reviewed_at": reviewed_at,
-            "outcome": "superseded",
+            "outcome": "rejected",
         },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
@@ -10579,7 +10579,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
         review={
             "reviewer": "synthetic-owner",
             "reviewed_at": supersession_time,
-            "outcome": "superseded",
+            "outcome": "rejected",
         },
     )
     superseded_result = store.append_record_v3(
@@ -10926,3 +10926,43 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert audit.facet_assignment_events_verified == 4
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
+
+def test_authoritative_sfra_memory_assignment_schema_fixture_is_pinned_and_accepts_supersession() -> None:
+    from pathlib import Path
+    from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+
+    fixture = (
+        Path(__file__).parent
+        / "fixtures"
+        / "sfra-memory-facet-assignment.schema.json"
+    )
+    raw = fixture.read_bytes()
+    blob_header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
+    assert hashlib.sha1(blob_header + raw).hexdigest() == (
+        "ae87cc0b7518110aa56b10f95cb3d251ed24adfa"
+    )
+
+    schema = json.loads(raw.decode("utf-8", errors="strict"))
+    review_outcomes = schema["properties"]["review"]["properties"]["outcome"]["enum"]
+    assert review_outcomes == ["confirmed", "rejected", "disputed"]
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    reviewed_at = "2026-12-13T03:00:00Z"
+    superseded = make_candidate_assignment(
+        state="superseded",
+        origin="reviewer",
+        created_at=reviewed_at,
+        supersedes="sha256:" + "a" * 64,
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "rejected",
+        },
+    )
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+    validator.validate(superseded)
+
+    incompatible = dict(superseded)
+    incompatible["review"] = dict(superseded["review"], outcome="superseded")
+    with pytest.raises(ValidationError):
+        validator.validate(incompatible)
