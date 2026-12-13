@@ -377,6 +377,35 @@ def test_computation_artifact_payload_is_chunked_and_verified():
     assert restored == payload
 
 
+
+
+def test_computation_artifact_payload_rejects_bytes_subclass_before_size_check() -> None:
+    class UntrustedBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not be invoked")
+
+    port = FakeGitDataPort()
+    original_head = port.head
+    with pytest.raises(
+        ValueError,
+        match="artifact payload must be non-empty bytes",
+    ):
+        MemoryStore(port).append_artifact_payload(
+            {},
+            UntrustedBytes(b"synthetic payload"),
+            event_id="artifact-bytes-subclass-rejected",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
 def test_reader_restores_saved_session_and_builds_compact_context():
     from sfra_memory.reader import MemoryReader
 
