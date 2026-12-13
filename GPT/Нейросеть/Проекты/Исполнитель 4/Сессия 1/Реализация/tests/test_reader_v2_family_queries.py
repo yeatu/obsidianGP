@@ -2541,3 +2541,40 @@ def test_candidate_v2_reader_rejects_noncanonical_taxonomy_bytes(
         (COMMIT, CATALOGUE_PATH),
         (COMMIT, TAXONOMY_PATH),
     ]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_candidate_v2_reader_normalizes_json_parser_bounds(
+    raw: bytes,
+) -> None:
+    port = ExactCommitFamilyPort()
+    digest = content_digest(raw)
+    path = (
+        "memory/v1/objects/sha256/"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    port.files[path] = raw
+
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic v2 object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader(port)._load_v2_catalogue_object(
+            COMMIT,
+            digest,
+            label="synthetic v2 object",
+        )
+
+    assert port.calls == [(COMMIT, path)]

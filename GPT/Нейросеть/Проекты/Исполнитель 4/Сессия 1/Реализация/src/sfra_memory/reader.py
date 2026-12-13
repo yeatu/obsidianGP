@@ -334,8 +334,13 @@ class MemoryReader:
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
+        ):
+            raise MemoryReadError(f"{label} is not valid UTF-8 JSON or exceeds parser bounds") from None
         if not isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
