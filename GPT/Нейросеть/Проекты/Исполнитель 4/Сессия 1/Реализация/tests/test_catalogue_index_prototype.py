@@ -992,3 +992,18 @@ def test_pinned_reader_rejects_noncanonical_content_addressed_root_and_nodes() -
         match="catalogue index node is not canonical JSON",
     ):
         reader.page(0, 1)
+
+
+def test_persisted_bplus_tree_rejects_noncanonical_content_addressed_node() -> None:
+    tree = PersistentBPlusTree("ordered")
+    original = tree.nodes[tree.root.sha256]
+    noncanonical = b" " + original
+    digest = content_digest(noncanonical)
+    root = NodeRef(digest, tree.root.minimum, tree.root.maximum, tree.root.count)
+    tree.nodes = {digest: noncanonical}
+    tree.refs = {digest: root}
+    tree.created_nodes = {}
+    tree.root = root
+
+    with pytest.raises(CatalogueIndexError, match="index node is not canonical JSON"):
+        tree.validate()

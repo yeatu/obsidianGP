@@ -261,6 +261,12 @@ class PersistentBPlusTree:
         if len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
         value = _strict_json_object(raw, "catalogue index node")
+        try:
+            canonical_node = canonical_json_bytes(value)
+        except (RecursionError, TypeError, ValueError):
+            raise CatalogueIndexError("index node is not canonical JSON") from None
+        if canonical_node != raw:
+            raise CatalogueIndexError("index node is not canonical JSON")
         is_leaf = value.get("leaf")
         expected_fields = {
             "entries" if is_leaf is True else "children",
