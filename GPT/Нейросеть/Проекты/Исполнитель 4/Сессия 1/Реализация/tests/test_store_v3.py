@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from test_store import (
     BRANCH,
     HEAD_1,
+    SCHEMA,
     FakeGitDataPort,
     make_v2_fake_port,
     sample_interaction,
@@ -41,6 +42,45 @@ from test_store import (
 
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
+    candidate_schema = json.loads(candidate.read_file(candidate.head, SCHEMA))
+    candidate_schema["properties"]["entries"]["items"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["entry_id", "entry_type", "created_at", "content"],
+        "properties": {
+            "entry_id": {"type": "string"},
+            "entry_type": {
+                "enum": [
+                    "message", "summary", "decision", "open_question", "intent",
+                    "constraint", "correction", "tool_event", "attachment_ref",
+                ]
+            },
+            "created_at": {"type": "string", "format": "date-time"},
+            "speaker_id": {"type": ["string", "null"]},
+            "content": {"type": "string"},
+            "content_format": {"enum": ["plain_text", "markdown", "json", "reference"]},
+            "reply_to": {"type": ["string", "null"]},
+            "attachments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["media_type", "reference"],
+                    "properties": {
+                        "media_type": {"type": "string"},
+                        "reference": {"type": "string"},
+                        "sha256": {
+                            "type": ["string", "null"],
+                            "pattern": "^sha256:[0-9a-f]{64}$",
+                        },
+                        "byte_size": {"type": ["integer", "null"], "minimum": 0},
+                    },
+                },
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    candidate.snapshots[candidate.head][SCHEMA] = canonical_json_bytes(candidate_schema)
 
     def git_blob_sha(raw: bytes) -> str:
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
@@ -83,12 +123,20 @@ def _candidate_port(port=None):
     return candidate
 
 
-def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
+def _chunked_interaction(
+    *,
+    decision=False,
+    path_scheme=SHA256_PREFIX_2_V1,
+    content=None,
+    entries=None,
+):
     record = (
         sample_interaction()
         if content is None
         else sample_interaction(content=content)
     )
+    if entries is not None:
+        record["entries"] = entries
     if decision:
         record["entries"][0]["entry_type"] = "decision"
     entries_bytes = canonical_json_bytes(record["entries"])
@@ -843,6 +891,132 @@ def test_v3_store_rejects_malformed_chunked_interaction_stream_before_commit(tra
     assert port.commits == 0
     assert len(port.snapshots) == 1
     assert len(port.snapshots[original_head]) > 0
+
+
+@pytest.mark.parametrize(
+    "violation",
+    ["missing-required-field", "invalid-entry-type", "unexpected-property"],
+)
+def test_v3_store_rejects_chunked_entries_that_violate_exact_interaction_schema(
+    violation: str,
+) -> None:
+    entry = dict(sample_interaction()["entries"][0])
+    if violation == "missing-required-field":
+        del entry["content"]
+    elif violation == "invalid-entry-type":
+        entry["entry_type"] = "invented-entry-type"
+    else:
+        entry["unrecognized"] = "must not enter durable memory"
+
+    record, additional = _chunked_interaction(entries=[entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript is not canonical JSON entries",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                f"store-v3-entry-schema-{violation}",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_high_level_interaction_streams_canonical_transcript_without_full_buffer(
+    monkeypatch,
+) -> None:
+    from sfra_memory import store as store_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    interaction = sample_interaction(content="bounded-stream-" + ("x" * 600_000))
+    expected_entries = interaction["entries"]
+    original_iterator = store_module.iter_canonical_json_bytes
+    original_materializer = store_module.canonical_json_bytes
+    iterator_passes = 0
+    maximum_fragment_bytes = 0
+
+    def monitored_iterator(value):
+        nonlocal iterator_passes, maximum_fragment_bytes
+        if value is expected_entries:
+            iterator_passes += 1
+        for fragment in original_iterator(value):
+            maximum_fragment_bytes = max(maximum_fragment_bytes, len(fragment))
+            yield fragment
+
+    def reject_full_transcript(value):
+        if value is expected_entries:
+            raise AssertionError("high-level Interaction materialized the complete transcript")
+        return original_materializer(value)
+
+    monkeypatch.setattr(store_module, "iter_canonical_json_bytes", monitored_iterator)
+    monkeypatch.setattr(store_module, "canonical_json_bytes", reject_full_transcript)
+
+    appended = MemoryStore(port).append_interaction_record_v3(
+        interaction,
+        event_id="store-v3-streamed-high-level-transcript",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+
+    assert iterator_passes == 2
+    assert maximum_fragment_bytes <= 6 * 1024
+    restored = MemoryReader(port).load_interaction_transcript(
+        appended.object_sha256,
+        commit_sha=appended.commit_sha,
+    )
+    assert restored == expected_entries
+
+
+def test_v3_high_level_interaction_stops_size_preflight_at_first_over_limit_fragment(
+    monkeypatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 64)
+    consumed: list[int] = []
+
+    def oversized_fragments(_value):
+        consumed.append(1)
+        yield b"a" * 32
+        consumed.append(2)
+        yield b"b" * 33
+        consumed.append(3)
+        yield b"must-not-be-consumed"
+
+    monkeypatch.setattr(
+        store_module,
+        "iter_canonical_json_bytes",
+        oversized_fragments,
+    )
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded preflight")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-size-preflight-stops-early",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert consumed == [1, 2]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 
 def test_v3_store_accepts_utf8_codepoint_split_across_payload_chunks() -> None:
