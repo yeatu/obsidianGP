@@ -11135,6 +11135,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
 
 def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
 
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
@@ -11303,6 +11304,25 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
     assert audit.facet_assignment_events_verified == 5
     assert audit.facet_assignment_reviews_verified == 1
     assert audit.orphan_facet_assignment_reference_count == 0
+
+    # The repeated historical proposal must not reappear after its rejection,
+    # while the later reopened proposal remains the visible current assignment.
+    hidden_original = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=reopened_result.commit_sha,
+    )
+    assert hidden_original["total_matches"] == 0
+    visible_reopened = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=reopened_result.commit_sha,
+    )
+    assert visible_reopened["total_matches"] == 1
 
 def test_v3_auditor_accepts_repeated_successor_event_without_duplicate_lineage_edge() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
@@ -14542,3 +14562,85 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
     assert preflight_replay_audit.orphan_facet_assignment_reference_count == 0
 
 
+def test_v3_reader_accepts_repeated_successor_for_non_cardinality_one_facet() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    taxonomy["facets"][0]["cardinality"] = "many"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    snapshot[taxonomy_path] = taxonomy_bytes
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot["memory/v1/catalogue/current.json"] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:50:00Z",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-many-cardinality-duplicate-proposal",
+        )
+    )
+
+    review_time = "2026-12-13T04:51:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-many-cardinality-duplicate-successor",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    duplicate = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-many-cardinality-duplicate-successor-event",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    assert [first.sequence, reviewed.sequence, duplicate.sequence] == [1, 2, 3]
+    assert duplicate.object_sha256 == reviewed.object_sha256
+    audit = audit_event_ledger_stream(
+        port,
+        duplicate.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+    )
+    assert audit.complete is True
+    assert audit.facet_assignment_events_verified == 3
+    assert audit.facet_assignment_reviews_verified == 1
+
+    result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("rejected",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=duplicate.commit_sha,
+    )
+    assert result["total_matches"] == 1
