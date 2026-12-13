@@ -1016,6 +1016,10 @@ class MemoryReader:
                 and isinstance(relation, Mapping)
                 and target.get("target_id") == relation.get("relation_id")
             )
+        # Entity/Relation assignment targets are backed by the typed Registry,
+        # not by arbitrary nested keys on a generic Knowledge record.
+        if target.get("target_type") in {"entity", "relation"}:
+            return False
         if "artifact_id" in record:
             payload = record.get("payload")
             source = record.get("source_binding")
