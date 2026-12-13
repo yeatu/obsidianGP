@@ -212,6 +212,89 @@ def test_e2_retrieval_result_adapter_preserves_exact_node_provenance():
     assert request["payload_ref"]["sha256"] == content_digest(canonical_json_bytes(report))
 
 
+def test_bounded_capture_json_accounts_for_json_escaping_before_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 24)
+    with pytest.raises(
+        CaptureError,
+        match="configured JSON byte limit",
+    ):
+        capture_module._bounded_capture_json(
+            {"value": "\\x01" * 4},
+            label="synthetic report",
+            maximum_bytes=capture_module.MAX_PAYLOAD_BYTES,
+        )
+
+
+def test_e2_retrieval_report_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized E2 report must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    report = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {"results": []},
+        "large_extension": "x" * 128,
+    }
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.build_e2_retrieval_result_request(
+            request_id="bounded-e2-report",
+            search_report=report,
+            source_binding={
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+            },
+            producer_version="1.0",
+        )
+
+
+def test_b1_context_pack_is_bounded_before_producer_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+    validator_calls: list[object] = []
+
+    def validator(value):
+        validator_calls.append(value)
+
+    context_pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+        "large_extension": "x" * 128,
+    }
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.build_b1_context_pack_request(
+            request_id="bounded-b1-pack",
+            context_pack=context_pack,
+            source_binding={
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+            },
+            producer_version="1.0",
+            validate_context_pack=validator,
+        )
+
+    assert validator_calls == []
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
