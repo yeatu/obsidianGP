@@ -76,7 +76,10 @@ def test_canonical_json_detects_cycles_after_iterative_preflight() -> None:
 def test_canonical_json_deep_valid_value_uses_memory_linear_in_depth() -> None:
     import tracemalloc
 
-    from sfra_memory.canonical import _check_unicode
+    from sfra_memory.canonical import (
+        _MAX_UNICODE_DIAGNOSTIC_PATH_CHARS,
+        _check_unicode,
+    )
 
     root: dict[str, object] = {}
     current = root
@@ -245,9 +248,10 @@ def test_canonical_json_error_path_is_bounded_for_deep_shared_large_keys() -> No
         tracemalloc.stop()
 
     message = str(error.value)
-    assert "path truncated" in message
-    assert "must use Unicode NFC normalization" in message
-    assert len(message) < 4096
+    path, detail = message.split(" must use Unicode NFC normalization", 1)
+    assert "path truncated" in path
+    assert len(path) == _MAX_UNICODE_DIAGNOSTIC_PATH_CHARS
+    assert detail == ""
     # The input graph is caller-owned and created before tracing. Rendering an
     # error must not copy a 100 KB key at each of the 300 nested levels.
     assert peak < 6 * 1024 * 1024
