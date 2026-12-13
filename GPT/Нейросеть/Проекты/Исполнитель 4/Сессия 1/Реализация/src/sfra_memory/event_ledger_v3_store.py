@@ -883,7 +883,7 @@ def append_record_v3(
         raise MemoryStoreError(
             "record cannot be canonically serialized within the configured bounds"
         ) from None
-    if not object_bytes:
+    if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
         raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
