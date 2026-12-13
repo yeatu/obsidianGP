@@ -781,10 +781,13 @@ class FacetAssignmentLineageIndex:
                     existing_successor_reference = self._read_reference(
                         existing_successor_sha
                     )
-                    if existing_successor_reference != prior_reference:
+                    if existing_successor_reference == prior_reference:
                         raise FacetAssignmentLineageConflict(
-                            "duplicate assignment predecessor edge points to a different event"
+                            "a proposed assignment can have only one reviewed successor"
                         )
+                    raise FacetAssignmentLineageConflict(
+                        "duplicate assignment predecessor edge points to a different event"
+                    )
                 elif review_decision:
                     # Legacy v1 sidecars could omit proposal-continuation edges,
                     # but an owner-review edge was always indexed.
