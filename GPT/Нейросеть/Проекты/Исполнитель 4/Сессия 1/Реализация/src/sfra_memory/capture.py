@@ -240,6 +240,7 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
         raise CaptureError(f"{label} must be a sequence")
     result: list[str] = []
+    seen: set[bytes] = set()
     for index, value in enumerate(values):
         if index >= _MAX_CAPTURE_REFERENCE_ITEMS:
             raise CaptureError(f"{label} exceeds the configured reference-count limit")
@@ -248,8 +249,14 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
         canonical_value = str.__str__(value)
         if not _SHA256_RE.fullmatch(canonical_value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
-        if canonical_value not in result:
-            result.append(canonical_value)
+        # The digest grammar is ASCII-only. Use builtin string bytes for set
+        # membership so caller-defined hash/equality hooks never run and
+        # duplicate collapse stays linear rather than repeatedly scanning
+        # the accumulated output list.
+        digest_key = str.encode(canonical_value, "ascii")
+        if digest_key not in seen:
+            seen.add(digest_key)
+            result.append(digest_key.decode("ascii"))
     return result
 
 
