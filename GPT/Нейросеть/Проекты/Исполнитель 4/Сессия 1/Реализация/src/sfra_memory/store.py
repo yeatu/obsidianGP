@@ -2803,6 +2803,33 @@ class MemoryStore:
             additional_objects=extra_objects,
         )
 
+    def activate_taxonomy_v3(
+        self,
+        *,
+        taxonomy_id: str,
+        version: int,
+        reviewer: str,
+        reviewed_at: str,
+        event_id: str,
+        actor_type: str = "user",
+        actor_id: str | None = None,
+        created_at: str,
+    ) -> AppendResult:
+        """Activate the exact current review snapshot on an opt-in synthetic V3 store."""
+        from .event_ledger_v3_store import activate_taxonomy_v3
+
+        return activate_taxonomy_v3(
+            self,
+            taxonomy_id=taxonomy_id,
+            version=version,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+        )
+
     def append_record_v3(
         self,
         record: Mapping[str, Any],
