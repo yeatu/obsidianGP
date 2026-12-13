@@ -19,12 +19,18 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import canonical_json_bytes, content_digest, logical_record_id
-from .audit_contract import MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION
+from .audit_contract import (
+    MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
+    MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
+)
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     FACET_ASSIGNMENT_SCHEMA_PATH,
     MAX_TAXONOMY_SNAPSHOTS,
+    MAX_EVENT_PAYLOAD_BYTES,
+    MAX_EVENT_PAYLOAD_CHUNK_BYTES,
+    MAX_EVENT_PAYLOAD_PARTS,
     TAXONOMY_EVENT_TYPES,
     TAXONOMY_INITIAL_PATH,
     _EVENT_RECORD_ID_FIELDS,
@@ -1391,8 +1397,10 @@ def _validate_non_taxonomy_event_payload_reference(
     *,
     timeline_taxonomy: Mapping[str, Any],
     timeline_taxonomy_digest: str,
-) -> dict[str, Any]:
-    """Validate an ordinary EventRecord's exact immutable payload and schema."""
+    payload_index: Any | None,
+    max_manifest_part_references: int,
+) -> tuple[dict[str, Any], int]:
+    """Validate an ordinary EventRecord and every exact payload chunk reference."""
     from .store import MemoryStoreError
 
     metadata = event.get("metadata")
@@ -1463,12 +1471,156 @@ def _validate_non_taxonomy_event_payload_reference(
         if not isinstance(schema_path, str):
             raise MemoryStoreError("candidate EventRecord record kind has no versioned schema")
         schema_name = schema_path.rsplit("/", 1)[-1]
-    store._schema_validate(
+    record_schema_validator = store._schema_validate(
         commit_sha,
         schema_name,
         payload_record,
         validate_facet_semantics=False,
     )
+
+    manifest_key = (
+        "transcript_payload"
+        if record_kind == "interaction_record"
+        else "payload"
+        if record_kind == "computation_artifact"
+        else None
+    )
+    manifest_part_references = 0
+    if manifest_key is not None:
+        manifest_value = payload_record.get(manifest_key)
+        if manifest_value is not None:
+            namespace = (
+                "interactions"
+                if record_kind == "interaction_record"
+                else "artifacts"
+            )
+            expected_media_type = (
+                "application/vnd.sfra.interaction-entries+json"
+                if record_kind == "interaction_record"
+                else None
+            )
+            try:
+                manifest = parse_payload_chunk_manifest(
+                    manifest_value,
+                    namespace=namespace,
+                    expected_media_type=expected_media_type,
+                    max_total_bytes=MAX_EVENT_PAYLOAD_BYTES,
+                    max_part_bytes=MAX_EVENT_PAYLOAD_CHUNK_BYTES,
+                    max_parts=MAX_EVENT_PAYLOAD_PARTS,
+                )
+            except PayloadChunkManifestError as exc:
+                raise MemoryStoreError(
+                    f"candidate EventRecord payload manifest is invalid or outside configured bounds: {exc}"
+                ) from None
+            manifest_part_references = len(manifest.parts)
+            if (
+                type(max_manifest_part_references) is not int
+                or max_manifest_part_references < 0
+                or manifest_part_references > max_manifest_part_references
+            ):
+                raise MemoryStoreError(
+                    "candidate taxonomy replay exceeds the public Auditor manifest-part reference limit"
+                )
+            if payload_index is None:
+                raise MemoryStoreError(
+                    "candidate EventRecord payload manifest has no exact-commit payload location index"
+                )
+
+            transcript_projector = None
+            if record_kind == "interaction_record":
+                properties = record_schema_validator.schema.get("properties", {})
+                entries_schema = (
+                    properties.get("entries", {}).get("items")
+                    if isinstance(properties, Mapping)
+                    and isinstance(properties.get("entries"), Mapping)
+                    else None
+                )
+                if not isinstance(entries_schema, Mapping):
+                    raise MemoryStoreError(
+                        "candidate Interaction schema has no entries.items object schema"
+                    )
+                try:
+                    Draft202012Validator.check_schema(entries_schema)
+                    entry_validator = record_schema_validator.evolve(
+                        schema=entries_schema
+                    )
+                except (SchemaError, TypeError, ValueError, RecursionError) as exc:
+                    raise MemoryStoreError(
+                        f"candidate Interaction entry schema is invalid: {type(exc).__name__}"
+                    ) from None
+
+                def validate_interaction_entry(entry: Mapping[str, Any]) -> None:
+                    try:
+                        entry_validator.validate(entry)
+                    except (ValidationError, TypeError, ValueError, RecursionError) as exc:
+                        raise MemoryStoreError(
+                            f"candidate chunked Interaction entry failed exact-commit schema: {type(exc).__name__}"
+                        ) from None
+
+                transcript_projector = _CanonicalInteractionEntriesProjector(
+                    validate_entry=validate_interaction_entry
+                )
+
+            def read_manifest_part(part: Any) -> bytes | None:
+                try:
+                    location = payload_index.resolve(namespace, part.sha256)
+                except ValueError as exc:
+                    raise MemoryStoreError(
+                        f"candidate payload location map/descriptor is invalid: {exc}"
+                    ) from None
+                if location is None:
+                    raise MemoryStoreError(
+                        "candidate payload chunk is absent from the exact EventLedger location map"
+                    )
+                if (
+                    location.namespace != namespace
+                    or location.sha256 != part.sha256
+                    or location.path != part.path
+                    or location.path_scheme != part.path_scheme
+                ):
+                    raise MemoryStoreError(
+                        "candidate payload manifest disagrees with its exact EventLedger location descriptor"
+                    )
+                chunk = _read_exact(store, commit_sha, location.path)
+                if (
+                    not isinstance(chunk, bytes)
+                    or len(chunk) != part.byte_size
+                    or not 1 <= len(chunk) <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
+                    or content_digest(chunk) != part.sha256
+                ):
+                    raise MemoryStoreError(
+                        "candidate exact-commit payload chunk is missing, corrupt or inconsistent with its location"
+                    )
+                return chunk
+
+            def project_verified_part(part: Any, chunk: bytes) -> None:
+                if transcript_projector is not None:
+                    transcript_projector.feed(chunk)
+
+            try:
+                verify_payload_chunk_manifest(
+                    manifest,
+                    read_part=read_manifest_part,
+                    on_verified_part=(
+                        project_verified_part
+                        if transcript_projector is not None
+                        else None
+                    ),
+                )
+                if transcript_projector is not None:
+                    transcript_projector.finish()
+            except MemoryStoreError:
+                raise
+            except PayloadChunkManifestError as exc:
+                raise MemoryStoreError(
+                    f"candidate EventRecord payload chunk integrity verification failed: {exc}"
+                ) from None
+            except _CanonicalInteractionEntriesError:
+                raise MemoryStoreError(
+                    "candidate chunked Interaction transcript is not canonical or schema-valid JSON entries"
+                ) from None
+            finally:
+                payload_index.clear_cache()
 
     if record_kind == "computation_artifact":
         source_binding = payload_record.get("source_binding")
@@ -1503,7 +1655,7 @@ def _validate_non_taxonomy_event_payload_reference(
                 "candidate facet-assignment payload fails event-time taxonomy validation"
             ) from None
 
-    return payload_record
+    return payload_record, manifest_part_references
 
 
 def _preflight_taxonomy_snapshot_event_references(
@@ -1535,6 +1687,7 @@ def _preflight_taxonomy_snapshot_event_references(
             f"work-page limit of {MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION} EventRecords"
         )
     read_only_writer: EventLedgerV3IndexWriter | None = None
+    payload_index = None
     if indexed_event_count == 0:
         # Empty candidate ledgers have no persisted root. Their in-memory
         # bootstrap nodes are not part of this immutable commit and must not
@@ -1569,6 +1722,12 @@ def _preflight_taxonomy_snapshot_event_references(
             )
         try:
             read_only_writer = EventLedgerV3IndexWriter.from_root_descriptor(
+                store.port,
+                commit_sha,
+                root_bytes,
+            )
+            from .event_ledger_payload_index import EventLedgerPayloadChunkIndex
+            payload_index = EventLedgerPayloadChunkIndex.from_root_descriptor(
                 store.port,
                 commit_sha,
                 root_bytes,
@@ -1625,6 +1784,7 @@ def _preflight_taxonomy_snapshot_event_references(
         EntityRegistryStreamAuditError,
     )
     entity_registry_audit = EntityRegistryStreamAudit()
+    manifest_part_references = 0
     try:
         for ordered_index, event_sha in ordered_events:
             if (
@@ -1833,13 +1993,21 @@ def _preflight_taxonomy_snapshot_event_references(
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
             else:
-                payload_record = _validate_non_taxonomy_event_payload_reference(
-                    store,
-                    commit_sha,
-                    event,
-                    timeline_taxonomy=timeline_taxonomy,
-                    timeline_taxonomy_digest=timeline_digest,
+                payload_record, observed_manifest_references = (
+                    _validate_non_taxonomy_event_payload_reference(
+                        store,
+                        commit_sha,
+                        event,
+                        timeline_taxonomy=timeline_taxonomy,
+                        timeline_taxonomy_digest=timeline_digest,
+                        payload_index=payload_index,
+                        max_manifest_part_references=(
+                            MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES
+                            - manifest_part_references
+                        ),
+                    )
                 )
+                manifest_part_references += observed_manifest_references
                 metadata = event.get("metadata")
                 if (
                     isinstance(metadata, Mapping)
