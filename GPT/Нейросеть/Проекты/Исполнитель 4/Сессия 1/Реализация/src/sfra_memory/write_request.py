@@ -16,6 +16,9 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+_SUPPORTS_OPEN_DIR_FD = (
+    os.name == "posix" and os.open in getattr(os, "supports_dir_fd", set())
+)
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
@@ -119,7 +122,7 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         | getattr(os, "O_NOFOLLOW", 0)
     )
     file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    supports_dir_fd = os.name == "posix" and os.open in getattr(os, "supports_dir_fd", set())
+    supports_dir_fd = _SUPPORTS_OPEN_DIR_FD
     root_descriptor = None
     owned_parent_descriptor = None
     descriptor = None
