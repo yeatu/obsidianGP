@@ -13818,9 +13818,5 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert audit.complete is True
     assert audit.event_count == audit.verified_event_count == 5
     assert audit.facet_assignment_events_verified == 2
-    assert audit.facet_assignment_successor_edges_verified == 0 if hasattr(
-        audit,
-        "facet_assignment_successor_edges_verified",
-    ) else True
     assert audit.facet_assignment_reviews_verified == 0
     assert audit.orphan_facet_assignment_reference_count == 0

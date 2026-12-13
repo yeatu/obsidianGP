@@ -113,3 +113,18 @@ The candidate test suite now covers:
 - The authoritative schema is read from the exact production branch snapshot and copied into a test fixture pinned to its Git blob SHA. This candidate work does not change the production schema.
 - EventLedger v2's own root and HEAD byte contracts remain unchanged; lineage versioning is isolated to the companion sidecar.
 - Sidecar presence does not authorize a taxonomy decision or production switch. The implementation remains synthetic-only until the project's independent gates are met.
+
+## Taxonomy-version boundary
+
+A facet assignment is immutable and bound to the exact taxonomy snapshot active at its EventRecord sequence. Reader replay resolves the taxonomy event timeline at that sequence; it must not validate the whole append-only assignment family against only the latest catalogue pointer.
+
+A taxonomy version change starts an independent cardinality-one assignment chain for the same (target_type, target_id, facet_id) group. Its first assignment is an unlinked proposed record under the newer exact taxonomy snapshot. This replaces only the group's current cardinality representative; it does not create a supersedes edge across taxonomy versions, alter an older assignment, or discard the old assignment-ID/sequence lineage.
+
+Consequences:
+
+- Historical assignments remain auditable and are validated against the taxonomy snapshot active at their original EventRecord sequence.
+- Queries use the current catalogue taxonomy, so an assignment from an older taxonomy version is not a match in the newer version even when facet_id is unchanged.
+- Cross-version supersedes edges are invalid. A new revision may change facet definitions or controlled values only through its own proposal/review lifecycle; no implicit value migration is inferred.
+- The cardinality B+ root retains one latest representative per target/facet group. A first unlinked proposal in a strictly newer revision resets that representative, while previous assignment references remain immutable and addressable.
+
+This boundary keeps taxonomy revisioning explicit and avoids pretending that a reused facet_id guarantees unchanged semantics.
