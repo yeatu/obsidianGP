@@ -59,9 +59,7 @@ def _capture_string_json_size(value: str, remaining_bytes: int, label: str) -> i
         codepoint = ord(character)
         if 0xD800 <= codepoint <= 0xDFFF:
             raise CaptureError(f"{label} contains a string that is not valid UTF-8")
-        if (
-            codepoint in {0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09}
-        ):
+        if codepoint in (0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09):
             size += 2
         elif codepoint < 0x20:
             size += 6
