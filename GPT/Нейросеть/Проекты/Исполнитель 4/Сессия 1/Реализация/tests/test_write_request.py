@@ -825,10 +825,12 @@ def test_regular_file_reader_normalizes_missing_or_dangling_root(
         root.symlink_to(tmp_path / "missing-target", target_is_directory=True)
     target = root / "requests" / "request.json"
 
-    with pytest.raises(
-        MemoryWriteRequestError,
-        match="inbox input could not be opened or read safely",
-    ):
+    expected_error = (
+        "inbox root path must not contain symlinks"
+        if dangling_root
+        else "inbox input could not be opened or read safely"
+    )
+    with pytest.raises(MemoryWriteRequestError, match=expected_error):
         write_request_module._read_regular_file(target, root, max_bytes=1024)
 
 
