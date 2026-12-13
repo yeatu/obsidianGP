@@ -10943,7 +10943,7 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
