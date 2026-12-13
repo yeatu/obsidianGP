@@ -11038,3 +11038,24 @@ def test_v3_streaming_encoder_matches_canonical_json_for_string_key_subclasses()
     assert b"".join(
         store_module._iter_canonical_json_bytes(value)
     ) == canonical_json_bytes(value)
+
+
+
+def test_v3_streaming_encoder_rejects_excessive_container_depth():
+    from sfra_memory import store as store_module
+    from sfra_memory.canonical import CanonicalizationError
+
+    nested = []
+    for _ in range(store_module._MAX_STREAMING_JSON_DEPTH + 1):
+        nested = [nested]
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="JSON nesting exceeds the configured streaming depth limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                nested,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
+            )
+        )
