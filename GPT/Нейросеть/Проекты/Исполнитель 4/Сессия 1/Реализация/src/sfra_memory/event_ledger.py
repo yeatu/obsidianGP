@@ -2646,6 +2646,11 @@ def audit_event_ledger_stream(
     cardinality_current_references: dict[str, Any] = {}
     last_facet_assignment_sequence: int | None = None
     facet_assignment_schema_validator: Any | None = None
+    # Exact immutable assignment objects are re-used by cardinality and
+    # predecessor validation within adjacent EventLedger events. Keep only
+    # the current object and its immediate predecessor to avoid duplicate
+    # blob/Tree GETs without growing audit memory with ledger length.
+    assignment_object_cache: dict[str, dict[str, Any]] = {}
     taxonomy_schema_validator: Any | None = None
     timeline_taxonomy: dict[str, Any] | None = None
     timeline_taxonomy_digest: str | None = None
@@ -2721,6 +2726,15 @@ def audit_event_ledger_stream(
         nonlocal facet_assignment_schema_validator
         if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
             raise EventLedgerStreamAuditError("facet-assignment object digest is invalid")
+        cached = assignment_object_cache.pop(digest, None)
+        if cached is not None:
+            assignment_object_cache[digest] = cached
+            cached_id = cached.get("assignment_id")
+            if expected_assignment_id is not None and cached_id != expected_assignment_id:
+                raise EventLedgerStreamAuditError(
+                    "facet-assignment immutable object identity is invalid"
+                )
+            return cached
         path = event_payload_object_path(digest)
         raw = read_exact_file(commit_sha, path)
         if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
@@ -2773,6 +2787,9 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError(
                 f"facet-assignment immutable object failed schema validation: {type(exc).__name__}"
             ) from exc
+        assignment_object_cache[digest] = value
+        if len(assignment_object_cache) > 2:
+            del assignment_object_cache[next(iter(assignment_object_cache))]
         return value
 
     def ensure_taxonomy_timeline() -> None:
