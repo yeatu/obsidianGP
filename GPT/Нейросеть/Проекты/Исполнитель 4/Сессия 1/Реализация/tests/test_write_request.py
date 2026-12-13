@@ -740,3 +740,74 @@ def test_regular_file_reader_fails_closed_without_safe_directory_descriptors(tmp
         match="inbox input cannot be opened safely on this platform",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=16)
+
+@pytest.mark.parametrize(
+    ("missing_flag", "flag_value"),
+    [
+        ("O_NOFOLLOW", None),
+        ("O_NOFOLLOW", 0),
+        ("O_DIRECTORY", None),
+        ("O_DIRECTORY", 0),
+    ],
+)
+def test_openat_capability_requires_each_race_safe_flag(
+    missing_flag: str,
+    flag_value: int | None,
+) -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd={synthetic_open},
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+    )
+    if flag_value is None:
+        delattr(platform, missing_flag)
+    else:
+        setattr(platform, missing_flag, flag_value)
+
+    assert write_request_module._supports_open_dir_fd(platform) is False
+
+
+def test_openat_capability_requires_dir_fd_support_even_with_both_flags() -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd=set(),
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+    )
+    assert write_request_module._supports_open_dir_fd(platform) is False
+
+
+def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd={synthetic_open},
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+    )
+    assert write_request_module._supports_open_dir_fd(platform) is True
+
