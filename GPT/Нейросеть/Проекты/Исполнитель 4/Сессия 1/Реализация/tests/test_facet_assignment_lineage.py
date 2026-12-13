@@ -304,31 +304,16 @@ def test_proposed_assignment_has_only_one_reviewed_successor_even_for_same_child
     assert child_ref.sequence == 5
     assert child_ref.assignment_sha256 == child_sha
 
-    # A repeated EventRecord may reference the same immutable successor
-    # object. It is not a second transition: the reviewed-successor edge must
-    # remain pinned to the first event that introduced this assignment ID.
-    duplicate_reference = index.append_assignment_event(
-        sequence=7,
-        event_sha256=sha(b"review-event-2"),
-        assignment_sha256=child_sha,
-        assignment_id=child_id,
-        predecessor_assignment_id=predecessor_id,
-    )
-    assert duplicate_reference is True
-    first_assignment_reference = index.get_assignment_reference(child_id)
-    assert first_assignment_reference is not None
-    assert first_assignment_reference.sequence == 5
-    retained_child_ref = index.get_reviewed_successor_reference(predecessor_id)
-    assert retained_child_ref == child_ref
-    repeated_event_reference = index.verify_assignment_event(
-        sequence=7,
-        event_sha256=sha(b"review-event-2"),
-        assignment_sha256=child_sha,
-        assignment_id=child_id,
-    )
-    assert repeated_event_reference.sequence == 7
+    with pytest.raises(FacetAssignmentLineageConflict, match="only one reviewed successor"):
+        index.append_assignment_event(
+            sequence=7,
+            event_sha256=sha(b"review-event-2"),
+            assignment_sha256=child_sha,
+            assignment_id=child_id,
+            predecessor_assignment_id=predecessor_id,
+        )
     assert index.reviewed_successor_count == 1
-    assert index.assignment_event_count == 3
+    assert index.assignment_event_count == 2
 
 
 
