@@ -104,6 +104,10 @@ class MemorySchemaError(MemoryStoreError):
     """A record does not validate against its versioned schema."""
 
 
+class _BoundedJsonPreflightError(MemoryStoreError, ValueError):
+    """A bounded JSON preflight failure visible as both validation and store error."""
+
+
 _MAX_WRITE_MAPPING_ITEMS = 50_000
 _MAX_WRITE_RECORD_FIELDS = 256
 _MAX_WRITE_JSON_ITEMS = 50_000
@@ -197,7 +201,7 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
     for character in str.__iter__(value):
         codepoint = ord(character)
         if 0xD800 <= codepoint <= 0xDFFF:
-            raise ValueError(f"{label} contains a string that is not valid UTF-8")
+            raise _BoundedJsonPreflightError(f"{label} contains a string that is not valid UTF-8")
         if codepoint <= 0x7F:
             size += 1
         elif codepoint <= 0x7FF:
@@ -207,7 +211,7 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
         else:
             size += 4
         if size > maximum_bytes:
-            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+            raise _BoundedJsonPreflightError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     return size
 
 def _bounded_integer_decimal_size(value: int, maximum_bytes: int, label: str) -> int:
@@ -221,7 +225,7 @@ def _bounded_integer_decimal_size(value: int, maximum_bytes: int, label: str) ->
     if int.__lt__(value, 0) is True:
         size += 1
     if size > maximum_bytes:
-        raise ValueError(f"{label} exceeds the configured JSON integer byte limit")
+        raise _BoundedJsonPreflightError(f"{label} exceeds the configured JSON integer byte limit")
     return size
 
 
