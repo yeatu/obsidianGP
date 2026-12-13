@@ -294,16 +294,27 @@ def _build_candidate_v3_interaction_manifest(
     parts: list[PayloadChunkManifestPart] = []
     additional_objects: dict[str, bytes] = {}
 
+    def next_fragment() -> bytes | None:
+        try:
+            return next(fragments)
+        except StopIteration:
+            return None
+        except MemoryStoreError:
+            raise
+        except (RecursionError, TypeError, ValueError, UnicodeError):
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
+
     for chunk_length in lengths:
         chunk_buffer = bytearray()
         while len(chunk_buffer) < chunk_length:
             if pending_offset >= len(pending):
-                try:
-                    pending = next(fragments)
-                except StopIteration:
+                pending = next_fragment()
+                if pending is None:
                     raise MemoryStoreError(
                         "interaction transcript changed while bounded chunks were being built"
-                    ) from None
+                    )
                 pending_offset = 0
             take = min(chunk_length - len(chunk_buffer), len(pending) - pending_offset)
             chunk_buffer.extend(pending[pending_offset : pending_offset + take])
@@ -335,7 +346,7 @@ def _build_candidate_v3_interaction_manifest(
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
-    if pending_offset < len(pending) or next(fragments, None) is not None:
+    if pending_offset < len(pending) or next_fragment() is not None:
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
