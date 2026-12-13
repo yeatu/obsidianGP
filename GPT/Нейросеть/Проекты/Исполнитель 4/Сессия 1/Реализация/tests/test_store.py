@@ -1440,9 +1440,6 @@ def test_high_level_v1_v2_store_wrappers_bound_caller_record_mappings(
 
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
-
-
-@pytest.mark.parametrize("writer_version", ["v1", "v2"])
 @pytest.mark.parametrize("operation", ["interaction", "artifact"])
 def test_high_level_v1_v2_wrappers_reject_duplicate_canonical_record_keys(
     writer_version: str,
@@ -1518,6 +1515,7 @@ def test_high_level_v1_v2_wrappers_reject_duplicate_canonical_record_keys(
     assert port.head == original_head
     assert port.commits == 0
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
 def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
     monkeypatch,
     writer_version: str,
