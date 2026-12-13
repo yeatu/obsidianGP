@@ -7169,14 +7169,27 @@ def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> 
         nested = {"level": index, "nested": nested}
 
     value = [{"entry_type": "message", "nested": nested}]
-    expected = canonical_json_bytes(value)
+
+    # canonical_json_bytes deliberately normalizes Python's recursive
+    # json.dumps depth failure. Build the reference bytes iteratively so this
+    # regression exercises a 3,000-level value without asking the recursive
+    # serializer to encode the same structure.
+    expected = bytearray(b'[{"entry_type":"message","nested":')
+    for index in range(3000):
+        expected.extend(b'{"level":')
+        expected.extend(str(index).encode("ascii"))
+        expected.extend(b',"nested":')
+    expected.extend(b'{"leaf":"canonical"}')
+    expected.extend(b"}" * 3000)
+    expected.extend(b"}]")
+
     actual = b"".join(
         store_module._iter_canonical_json_bytes(
             value,
             maximum_bytes=len(expected),
         )
     )
-    assert actual == expected
+    assert actual == bytes(expected)
 
 
 def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
