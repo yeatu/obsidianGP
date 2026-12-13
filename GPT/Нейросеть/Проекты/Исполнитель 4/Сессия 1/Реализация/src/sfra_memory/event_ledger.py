@@ -3261,10 +3261,6 @@ def audit_event_ledger_stream(
                             )
 
                     assignment_state = payload_record.get("state")
-                    if assignment_state == "superseded":
-                        raise EventLedgerStreamAuditError(
-                            "superseded facet-assignment transitions are not supported by the V3 lineage contract"
-                        )
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
                         predecessor_id = payload_record.get("supersedes")
                         predecessor_reference = lineage.get_assignment_reference(predecessor_id)
