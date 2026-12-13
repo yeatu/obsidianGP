@@ -595,7 +595,6 @@ def filter_candidates_by_facets(
                 if (
                     not isinstance(ancestor_id, str)
                     or ancestor_id in visited_ancestors
-                    or ancestor_id not in validated_successors
                 ):
                     break
                 visited_ancestors.add(ancestor_id)
@@ -603,7 +602,10 @@ def filter_candidates_by_facets(
                 if ancestor_state in {"confirmed", "disputed"}:
                     consumed_assignment_ids.add(ancestor_id)
                     break
-                if ancestor_state not in {"proposed", "rejected", "superseded"}:
+                if (
+                    ancestor_id not in validated_successors
+                    or ancestor_state not in {"proposed", "rejected", "superseded"}
+                ):
                     break
                 next_predecessor_id = ancestor.get("supersedes")
                 if not isinstance(next_predecessor_id, str):
