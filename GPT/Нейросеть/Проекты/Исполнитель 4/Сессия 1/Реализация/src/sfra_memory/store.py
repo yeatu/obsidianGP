@@ -2085,6 +2085,8 @@ class MemoryStore:
         entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
+        if len(entries) > _MAX_WRITE_MAPPING_ITEMS:
+            raise ValueError("record exceeds the configured object member-count limit")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         interaction = _copy_bounded_json_value(
@@ -3480,6 +3482,8 @@ class MemoryStore:
         entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
+        if len(entries) > _MAX_WRITE_MAPPING_ITEMS:
+            raise ValueError("record exceeds the configured object member-count limit")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         try:
