@@ -849,3 +849,82 @@ def test_write_new_file_at_removes_only_its_partial_inode_after_write_failure(
         assert list(tmp_path.iterdir()) == []
     finally:
         os.close(directory_fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_write_capture_rejects_symlink_at_content_addressed_payload_path(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside payload must not be followed")
+    root = tmp_path / "inbox"
+    (root / "payloads").mkdir(parents=True)
+    payload = b"safe content-addressed bytes"
+    digest = content_digest(payload).split(":", 1)[1]
+    (root / "payloads" / f"{digest}.bin").symlink_to(outside)
+
+    request = build_computation_artifact_request(
+        request_id="capture-symlinked-payload-leaf",
+        artifact_kind="other",
+        source_binding=_capture_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="existing content-addressed payload does not match",
+    ):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert outside.read_bytes() == b"outside payload must not be followed"
+    assert list((root / "requests").iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_write_capture_rejects_symlink_at_request_leaf(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside-request.json"
+    original = b"outside request must not be modified"
+    outside.write_bytes(original)
+    root = tmp_path / "inbox"
+    (root / "requests").mkdir(parents=True)
+    (root / "payloads").mkdir()
+    request_id = "capture-symlinked-request-leaf"
+    (root / "requests" / f"{request_id}.json").symlink_to(outside)
+
+    payload = b"safe content-addressed bytes"
+    request = build_computation_artifact_request(
+        request_id=request_id,
+        artifact_kind="other",
+        source_binding=_capture_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(CaptureError, match="request ID already exists"):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert outside.read_bytes() == original
+    assert list((root / "payloads").iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative no-follow operations require POSIX")
+def test_write_new_file_at_does_not_follow_existing_symlink_leaf(tmp_path: Path) -> None:
+    from sfra_memory import write_request as module
+
+    outside = tmp_path / "outside.bin"
+    original = b"outside file"
+    outside.write_bytes(original)
+    (tmp_path / "payload.bin").symlink_to(outside)
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            module._write_new_file_at(directory_fd, "payload.bin", b"replacement")
+    finally:
+        os.close(directory_fd)
+
+    assert outside.read_bytes() == original
