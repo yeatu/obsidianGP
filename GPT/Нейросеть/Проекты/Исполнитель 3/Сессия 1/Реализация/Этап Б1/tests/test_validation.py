@@ -326,3 +326,36 @@ def test_literal_task_marker_recognizes_raw_text_close_after_html_comment_spelli
             "- [ ] visible after raw-text close"
         )
         assert has_literal_task_marker(raw, markers) is True, tag
+
+
+
+@pytest.mark.parametrize("tag", ["script", "style", "textarea", "title", "iframe", "noframes"])
+def test_literal_task_marker_ignores_outer_close_text_inside_nested_raw_text_element(tag):
+    raw_text = (
+        "<div>\n"
+        f"<{tag}>\n"
+        'const example = "</div>";\n'
+        f"</{tag}>\n"
+        "- [ ] still inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
+
+
+def test_literal_task_marker_handles_nested_raw_text_element_open_and_close_on_one_line():
+    raw_text = (
+        "<div><script>const example = '</div>';</script>\n"
+        "- [ ] remains inside the outer HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ]",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] visible after outer close",
+        ("- [ ]",),
+    )
