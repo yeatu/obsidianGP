@@ -1365,6 +1365,257 @@ def test_record_writers_reject_duplicate_serialized_additional_object_keys(
     assert port.commits == 0
 
 
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("operation", ["interaction", "artifact"])
+def test_high_level_v1_v2_store_wrappers_bound_caller_record_mappings(
+    monkeypatch,
+    writer_version: str,
+    operation: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated = []
+            self.read = []
+
+        def __iter__(self):
+            for index in range(100):
+                key = f"field-{index}"
+                self.iterated.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read.append(key)
+            return "ignored"
+
+    record = OversizedRecord()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    original_head = port.head
+
+    with pytest.raises(
+        ValueError,
+        match="record exceeds the configured object member-count limit",
+    ):
+        if operation == "interaction":
+            method = (
+                store.append_interaction_record
+                if writer_version == "v1"
+                else store.append_interaction_record_v2
+            )
+            method(
+                record,
+                event_id=f"{writer_version}-bounded-high-level-interaction",
+                actor_type="user",
+                actor_id="synthetic-test",
+                created_at="2026-12-13T12:00:00Z",
+            )
+        else:
+            method = (
+                store.append_artifact_payload
+                if writer_version == "v1"
+                else store.append_artifact_payload_v2
+            )
+            method(
+                record,
+                b"synthetic high-level artifact payload",
+                event_id=f"{writer_version}-bounded-high-level-artifact",
+                actor_type="system",
+                actor_id="synthetic-test",
+                created_at="2026-12-13T12:00:00Z",
+            )
+
+    assert record.iterated == ["field-0", "field-1", "field-2", "field-3"]
+    assert record.read == ["field-0", "field-1", "field-2"]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
+    monkeypatch,
+    writer_version: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+
+    class OversizedPayloadMetadata(Mapping):
+        def __init__(self):
+            self.iterated = []
+            self.read = []
+            self.get_called = False
+
+        def __iter__(self):
+            for key in ("media_type", "extra-1", "extra-2", "extra-3"):
+                self.iterated.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read.append(key)
+            return "application/octet-stream" if key == "media_type" else "ignored"
+
+        def get(self, key, default=None):
+            self.get_called = True
+            raise AssertionError("caller-controlled payload metadata get() must not run")
+
+    metadata = OversizedPayloadMetadata()
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-13T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {"component": "store-test", "version": "1.0", "schema_version": 1},
+        "payload": metadata,
+    }
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    method = (
+        store.append_artifact_payload
+        if writer_version == "v1"
+        else store.append_artifact_payload_v2
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="payload metadata exceeds the configured object member-count limit",
+    ):
+        method(
+            artifact,
+            b"synthetic high-level artifact payload",
+            event_id=f"{writer_version}-bounded-payload-metadata",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert metadata.iterated == ["media_type", "extra-1", "extra-2", "extra-3"]
+    assert metadata.read == ["media_type", "extra-1", "extra-2"]
+    assert metadata.get_called is False
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_high_level_v1_v2_artifact_wrappers_copy_payload_metadata_before_lookup(
+    writer_version: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class UntrustedPayloadMetadata(Mapping):
+        def __iter__(self):
+            yield "media_type"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            if key != "media_type":
+                raise KeyError(key)
+            return "application/octet-stream"
+
+        def get(self, key, default=None):
+            raise AssertionError("caller-controlled payload metadata get() must not run")
+
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-13T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {"component": "store-test", "version": "1.0", "schema_version": 1},
+        "payload": UntrustedPayloadMetadata(),
+    }
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    method = (
+        store.append_artifact_payload
+        if writer_version == "v1"
+        else store.append_artifact_payload_v2
+    )
+    result = method(
+        artifact,
+        b"synthetic high-level artifact payload",
+        event_id=f"{writer_version}-copied-payload-metadata",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+
+    persisted = json.loads(port.read_file(result.commit_sha, result.object_path))
+    assert persisted["payload"]["media_type"] == "application/octet-stream"
+    assert result.commit_sha == port.head
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_high_level_v1_v2_artifact_wrappers_reject_media_type_subclasses(
+    writer_version: str,
+) -> None:
+    class UntrustedMediaType(str):
+        def strip(self):
+            raise AssertionError("caller-controlled media_type.strip() must not run")
+
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "other",
+        "created_at": "2026-12-13T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "synthetic/",
+        },
+        "producer": {"component": "store-test", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": UntrustedMediaType("application/octet-stream")},
+    }
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    method = (
+        store.append_artifact_payload
+        if writer_version == "v1"
+        else store.append_artifact_payload_v2
+    )
+
+    with pytest.raises(ValueError, match="artifact media_type is required"):
+        method(
+            artifact,
+            b"synthetic high-level artifact payload",
+            event_id=f"{writer_version}-reject-media-type-subclass",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     port = port or FakeGitDataPort()
     snapshot = port.snapshots[port.branch_head(BRANCH)]
