@@ -160,7 +160,15 @@ def _html_tag_events(line: str, tag_name: str) -> list[tuple[bool, bool]]:
 
         if name == target:
             # The slash immediately before '>' denotes a self-closing start tag.
-            self_closing = not closing and line[name_end:position].rstrip().endswith("/")
+            trailing = line[name_end:position].rstrip()
+            self_closing = (
+                not closing
+                and trailing.endswith("/")
+                and (
+                    len(trailing) == 1
+                    or trailing[-2].isspace()
+                )
+            )
             events.append((closing, self_closing))
         cursor = position + 1
     return events

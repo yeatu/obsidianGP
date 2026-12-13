@@ -253,3 +253,18 @@ def test_literal_task_marker_does_not_keep_closed_html_blocks_active(opening):
     from sfra_context_builder.validation import has_literal_task_marker
 
     assert has_literal_task_marker(opening + "\\n- [ ] real Markdown task", ("- [ ] ",))
+
+def test_literal_task_marker_does_not_treat_unquoted_attribute_slash_as_self_closing_tag():
+    from sfra_context_builder.validation import has_literal_task_marker
+
+    raw_text = (
+        "<div data-path=/>\n"
+        "- [ ] remains inside the raw HTML block\n"
+        "</div>"
+    )
+
+    assert not has_literal_task_marker(raw_text, ("- [ ] ",))
+    assert has_literal_task_marker(
+        raw_text + "\n- [ ] outside the raw HTML block",
+        ("- [ ] ",),
+    )
