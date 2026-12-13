@@ -262,3 +262,56 @@ def test_facet_filter_returns_only_the_current_leaf_after_successor_transitions(
             states=("proposed",),
         )
     ] == ["reopened"]
+
+def test_unverified_successor_cannot_consume_a_confirmed_predecessor():
+    predecessor_id = "sha256:" + "a" * 64
+    successor_id = "sha256:" + "b" * 64
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [
+            {
+                "assignment_id": predecessor_id,
+                "facet_id": "subject",
+                "value": "person",
+                "state": "confirmed",
+                "taxonomy": {"taxonomy_id": "demo", "version": 1},
+            },
+            {
+                "assignment_id": successor_id,
+                "facet_id": "subject",
+                "value": "person",
+                "state": "superseded",
+                "supersedes": predecessor_id,
+                "taxonomy": {"taxonomy_id": "demo", "version": 1},
+            },
+        ],
+    }
+
+    # An untrusted successor object must not hide an otherwise valid confirmed
+    # assignment. Suppression is enabled only by Reader-verified EventRecord and
+    # lineage provenance, not by a bare supersedes identifier.
+    unverified = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+        states=("confirmed",),
+    )
+    assert [item["id"] for item in unverified] == ["knowledge-record"]
+
+    verified = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+        states=("confirmed",),
+        validated_successor_assignment_ids={successor_id},
+    )
+    assert verified == []
+
+    # The unverified superseded record itself cannot become a query hit either.
+    unverified_terminal = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=taxonomy(),
+        states=("superseded",),
+    )
+    assert unverified_terminal == []

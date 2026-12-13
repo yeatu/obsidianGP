@@ -515,6 +515,7 @@ def filter_candidates_by_facets(
     states: Sequence[str] = ("confirmed",),
     taxonomy: Mapping[str, Any] | None = None,
     include_descendants: bool = False,
+    validated_successor_assignment_ids: Iterable[str] = (),
 ) -> list[Mapping[str, Any]]:
     """Filter candidates carrying materialized facet_assignments.
 
@@ -527,6 +528,14 @@ def filter_candidates_by_facets(
     allowed_states = set(states)
     if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
         raise ValueError("states contains an unsupported assignment status")
+    if (
+        isinstance(validated_successor_assignment_ids, (str, bytes))
+        or not isinstance(validated_successor_assignment_ids, Iterable)
+    ):
+        raise ValueError("validated successor assignment IDs must be an iterable")
+    validated_successors = frozenset(validated_successor_assignment_ids)
+    if any(not isinstance(item, str) or not item for item in validated_successors):
+        raise ValueError("validated successor assignment IDs contain an invalid value")
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
@@ -543,10 +552,17 @@ def filter_candidates_by_facets(
         consumed_assignment_ids = {
             item.get("supersedes")
             for item in assignments
-            if isinstance(item.get("supersedes"), str)
+            if (
+                item.get("assignment_id") in validated_successors
+                and isinstance(item.get("supersedes"), str)
+            )
         }
         return any(
-            item.get("assignment_id") not in consumed_assignment_ids
+            (
+                item.get("supersedes") is None
+                or item.get("assignment_id") in validated_successors
+            )
+            and item.get("assignment_id") not in consumed_assignment_ids
             and item.get("facet_id") in accepted_facets
             and item.get("state") in allowed_states
             and (
