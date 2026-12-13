@@ -11819,6 +11819,82 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         )
 
 
+
+
+def test_v3_store_assignment_predecessor_reads_scale_linearly_with_long_successor_chain() -> None:
+    assignment_count = 48
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    assignment_object_paths: set[str] = set()
+    assignment_object_reads: list[str] = []
+    original_read_file = port.read_file
+
+    def count_assignment_object_reads(commit_sha: str, path: str):
+        if path in assignment_object_paths:
+            assignment_object_reads.append(path)
+        return original_read_file(commit_sha, path)
+
+    port.read_file = count_assignment_object_reads
+
+    def created_at(sequence: int) -> str:
+        return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
+
+    previous = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at=created_at(0),
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            previous,
+            "store-v3-store-linear-read-budget-000",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    results = [first_result]
+    assignment_object_paths.add(
+        event_payload_object_path(first_result.object_sha256)
+    )
+
+    for sequence in range(1, assignment_count):
+        current = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value="artifact.kind.one",
+            created_at=created_at(sequence),
+            supersedes=previous["assignment_id"],
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                current,
+                f"store-v3-store-linear-read-budget-{sequence:03d}",
+                actor_type="system",
+                actor_id="synthetic-rule-engine",
+            )
+        )
+        results.append(result)
+        assignment_object_paths.add(event_payload_object_path(result.object_sha256))
+        previous = current
+
+    assert len(assignment_object_paths) == assignment_count
+    # Store append uses the latest cardinality leaf as its prior reference.
+    # Re-reading the whole predecessor chain on every append would grow
+    # quadratically; each historical assignment should be touched only a
+    # constant number of times over the entire 48-event write sequence.
+    assert 0 < len(assignment_object_reads) <= 8 * assignment_count + 8
+    assert max(
+        assignment_object_reads.count(path)
+        for path in assignment_object_paths
+    ) <= 8
+    assert results[-1].sequence == assignment_count
+    assert port.commits == assignment_count
+
 def test_v3_auditor_assignment_predecessor_reads_scale_linearly_with_long_successor_chain() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
