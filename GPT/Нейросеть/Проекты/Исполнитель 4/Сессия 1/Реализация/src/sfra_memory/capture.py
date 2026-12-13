@@ -281,8 +281,9 @@ def _reject_duplicate_manifest_pairs(pairs: list[tuple[str, Any]]) -> dict[str, 
 def _timestamp(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str) or len(value) > 64:
+    if not isinstance(value, str) or str.__len__(value) > 64:
         raise CaptureError("created_at must be a bounded ISO 8601 string")
+    value = str.__str__(value)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -413,15 +414,24 @@ def build_computation_artifact_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable write request and content-addressed payload reference."""
-    if not isinstance(request_id, str) or len(request_id) > 128 or not _REQUEST_ID_RE.fullmatch(request_id):
+    if not isinstance(request_id, str) or str.__len__(request_id) > 128:
         raise CaptureError("request_id is invalid")
+    request_id = str.__str__(request_id)
+    if not _REQUEST_ID_RE.fullmatch(request_id):
+        raise CaptureError("request_id is invalid")
+    if not isinstance(artifact_kind, str):
+        raise CaptureError("artifact_kind is unsupported")
+    artifact_kind = str.__str__(artifact_kind)
     if artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
     if not isinstance(payload_bytes, bytes) or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
-    if not isinstance(media_type, str) or not _MEDIA_TYPE_RE.fullmatch(media_type):
+    if not isinstance(media_type, str) or str.__len__(media_type) > MAX_REQUEST_BYTES:
+        raise CaptureError("media_type must be a bounded string")
+    media_type = str.__str__(media_type)
+    if not _MEDIA_TYPE_RE.fullmatch(media_type):
         raise CaptureError("media_type must be a valid type/subtype")
     timestamp = _timestamp(created_at)
     digest = content_digest(payload_bytes)
