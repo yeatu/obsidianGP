@@ -662,6 +662,27 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     return results
 
 
+def validate_pinned_markdown_inventory(vault_root, markdown_files, tracked_markdown_paths):
+    """Reject any preflight document absent from the exact pinned Git tree."""
+    try:
+        actual_paths = frozenset(
+            Path(item).relative_to(vault_root).as_posix()
+            for item in markdown_files
+        )
+        expected_paths = frozenset(tracked_markdown_paths)
+    except (OSError, ValueError, TypeError):
+        raise PilotFailure(
+            "Markdown inventory cannot be matched to the pinned source Git tree"
+        ) from None
+    if (
+        len(actual_paths) != len(markdown_files)
+        or actual_paths != expected_paths
+    ):
+        raise PilotFailure(
+            "Markdown inventory differs from the pinned source Git tree"
+        )
+
+
 def scan_node_id_collisions(vault_root, markdown_files=None):
     from collections import Counter
     from sfra_indexer import parse_markdown, read_vault_markdown_file, source_address_node_ids
@@ -765,7 +786,7 @@ def main():
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout is not clean before the pilot")
 
-    from sfra_web_adapter.ephemeral_snapshot import build_ephemeral_pinned_snapshot
+    from sfra_web_adapter.ephemeral_snapshot import (\n        build_ephemeral_pinned_snapshot,\n        _tracked_markdown_inventory,\n    )
     from sfra_indexer import get_database_summary
 
     specs = (
@@ -794,6 +815,12 @@ def main():
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
     markdown_files = list_markdown_files(source_root)
+    tracked_markdown = _tracked_markdown_inventory(source_git)
+    validate_pinned_markdown_inventory(
+        source_root,
+        markdown_files,
+        tracked_markdown,
+    )
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
     visible_paths = {
         item.relative_to(source_root).as_posix()
