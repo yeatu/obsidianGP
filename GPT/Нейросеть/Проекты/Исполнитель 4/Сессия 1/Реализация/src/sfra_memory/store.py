@@ -347,6 +347,11 @@ def _iter_canonical_json_bytes(
                                 "interaction transcript exceeds the configured total size limit"
                             )
                         observed_members += 1
+                except MemoryStoreError:
+                    # The byte-ceiling error is intentionally raised from
+                    # inside this scan; preserve it instead of misclassifying
+                    # it as concurrent container mutation.
+                    raise
                 except RuntimeError:
                     raise _CanonicalJSONContainerMutationError(
                         "object changed size during canonical JSON preflight"
