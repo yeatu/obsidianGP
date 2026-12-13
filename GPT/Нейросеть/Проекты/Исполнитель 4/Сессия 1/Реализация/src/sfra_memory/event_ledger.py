@@ -1238,6 +1238,7 @@ class EventLedgerStreamAuditResult:
     orphan_taxonomy_snapshot_count: int | None = None
     facet_assignment_events_verified: int = 0
     facet_assignment_reviews_verified: int = 0
+    facet_assignment_successor_edges_verified: int = 0
     facet_assignment_id_entries_verified: int = 0
     facet_assignment_cardinality_groups_verified: int = 0
     facet_assignment_reference_file_count: int | None = None
@@ -3474,6 +3475,7 @@ def audit_event_ledger_stream(
                 taxonomy_snapshots_verified=taxonomy_snapshots_verified,
                 facet_assignment_events_verified=facet_assignment_events_verified,
                 facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
                 facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                 facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
                 complete=False,
@@ -3834,6 +3836,7 @@ def audit_event_ledger_stream(
                             orphan_taxonomy_snapshot_count=None,
                             facet_assignment_events_verified=facet_assignment_events_verified,
                             facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
                             facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                             facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
                             facet_assignment_reference_file_count=None,
@@ -4104,6 +4107,7 @@ def audit_event_ledger_stream(
                             orphan_taxonomy_snapshot_count=None,
                             facet_assignment_events_verified=facet_assignment_events_verified,
                             facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
                             facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                             facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
                             facet_assignment_reference_file_count=facet_assignment_reference_file_count,
@@ -4256,6 +4260,7 @@ def audit_event_ledger_stream(
                             taxonomy_snapshots_verified=taxonomy_snapshots_verified,
                             facet_assignment_events_verified=facet_assignment_events_verified,
                             facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
                             facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                             facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
                             entity_revisions_verified=entity_registry_summary["entity_revision_count"],
@@ -4351,6 +4356,7 @@ def audit_event_ledger_stream(
             orphan_taxonomy_snapshot_count=None,
             facet_assignment_events_verified=facet_assignment_events_verified,
             facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
             facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
             facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
             facet_assignment_reference_file_count=None,
@@ -4769,6 +4775,7 @@ def audit_event_ledger_stream(
                     orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
                     facet_assignment_events_verified=facet_assignment_events_verified,
                     facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
                     facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
                     facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
                     facet_assignment_reference_file_count=facet_assignment_reference_file_count,
@@ -4895,6 +4902,7 @@ def audit_event_ledger_stream(
         orphan_taxonomy_snapshot_count=orphan_taxonomy_snapshot_count,
         facet_assignment_events_verified=facet_assignment_events_verified,
         facet_assignment_reviews_verified=facet_assignment_reviews_verified,
+                facet_assignment_successor_edges_verified=facet_assignment_successor_edges_verified,
         facet_assignment_id_entries_verified=facet_assignment_id_entries_verified,
         facet_assignment_cardinality_groups_verified=facet_assignment_cardinality_groups_verified,
         facet_assignment_reference_file_count=facet_assignment_reference_file_count,
