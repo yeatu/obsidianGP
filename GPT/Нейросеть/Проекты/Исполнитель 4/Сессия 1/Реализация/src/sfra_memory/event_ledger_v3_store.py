@@ -899,7 +899,12 @@ def append_record_v3(
             raise MemoryStoreError(
                 "record changed during canonical serialization"
             )
-    except CanonicalizationError:
+    except (
+        CanonicalizationError,
+        json.JSONDecodeError,
+        RecursionError,
+        UnicodeDecodeError,
+    ):
         raise MemoryStoreError(
             "record cannot be canonically serialized within the configured bounds"
         ) from None
