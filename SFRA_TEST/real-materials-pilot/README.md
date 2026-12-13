@@ -78,7 +78,7 @@ The manual path checks the pinned main code checkout before it checks out any re
 - It runs the five focused gq-030 identity-anchor positive/negative regressions.
 - Only if all five tests pass does the workflow check out the separately pinned `ГП/` source SHA.
 
-This keeps the manual pilot from reading real source against a main code SHA that does not contain the accepted unique-name retrieval fix. The historical PR #505 path remains unchanged and does not run this manual-dispatch preflight. The manual path still requires a full lowercase source SHA, a full code SHA derived from the dispatching main commit, and explicit read-only confirmation; the issue/comment client remains in-memory only.
+This keeps the manual pilot from reading real source against a main code SHA that does not contain the accepted unique-name retrieval fix. The historical PR #505 path remains unchanged and does not run this manual-dispatch preflight. The manual path still requires a full lowercase source SHA, a full code SHA derived from the dispatching main commit, and explicit read-only confirmation; the issue/comment client remains in-memory only. Before the source checkout, the workflow also verifies through GitHub Compare that the source SHA is the same as or an ancestor of canonical `main`; branch-only commits are rejected.
 
 
 ## Standing owner authorization for read-only source validation
