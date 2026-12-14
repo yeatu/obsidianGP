@@ -550,6 +550,37 @@ def test_b1_context_pack_adapter_requires_validation_and_emits_node_refs():
     }
 
 
+def test_b1_context_pack_adapter_rejects_validator_mutation() -> None:
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "status": "complete",
+        "query": "synthetic query",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+    }
+    validated = []
+
+    def mutating_validator(value):
+        validated.append(value)
+        value["query"] = "changed after validation"
+
+    with pytest.raises(
+        CaptureError,
+        match="B1 Context Pack changed during producer validation",
+    ):
+        build_b1_context_pack_request(
+            request_id="capture-b1-mutating-validator",
+            context_pack=pack,
+            source_binding=_source_binding(),
+            producer_version="1.0.0",
+            validate_context_pack=mutating_validator,
+        )
+
+    assert len(validated) == 1
+    assert pack["query"] == "synthetic query"
+
+
 def test_b1_context_pack_adapter_rejects_missing_validator():
     with pytest.raises(CaptureError, match="validator"):
         build_b1_context_pack_request(

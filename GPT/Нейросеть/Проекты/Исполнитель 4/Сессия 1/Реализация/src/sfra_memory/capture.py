@@ -1586,6 +1586,10 @@ def build_b1_context_pack_request(
         label="B1 Context Pack",
         maximum_bytes=MAX_PAYLOAD_BYTES,
     )
+    if payload != _preflight_payload:
+        raise CaptureError(
+            "B1 Context Pack changed during producer validation"
+        )
 
     refs: list[dict[str, str]] = []
     for section, role in (("Included", "included"), ("Deferred", "deferred"), ("Known", "known")):
