@@ -11024,6 +11024,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
     reader_candidate = {
         "facet_assignments": [assignment for _digest, assignment in reader_assignments]
     }
+    assert len(reader_assignments) == 4  # full immutable assignment history remains loaded
     verified_successors = reader._validated_assignment_successor_ids[reader_head]
     assert len(verified_successors) == 3
     assert filter_candidates_by_facets(
@@ -11039,7 +11040,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
         states=("proposed",),
         taxonomy=reader_taxonomy,
         validated_successor_assignment_ids=verified_successors,
-    ) == [reader_candidate]
+    ) == [{"facet_assignments": [reopened]}]
 
     # Replays of every historical node remain idempotent after the chain has
     # advanced. In particular, cardinality validation must use each replay's
@@ -14666,6 +14667,7 @@ def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditabl
     head, catalogue = reader._snapshot(reopened_result.commit_sha, allow_v2=True)
     taxonomy = reader._load_current_taxonomy(head, catalogue)
     assignments = reader._candidate_v2_facet_assignments(head, catalogue, taxonomy)
+    assert len(assignments) == 3  # full immutable assignment history remains loaded
     successors = reader._validated_assignment_successor_ids[head]
     assert len(successors) == 2
     candidate = {"facet_assignments": [assignment for _digest, assignment in assignments]}
@@ -14682,4 +14684,4 @@ def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditabl
         states=("proposed",),
         taxonomy=taxonomy,
         validated_successor_assignment_ids=successors,
-    ) == [candidate]
+    ) == [{"facet_assignments": [reopened]}]
