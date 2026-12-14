@@ -1118,3 +1118,51 @@ def test_w1_pilot_requires_student_memory_open_questions_section() -> None:
 
     assert result["heading_path"] == [heading]
     assert result["subheadings"] == ["Открытые параметры механики"]
+
+
+def test_find_candidate_selects_expected_heading_within_expected_source_path() -> None:
+    find_candidate = _RUNNER_NAMESPACE["find_candidate"]
+    expected = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("7. Что установлено и что ещё требует решения",),
+        node_id="expected-node",
+    )
+    unrelated = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        node_id="unrelated-node",
+    )
+    search_result = SimpleNamespace(
+        batch=SimpleNamespace(candidates=[unrelated, expected])
+    )
+
+    selected, candidate_count = find_candidate(
+        search_result,
+        "Хогвартс/Состояние учеников.md",
+        expected_heading="7. Что установлено и что ещё требует решения",
+    )
+
+    assert selected is expected
+    assert candidate_count == 2
+
+
+def test_find_candidate_fails_closed_when_expected_heading_is_not_retrieved() -> None:
+    find_candidate = _RUNNER_NAMESPACE["find_candidate"]
+    unrelated = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        node_id="unrelated-node",
+    )
+    search_result = SimpleNamespace(
+        batch=SimpleNamespace(candidates=[unrelated])
+    )
+
+    with pytest.raises(
+        PilotFailure,
+        match="expected path and heading not retrieved",
+    ):
+        find_candidate(
+            search_result,
+            "Хогвартс/Состояние учеников.md",
+            expected_heading="7. Что установлено и что ещё требует решения",
+        )
