@@ -3476,6 +3476,44 @@ def audit_event_ledger_stream(
                 representative = read_assignment_object(reference.assignment_sha256)
                 target = representative.get("target")
                 expected_reference = cardinality_current_references.get(group_key)
+                root_matches_stream = expected_reference == reference
+                if (
+                    not root_matches_stream
+                    and expected_reference is not None
+                    and representative.get("supersedes") is None
+                ):
+                    # Compatibility for sidecar-v1 roots written before the
+                    # latest-leaf rule: those roots remain anchored at the first
+                    # proposal. Accept that immutable anchor only when its
+                    # authenticated reviewed-successor chain reaches the exact
+                    # latest reference reconstructed from this event stream.
+                    chain_reference = reference
+                    chain_assignment = representative
+                    chain_steps = 0
+                    while True:
+                        chain_assignment_id = chain_assignment.get("assignment_id")
+                        if not isinstance(chain_assignment_id, str):
+                            break
+                        chain_successor = lineage.get_reviewed_successor_reference(
+                            chain_assignment_id
+                        )
+                        if chain_successor is None:
+                            break
+                        chain_steps += 1
+                        if (
+                            chain_steps > 300_000
+                            or chain_successor.sequence <= chain_reference.sequence
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                "legacy cardinality anchor successor chain is not bounded and monotone"
+                            )
+                        chain_reference = chain_successor
+                        chain_assignment = read_assignment_object(
+                            chain_successor.assignment_sha256
+                        )
+                        if chain_reference == expected_reference:
+                            root_matches_stream = True
+                            break
                 if (
                     not isinstance(target, Mapping)
                     or representative.get("state") not in {
@@ -3490,7 +3528,7 @@ def audit_event_ledger_stream(
                         facet_assignment_sequence_key(reference.sequence)
                     ) != reference_sha
                     or expected_reference is None
-                    or expected_reference != reference
+                    or not root_matches_stream
                 ):
                     raise EventLedgerStreamAuditError(
                         "cardinality representative root contains an orphan, mis-keyed, or non-current reference"
