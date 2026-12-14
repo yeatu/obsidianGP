@@ -1218,6 +1218,7 @@ def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) ->
         ({"field": "🧪🧪"}, 10),
     ],
 )
+
 def test_bounded_json_copy_caps_aggregate_utf8_bytes_before_string_normalization(
     monkeypatch: pytest.MonkeyPatch,
     value,
@@ -3551,7 +3552,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
     entity_b = _candidate_entity_record(
         "sfra", "person", "fixture/person/v2-facet-target-b", "V2 target B"
     )
-    _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
+    entity_a_result = _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
     _append_candidate_entity_record(store, entity_b, "v2-target-entity-b", "entity")
 
     relation = _candidate_relation_record(
@@ -3560,13 +3561,19 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         entity_b["body"]["entity"]["entity_id"],
         {"scope": "v2-facet-target"},
     )
-    _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
+    relation_result = _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
 
-    def assignment_for(target_type: str, target_id: str, created_at: str) -> dict:
+    def assignment_for(
+        target_type: str,
+        target_id: str,
+        created_at: str,
+        content_hash: str,
+    ) -> dict:
         value = make_candidate_assignment(created_at=created_at)
         value["target"] = {
             "target_type": target_type,
             "target_id": target_id,
+            "content_hash": content_hash,
         }
         value["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
         value["assignment_id"] = logical_record_id(value, "assignment_id")
@@ -3576,6 +3583,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         "entity",
         entity_a["body"]["entity"]["entity_id"],
         "2026-12-09T12:10:00Z",
+        entity_a_result.object_sha256,
     )
     entity_result = store.append_record_v2(
         entity_assignment,
@@ -3591,6 +3599,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         "relation",
         relation["body"]["relation"]["relation_id"],
         "2026-12-09T12:11:00Z",
+        relation_result.object_sha256,
     )
     relation_result = store.append_record_v2(
         relation_assignment,
@@ -3610,7 +3619,12 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         ("entity", "ent:" + "f" * 64, "v2-missing-entity-facet-target", "2026-12-09T12:12:00Z"),
         ("relation", "rel:" + "f" * 64, "v2-missing-relation-facet-target", "2026-12-09T12:13:00Z"),
     ):
-        orphan = assignment_for(target_type, missing_target_id, timestamp)
+        orphan = assignment_for(
+            target_type,
+            missing_target_id,
+            timestamp,
+            "sha256:" + "f" * 64,
+        )
         with pytest.raises(MemoryStoreError, match="candidate facet assignment .* target is missing"):
             store.append_record_v2(
                 orphan,
@@ -3628,6 +3642,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
     assert entity_result.sequence == 4
     assert relation_result.sequence == 5
     assert port.head == relation_result.commit_sha
+
 
 
 def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_commit() -> None:
@@ -4812,6 +4827,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
     "writer_name",
     ["append_interaction_record", "append_interaction_record_v2"],
 )
+
 def test_v1_v2_interaction_writers_bound_entry_shape_scan_before_copy(
     monkeypatch,
     writer_name: str,
@@ -4932,6 +4948,7 @@ def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatc
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
 
 
 def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch) -> None:
@@ -5079,6 +5096,7 @@ def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit(
     assert len(port.snapshots) == 1
 
 
+
 def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalization(
     monkeypatch,
 ) -> None:
@@ -5109,6 +5127,7 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
 
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
 
 
 def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
