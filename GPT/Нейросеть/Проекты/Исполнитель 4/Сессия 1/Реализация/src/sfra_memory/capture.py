@@ -1068,6 +1068,8 @@ def write_computation_artifact_to_inbox(
     inbox_root: str | Path,
     request: Mapping[str, Any],
     payload_bytes: bytes,
+    *,
+    _expected_preview_report: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Append request and payload files using pinned, no-follow directory handles."""
     normalized_request, request_bytes = _bounded_capture_json(
@@ -1076,6 +1078,16 @@ def write_computation_artifact_to_inbox(
         maximum_bytes=MAX_REQUEST_BYTES - 1,
     )
     report = preview_computation_artifact(normalized_request, payload_bytes)
+    if _expected_preview_report is not None:
+        expected_report, _expected_report_bytes = _bounded_capture_json(
+            _expected_preview_report,
+            label="capture preview report",
+            maximum_bytes=MAX_REQUEST_BYTES - 1,
+        )
+        if expected_report != report:
+            raise CaptureError(
+                "supplied preview report does not match the staged artifact"
+            )
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
     root_input = Path(inbox_root).expanduser()
