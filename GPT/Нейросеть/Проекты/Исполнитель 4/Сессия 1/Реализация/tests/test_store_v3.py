@@ -7741,3 +7741,76 @@ def test_v3_legacy_typed_assignment_replay_rejects_supplied_mismatched_hash(
 
     assert appended.idempotent_replay is False
     assert port.head == appended.commit_sha
+
+
+
+
+def test_v3_typed_assignment_rejects_hash_of_another_registry_entity_revision() -> None:
+    port, store, taxonomy_sha, _target, target_id, target_hash = (
+        _prepare_v3_typed_assignment_target("entity")
+    )
+    other_entity = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/content-hash/entity/unrelated-entity",
+        "Synthetic unrelated Entity with a valid Registry revision",
+    )
+    other_result = store.append_record_v3(
+        other_entity,
+        record_kind="knowledge_record",
+        event_id="content-hash-unrelated-entity",
+        actor_type="system",
+        actor_id="synthetic-content-hash-test",
+        created_at=other_entity["created_at"],
+        target_type="entity",
+    )
+    assert other_result.object_sha256 != target_hash
+    assert other_entity["body"]["entity"]["entity_id"] != target_id
+
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:11:00Z",
+    )
+    assignment["target"].update({
+        "target_type": "entity",
+        "target_id": target_id,
+        "content_hash": other_result.object_sha256,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment entity target content hash does not match an exact knowledge registry revision",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                "content-hash-unrelated-entity-revision",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
+    from sfra_memory import store as store_module
+
+    value = {"k" * 128: 0}
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=32,
+                maximum_bytes_error="record exceeds the single-object size limit",
+            )
+        )

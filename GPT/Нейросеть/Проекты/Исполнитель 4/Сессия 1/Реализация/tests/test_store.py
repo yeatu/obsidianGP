@@ -4807,7 +4807,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
 
     with pytest.raises(
         MemoryStoreError,
-        match="record exceeds the configured JSON UTF-8 byte limit",
+        match="record exceeds the single-object size limit",
     ):
         getattr(MemoryStore(port), writer_name)(
             record,
@@ -4935,7 +4935,7 @@ def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatc
 
     with pytest.raises(
         MemoryStoreError,
-        match="taxonomy exceeds the configured JSON UTF-8 byte limit",
+        match="taxonomy snapshot exceeds the configured object size limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
@@ -5252,3 +5252,110 @@ def test_additional_object_path_budget_counts_raw_utf8_bytes_without_json_quotes
             maximum_key_bytes_per_entry=102,
         )
 
+
+
+
+def test_bounded_json_copy_skips_unicode_normalization_for_ascii_mapping_keys(
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    def unexpected_normalization(*args, **kwargs):
+        raise AssertionError("ASCII keys must not invoke Unicode normalization")
+
+    monkeypatch.setattr(
+        store_module.unicodedata,
+        "is_normalized",
+        unexpected_normalization,
+    )
+
+    class SafeMapping(Mapping):
+        def __iter__(self):
+            yield "safe_key"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            assert key == "safe_key"
+            return "safe_value"
+
+    assert store_module._copy_bounded_json_value(
+        SafeMapping(),
+        label="record",
+    ) == {"safe_key": "safe_value"}
+
+
+def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
+    invalid_key: str,
+    message: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield invalid_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            raise AssertionError("non-canonical keys must fail before value lookup")
+
+    mapping = UntrustedMapping()
+    with pytest.raises(ValueError, match=message):
+        store_module._copy_bounded_json_value(mapping, label="record")
+
+    assert mapping.reads == []
+
+
+
+
+def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    def unexpected_normalization(*args, **kwargs):
+        raise AssertionError("oversized input must fail before Unicode normalization")
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", unexpected_normalization)
+
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+        store_module._bounded_json_string_bytes(
+            "é" * 100,
+            maximum_bytes=16,
+            label="record key",
+        )
+
+
+def test_bounded_write_mapping_rejects_noncanonical_key_before_value_lookup(
+    invalid_key: str,
+    message: str,
+) -> None:
+    from collections.abc import Mapping
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield invalid_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            raise AssertionError("non-canonical key must fail before value lookup")
+
+    mapping = UntrustedMapping()
+    with pytest.raises(ValueError, match=message):
+        _copy_bounded_write_mapping(mapping, label="record")
+
+    assert mapping.reads == []

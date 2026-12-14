@@ -167,10 +167,23 @@ def _bounded_json_string_bytes(
 ) -> int:
     """Return a safe UTF-8 lower bound for a quoted JSON string before copying."""
     codepoints = str.__len__(value)
+    if maximum_bytes is not None and (
+        maximum_bytes < 2 or codepoints > maximum_bytes - 2
+    ):
+        # UTF-8 and JSON escaping cannot make an input shorter than its codepoint
+        # count plus quotes. Reject oversized inputs before the full Unicode scan.
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+    is_ascii = str.isascii(value)
+    if not is_ascii:
+        # Reject values the canonical encoder will reject before a custom
+        # Mapping's __getitem__ can observe the value lookup.
+        for character in str.__iter__(value):
+            if unicodedata.category(character) == "Cs":
+                raise ValueError(f"{label} contains an unpaired surrogate")
+        if not unicodedata.is_normalized("NFC", value):
+            raise ValueError(f"{label} must use Unicode NFC normalization")
     if maximum_bytes is None:
         return codepoints + 2
-    if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
-        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     if str.isascii(value):
         size = codepoints + 2
         if size > maximum_bytes:
@@ -437,6 +450,29 @@ def _copy_bounded_json_value(
         raise
     except Exception:
         raise ValueError(f"{label} could not be normalized safely") from None
+
+
+def _copy_bounded_store_json(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+    size_error_message: str,
+) -> Any:
+    """Normalize Store input and preserve the public single-object size contract."""
+    try:
+        return _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
+    except (MemoryStoreError, ValueError) as exc:
+        if (
+            "exceeds the configured JSON UTF-8 byte limit" in str(exc)
+            or "exceeds the configured JSON integer byte limit" in str(exc)
+        ):
+            raise _BoundedJsonPreflightError(size_error_message) from None
+        raise
 
 
 def _iter_canonical_json_bytes(
@@ -1975,10 +2011,11 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_json_value(
+        candidate = _copy_bounded_store_json(
             _copy_bounded_write_mapping(taxonomy, label="taxonomy"),
             label="taxonomy",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="taxonomy snapshot exceeds the configured object size limit",
         )
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
@@ -2622,10 +2659,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
+        record = _copy_bounded_store_json(
             _copy_bounded_record_mapping(record),
             label="record",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="record exceeds the single-object size limit",
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
