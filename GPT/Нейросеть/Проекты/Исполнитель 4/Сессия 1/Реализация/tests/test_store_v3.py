@@ -7819,8 +7819,13 @@ def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
 @pytest.mark.parametrize("record_kind", ["knowledge_record", "facet_assignment"])
 @pytest.mark.parametrize(
     "mapping_kind",
-    ["custom_mapping", "dict_subclass", "dict_subclass_virtual_iterator"],
-  )
+    [
+        "custom_mapping",
+        "dict_subclass",
+        "dict_subclass_virtual_iterator",
+        "custom_mapping_overreported_length",
+    ],
+)
 def test_v3_non_payload_append_rejects_underreported_additional_objects(
     record_kind: str,
     mapping_kind: str,
@@ -7864,6 +7869,22 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
             self.looked_up.append(key)
             raise AssertionError("virtual forbidden payload values must not be retrieved")
 
+    class OverreportedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            self.iterated += 1
+            return iter(())
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("forbidden payload values must not be retrieved")
+
     port = _candidate_port()
     if record_kind == "knowledge_record":
         _install_candidate_knowledge_schema(port)
@@ -7887,8 +7908,10 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
         additional = UnderreportedDict({
             "memory/v1/artifacts/chunks/ignored.bin": b"synthetic-payload",
         })
-    else:
+    elif mapping_kind == "dict_subclass_virtual_iterator":
         additional = VirtualKeyDict()
+    else:
+        additional = OverreportedMapping()
 
     with pytest.raises(
         MemoryStoreError,
@@ -7907,6 +7930,9 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
 
     if mapping_kind in {"custom_mapping", "dict_subclass_virtual_iterator"}:
         assert additional.iterated == 1
+        assert additional.looked_up == []
+    elif mapping_kind == "custom_mapping_overreported_length":
+        assert additional.iterated == 0
         assert additional.looked_up == []
     assert port.head == original_head
     assert port.commits == original_commits
