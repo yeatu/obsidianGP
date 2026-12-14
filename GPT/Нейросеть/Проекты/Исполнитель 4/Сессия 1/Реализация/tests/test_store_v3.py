@@ -11040,7 +11040,7 @@ def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_audita
         states=("proposed",),
         taxonomy=reader_taxonomy,
         validated_successor_assignment_ids=verified_successors,
-    ) == [{"facet_assignments": [reopened]}]
+    ) == [reader_candidate]
 
     # Replays of every historical node remain idempotent after the chain has
     # advanced. In particular, cardinality validation must use each replay's
@@ -14684,4 +14684,4 @@ def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditabl
         states=("proposed",),
         taxonomy=taxonomy,
         validated_successor_assignment_ids=successors,
-    ) == [{"facet_assignments": [reopened]}]
+    ) == [candidate]
