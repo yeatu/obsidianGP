@@ -63,7 +63,6 @@ from .facet_assignment_lineage import (
 )
 from .facet_engine import (
     FacetValidationError,
-    effective_facet_assignments,
     filter_candidates_by_facets,
     normalize_facet_as_of,
     validate_assignment_reopen_transition,
