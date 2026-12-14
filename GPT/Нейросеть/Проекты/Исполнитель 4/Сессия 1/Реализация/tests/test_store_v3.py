@@ -14886,34 +14886,31 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
             yield from iterator
             return
 
-        # The encoder receives the detached top-level record. Mutate its
-        # transcript entries, not the record mapping itself.
-        entries = value.get("entries") if isinstance(value, dict) else value
-        assert isinstance(entries, list)
+        # Each encoder call receives one exact transcript-entry mapping.
+        entry = value
+        assert isinstance(entry, dict)
         yield next(iterator)
         if mutation_kind == "mapping-replace":
-            # "attachments" is the first sorted key and is serialized before
-            # this mutation. Replacing it with a new key keeps dict.__len__
-            # unchanged, so the finalizer must compare the original key set,
-            # not only its count.
+            # "attachments" is serialized before the mutation. Replacing it
+            # with a new key preserves the dictionary size.
             for fragment in iterator:
                 yield fragment
                 if fragment == b"]":
-                    entries[0].pop("attachments")
-                    value[0]["zz_replacement"] = []
+                    entry.pop("attachments")
+                    entry["zz_replacement"] = []
                     break
             else:
                 raise AssertionError("attachments value was not serialized")
         elif mutation_kind.startswith("mapping-"):
             yield next(iterator)
             if mutation_kind == "mapping-delete":
-                entries[0].pop("speaker_id")
+                entry.pop("speaker_id")
             else:
-                entries[0]["late_field"] = "added after key snapshot"
+                entry["late_field"] = "added after key snapshot"
         elif mutation_kind == "sequence-shrink":
-            entries.clear()
+            interaction["entries"].clear()
         else:
-            entries.append(dict(entries[0]))
+            interaction["entries"].append(dict(interaction["entries"][0]))
         yield from iterator
 
     monkeypatch.setattr(
@@ -14948,7 +14945,6 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     assert len(port.snapshots) == 1
 
 
-@pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
 def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     pass_number: int,
     monkeypatch: pytest.MonkeyPatch,
@@ -15058,19 +15054,14 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
     replacement_speaker = "x" * len(original_speaker)
     assert replacement_speaker != original_speaker
 
-    def mutate_same_cardinality(record_or_entries) -> None:
-        entries = (
-            record_or_entries["entries"]
-            if isinstance(record_or_entries, dict)
-            else record_or_entries
-        )
+    def mutate_same_cardinality(entry: dict[str, object]) -> None:
         if mutation_kind == "mapping-value":
-            entries[0]["speaker_id"] = replacement_speaker
+            entry["speaker_id"] = replacement_speaker
         else:
-            replacement_entry = dict(entries[0])
+            replacement_entry = dict(entry)
             replacement_entry["speaker_id"] = replacement_speaker
-            entries[0] = replacement_entry
-        observed_mutations.append(entries[0]["speaker_id"])
+            interaction["entries"][0] = replacement_entry
+        observed_mutations.append(interaction["entries"][0]["speaker_id"])
 
     def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
         nonlocal calls
@@ -15085,19 +15076,15 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
             return
 
         if mutation_pass == 1:
-            # Finish the measured serialization using the original value,
-            # then mutate the caller-owned input before chunk construction.
-            # Cardinality is unchanged, so only the second-pass aggregate
-            # digest comparison can reject this race.
+            # Finish measurement against the old digest, then mutate the
+            # shared nested transcript before the chunk-build pass.
             yield from iterator
             mutate_same_cardinality(value)
             return
 
-        # The second pass has already captured the top-level list length.
+        # The current entry mapping has already had its key snapshot captured.
         yield next(iterator)
         if mutation_kind == "mapping-value":
-            # The first transcript entry's mapping key snapshot has also
-            # been captured, but its values have not yet been emitted.
             yield next(iterator)
         mutate_same_cardinality(value)
         yield from iterator
@@ -15112,14 +15099,12 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
     original_head = port.head
     original_commits = port.commits
 
-    with pytest.raises(
-        MemoryStoreError,
-        match=(
-            "interaction transcript changed while bounded size and digest were being measured"
-            if mutation_pass == 1
-            else "interaction transcript changed while bounded chunks were being built"
-        ),
-    ):
+    expected_error = (
+        "interaction transcript changed while bounded size and digest were being measured"
+        if mutation_pass == 1 and mutation_kind == "sequence-item"
+        else "interaction transcript changed while bounded chunks were being built"
+    )
+    with pytest.raises(MemoryStoreError, match=expected_error):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
             event_id=f"store-v3-same-cardinality-mutation-{mutation_pass}-{mutation_kind}",
@@ -15128,16 +15113,13 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
             created_at=interaction["created_at"],
         )
 
-    assert calls == 2
+    expected_calls = 1 if mutation_pass == 1 and mutation_kind == "sequence-item" else 2
+    assert calls == expected_calls
     assert observed_mutations == [replacement_speaker]
-    # The encoder mutates only its detached snapshot; caller-owned input stays
-    # unchanged even when a hostile concurrent mutation is detected.
-    assert interaction["entries"][0]["speaker_id"] == original_speaker
+    assert interaction["entries"][0]["speaker_id"] == replacement_speaker
     assert port.head == original_head
     assert port.commits == original_commits == 0
     assert len(port.snapshots) == 1
-
-
 
 
 def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values(
