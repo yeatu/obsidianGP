@@ -1078,7 +1078,7 @@ def test_w1_pilot_rejects_a_missing_register_subheading_from_projection() -> Non
     candidate = SimpleNamespace(heading_path=(heading,), raw_text=raw_text)
     projection = [{
         "heading_path": [heading],
-        "raw_text": "#### 7.1. Alpha\n- first task\n",
+        "raw_text": "#### 7.1. Alpha\n- first task\n#### 7.3. Gamma\n- second task\n",
     }]
     with pytest.raises(PilotFailure, match="W1 projection omitted expected subheading 7.2. Beta"):
         validate(
