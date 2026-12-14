@@ -426,7 +426,7 @@ def build_computation_artifact_request(
     artifact_kind = str.__str__(artifact_kind)
     if artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -488,7 +488,7 @@ def preview_computation_artifact(
     """
     if not isinstance(request, Mapping):
         raise CaptureError("request must be a mapping")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -733,7 +733,12 @@ def _read_existing_payload_bounded(path: Path, expected: bytes) -> bytes:
             os.close(descriptor)
 
 
-def _write_new_file(path: Path, content: bytes, *, root: Path) -> None:
+def _write_new_file(
+    path: Path,
+    content: bytes,
+    *,
+    root: Path | None = None,
+) -> None:
     """Create a new inbox file using a pinned, no-follow directory chain."""
     if type(content) is not bytes:
         raise CaptureError("inbox output must be immutable bytes")
@@ -742,10 +747,11 @@ def _write_new_file(path: Path, content: bytes, *, root: Path) -> None:
             "inbox output cannot be created safely on this platform"
         )
 
-    if ".." in root.parts or ".." in path.parts:
-        raise CaptureError("inbox output path contains an unsafe component")
-    root_abs = root.absolute()
     candidate = path if path.is_absolute() else Path.cwd() / path
+    root_path = Path(root) if root is not None else Path(path).parent
+    if ".." in root_path.parts or ".." in path.parts:
+        raise CaptureError("inbox output path contains an unsafe component")
+    root_abs = root_path.absolute()
     try:
         relative = candidate.absolute().relative_to(root_abs)
     except ValueError:
