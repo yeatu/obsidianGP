@@ -257,6 +257,10 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
             expected_file.st_mtime_ns,
             expected_file.st_ctime_ns,
         )
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError(
+                "inbox input is not a regular file"
+            )
         opened_file_signature = (
             before.st_dev,
             before.st_ino,
@@ -268,10 +272,6 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         if opened_file_signature != expected_file_signature:
             raise MemoryWriteRequestError(
                 "inbox input changed after path preflight"
-            )
-        if not stat.S_ISREG(before.st_mode):
-            raise MemoryWriteRequestError(
-                "inbox input is not a regular file"
             )
         if before.st_size <= 0 or before.st_size > max_bytes:
             raise MemoryWriteRequestError(
