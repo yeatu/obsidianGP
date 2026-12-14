@@ -728,9 +728,10 @@ def effective_facet_assignments(
     """Return the exact current assignment projection for a validated lineage.
 
     Historical assignment objects remain in the immutable catalogue and audit
-    stream. Consumer-facing record payloads, however, should expose only the
-    effective representatives. Pending proposals do not retire an already
-    confirmed or disputed assertion until an owner review decision exists.
+    stream. Consumer-facing payloads expose effective representatives, while
+    rejected/superseded review results retain their exact predecessor as
+    decision context. Pending proposals do not retire an already confirmed or
+    disputed assertion until an owner review decision exists.
     """
     if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence):
         raise ValueError("facet assignments must be a finite sequence")
@@ -769,6 +770,11 @@ def effective_facet_assignments(
             successor.get("state") == "proposed"
             and predecessor_state in {"confirmed", "disputed"}
         ):
+            continue
+
+        if successor.get("state") in {"rejected", "superseded"}:
+            # Keep the immutable predecessor alongside an explicit terminal
+            # review result so callers can inspect the exact decision context.
             continue
 
         consumed_assignment_ids.add(predecessor_id)
