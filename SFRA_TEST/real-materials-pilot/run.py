@@ -810,12 +810,11 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
-    collisions = []
+    colliding_documents = []
     if markdown_files is None:
         markdown_files = list_markdown_files(vault_root)
     total_nodes = 0
     disambiguated_nodes = 0
-    final_ids = set()
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
         parsed = parse_markdown(
@@ -829,41 +828,39 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
         }
         counts = Counter(base_ids.values())
         final_by_key = source_address_node_ids(namespace, parsed)
+        if len(final_by_key) != len(nodes):
+            raise PilotFailure(
+                "full-corpus E1 identity scan did not resolve every document node"
+            )
         total_nodes += len(nodes)
-        disambiguated_nodes += sum(
-            1 for node in nodes if counts[base_ids[node.local_key]] > 1
-        )
+        document_has_collisions = False
 
         for node in nodes:
             base_id = base_ids[node.local_key]
             if counts[base_id] > 1:
-                collisions.append({
-                    "base_node_id": base_id,
-                    "path": relative_path,
-                    "local_key": node.local_key,
-                    "parent_key": node.parent_key,
-                    "node_type": node.node_type,
-                    "heading_path": list(node.heading_path),
-                    "line_start": node.line_start,
-                    "line_end": node.line_end,
-                    "byte_start": node.byte_start,
-                    "byte_end": node.byte_end,
-                    "content_hash": sha256_text(node.raw_text),
-                    "resolved_node_id": final_by_key[node.local_key],
-                })
-            final_id = final_by_key[node.local_key]
-            if final_id in final_ids:
-                raise PilotFailure("final source-address-v1 Node ID repeated across source files")
-            final_ids.add(final_id)
+                document_has_collisions = True
+                disambiguated_nodes += 1
+            final_id = final_by_key.get(node.local_key)
+            if (
+                not isinstance(final_id, str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", final_id) is None
+            ):
+                raise PilotFailure(
+                    "full-corpus E1 identity scan produced a malformed final Node ID"
+                )
+
+        if document_has_collisions:
+            colliding_documents.append(relative_path)
 
     return {
         "documents": len(markdown_files),
         "nodes": total_nodes,
-        "base_address_duplicate_count": len(collisions),
+        "base_address_duplicate_count": disambiguated_nodes,
         "disambiguated_node_count": disambiguated_nodes,
-        "unresolved_collision_count": 0,
-        "final_unique_node_ids": len(final_ids),
-        "collisions": collisions,
+        # Global final-ID uniqueness is proved by the persisted canonical
+        # SQLite partial unique index in load_node_identity_inventory(), not
+        # by retaining a corpus-sized Python set in this preflight.
+        "colliding_documents": colliding_documents,
     }
 
 
@@ -954,10 +951,6 @@ def main():
     }
     if len(visible_paths) != collision_scan["documents"]:
         raise PilotFailure("full ГП Markdown source count changed during preflight")
-    if collision_scan["final_unique_node_ids"] != collision_scan["nodes"]:
-        raise PilotFailure("full ГП source-address Node IDs are not unique")
-    if collision_scan["unresolved_collision_count"] != 0:
-        raise PilotFailure("full ГП source-address collisions remain unresolved")
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout changed during full-corpus preflight")
 
@@ -986,6 +979,13 @@ def main():
             raise PilotFailure(
                 "independent full-corpus E1 builds produced different "
                 "source-path/Node-ID/Content-Hash inventories"
+            )
+        if (
+            first_inventory["node_count"] != collision_scan["nodes"]
+            or first_inventory["unique_node_ids"] != first_inventory["node_count"]
+        ):
+            raise PilotFailure(
+                "persisted E1 Node ID index does not prove unique coverage of the full source scan"
             )
         full_corpus_identity_stability = {
             "first_node_count": first_inventory["node_count"],
@@ -1016,11 +1016,11 @@ def main():
                 "structural_nodes": collision_scan["nodes"],
                 "base_address_duplicate_count": collision_scan["base_address_duplicate_count"],
                 "disambiguated_node_count": collision_scan["disambiguated_node_count"],
-                "unresolved_collision_count": collision_scan["unresolved_collision_count"],
-                "final_unique_node_ids": collision_scan["final_unique_node_ids"],
-                "colliding_documents": sorted({
-                    item["path"] for item in collision_scan["collisions"]
-                }),
+                "unresolved_collision_count": (
+                    collision_scan["nodes"] - first_inventory["unique_node_ids"]
+                ),
+                "final_unique_node_ids": first_inventory["unique_node_ids"],
+                "colliding_documents": collision_scan["colliding_documents"],
             },
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
