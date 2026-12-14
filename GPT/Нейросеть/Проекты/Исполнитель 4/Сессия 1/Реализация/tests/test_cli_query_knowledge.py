@@ -57,6 +57,7 @@ def _query_result(memory_sha="b" * 40):
         "format": "sfra.knowledge-query-result.v1",
         "memory_branch": "sfra-memory",
         "memory_commit_sha": memory_sha,
+        "as_of": "2026-12-10T00:00:00Z",
         "taxonomy_id": "sfra.core",
         "taxonomy_version": 2,
         "match_mode": "any",
@@ -98,11 +99,13 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "--state", "proposed",
         "--include-descendants",
         "--limit", "25",
+        "--as-of", "2026-12-10T00:00:00Z",
     ]) == 0
 
     output = capsys.readouterr()
     report = json.loads(output.out)
     assert report["memory_commit_sha"] == "b" * 40
+    assert report["as_of"] == "2026-12-10T00:00:00Z"
     assert report["taxonomy"] == {"taxonomy_id": "sfra.core", "version": 2}
     assert report["match_count"] == 1
     assert report["total_matches"] == 3
@@ -129,6 +132,7 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
     }]
     assert observed["branch"] == "sfra-memory"
     assert observed["query"]["commit_sha"] == "b" * 40
+    assert observed["query"]["as_of"] == "2026-12-10T00:00:00Z"
     assert observed["query"]["states"] == ("proposed",)
     assert observed["query"]["mode"] == "any"
     assert observed["query"]["include_descendants"] is True
