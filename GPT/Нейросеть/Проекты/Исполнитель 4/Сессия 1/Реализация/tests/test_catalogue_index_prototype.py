@@ -952,3 +952,56 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+
+def test_mapping_replace_path_copies_only_existing_key_and_preserves_old_root() -> None:
+    entries = sorted([
+        (digest_for(number), digest_for(10_000 + number))
+        for number in range(1_000)
+    ])
+    tree = PersistentBPlusTree.bulk_load(
+        "mapping",
+        entries,
+        leaf_capacity=8,
+        fanout=4,
+    )
+    assert tree.height >= 3
+
+    key, old_value = entries[517]
+    new_value = digest_for(50_000)
+    old_root = tree.root
+    old_nodes = dict(tree.nodes)
+    old_refs = dict(tree.refs)
+    old_count = tree.root.count
+
+    assert tree.replace(key, new_value) is True
+    assert tree.root.count == old_count
+    assert tree.get(key) == new_value
+
+    # The published mapping root is immutable: a reader pinned to the prior
+    # root must continue to resolve the old value.
+    old_tree = PersistentBPlusTree(
+        "mapping",
+        leaf_capacity=8,
+        fanout=4,
+    )
+    old_tree.root = old_root
+    old_tree.nodes = old_nodes
+    old_tree.refs = old_refs
+    assert old_tree.get(key) == old_value
+    assert old_tree.root.count == old_count
+
+    # Replacing with the same value is an exact no-op; inserting a missing key
+    # through replace is forbidden because it would change tree cardinality.
+    current_root = tree.root
+    assert tree.replace(key, new_value) is False
+    assert tree.root == current_root
+    with pytest.raises(CatalogueIndexError, match="key does not exist"):
+        tree.replace(digest_for(20_000), new_value)
+
+
+def test_mapping_replace_rejects_non_mapping_tree() -> None:
+    tree = PersistentBPlusTree("membership")
+    digest = digest_for(1)
+    with pytest.raises(CatalogueIndexError, match="only by mapping indexes"):
+        tree.replace(digest, digest)
