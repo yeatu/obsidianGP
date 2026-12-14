@@ -10122,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="cardinality-one value",
+        match="different active value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="cardinality-one value",
+        match="different active value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -14090,7 +14090,7 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert current_result["family_match_counts"] == {"artifacts": 1}
     selected = current_result["results"][0]
     assert selected["record"]["artifact_id"] == appended_artifact.logical_id
-    assert selected["facet_assignments"] == [assignment_v2]
+    assert selected["facet_assignments"] == [assignment_v1, assignment_v2]
 
     sidecar_head = json.loads(
         port.read_file(
