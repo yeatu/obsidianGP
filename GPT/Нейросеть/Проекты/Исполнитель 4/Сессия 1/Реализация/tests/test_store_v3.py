@@ -7359,14 +7359,6 @@ def _prepare_v3_typed_assignment_target(target_type: str):
     return port, store, taxonomy_sha, relation, relation["body"]["relation"]["relation_id"], relation_result.object_sha256
 
 
-@pytest.mark.parametrize("target_type", ["entity", "relation"])
-@pytest.mark.parametrize(
-    "hash_case",
-    ["mismatched", "missing", "null"],
-    ids=["mismatched-revision", "missing-hash", "null-hash"],
-)
-
-
 def test_v3_public_auditor_rejects_relation_before_later_endpoint_entity(
     monkeypatch,
 ) -> None:
@@ -7447,6 +7439,12 @@ def test_v3_public_auditor_rejects_relation_before_later_endpoint_entity(
         )
 
 
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+@pytest.mark.parametrize(
+    "hash_case",
+    ["mismatched", "missing", "null"],
+    ids=["mismatched-revision", "missing-hash", "null-hash"],
+)
 def test_v3_new_typed_assignment_requires_exact_registry_revision_hash(
     target_type: str,
     hash_case: str,
@@ -7714,8 +7712,6 @@ def test_v3_typed_relation_assignment_accepts_hash_of_prior_immutable_revision()
     ["missing", "null", "mismatched"],
     ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash"],
 )
-
-
 def test_v3_reader_binds_typed_registry_assignments_to_exact_revision(
     target_type: str,
     hash_case: str,
@@ -7782,8 +7778,6 @@ def test_v3_reader_binds_typed_registry_assignments_to_exact_revision(
     ["missing", "null", "mismatched", "valid"],
     ids=["legacy-absent-hash", "legacy-null-hash", "mismatched-hash", "valid-entity-relation-revision"],
 )
-
-
 def test_v3_auditor_preserves_legacy_optional_target_hash_and_rejects_mismatch(
     target_type: str,
     hash_case: str,
@@ -7849,73 +7843,8 @@ def test_v3_auditor_preserves_legacy_optional_target_hash_and_rejects_mismatch(
         assert audited.event_count == audited.verified_event_count
         assert audited.facet_assignment_events_verified == 1
 
-@pytest.mark.parametrize(
-    ("event_override", "indexed_event_id", "expected_error", "expected_assignment"),
-    [
-        pytest.param({}, None, None, False, id="ordinary-event"),
-        pytest.param(
-            {"metadata": []},
-            None,
-            "strict v1 event envelope",
-            False,
-            id="metadata-not-object",
-        ),
-        pytest.param(
-            {"sequence": 2},
-            None,
-            "ordered index position",
-            False,
-            id="event-sequence-mismatch",
-        ),
-        pytest.param(
-            {"previous_event_sha256": "sha256:" + ("b" * 64)},
-            None,
-            "previous-event hash chain",
-            False,
-            id="broken-previous-event-link",
-        ),
-        pytest.param(
-            {},
-            "different-indexed-event-id",
-            "event-ID index",
-            False,
-            id="event-id-root-mismatch",
-        ),
-        pytest.param(
-            {
-                "event_type": "facet_assignment_proposed",
-                "metadata": {"record_kind": "interaction_record"},
-            },
-            None,
-            None,
-            True,
-            id="assignment-event-type-with-mismatched-metadata",
-        ),
-        pytest.param(
-            {
-                "event_type": "interaction_record_added",
-                "metadata": {"record_kind": "facet_assignment"},
-            },
-            None,
-            None,
-            True,
-            id="assignment-record-kind-with-mismatched-event-type",
-        ),
-        pytest.param(
-            {
-                "event_type": "interaction_record_added",
-                "metadata": {"record_kind": "interaction_record"},
-                "target": {"target_id": "legacy-assignment", "target_type": "facet_assignment"},
-            },
-            None,
-            None,
-            True,
-            id="assignment-target-type-with-mismatched-event-markers",
-        ),
-    ],
-)
 
-
+@pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
 def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge_target(assignment_target_type: str) -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
@@ -8080,10 +8009,7 @@ def test_v3_facet_assignment_idempotent_replay_rejects_corrupt_current_knowledge
     assert environment_commit != seed_head
 
 
-
 @pytest.mark.parametrize("assignment_target_type", ["entity", "relation"])
-
-
 def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_valid_registry(
     assignment_target_type: str,
     monkeypatch,
@@ -8263,8 +8189,6 @@ def test_v3_facet_assignment_idempotent_replay_rejects_missing_typed_target_in_v
 
 @pytest.mark.parametrize("target_type", ["entity", "relation"])
 @pytest.mark.parametrize("validation_layer", ["store", "reader", "auditor"])
-
-
 def test_v3_typed_assignment_rejects_revision_hash_from_another_stable_id(
     target_type: str,
     validation_layer: str,
