@@ -720,3 +720,27 @@ def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_chang
             current_taxonomy_sha256="sha256:" + "c" * 64,
             load_taxonomy_snapshot=must_not_guess_snapshot,
         )
+
+
+def test_proposed_assignment_continuation_requires_explicit_capability() -> None:
+    value = assignment(state="proposed")
+    value["supersedes"] = "sha256:" + "b" * 64
+
+    with pytest.raises(
+        FacetValidationError,
+        match="proposed assignments cannot carry a supersedes predecessor",
+    ):
+        validate_facet_assignment(value, taxonomy())
+
+    validate_facet_assignment(
+        value,
+        taxonomy(),
+        allow_proposal_continuation=True,
+    )
+
+    with pytest.raises(FacetValidationError, match="proposal-continuation marker must be boolean"):
+        validate_facet_assignment(
+            value,
+            taxonomy(),
+            allow_proposal_continuation=1,  # type: ignore[arg-type]
+        )
