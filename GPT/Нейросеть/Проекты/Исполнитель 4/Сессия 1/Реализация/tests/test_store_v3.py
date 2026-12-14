@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: successor proposal cannot change an active cardinality-one value",
+        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11788,7 +11788,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         "state": "proposed",
         "origin": "model",
         "created_at": reopened_at,
-        "value": "artifact.kind.two",
+        "value": "artifact.kind.reopened",
         "supersedes": superseded["assignment_id"],
         "review": None,
     })
