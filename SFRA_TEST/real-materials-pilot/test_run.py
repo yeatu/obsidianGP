@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -508,3 +509,174 @@ def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> N
 def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -> None:
     with pytest.raises(PilotFailure, match="cannot be resolved safely"):
         resolve_path_without_symlinks(tmp_path / "missing", "source root")
+
+
+def _create_identity_inventory_database(
+    path: Path,
+    rows: list[tuple[str, str, str]],
+    *,
+    unique_node_ids: bool = True,
+) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE documents (
+                document_pk INTEGER PRIMARY KEY,
+                source_path TEXT NOT NULL
+            );
+            CREATE TABLE structural_nodes (
+                node_pk INTEGER PRIMARY KEY,
+                document_pk INTEGER NOT NULL,
+                node_id TEXT,
+                content_hash TEXT
+            );
+            """
+        )
+        if unique_node_ids:
+            connection.execute(
+                "CREATE UNIQUE INDEX idx_nodes_node_id "
+                "ON structural_nodes(node_id) WHERE node_id IS NOT NULL"
+            )
+        for source_path, node_id, content_hash in rows:
+            cursor = connection.execute(
+                "INSERT INTO documents(source_path) VALUES (?)",
+                (source_path,),
+            )
+            connection.execute(
+                "INSERT INTO structural_nodes(document_pk, node_id, content_hash) "
+                "VALUES (?, ?, ?)",
+                (cursor.lastrowid, node_id, content_hash),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_compare_node_identity_inventories_uses_bounded_fetchmany_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        (
+            f"document-{index:04d}.md",
+            f"node-{index:04d}",
+            f"sha256:{index:064x}",
+        )
+        for index in range(257)
+    ]
+    first = tmp_path / "first.sqlite3"
+    second = tmp_path / "second.sqlite3"
+    _create_identity_inventory_database(first, rows)
+    _create_identity_inventory_database(second, rows)
+
+    compare = _RUNNER_NAMESPACE["compare_node_identity_inventories"]
+    globals_ = compare.__globals__
+    monkeypatch.setitem(globals_, "_NODE_IDENTITY_INVENTORY_BATCH_SIZE", 17)
+    sqlite_module = globals_["sqlite3"]
+    real_connect = sqlite_module.connect
+    observed_batch_sizes: list[int] = []
+    fetchall_calls: list[str] = []
+
+    class CursorProxy:
+        def __init__(self, cursor) -> None:
+            self.cursor = cursor
+
+        def fetchmany(self, size: int):
+            observed_batch_sizes.append(size)
+            return self.cursor.fetchmany(size)
+
+        def fetchall(self):
+            fetchall_calls.append("fetchall")
+            raise AssertionError("the pilot must not materialize a full identity inventory")
+
+        def close(self) -> None:
+            self.cursor.close()
+
+    class ConnectionProxy:
+        def __init__(self, connection) -> None:
+            self.connection = connection
+
+        def execute(self, statement: str):
+            cursor = self.connection.execute(statement)
+            if statement.lstrip().upper().startswith("SELECT"):
+                return CursorProxy(cursor)
+            return cursor
+
+        def close(self) -> None:
+            self.connection.close()
+
+    monkeypatch.setattr(
+        sqlite_module,
+        "connect",
+        lambda path: ConnectionProxy(real_connect(path)),
+    )
+
+    summary = compare(first, second)
+
+    assert summary == {
+        "first_node_count": len(rows),
+        "second_node_count": len(rows),
+        "unique_node_ids": len(rows),
+        "source_path_node_id_content_hash_inventory_matches": True,
+    }
+    assert observed_batch_sizes
+    assert set(observed_batch_sizes) == {17}
+    assert len(observed_batch_sizes) > 10
+    assert fetchall_calls == []
+
+
+def test_compare_node_identity_inventories_rejects_changed_hash(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.sqlite3"
+    second = tmp_path / "second.sqlite3"
+    _create_identity_inventory_database(
+        first,
+        [("document.md", "node-1", "sha256:" + "1" * 64)],
+    )
+    _create_identity_inventory_database(
+        second,
+        [("document.md", "node-1", "sha256:" + "2" * 64)],
+    )
+
+    with pytest.raises(
+        PilotFailure,
+        match="produced different source-path/Node-ID/Content-Hash inventories",
+    ):
+        _RUNNER_NAMESPACE["compare_node_identity_inventories"](first, second)
+
+
+def test_compare_node_identity_inventories_rejects_duplicate_node_ids(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        ("first.md", "duplicate-node", "sha256:" + "1" * 64),
+        ("second.md", "duplicate-node", "sha256:" + "2" * 64),
+    ]
+    first = tmp_path / "first.sqlite3"
+    second = tmp_path / "second.sqlite3"
+    _create_identity_inventory_database(first, rows, unique_node_ids=False)
+    _create_identity_inventory_database(second, rows, unique_node_ids=False)
+
+    with pytest.raises(
+        PilotFailure,
+        match="persisted full-corpus E1 Node IDs are not unique",
+    ):
+        _RUNNER_NAMESPACE["compare_node_identity_inventories"](first, second)
+
+
+def test_compare_node_identity_inventories_rejects_malformed_identity_values(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.sqlite3"
+    second = tmp_path / "second.sqlite3"
+    malformed = [("document.md", "", "sha256:" + "1" * 64)]
+    _create_identity_inventory_database(first, malformed)
+    _create_identity_inventory_database(second, malformed)
+
+    with pytest.raises(
+        PilotFailure,
+        match="contains malformed values",
+    ):
+        _RUNNER_NAMESPACE["compare_node_identity_inventories"](first, second)
