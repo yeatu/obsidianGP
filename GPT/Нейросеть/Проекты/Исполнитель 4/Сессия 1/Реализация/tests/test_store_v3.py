@@ -6559,7 +6559,11 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
 
         def __iter__(self):
             for index in range(100):
-                path = f"memory/v1/objects/synthetic/{index:03d}.bin"
+                path = payload_chunk_path(
+                    "interactions",
+                    "sha256:" + f"{index:064x}",
+                    SHA256_PREFIX_2_V1,
+                )
                 self.iterated_paths.append(path)
                 yield path
 
@@ -6584,17 +6588,16 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.iterated_paths == [
-        "memory/v1/objects/synthetic/000.bin",
-        "memory/v1/objects/synthetic/001.bin",
-        "memory/v1/objects/synthetic/002.bin",
-        "memory/v1/objects/synthetic/003.bin",
+    expected_paths = [
+        payload_chunk_path(
+            "interactions",
+            "sha256:" + f"{index:064x}",
+            SHA256_PREFIX_2_V1,
+        )
+        for index in range(100)
     ]
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/000.bin",
-        "memory/v1/objects/synthetic/001.bin",
-        "memory/v1/objects/synthetic/002.bin",
-    ]
+    assert additional_objects.iterated_paths == expected_paths[:4]
+    assert additional_objects.read_paths == expected_paths[:3]
 
 def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_lookup(
     monkeypatch,
@@ -6619,6 +6622,12 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             self.read_paths.append(path)
             return b"synthetic-chunk"
 
+    duplicate_path = payload_chunk_path(
+        "interactions",
+        "sha256:" + "a" * 64,
+        SHA256_PREFIX_2_V1,
+    )
+    DuplicatePathMapping.__iter__ = lambda self: iter((duplicate_path, duplicate_path))
     additional_objects = DuplicatePathMapping()
     with pytest.raises(
         MemoryStoreError,
@@ -6633,9 +6642,7 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/repeated.bin",
-    ]
+    assert additional_objects.read_paths == [duplicate_path]
 
 
 
