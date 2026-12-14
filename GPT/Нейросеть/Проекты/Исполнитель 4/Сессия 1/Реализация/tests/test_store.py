@@ -3551,7 +3551,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
     entity_b = _candidate_entity_record(
         "sfra", "person", "fixture/person/v2-facet-target-b", "V2 target B"
     )
-    _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
+    entity_a_result = _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
     _append_candidate_entity_record(store, entity_b, "v2-target-entity-b", "entity")
 
     relation = _candidate_relation_record(
@@ -3560,13 +3560,19 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         entity_b["body"]["entity"]["entity_id"],
         {"scope": "v2-facet-target"},
     )
-    _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
+    relation_result = _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
 
-    def assignment_for(target_type: str, target_id: str, created_at: str) -> dict:
+    def assignment_for(
+        target_type: str,
+        target_id: str,
+        created_at: str,
+        content_hash: str,
+    ) -> dict:
         value = make_candidate_assignment(created_at=created_at)
         value["target"] = {
             "target_type": target_type,
             "target_id": target_id,
+            "content_hash": content_hash,
         }
         value["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
         value["assignment_id"] = logical_record_id(value, "assignment_id")
@@ -3576,6 +3582,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         "entity",
         entity_a["body"]["entity"]["entity_id"],
         "2026-12-09T12:10:00Z",
+        entity_a_result.object_sha256,
     )
     entity_result = store.append_record_v2(
         entity_assignment,
@@ -3591,6 +3598,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         "relation",
         relation["body"]["relation"]["relation_id"],
         "2026-12-09T12:11:00Z",
+        relation_result.object_sha256,
     )
     relation_result = store.append_record_v2(
         relation_assignment,
@@ -3610,7 +3618,12 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         ("entity", "ent:" + "f" * 64, "v2-missing-entity-facet-target", "2026-12-09T12:12:00Z"),
         ("relation", "rel:" + "f" * 64, "v2-missing-relation-facet-target", "2026-12-09T12:13:00Z"),
     ):
-        orphan = assignment_for(target_type, missing_target_id, timestamp)
+        orphan = assignment_for(
+            target_type,
+            missing_target_id,
+            timestamp,
+            "sha256:" + "f" * 64,
+        )
         with pytest.raises(MemoryStoreError, match="candidate facet assignment .* target is missing"):
             store.append_record_v2(
                 orphan,
