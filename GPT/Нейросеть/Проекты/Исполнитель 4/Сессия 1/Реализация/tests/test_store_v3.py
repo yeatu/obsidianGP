@@ -5285,7 +5285,9 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
     assert len(port.snapshots) == 1
 
 
-@pytest.mark.parametrize("state", ["superseded", "proposed"])def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
+@pytest.mark.parametrize("state", ["superseded", "proposed"])
+
+def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
     state: str,
 ) -> None:
     port = _candidate_port()
