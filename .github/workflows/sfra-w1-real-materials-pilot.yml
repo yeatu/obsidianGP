@@ -193,12 +193,15 @@ jobs:
           SFRA_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
           SFRA_CODE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           test "$(git rev-parse HEAD)" = "$SFRA_CODE_SHA"
+          echo "CODE_HEAD_PIN=PASSED"
           code_origin="$(git remote get-url origin)"
           test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
+          echo "CODE_ORIGIN=PASSED"
           test ! -e "ГП"
           test ! -e "sfra-state"
+          echo "CODE_SOURCE_AND_STATE_EXCLUSION=PASSED"
           code_sparse_paths="$(git sparse-checkout list)"
           for expected in \
             ".github/workflows" \
@@ -211,14 +214,20 @@ jobs:
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"; do
             grep -Fxq "$expected" <<< "$code_sparse_paths"
           done
+          echo "CODE_SPARSE_ALLOWLIST=PASSED"
           test "$(git -C source-checkout rev-parse HEAD)" = "$SFRA_SOURCE_SHA"
+          echo "SOURCE_HEAD_PIN=PASSED"
           source_origin="$(git -C source-checkout remote get-url origin)"
           test "$source_origin" = "https://github.com/yeatu/obsidianGP" -o "$source_origin" = "https://github.com/yeatu/obsidianGP.git"
+          echo "SOURCE_ORIGIN=PASSED"
           test -d "source-checkout/ГП"
           test ! -L "source-checkout/ГП"
           test ! -e "source-checkout/sfra-state"
+          echo "SOURCE_SCOPE_AND_STATE_EXCLUSION=PASSED"
           git -C source-checkout sparse-checkout list | grep -Fxq "ГП"
+          echo "SOURCE_SPARSE_ALLOWLIST=PASSED"
           test -z "$(git -C source-checkout status --porcelain --untracked-files=all)"
+          echo "SOURCE_CLEAN_TREE=PASSED"
           echo "PINNED_READ_ONLY_CHECKOUTS=PASSED"
 
       - name: Set up Python for the historical PR pilot
