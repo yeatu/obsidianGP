@@ -1329,7 +1329,7 @@ def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 3)
 
     class OversizedTaxonomy(Mapping):
         def __init__(self):
@@ -1355,7 +1355,7 @@ def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
 
     with pytest.raises(
         ValueError,
-        match="taxonomy exceeds the configured object member-count limit",
+        match="taxonomy exceeds the configured JSON item-count limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
@@ -4761,7 +4761,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
     import sfra_memory.store as store_module
     from sfra_memory.github_gitdata import MAX_BLOB_BYTES
 
-    port = FakeGitDataPort()
+    port = FakeGitDataPort() if writer_name == "append_record" else make_v2_fake_port()
     original_head = port.head
     record = {
         "format": "sfra.computation-artifact.v1",
@@ -4851,7 +4851,7 @@ def test_v1_v2_interaction_writers_bound_transcripts_before_materialization(
     import sfra_memory.store as store_module
 
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 512)
-    port = FakeGitDataPort()
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
     original_head = port.head
     record = {
         "created_at": "2026-12-13T12:00:00Z",
@@ -4952,7 +4952,7 @@ def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch)
 
     with pytest.raises(
         MemoryStoreError,
-        match="taxonomy snapshot exceeds the configured object size limit",
+        match="taxonomy exceeds the configured JSON UTF-8 byte limit",
     ):
         store._commit_taxonomy_transition(
             head=port.head,
