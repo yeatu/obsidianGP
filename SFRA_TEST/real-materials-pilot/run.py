@@ -164,8 +164,13 @@ def compare_node_identity_inventories(first_database_path, second_database_path)
                structural_nodes.content_hash
         FROM structural_nodes
         JOIN documents USING (document_pk)
+        WHERE structural_nodes.node_id IS NOT NULL
         ORDER BY structural_nodes.node_id
     """
+    null_id_query = (
+        "SELECT 1 FROM structural_nodes "
+        "WHERE node_id IS NULL LIMIT 1"
+    )
     connections = []
     cursors = []
     try:
@@ -173,6 +178,14 @@ def compare_node_identity_inventories(first_database_path, second_database_path)
             connection = sqlite3.connect(database_path)
             connections.append(connection)
             connection.execute("PRAGMA query_only = ON")
+            null_id_cursor = connection.execute(null_id_query)
+            try:
+                if null_id_cursor.fetchone() is not None:
+                    raise PilotFailure(
+                        "full-corpus E1 identity inventory contains malformed values"
+                    )
+            finally:
+                null_id_cursor.close()
             cursors.append(connection.execute(query))
 
         previous_node_id = None
