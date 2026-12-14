@@ -478,6 +478,45 @@ class PersistentBPlusTree:
             self._store_internal(updated_children[middle:]),
         ]
 
+    def _replace(self, ref: NodeRef, key: str, value: str) -> NodeRef:
+        """Path-copy one existing mapping value without changing tree cardinality."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        node = self._load(ref)
+        if node["leaf"]:
+            entries = node["entries"]
+            keys = [item[0] for item in entries]
+            at = bisect.bisect_left(keys, key)
+            if at >= len(entries) or entries[at][0] != key:
+                raise CatalogueIndexError("mapping replacement key does not exist")
+            if entries[at][1] == value:
+                return ref
+            updated = entries[:]
+            updated[at] = [key, value]
+            return self._store_leaf(updated)
+
+        children = [
+            NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+            for item in node["children"]
+        ]
+        maxima = [child.maximum for child in children]
+        at = bisect.bisect_left(maxima, key)
+        if at >= len(children) or key < children[at].minimum:
+            raise CatalogueIndexError("mapping replacement key does not exist")
+        updated_children = children[:]
+        updated_children[at] = self._replace(children[at], key, value)
+        return self._store_internal(updated_children)
+
+    def replace(self, key: str, value: str) -> bool:
+        """Replace an existing mapping value by path-copy; never insert a new key."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        _validate_ref(key)
+        _validate_ref(value)
+        before = self.root.sha256
+        self.root = self._replace(self.root, key, value)
+        return self.root.sha256 != before
+
     def append(self, value: str) -> bool:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
