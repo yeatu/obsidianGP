@@ -300,17 +300,31 @@ def make_runtime(snapshot):
     return reader, adapter, SearchVaultService(pipeline), SourceReadRequest
 
 
-def find_candidate(search_result, expected_path, expected_heading=None):
+def find_candidate(
+    search_result,
+    expected_path,
+    expected_heading=None,
+    expected_content_terms=None,
+):
     candidates = search_result.batch.candidates
+    required_terms = tuple(expected_content_terms or ())
     path_matches = [
         item for item in candidates if item.source_path == expected_path
     ]
+
+    def matches_expected_content(item):
+        raw_text = item.raw_text.casefold()
+        return all(term.casefold() in raw_text for term in required_terms)
+
     match = next(
         (
             item
             for item in path_matches
-            if expected_heading is None
-            or expected_heading in item.heading_path
+            if (
+                expected_heading is None
+                or expected_heading in item.heading_path
+            )
+            and matches_expected_content(item)
         ),
         None,
     )
@@ -319,18 +333,24 @@ def find_candidate(search_result, expected_path, expected_heading=None):
             {
                 "source_path": item.source_path,
                 "heading_path": list(item.heading_path),
+                "content_terms_found": [
+                    term
+                    for term in required_terms
+                    if term.casefold() in item.raw_text.casefold()
+                ],
             }
             for item in candidates[:10]
         ]
-        requirement = (
-            "path and heading"
-            if expected_heading is not None
-            else "path"
-        )
+        requirement = "path"
+        if expected_heading is not None:
+            requirement += " and heading"
+        if required_terms:
+            requirement += " and expected content"
         raise PilotFailure(
             "expected " + requirement + " not retrieved: "
             + expected_path
             + ("; heading: " + expected_heading if expected_heading is not None else "")
+            + ("; content terms: " + str(list(required_terms)) if required_terms else "")
             + "; candidates: "
             + str(observed)
         )
@@ -357,6 +377,7 @@ def run_case(spec, snapshot, runtime, second_runtime):
         integrated.search,
         spec["expected_path"],
         expected_heading=spec.get("expected_heading"),
+        expected_content_terms=spec.get("expected_content_terms"),
     )
 
     address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
@@ -528,18 +549,22 @@ def require_expected_search_content(
     expected_heading=None,
     expected_bullet_count=None,
     expected_subheadings=None,
+    expected_content_terms=None,
 ):
-    """Require the returned W1 node to contain the requested source section."""
+    """Require the returned W1 node to contain the requested source content."""
     required_subheadings = tuple(expected_subheadings or ())
+    required_content_terms = tuple(expected_content_terms or ())
     if (
         expected_heading is None
         and expected_bullet_count is None
         and not required_subheadings
+        and not required_content_terms
     ):
         return {
             "heading_path": list(candidate.heading_path),
             "task_bullet_count": None,
             "subheadings": [],
+            "content_terms": [],
         }
     if expected_heading is not None:
         if expected_heading not in candidate.heading_path:
@@ -589,6 +614,37 @@ def require_expected_search_content(
                     case_label + ": W1 projection omitted expected subheading " + subheading
                 )
 
+    if required_content_terms:
+        candidate_text = candidate.raw_text.casefold()
+        missing = [
+            term for term in required_content_terms
+            if term.casefold() not in candidate_text
+        ]
+        if missing:
+            raise PilotFailure(
+                case_label + ": retrieved node omitted expected content terms "
+                + str(missing)
+            )
+        matching_projection = [
+            item for item in projected_heading_items
+            if item.get("node_id") == candidate.node_id
+        ]
+        if not matching_projection:
+            raise PilotFailure(
+                case_label + ": W1 projection omitted the selected content node"
+            )
+        for item in matching_projection:
+            projected_text = item.get("raw_text", "").casefold()
+            missing_projected = [
+                term for term in required_content_terms
+                if term.casefold() not in projected_text
+            ]
+            if missing_projected:
+                raise PilotFailure(
+                    case_label + ": W1 projection omitted expected content terms "
+                    + str(missing_projected)
+                )
+
     return {
         "heading_path": list(candidate.heading_path),
         "task_bullet_count": (
@@ -596,6 +652,7 @@ def require_expected_search_content(
             if expected_bullet_count is not None else None
         ),
         "subheadings": list(required_subheadings),
+        "content_terms": list(required_content_terms),
     }
 
 
@@ -772,6 +829,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             search_result.search,
             spec["expected_path"],
             expected_heading=spec.get("expected_heading"),
+            expected_content_terms=spec.get("expected_content_terms"),
         )
         address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
         if (
@@ -824,6 +882,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             expected_heading=spec.get("expected_heading"),
             expected_bullet_count=spec.get("expected_bullet_count"),
             expected_subheadings=spec.get("expected_subheadings"),
+            expected_content_terms=spec.get("expected_content_terms"),
         )
         for item in search_projection.get("items", []):
             if sha256_text(item["raw_text"]) != item["content_hash"]:
@@ -886,6 +945,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "matched_heading_path": expected_content["heading_path"],
             "expected_task_bullet_count": expected_content["task_bullet_count"],
             "expected_task_subheadings": expected_content["subheadings"],
+            "expected_content_terms": expected_content["content_terms"],
             "search_budget_tokens": spec.get("search_budget_tokens", 6000),
             "read_budget_tokens": spec.get("read_budget_tokens", 6000),
             "search_comment_bytes": len(search_comment.encode("utf-8")),
@@ -1091,7 +1151,12 @@ def main():
             ),
             "expected_path": "Хоггвартс/Испытание 1 курс 1 семестр/Состояние учеников.md",
             "expected_heading": "7. Что установлено и что ещё требует решения",
-            "expected_subheadings": ["Открытые параметры механики"],
+            "expected_content_terms": [
+                "приобретённые привычки",
+                "практические навыки",
+                "учебных знаний",
+                "после пробуждения",
+            ],
             "search_budget_tokens": 2000,
             "read_budget_tokens": 1200,
         },
