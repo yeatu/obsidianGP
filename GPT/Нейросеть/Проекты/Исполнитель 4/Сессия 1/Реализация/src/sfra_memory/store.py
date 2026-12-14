@@ -452,6 +452,29 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} could not be normalized safely") from None
 
 
+def _copy_bounded_store_json(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+    size_error_message: str,
+) -> Any:
+    """Normalize Store input and preserve the public single-object size contract."""
+    try:
+        return _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
+    except (MemoryStoreError, ValueError) as exc:
+        if (
+            "exceeds the configured JSON UTF-8 byte limit" in str(exc)
+            or "exceeds the configured JSON integer byte limit" in str(exc)
+        ):
+            raise MemoryStoreError(size_error_message) from None
+        raise
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
@@ -1986,10 +2009,11 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_json_value(
+        candidate = _copy_bounded_store_json(
             _copy_bounded_write_mapping(taxonomy, label="taxonomy"),
             label="taxonomy",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="taxonomy snapshot exceeds the configured object size limit",
         )
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
@@ -2599,10 +2623,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
+        record = _copy_bounded_store_json(
             _copy_bounded_record_mapping(record),
             label="record",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="record exceeds the single-object size limit",
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -2862,10 +2887,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
+        record = _copy_bounded_store_json(
             _copy_bounded_record_mapping(record),
             label="record",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="record exceeds the single-object size limit",
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
