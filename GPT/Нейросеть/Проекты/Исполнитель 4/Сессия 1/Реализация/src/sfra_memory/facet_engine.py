@@ -67,6 +67,12 @@ def normalize_facet_as_of(as_of: str | None = None) -> str:
     )
 
 
+def validate_assignment_validity_window(assignment: Mapping[str, Any]) -> None:
+    """Validate the optional temporal window without imposing taxonomy policy."""
+    assignment = _mapping(assignment, "assignment")
+    _assignment_validity_window(assignment)
+
+
 def _assignment_validity_window(
     assignment: Mapping[str, Any],
 ) -> tuple[datetime | None, datetime | None]:
