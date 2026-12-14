@@ -544,6 +544,11 @@ def _iter_canonical_json_bytes(
                         id(key): child
                         for key, child in dict.items(mapping)
                     }
+                except MemoryStoreError:
+                    # MemoryStoreError is a RuntimeError subclass. Preserve
+                    # the configured size-limit failure instead of disguising
+                    # it as a concurrent dictionary mutation.
+                    raise
                 except RuntimeError:
                     raise CanonicalizationError(
                         "object keys changed during canonical JSON serialization"
