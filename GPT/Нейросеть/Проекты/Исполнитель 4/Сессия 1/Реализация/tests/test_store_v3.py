@@ -2287,6 +2287,37 @@ def test_v3_store_rejects_assignment_without_exact_current_taxonomy_digest(
     assert len(port.snapshots) == before_snapshots
 
 
+def test_v3_store_rejects_inverted_assignment_validity_window_before_commit() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T05:00:00Z",
+    )
+    assignment["valid_from"] = "2026-12-11T00:00:00Z"
+    assignment["valid_until"] = "2026-12-10T00:00:00Z"
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                "store-v3-reject-inverted-validity-window",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
 def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_anchor() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
