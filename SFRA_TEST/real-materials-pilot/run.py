@@ -173,13 +173,43 @@ def load_node_identity_inventory(database_path):
         # E1 creates this partial unique index for source-address-v1. Require
         # it explicitly, so uniqueness is enforced by SQLite rather than by
         # allocating a Python set containing every Node ID.
-        has_unique_node_id_index = any(
-            row[1] == "idx_nodes_node_id" and row[2] == 1 and row[4] == 1
-            for row in connection.execute("PRAGMA index_list(structural_nodes)")
+        index_metadata = next(
+            (
+                row
+                for row in connection.execute("PRAGMA index_list(structural_nodes)")
+                if row[1] == "idx_nodes_node_id"
+            ),
+            None,
         )
-        if not has_unique_node_id_index:
+        index_columns = (
+            connection.execute('PRAGMA index_info("idx_nodes_node_id")').fetchall()
+            if index_metadata is not None
+            else []
+        )
+        index_sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("idx_nodes_node_id",),
+        ).fetchone()
+        index_sql = (
+            re.sub(r"\\s+", " ", index_sql_row[0]).strip().casefold()
+            if index_sql_row is not None and isinstance(index_sql_row[0], str)
+            else None
+        )
+        has_canonical_unique_node_id_index = (
+            index_metadata is not None
+            and index_metadata[2] == 1
+            and index_metadata[4] == 1
+            and len(index_columns) == 1
+            and index_columns[0][2] == "node_id"
+            and index_sql
+            == (
+                "create unique index idx_nodes_node_id "
+                "on structural_nodes(node_id) where node_id is not null"
+            )
+        )
+        if not has_canonical_unique_node_id_index:
             raise PilotFailure(
-                "full-corpus E1 identity inventory lacks its unique Node ID index"
+                "full-corpus E1 identity inventory lacks its canonical unique Node ID index"
             )
 
         total_rows, non_null_node_ids = connection.execute(

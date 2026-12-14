@@ -618,7 +618,9 @@ def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -
 @pytest.mark.parametrize(
     ("mutation", "expected_message"),
     [
-        ("missing-index", "lacks its unique Node ID index"),
+        ("missing-index", "lacks its canonical unique Node ID index"),
+        ("wrong-index-column", "lacks its canonical unique Node ID index"),
+        ("narrow-index-predicate", "lacks its canonical unique Node ID index"),
         ("null-node-id", "contains missing Node IDs"),
         ("malformed-content-hash", "contains malformed values"),
         ("unsafe-source-path", "contains malformed values"),
@@ -648,7 +650,17 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
         );
         """
     )
-    if mutation != "missing-index":
+    if mutation == "wrong-index-column":
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_nodes_node_id "
+            "ON structural_nodes(document_pk) WHERE document_pk IS NOT NULL"
+        )
+    elif mutation == "narrow-index-predicate":
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_nodes_node_id "
+            "ON structural_nodes(node_id) WHERE node_id LIKE 'node_valid%'"
+        )
+    elif mutation != "missing-index":
         connection.execute(
             "CREATE UNIQUE INDEX idx_nodes_node_id "
             "ON structural_nodes(node_id) WHERE node_id IS NOT NULL"
