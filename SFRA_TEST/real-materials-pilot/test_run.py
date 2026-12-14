@@ -624,6 +624,8 @@ def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -
         ("null-node-id", "contains missing Node IDs"),
         ("malformed-content-hash", "contains malformed values"),
         ("unsafe-source-path", "contains malformed values"),
+        ("drive-prefixed-source-path", "contains malformed values"),
+        ("nul-source-path", "contains malformed values"),
         ("orphan-document", "contains unlinked or missing rows"),
     ],
 )
@@ -690,7 +692,11 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
             ],
         )
     else:
-        source_path = "../outside.md" if mutation == "unsafe-source-path" else "inside.md"
+        source_path = {
+            "unsafe-source-path": "../outside.md",
+            "drive-prefixed-source-path": "C:/outside.md",
+            "nul-source-path": "inside\x00.md",
+        }.get(mutation, "inside.md")
         document_pk = 999 if mutation == "orphan-document" else 1
         connection.execute(
             "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
