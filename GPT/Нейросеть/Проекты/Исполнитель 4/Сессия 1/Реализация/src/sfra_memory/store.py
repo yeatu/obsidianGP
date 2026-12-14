@@ -172,7 +172,7 @@ def _bounded_json_string_bytes(
     ):
         # UTF-8 and JSON escaping cannot make an input shorter than its codepoint
         # count plus quotes. Reject oversized inputs before the Unicode scan.
-        raise ValueError(f"{label} exceeds the configured JSON byte limit")
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     is_ascii = str.isascii(value)
     if not is_ascii:
         # Reject values the canonical encoder will reject before a custom
@@ -187,7 +187,7 @@ def _bounded_json_string_bytes(
     if str.isascii(value):
         size = codepoints + 2
         if size > maximum_bytes:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         return size
     size = 2
     for character in str.__iter__(value):
@@ -199,7 +199,7 @@ def _bounded_json_string_bytes(
             else 4
         )
         if width > maximum_bytes - size:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         size += width
     return size
 
@@ -388,12 +388,22 @@ def _copy_bounded_json_value(
                     if not isinstance(key, str):
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     remaining = content_limit - content_bytes
-                    content_bytes += _bounded_utf8_string_size(key, remaining, label)
-                    charge(_bounded_json_string_bytes(
+                    # Canonical NFC/surrogate validation must run before the
+                    # caller-controlled Mapping value lookup, while its
+                    # conservative lower bound still stops oversized keys early.
+                    key_maximum_bytes = remaining + 2
+                    if maximum_bytes is not None:
+                        key_maximum_bytes = min(
+                            key_maximum_bytes,
+                            maximum_bytes - lower_bound_bytes,
+                        )
+                    key_lower_bound = _bounded_json_string_bytes(
                         key,
-                        maximum_bytes=None if maximum_bytes is None else maximum_bytes - lower_bound_bytes,
+                        maximum_bytes=key_maximum_bytes,
                         label=label,
-                    ))
+                    )
+                    content_bytes += _bounded_utf8_string_size(key, remaining, label)
+                    charge(key_lower_bound)
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise ValueError(f"{label} contains a non-string or duplicate key")
