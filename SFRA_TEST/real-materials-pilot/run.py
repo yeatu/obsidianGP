@@ -245,7 +245,7 @@ def load_node_identity_inventory(database_path):
                 or "\\" in source_path
                 or any(part in {"", ".", ".."} for part in source_path.split("/"))
                 or not isinstance(node_id, str)
-                or not node_id
+                or re.fullmatch(r"node_[0-9a-f]{64}", node_id) is None
                 or not isinstance(content_hash, str)
                 or re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash) is None
             ):
@@ -843,7 +843,7 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
             final_id = final_by_key.get(node.local_key)
             if (
                 not isinstance(final_id, str)
-                or re.fullmatch(r"sha256:[0-9a-f]{64}", final_id) is None
+                or re.fullmatch(r"node_[0-9a-f]{64}", final_id) is None
             ):
                 raise PilotFailure(
                     "full-corpus E1 identity scan produced a malformed final Node ID"
