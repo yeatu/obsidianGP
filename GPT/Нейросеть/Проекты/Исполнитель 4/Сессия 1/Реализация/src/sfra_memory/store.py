@@ -709,7 +709,7 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(maximum_bytes_error)
                 try:
                     for key in dict.keys(item):
-                        if type(key) is not str:
+                        if not isinstance(key, str):
                             raise CanonicalizationError("object has a non-string key")
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
@@ -737,7 +737,7 @@ def _iter_canonical_json_bytes(
                         raise CanonicalizationError(
                             "object keys changed during canonical JSON serialization"
                         )
-                    if type(key) is not str:
+                    if not isinstance(key, str):
                         raise CanonicalizationError("object has a non-string key")
                     key_length = str.__len__(key)
                     if remaining_bytes is not None:

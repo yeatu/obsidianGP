@@ -436,6 +436,10 @@ def validate_facet_assignment(
             raise FacetValidationError("review outcome must match the assignment state")
     elif state == "proposed" and review is not None:
         raise FacetValidationError("proposed assignments must not carry a review decision")
+    elif state == "proposed" and assignment.get("supersedes") is not None:
+        raise FacetValidationError(
+            "proposed assignments cannot carry a supersedes predecessor"
+        )
     elif state == "superseded" and not assignment.get("supersedes"):
         raise FacetValidationError("superseded assignments must reference the prior assignment")
 
