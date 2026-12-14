@@ -7233,3 +7233,21 @@ def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materializ
                 maximum_bytes_error="record exceeds the configured object size limit",
             )
         )
+
+
+
+def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
+    from sfra_memory import store as store_module
+
+    value = {"k" * 128: 0}
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=32,
+                maximum_bytes_error="record exceeds the single-object size limit",
+            )
+        )
