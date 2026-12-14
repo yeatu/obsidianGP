@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import stat
 import re
 import shutil
 import tempfile
@@ -18,6 +19,7 @@ from typing import Any, Mapping, Sequence
 from .canonical import canonical_json_bytes, content_digest
 from .capture import (
     CaptureError,
+    _bounded_capture_json,
     _check_no_symlink_components,
     _write_new_file,
     build_b1_context_pack_request,
@@ -219,16 +221,162 @@ def build_capture_from_producers(
     return artifacts, preview
 
 
+def _snapshot_stage_artifacts(
+    artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
+) -> list[tuple[dict[str, Any], bytes]]:
+    """Snapshot at most 100 artifacts without trusting a caller's Sequence length."""
+    if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
+        raise CaptureError("artifacts must be a sequence")
+    try:
+        if isinstance(artifacts, list):
+            iterator = iter(list.__iter__(artifacts))
+        elif isinstance(artifacts, tuple):
+            iterator = iter(tuple.__iter__(artifacts))
+        else:
+            iterator = iter(artifacts)
+    except Exception:
+        raise CaptureError("artifact batch could not be enumerated safely") from None
+
+    snapshot: list[tuple[dict[str, Any], bytes]] = []
+    for index in range(101):
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise CaptureError("artifact batch could not be enumerated safely") from None
+
+        if index >= 100:
+            raise CaptureError("artifact batch must contain between 1 and 100 items")
+        if isinstance(item, tuple):
+            if tuple.__len__(item) != 2:
+                raise CaptureError(
+                    f"artifact batch item {index} must contain a request and payload"
+                )
+            request = tuple.__getitem__(item, 0)
+            payload = tuple.__getitem__(item, 1)
+        elif isinstance(item, list):
+            if list.__len__(item) != 2:
+                raise CaptureError(
+                    f"artifact batch item {index} must contain a request and payload"
+                )
+            request = list.__getitem__(item, 0)
+            payload = list.__getitem__(item, 1)
+        else:
+            raise CaptureError(
+                f"artifact batch item {index} must contain a request and payload"
+            )
+
+        if not isinstance(request, Mapping):
+            raise CaptureError("request must be a mapping")
+        if type(payload) is not bytes or not payload:
+            raise CaptureError("payload_bytes must be non-empty bytes")
+        if bytes.__len__(payload) > MAX_PAYLOAD_BYTES:
+            raise CaptureError("payload exceeds the configured memory writer size limit")
+
+        normalized_request, _request_bytes = _bounded_capture_json(
+            request,
+            label="write request",
+            maximum_bytes=MAX_REQUEST_BYTES - 1,
+        )
+        if type(normalized_request) is not dict:
+            raise CaptureError("request must normalize to an object")
+        snapshot.append((normalized_request, payload))
+
+    if not snapshot:
+        raise CaptureError("artifact batch must contain between 1 and 100 items")
+    return snapshot
+
+
+def _validate_stage_preview(
+    preview: Mapping[str, Any],
+    artifacts: list[tuple[dict[str, Any], bytes]],
+) -> dict[str, Any]:
+    """Bound and bind a caller-supplied preview to the exact staged artifact batch."""
+    normalized, _preview_bytes = _bounded_capture_json(
+        preview,
+        label="capture preview batch",
+        maximum_bytes=MAX_REQUEST_BYTES - 1,
+    )
+    expected_fields = {
+        "format",
+        "artifact_count",
+        "total_payload_bytes",
+        "artifact_kind_counts",
+        "batch_sha256",
+        "artifacts",
+        "write_performed",
+        "inbox_modified",
+        "network_accessed",
+    }
+    if type(normalized) is not dict or set(normalized) != expected_fields:
+        raise CaptureError("capture preview batch does not match the expected contract")
+    if normalized["format"] != "sfra.memory.capture-preview-batch.v1":
+        raise CaptureError("a valid batch preview report is required")
+    if (
+        type(normalized["artifact_count"]) is not int
+        or normalized["artifact_count"] != len(artifacts)
+    ):
+        raise CaptureError("capture preview artifact count does not match the staged batch")
+
+    total_payload_bytes = sum(bytes.__len__(payload) for _request, payload in artifacts)
+    if (
+        type(normalized["total_payload_bytes"]) is not int
+        or normalized["total_payload_bytes"] != total_payload_bytes
+    ):
+        raise CaptureError("capture preview payload size does not match the staged batch")
+
+    reports = normalized["artifacts"]
+    if type(reports) is not list or len(reports) != len(artifacts):
+        raise CaptureError("capture preview reports do not match the staged batch")
+
+    request_ids: set[str] = set()
+    artifact_kind_counts: dict[str, int] = {}
+    for report in reports:
+        if type(report) is not dict:
+            raise CaptureError("capture preview contains a malformed artifact report")
+        request_id = report.get("request_id")
+        artifact_kind = report.get("artifact_kind")
+        if type(request_id) is not str or not request_id or request_id in request_ids:
+            raise CaptureError("capture preview contains an invalid or duplicate request ID")
+        if type(artifact_kind) is not str or not artifact_kind:
+            raise CaptureError("capture preview contains an invalid artifact kind")
+        request_ids.add(request_id)
+        artifact_kind_counts[artifact_kind] = artifact_kind_counts.get(artifact_kind, 0) + 1
+
+    supplied_counts = normalized["artifact_kind_counts"]
+    if (
+        type(supplied_counts) is not dict
+        or any(type(key) is not str or type(value) is not int or value < 1
+               for key, value in supplied_counts.items())
+        or supplied_counts != dict(sorted(artifact_kind_counts.items()))
+    ):
+        raise CaptureError("capture preview artifact-kind counts are inconsistent")
+
+    expected_batch_digest = content_digest(canonical_json_bytes(reports))
+    if normalized["batch_sha256"] != expected_batch_digest:
+        raise CaptureError("capture preview batch digest is inconsistent")
+    if (
+        normalized["write_performed"] is not False
+        or normalized["inbox_modified"] is not False
+        or normalized["network_accessed"] is not False
+    ):
+        raise CaptureError("capture preview contains invalid side-effect flags")
+    return normalized
+
+
 def stage_capture_bundle(
     bundle_root: str | Path,
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
     preview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically stage validated requests, payloads and a manifest to a new directory."""
+    artifact_batch = _snapshot_stage_artifacts(artifacts)
     if preview is None:
-        preview = preview_computation_artifact_batch(artifacts)
-    if not isinstance(preview, Mapping) or preview.get("format") != "sfra.memory.capture-preview-batch.v1":
+        preview = preview_computation_artifact_batch(artifact_batch)
+    if not isinstance(preview, Mapping):
         raise CaptureError("a valid batch preview report is required")
+    preview = _validate_stage_preview(preview, artifact_batch)
     root = Path(bundle_root).expanduser()
     _check_no_symlink_components(root)
     if root.exists() or root.is_symlink():
@@ -241,9 +389,12 @@ def stage_capture_bundle(
     temporary_root = Path(tempfile.mkdtemp(prefix=".sfra-capture-bundle-", dir=root.parent))
     try:
         entries: list[dict[str, str]] = []
-        for request, payload in artifacts:
+        for index, (request, payload) in enumerate(artifact_batch):
             request_path, payload_path = write_computation_artifact_to_inbox(
-                temporary_root, request, payload
+                temporary_root,
+                request,
+                payload,
+                _expected_preview_report=preview["artifacts"][index],
             )
             entries.append({
                 "request_file": request_path.relative_to(temporary_root).as_posix(),
@@ -353,17 +504,66 @@ def submit_capture_bundle(
         request_path = requests_dir / f"{request_id}.json"
         payload_path = payloads_dir / f"{digest}.bin"
         expected_request = canonical_json_bytes(request) + b"\n"
-        if request_path.exists() or request_path.is_symlink():
-            if request_path.is_symlink() or not request_path.is_file() or request_path.read_bytes() != expected_request:
+        try:
+            request_info = request_path.lstat()
+        except FileNotFoundError:
+            request_info = None
+        except OSError:
+            raise CaptureError("local inbox request path could not be inspected safely") from None
+
+        if request_info is not None:
+            if not stat.S_ISREG(request_info.st_mode):
                 raise CaptureError("local inbox contains a conflicting request ID")
-            if not payload_path.is_file() or payload_path.is_symlink() or payload_path.read_bytes() != payload:
+            try:
+                existing_request = _read_regular_file(
+                    request_path,
+                    root,
+                    max_bytes=MAX_REQUEST_BYTES,
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox request is unsafe or exceeds its size limit") from None
+            if existing_request != expected_request:
+                raise CaptureError("local inbox contains a conflicting request ID")
+
+            try:
+                payload_info = payload_path.lstat()
+            except FileNotFoundError:
+                payload_info = None
+            except OSError:
+                raise CaptureError("local inbox payload path could not be inspected safely") from None
+            if payload_info is None or not stat.S_ISREG(payload_info.st_mode):
+                raise CaptureError("local inbox replay is missing its exact payload bytes")
+            try:
+                existing_payload = _read_regular_file(
+                    payload_path,
+                    root,
+                    max_bytes=bytes.__len__(payload),
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox replay payload is unsafe or does not match") from None
+            if existing_payload != payload:
                 raise CaptureError("local inbox replay is missing its exact payload bytes")
             replays += 1
         else:
-            if payload_path.exists() and (
-                payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload
-            ):
-                raise CaptureError("local inbox contains a conflicting content-addressed payload")
+            try:
+                payload_info = payload_path.lstat()
+            except FileNotFoundError:
+                payload_info = None
+            except OSError:
+                raise CaptureError("local inbox payload path could not be inspected safely") from None
+            if payload_info is not None:
+                if not stat.S_ISREG(payload_info.st_mode):
+                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
+                try:
+                    existing_payload = _read_regular_file(
+                        payload_path,
+                        root,
+                        max_bytes=bytes.__len__(payload),
+                    )
+                except MemoryWriteRequestError:
+                    raise CaptureError("local inbox payload is unsafe or does not match") from None
+                if existing_payload != payload:
+                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
             pending.append((dict(request), payload))
 
     for request, payload in pending:
