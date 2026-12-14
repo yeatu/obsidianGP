@@ -161,10 +161,24 @@ def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
             VALUES (1, 'z-last.md'), (2, 'a-first.md');
         INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
             VALUES
-                (1, 1, 'node-z', 'sha256:' || printf('%064d', 1)),
-                (2, 2, 'node-a', 'sha256:' || printf('%064d', 2));
+                (1, 1, 'node-a', 'sha256:' || printf('%064d', 1)),
+                (2, 2, 'node-z', 'sha256:' || printf('%064d', 2));
         """
     )
+    plan = connection.execute(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT documents.source_path, structural_nodes.node_id,
+               structural_nodes.content_hash
+        FROM structural_nodes INDEXED BY idx_nodes_node_id
+        JOIN documents USING (document_pk)
+        WHERE structural_nodes.node_id IS NOT NULL
+        ORDER BY structural_nodes.node_id
+        """
+    ).fetchall()
+    plan_details = [row[3] for row in plan]
+    assert any("USING INDEX idx_nodes_node_id" in detail for detail in plan_details)
+    assert not any("TEMP B-TREE" in detail for detail in plan_details)
     connection.commit()
     connection.close()
 
@@ -198,9 +212,11 @@ def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
         ),
     )
 
+    # The digest is ordered by the verified unique Node ID index, not by
+    # source path. These fixtures deliberately make the two orders disagree.
     rows = (
-        ("a-first.md", "node-a", "sha256:" + "0" * 63 + "2"),
-        ("z-last.md", "node-z", "sha256:" + "0" * 63 + "1"),
+        ("z-last.md", "node-a", "sha256:" + "0" * 63 + "1"),
+        ("a-first.md", "node-z", "sha256:" + "0" * 63 + "2"),
     )
     digest = hashlib.sha256()
     digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\0")
