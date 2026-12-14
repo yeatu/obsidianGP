@@ -2633,10 +2633,6 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
         created_at=proposal["created_at"],
         target_type="facet_assignment",
     )
-    before_head = port.head
-    before_commits = port.commits
-    before_snapshots = len(port.snapshots)
-
     proposed_child = dict(proposal)
     proposed_child.update({
         "state": "proposed",
@@ -2649,17 +2645,42 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
         proposed_child,
         "assignment_id",
     )
+    proposed_result = store.append_record_v2(
+        proposed_child,
+        record_kind="facet_assignment",
+        event_id="v2-proposed-assignment-with-predecessor",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposed_child["created_at"],
+        target_type="facet_assignment",
+    )
+    assert proposed_result.sequence == first.sequence + 1
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    changed_child = dict(proposed_child)
+    changed_child.update({
+        "value": "artifact.kind.two",
+        "created_at": "2026-12-09T10:02:00Z",
+        "supersedes": proposed_child["assignment_id"],
+    })
+    changed_child["assignment_id"] = logical_record_id(
+        changed_child,
+        "assignment_id",
+    )
     with pytest.raises(
         MemorySchemaError,
         match="candidate facet assignment failed",
     ):
         store.append_record_v2(
-            proposed_child,
+            changed_child,
             record_kind="facet_assignment",
-            event_id="v2-proposed-assignment-with-predecessor",
+            event_id="v2-proposed-assignment-changes-active-value",
             actor_type="assistant",
             actor_id="model",
-            created_at=proposed_child["created_at"],
+            created_at=changed_child["created_at"],
             target_type="facet_assignment",
         )
 
@@ -2667,7 +2688,7 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
     superseded_child.update({
         "state": "superseded",
         "origin": "model",
-        "created_at": "2026-12-09T10:02:00Z",
+        "created_at": "2026-12-09T10:03:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
@@ -2689,9 +2710,9 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
             target_type="facet_assignment",
         )
 
-    assert port.head == before_head == first.commit_sha
-    assert port.commits == before_commits == 1
-    assert len(port.snapshots) == before_snapshots == 2
+    assert port.head == before_head == proposed_result.commit_sha
+    assert port.commits == before_commits == 2
+    assert len(port.snapshots) == before_snapshots == 3
 
 
 def test_v2_writer_rejects_unsupported_assignment_predecessor_shapes_before_commit() -> None:
@@ -2715,34 +2736,11 @@ def test_v2_writer_rejects_unsupported_assignment_predecessor_shapes_before_comm
     before_commits = port.commits
     before_snapshots = len(port.snapshots)
 
-    proposed_child = dict(proposal)
-    proposed_child.update({
-        "state": "proposed",
-        "origin": "model",
-        "created_at": "2026-12-09T10:01:00Z",
-        "supersedes": proposal["assignment_id"],
-        "review": None,
-    })
-    proposed_child["assignment_id"] = logical_record_id(
-        proposed_child,
-        "assignment_id",
-    )
-    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
-        store.append_record_v2(
-            proposed_child,
-            record_kind="facet_assignment",
-            event_id="v2-proposed-assignment-with-predecessor",
-            actor_type="assistant",
-            actor_id="model",
-            created_at=proposed_child["created_at"],
-            target_type="facet_assignment",
-        )
-
     superseded_child = dict(proposal)
     superseded_child.update({
         "state": "superseded",
         "origin": "model",
-        "created_at": "2026-12-09T10:02:00Z",
+        "created_at": "2026-12-09T10:01:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
