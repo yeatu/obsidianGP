@@ -1872,7 +1872,7 @@ def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
 
     with pytest.raises(
         ValueError,
-        match="interaction entries must be",
+        match="interaction entries must",
     ):
         method(
             record,
@@ -4761,7 +4761,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
     import sfra_memory.store as store_module
     from sfra_memory.github_gitdata import MAX_BLOB_BYTES
 
-    port = FakeGitDataPort()
+    port = FakeGitDataPort() if writer_name == "append_record" else make_v2_fake_port()
     original_head = port.head
     record = {
         "format": "sfra.computation-artifact.v1",
@@ -4792,7 +4792,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
 
     with pytest.raises(
         MemoryStoreError,
-        match="record exceeds the single-object size limit",
+        match="configured JSON UTF-8 byte limit",
     ):
         getattr(MemoryStore(port), writer_name)(
             record,
@@ -4851,7 +4851,7 @@ def test_v1_v2_interaction_writers_bound_transcripts_before_materialization(
     import sfra_memory.store as store_module
 
     monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 512)
-    port = FakeGitDataPort()
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
     original_head = port.head
     record = {
         "created_at": "2026-12-13T12:00:00Z",
@@ -4919,7 +4919,7 @@ def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatc
 
     with pytest.raises(
         MemoryStoreError,
-        match="taxonomy snapshot exceeds the configured object size limit",
+        match="taxonomy exceeds the configured JSON UTF-8 byte limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
@@ -4983,7 +4983,7 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
 ) -> None:
     from collections import UserDict
 
-    port = FakeGitDataPort()
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
     record = sample_interaction()
     attachment = {
         "media_type": "image/png",
@@ -5024,7 +5024,7 @@ def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalizatio
     }
     # Guaranteed canonical JSON lower bound is 64 bytes:
     # braces + quoted keys + colons + quoted values + comma.
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         _copy_bounded_json_value(
             value,
             label="record",
