@@ -2930,11 +2930,6 @@ class MemoryStore:
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
-                    # V3 persists every predecessor edge in the authenticated
-                    # lineage sidecar. Let its reopen validator decide whether
-                    # a proposed continuation is legal (same-value continuation
-                    # or a new proposal after a terminal predecessor).
-                    allow_proposal_continuation=True,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
