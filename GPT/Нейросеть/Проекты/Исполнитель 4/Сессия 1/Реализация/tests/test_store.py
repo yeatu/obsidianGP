@@ -1329,7 +1329,7 @@ def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
 
     class OversizedTaxonomy(Mapping):
         def __init__(self):
@@ -1355,7 +1355,7 @@ def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
 
     with pytest.raises(
         ValueError,
-        match="taxonomy exceeds the configured JSON item-count limit",
+        match="taxonomy exceeds the configured object member-count limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
