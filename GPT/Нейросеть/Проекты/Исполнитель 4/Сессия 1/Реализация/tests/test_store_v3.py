@@ -345,7 +345,9 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
     entry["content"] = "x" * 300_000
     entries = [entry]
     interaction["entries"] = entries
-    original_encoder = store_module._iter_canonical_json_bytes
+    original_entries_encoder = (
+        store_module._iter_candidate_v3_interaction_entries_json
+    )
     calls = 0
 
     def mutate_real_entry_between_passes(value, **kwargs):
@@ -353,13 +355,14 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
         if value is entries:
             calls += 1
             if calls == 2:
-                # Mutate the actual builtin dict without changing encoded length.
+                # Mutate the actual builtin dict after the identity pass and
+                # before chunk construction, without changing encoded length.
                 entry["content"] = "y" * len(entry["content"])
-        yield from original_encoder(value, **kwargs)
+        yield from original_entries_encoder(value, **kwargs)
 
     monkeypatch.setattr(
         store_module,
-        "_iter_canonical_json_bytes",
+        "_iter_candidate_v3_interaction_entries_json",
         mutate_real_entry_between_passes,
     )
 
