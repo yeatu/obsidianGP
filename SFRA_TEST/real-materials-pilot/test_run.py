@@ -31,6 +31,7 @@ def test_current_owner_pilot_pr_is_admitted_only_with_read_only_source_guards():
     assert "github.event.pull_request.number == 1224" in workflow
     assert "github.event.pull_request.base.ref == 'main'" in workflow
     assert "github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'" in workflow
+    assert "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41" in workflow
     assert "permissions: {}" in workflow
     assert "contents: read" in workflow
     assert "persist-credentials: false" in workflow
