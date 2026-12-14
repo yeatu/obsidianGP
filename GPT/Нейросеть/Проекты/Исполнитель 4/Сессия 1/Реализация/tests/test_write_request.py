@@ -471,22 +471,6 @@ def test_taxonomy_action_cannot_be_smuggled_into_other_record_kinds(tmp_path):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        pytest.param(
-            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
-            id="excessive-nesting",
-        ),
-        pytest.param(
-            b'{"value":' + b"9" * 5000 + b"}",
-            id="integer-string-limit",
-        ),
-    ],
-)
-
-
-
 def test_regular_file_reader_fails_closed_without_race_safe_open_capabilities(
     tmp_path,
     monkeypatch,
