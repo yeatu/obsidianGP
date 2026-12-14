@@ -10122,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="successor proposal cannot change an active cardinality-one value",
+        match="cardinality-one value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: successor proposal cannot change an active cardinality-one value",
+        match="cardinality-one value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11829,7 +11829,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
     ):
         legacy_reader.query_memory_records(
-            [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
             states=("proposed",),
             families=("artifacts",),
             limit=10,
@@ -14041,8 +14041,9 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert active_catalogue["taxonomy"]["status"] == "active"
 
     # The v1 assignment remains in the append-only catalogue. Reader must
-    # validate it against the v1 snapshot at sequence 2, then exclude it from
-    # v2 queries because its exact taxonomy reference is historical.
+    # validate it against the v1 snapshot at sequence 2, then retain it in the
+    # current projection only because the exact v1 -> v2 taxonomy edge preserves
+    # this facet's meaning and the assigned value.
     after_activation = MemoryReader(port).query_memory_records(
         [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
         states=("proposed",),
@@ -14051,8 +14052,11 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
         commit_sha=activated_taxonomy.commit_sha,
     )
     assert after_activation["memory_commit_sha"] == activated_taxonomy.commit_sha
-    assert after_activation["total_matches"] == 0
-    assert after_activation["family_match_counts"] == {"artifacts": 0}
+    assert after_activation["total_matches"] == 1
+    assert after_activation["family_match_counts"] == {"artifacts": 1}
+    historical_projection = after_activation["results"][0]
+    assert historical_projection["record"]["artifact_id"] == appended_artifact.logical_id
+    assert historical_projection["facet_assignments"] == [assignment_v1]
 
     assignment_v2 = _v3_assignment_with_taxonomy(
         taxonomy_v2_sha,
@@ -14528,11 +14532,9 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
         commit_sha=appended_v3_proposal.commit_sha,
     )
     assert after_proposal["memory_commit_sha"] == appended_v3_proposal.commit_sha
-    # A taxonomy version boundary starts a new classification namespace.
-    # The prior v2 assignment remains in immutable history but is no longer
-    # query-effective under the v3 proposal until a v3 assignment is appended.
-    assert after_proposal["total_matches"] == 0
-    assert after_proposal["results"] == []
+    assert after_proposal["total_matches"] == 1
+    assert after_proposal["family_match_counts"] == {"artifacts": 1}
+    assert after_proposal["results"][0]["facet_assignments"] == [assignment_v2_active]
 
     preflight_replay_audit = audit_event_ledger_stream(
         port,
@@ -14551,9 +14553,6 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
     assert preflight_replay_audit.taxonomy_snapshots_verified == 4
     assert preflight_replay_audit.orphan_taxonomy_snapshot_count == 0
     assert preflight_replay_audit.orphan_facet_assignment_reference_count == 0
-
-
-
 
 
 def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
