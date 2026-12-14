@@ -70,6 +70,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
+    validate_facet_taxonomy_continuity,
     validate_taxonomy,
     validate_taxonomy_activation_preserves_review_snapshot,
 )
@@ -2025,6 +2026,69 @@ class MemoryReader:
             taxonomy_snapshots_by_digest[digest] = snapshot
             return snapshot
 
+        # A review proposal is not an activation. Keep an assignment visible
+        # under the current catalogue until an exact taxonomy edge changes its
+        # facet meaning or removes its value. This also validates same-version
+        # review -> approved-active snapshots.
+        assignment_taxonomy_compatibility: dict[
+            tuple[str, str, str, str],
+            bool,
+        ] = {}
+
+        def assignment_survives_current_taxonomy(
+            assignment: Mapping[str, Any],
+            start_index: int,
+        ) -> bool:
+            facet_id = assignment.get("facet_id")
+            if not isinstance(facet_id, str) or not facet_id:
+                return False
+            try:
+                value_key = content_digest(canonical_json_bytes(assignment.get("value")))
+            except (TypeError, ValueError, RecursionError):
+                return False
+            start_entry = taxonomy_timeline[start_index]
+            cache_key = (
+                start_entry[1],
+                current_taxonomy_sha256,
+                facet_id,
+                value_key,
+            )
+            cached_result = assignment_taxonomy_compatibility.get(cache_key)
+            if cached_result is not None:
+                return cached_result
+
+            previous_entry = start_entry
+            previous_snapshot = load_taxonomy_snapshot(
+                previous_entry[3],
+                previous_entry[4],
+                previous_entry[1],
+            )
+            compatible = True
+            for next_index in range(start_index + 1, len(taxonomy_timeline)):
+                next_entry = taxonomy_timeline[next_index]
+                next_snapshot = load_taxonomy_snapshot(
+                    next_entry[3],
+                    next_entry[4],
+                    next_entry[1],
+                )
+                try:
+                    validate_facet_taxonomy_continuity(
+                        previous_snapshot,
+                        next_snapshot,
+                        previous_sha256=previous_entry[1],
+                        current_sha256=next_entry[1],
+                        facet_id=facet_id,
+                        assignment_value=assignment.get("value"),
+                    )
+                except FacetValidationError:
+                    compatible = False
+                    break
+                previous_entry = next_entry
+                previous_snapshot = next_snapshot
+
+            assignment_taxonomy_compatibility[cache_key] = compatible
+            return compatible
+
         timeline_index = 0
         event_time_taxonomy_entry = taxonomy_timeline[0]
         event_time_taxonomy_digest: str | None = None
@@ -2087,15 +2151,10 @@ class MemoryReader:
                     "candidate facet assignment does not reference the taxonomy active at its EventRecord sequence"
                 )
             taxonomy_snapshots_by_digest[event_time_taxonomy_entry[1]] = event_time_taxonomy
-            # Semantic compatibility across taxonomy versions authorizes a
-            # successor transition, not direct participation in current-version
-            # queries. Historical assignments remain immutable and auditable,
-            # but only records from the exact current taxonomy version may
-            # satisfy a query until a successor assignment is explicitly added.
-            if (
-                event_time_taxonomy_entry[3] == taxonomy.get("taxonomy_id")
-                and event_time_taxonomy_entry[4] == taxonomy.get("version")
-            ):
+            # Retain historical assignments only while every exact taxonomy
+            # edge to the current catalogue preserves this facet and value.
+            # A new draft/review proposal must not hide its active parent.
+            if assignment_survives_current_taxonomy(assignment, timeline_index):
                 taxonomy_compatible_assignment_ids.add(assignment.get("assignment_id"))
 
             target = assignment["target"]

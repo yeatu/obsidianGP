@@ -1426,7 +1426,14 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
     def fail(*_args, **_kwargs):
         raise EventLedgerV3WriterError(f"synthetic {failure_point} failure")
 
-    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
+    if failure_point == "tail_event_sha256":
+        monkeypatch.setattr(
+            EventLedgerV3IndexWriter,
+            failure_point,
+            property(lambda _writer: fail()),
+        )
+    else:
+        monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
 
     with pytest.raises(MemoryStoreError, match="synthetic .* failure"):
         store.append_record_v3(
@@ -2951,10 +2958,9 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     assert len(reviewed_result["results"]) == 1
     reviewed_selected = reviewed_result["results"][0]
     assert reviewed_selected["object_sha256"] == appended_artifact.object_sha256
-    assert reviewed_selected["facet_assignments"] == [
-        assignment,
-        reviewed_assignment,
-    ]
+    # Consumer projections expose the effective terminal representative;
+    # immutable predecessors remain in the catalogue and Auditor stream.
+    assert reviewed_selected["facet_assignments"] == [reviewed_assignment]
     assert MemoryReader(port).load_artifact_payload(
         appended_artifact.object_sha256,
         commit_sha=appended_review.commit_sha,
@@ -10116,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="single-cardinality facet already has a different active value",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10153,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
+        match="candidate facet-assignment lineage replay failed: successor proposal cannot change an active cardinality-one value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11249,7 +11255,7 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
         taxonomy_sha,
         state="proposed",
         origin="model",
-        value="artifact.kind.reopened",
+        value="artifact.kind.two",
         created_at="2026-12-13T04:32:00Z",
         supersedes=rejected["assignment_id"],
     )
@@ -11782,7 +11788,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         "state": "proposed",
         "origin": "model",
         "created_at": reopened_at,
-        "value": "artifact.kind.reopened",
+        "value": "artifact.kind.two",
         "supersedes": superseded["assignment_id"],
         "review": None,
     })

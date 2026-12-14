@@ -1173,6 +1173,7 @@ def append_record_v3(
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
                     require_target_content_hash=True,
+                    allow_proposal_continuation=True,
                     replay_reference=(
                         assignment_lineage_reference.sequence,
                         assignment_lineage_reference.event_sha256,
