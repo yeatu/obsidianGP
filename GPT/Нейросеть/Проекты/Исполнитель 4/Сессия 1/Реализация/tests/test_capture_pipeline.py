@@ -243,3 +243,31 @@ def test_submit_bundle_rejects_aggregate_payload_limit_before_inbox_writes(
 
     assert observed_limits == [10, 4]
     assert not inbox.exists()
+
+
+
+def test_e2_snapshot_reader_rejects_oversized_file_before_reading_bytes(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as pipeline_module
+
+    snapshot = tmp_path / "e2-index.sqlite3"
+    snapshot.write_bytes(b"12345")
+    monkeypatch.setattr(pipeline_module, "MAX_PAYLOAD_BYTES", 4)
+    read_attempted = False
+
+    def forbidden_read(_descriptor, _size):
+        nonlocal read_attempted
+        read_attempted = True
+        raise AssertionError("oversized E2 snapshot must fail before os.read")
+
+    monkeypatch.setattr(pipeline_module.os, "read", forbidden_read)
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 snapshot is unsafe or exceeds the configured payload limit",
+    ):
+        pipeline_module._read_e2_snapshot_bytes(snapshot, tmp_path)
+
+    assert read_attempted is False
