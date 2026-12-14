@@ -1933,12 +1933,16 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
-        interaction = _copy_bounded_json_value(record, label="record")
-        entries = interaction.get("entries")
+        raw_interaction = _copy_bounded_record_mapping(record)
+        entries = raw_interaction.get("entries")
+        # Reject caller-controlled container subclasses before normalization
+        # can turn them into builtin list/dict values.
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
+        interaction = _copy_bounded_json_value(raw_interaction, label="record")
+        entries = interaction["entries"]
         entries_bytes = _bounded_canonical_json_bytes(
             entries,
             maximum_bytes=_MAX_ARTIFACT_BYTES,
@@ -1995,14 +1999,16 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
+        raw_artifact = _copy_bounded_record_mapping(record)
+        payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
         payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
+        raw_artifact["payload"] = payload_meta
+        artifact = _copy_bounded_json_value(raw_artifact, label="record")
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
@@ -3312,13 +3318,15 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an interaction and, when needed, its transcript chunks in v2."""
-        interaction = _copy_bounded_json_value(record, label="record")
-        entries = interaction.get("entries")
+        raw_interaction = _copy_bounded_record_mapping(record)
+        entries = raw_interaction.get("entries")
         if type(entries) is not list:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         try:
+            interaction = _copy_bounded_json_value(raw_interaction, label="record")
+            entries = interaction["entries"]
             entries_bytes = _bounded_canonical_json_bytes(
                 entries,
                 maximum_bytes=_MAX_ARTIFACT_BYTES,
@@ -3378,14 +3386,16 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = _copy_bounded_json_value(record, label="record")
-        payload_meta = artifact.get("payload")
+        raw_artifact = _copy_bounded_record_mapping(record)
+        payload_meta = raw_artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
         payload_meta = _copy_bounded_write_mapping(payload_meta, label="payload metadata")
         media_type = payload_meta.get("media_type")
         if type(media_type) is not str or not media_type.strip():
             raise ValueError("artifact media_type is required")
+        raw_artifact["payload"] = payload_meta
+        artifact = _copy_bounded_json_value(raw_artifact, label="record")
 
         parts: list[dict[str, Any]] = []
         extra_objects: dict[str, bytes] = {}
