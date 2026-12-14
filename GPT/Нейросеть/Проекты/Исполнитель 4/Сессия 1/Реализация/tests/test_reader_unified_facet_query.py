@@ -58,7 +58,14 @@ def _interaction():
     return record
 
 
-def _assignment(taxonomy, interaction_id, *, target_id=None):
+def _assignment(
+    taxonomy,
+    interaction_id,
+    *,
+    target_id=None,
+    valid_from=None,
+    valid_until=None,
+):
     assignment = {
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
@@ -77,8 +84,8 @@ def _assignment(taxonomy, interaction_id, *, target_id=None):
         "origin": "rule",
         "confidence": 0.9,
         "created_at": CREATED_AT,
-        "valid_from": None,
-        "valid_until": None,
+        "valid_from": valid_from,
+        "valid_until": valid_until,
         "supersedes": None,
         "evidence": [{"evidence_type": "rule", "reference": "synthetic-fixture"}],
         "review": None,
@@ -88,13 +95,21 @@ def _assignment(taxonomy, interaction_id, *, target_id=None):
 
 
 class InteractionFacetPort:
-    def __init__(self, *, orphan_assignment=False):
+    def __init__(
+        self,
+        *,
+        orphan_assignment=False,
+        valid_from=None,
+        valid_until=None,
+    ):
         taxonomy = _taxonomy()
         record = _interaction()
         assignment = _assignment(
             taxonomy,
             record["interaction_id"],
             target_id=("sha256:" + "1" * 64) if orphan_assignment else None,
+            valid_from=valid_from,
+            valid_until=valid_until,
         )
         taxonomy_raw = canonical_json_bytes(taxonomy)
         assignment_raw = canonical_json_bytes(assignment)
@@ -160,6 +175,48 @@ def test_query_interactions_hydrates_catalogue_assignment_and_defaults_to_confir
     assert proposed["results"][0]["facet_assignments"][0]["state"] == "proposed"
 
 
+def test_query_interactions_applies_half_open_assignment_validity_at_explicit_as_of():
+    reader = MemoryReader(InteractionFacetPort(
+        valid_from="2026-12-10T00:00:00Z",
+        valid_until="2026-12-11T00:00:00Z",
+    ))
+
+    before = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        as_of="2026-12-09T23:59:59Z",
+    )
+    at_start = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        as_of="2026-12-10T00:00:00Z",
+    )
+    at_end = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        as_of="2026-12-11T00:00:00Z",
+    )
+
+    assert before["total_matches"] == 0
+    assert at_start["total_matches"] == 1
+    assert at_start["as_of"] == "2026-12-10T00:00:00Z"
+    assert at_end["total_matches"] == 0
+
+
+def test_query_interactions_rejects_naive_as_of_before_snapshot_lookup():
+    class NoReadPort:
+        def branch_head(self, branch=BRANCH):
+            raise AssertionError("invalid as_of must fail before resolving a snapshot")
+
+    reader = MemoryReader(NoReadPort())
+    with pytest.raises(ValueError, match="timezone-aware RFC3339"):
+        reader.query_interactions(
+            [INTERACTION_FACET],
+            states=("proposed",),
+            as_of="2026-12-10T00:00:00",
+        )
+
+
 def test_query_interactions_fails_closed_on_orphaned_catalogue_assignment():
     reader = MemoryReader(InteractionFacetPort(orphan_assignment=True))
     with pytest.raises(MemoryReadError, match="missing interaction"):
@@ -197,7 +254,7 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
     calls = []
 
     def fake_knowledge(head, catalogue, required_facets=(), **kwargs):
-        calls.append(("knowledge", head))
+        calls.append(("knowledge", head, kwargs.get("as_of")))
         return {
             "memory_commit_sha": head,
             "taxonomy_id": "interaction-query",
@@ -210,7 +267,7 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
         }
 
     def fake_artifacts(head, catalogue, **kwargs):
-        calls.append(("artifacts", head))
+        calls.append(("artifacts", head, kwargs.get("as_of")))
         return [_artifact_item("2026-12-09T12:00:03Z", "c")]
 
     monkeypatch.setattr(reader, "_query_knowledge_records_from_snapshot", fake_knowledge)
@@ -222,9 +279,11 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
         families=("knowledge", "interactions", "artifacts"),
         limit=10,
         commit_sha=HEAD,
+        as_of="2026-12-10T03:00:00+03:00",
     )
 
     assert result["memory_commit_sha"] == HEAD
+    assert result["as_of"] == "2026-12-10T00:00:00Z"
     assert result["families"] == ["knowledge", "interactions", "artifacts"]
     assert result["family_match_counts"] == {
         "knowledge": 2,
@@ -237,7 +296,10 @@ def test_query_memory_merges_three_families_on_one_pinned_commit(monkeypatch):
     assert [item["family"] for item in result["results"]] == [
         "artifacts", "knowledge", "knowledge", "interactions"
     ]
-    assert calls == [("knowledge", HEAD), ("artifacts", HEAD)]
+    assert calls == [
+        ("knowledge", HEAD, "2026-12-10T00:00:00Z"),
+        ("artifacts", HEAD, "2026-12-10T00:00:00Z"),
+    ]
 
 
 def test_query_memory_reports_a_lower_bound_when_artifact_window_is_full(monkeypatch):

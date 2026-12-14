@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .canonical import canonical_json_bytes
@@ -19,6 +19,106 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise FacetValidationError(f"{label} must be an object")
     return value
+
+
+_RFC3339_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _parse_facet_datetime(value: Any, label: str) -> datetime:
+    """Parse one RFC3339 instant and normalize it to UTC."""
+    if not isinstance(value, str) or not _RFC3339_DATETIME_RE.fullmatch(value):
+        raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    if value.endswith("-00:00"):
+        # RFC 3339 uses -00:00 to signal an unknown local offset, not a
+        # known instant suitable for deterministic valid-time comparisons.
+        raise FacetValidationError(f"{label} must include a known UTC offset")
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise FacetValidationError(
+            f"{label} must be a valid timezone-aware RFC3339 date-time"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise FacetValidationError(f"{label} must include a UTC offset")
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise FacetValidationError(f"{label} is outside the supported UTC range") from exc
+
+
+def normalize_facet_as_of(as_of: str | None = None) -> str:
+    """Resolve a facet query instant to one canonical UTC RFC3339 string.
+
+    Omitted bounds are evaluated against the current UTC instant. Callers that
+    need reproducible or historical results should supply an explicit instant.
+    """
+    instant = (
+        datetime.now(timezone.utc)
+        if as_of is None
+        else _parse_facet_datetime(as_of, "as_of")
+    )
+    timespec = "microseconds" if instant.microsecond else "seconds"
+    return instant.astimezone(timezone.utc).isoformat(timespec=timespec).replace(
+        "+00:00",
+        "Z",
+    )
+
+
+def validate_assignment_validity_window(assignment: Mapping[str, Any]) -> None:
+    """Validate the optional temporal window without imposing taxonomy policy."""
+    assignment = _mapping(assignment, "assignment")
+    _assignment_validity_window(assignment)
+
+
+def _assignment_validity_window(
+    assignment: Mapping[str, Any],
+) -> tuple[datetime | None, datetime | None]:
+    """Return the optional half-open [valid_from, valid_until) window in UTC."""
+    valid_from_raw = assignment.get("valid_from")
+    valid_until_raw = assignment.get("valid_until")
+    valid_from = (
+        None
+        if valid_from_raw is None
+        else _parse_facet_datetime(valid_from_raw, "assignment valid_from")
+    )
+    valid_until = (
+        None
+        if valid_until_raw is None
+        else _parse_facet_datetime(valid_until_raw, "assignment valid_until")
+    )
+    if valid_from is not None and valid_until is not None and valid_from >= valid_until:
+        raise FacetValidationError(
+            "assignment valid_from must be earlier than valid_until"
+        )
+    return valid_from, valid_until
+
+
+def assignment_validity_intervals_overlap(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+) -> bool:
+    """Return whether two half-open assignment validity windows overlap."""
+    left_from, left_until = _assignment_validity_window(left)
+    right_from, right_until = _assignment_validity_window(right)
+    if left_until is not None and right_from is not None and left_until <= right_from:
+        return False
+    if right_until is not None and left_from is not None and right_until <= left_from:
+        return False
+    return True
+
+
+def _assignment_is_valid_at(
+    assignment: Mapping[str, Any],
+    instant: datetime,
+) -> bool:
+    valid_from, valid_until = _assignment_validity_window(assignment)
+    return (
+        (valid_from is None or valid_from <= instant)
+        and (valid_until is None or instant < valid_until)
+    )
 
 
 def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
@@ -404,6 +504,10 @@ def validate_facet_assignment(
     if taxonomy.get("status") == "retired":
         raise FacetValidationError("retired taxonomies cannot receive new assignments")
 
+    # The schema's optional valid_from/valid_until values define a half-open
+    # valid-time interval. Validate them before cardinality or lifecycle checks.
+    _assignment_validity_window(assignment)
+
     ref = _mapping(assignment.get("taxonomy"), "assignment taxonomy")
     if ref.get("taxonomy_id") != taxonomy.get("taxonomy_id") or ref.get("version") != taxonomy.get("version"):
         raise FacetValidationError("assignment taxonomy identity/version mismatch")
@@ -470,6 +574,7 @@ def validate_facet_assignment(
                 and previous.get("state") in {"proposed", "confirmed", "disputed"}
                 and previous.get("assignment_id") != assignment.get("assignment_id")
                 and previous.get("value") != value
+                and assignment_validity_intervals_overlap(previous, assignment)
             ):
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
@@ -538,8 +643,11 @@ def validate_assignment_review_transition(
         or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
+        or _assignment_validity_window(parent) != _assignment_validity_window(assignment)
     ):
-        raise FacetValidationError("facet review must preserve the exact proposed target, taxonomy, facet and value")
+        raise FacetValidationError(
+            "facet review must preserve the exact proposed target, taxonomy, facet, value and validity window"
+        )
 
     if any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError("a proposed assignment can have only one reviewed successor")
@@ -616,9 +724,10 @@ def validate_assignment_supersession_transition(
         or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
+        or _assignment_validity_window(parent) != _assignment_validity_window(assignment)
     ):
         raise FacetValidationError(
-            "facet supersession must preserve the exact active target, taxonomy, facet and value"
+            "facet supersession must preserve the exact active target, taxonomy, facet, value and validity window"
         )
 
     if any(item.get("supersedes") == predecessor_id for item in prior):
@@ -692,9 +801,10 @@ def validate_assignment_reopen_transition(
     if (
         parent.get("state") in {"proposed", "confirmed", "disputed"}
         and parent.get("value") != assignment.get("value")
+        and assignment_validity_intervals_overlap(parent, assignment)
     ):
         raise FacetValidationError(
-            "successor proposal cannot change an active cardinality-one value"
+            "successor proposal cannot change an active cardinality-one value during an overlapping validity window"
         )
     if any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError(
@@ -814,13 +924,18 @@ def filter_candidates_by_facets(
     include_descendants: bool = False,
     validated_successor_assignment_ids: Iterable[str] = (),
     taxonomy_compatible_assignment_ids: Iterable[str] = (),
+    as_of: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Filter candidates carrying materialized facet_assignments.
 
     Each candidate has a `facet_assignments` list of assignment objects. By
     default only confirmed assignments participate, so proposed model output
-    cannot silently change retrieval results.
+    cannot silently change retrieval results. Assignment validity is evaluated
+    at one UTC instant: valid_from is inclusive and valid_until is exclusive.
+    An omitted as_of uses the current UTC instant.
     """
+    resolved_as_of = normalize_facet_as_of(as_of)
+    as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if mode not in {"all", "any"}:
         raise ValueError("mode must be 'all' or 'any'")
     allowed_states = set(states)
@@ -862,6 +977,8 @@ def filter_candidates_by_facets(
         }
         consumed_assignment_ids: set[str] = set()
         for successor in assignments:
+            if not _assignment_is_valid_at(successor, as_of_instant):
+                continue
             successor_id = successor.get("assignment_id")
             predecessor_id = successor.get("supersedes")
             if (
@@ -925,6 +1042,7 @@ def filter_candidates_by_facets(
             and item.get("assignment_id") not in consumed_assignment_ids
             and item.get("facet_id") in accepted_facets
             and item.get("state") in allowed_states
+            and _assignment_is_valid_at(item, as_of_instant)
             and (
                 taxonomy is None
                 or item.get("assignment_id") in taxonomy_compatible
