@@ -423,7 +423,7 @@ def test_review_transition_preserves_exact_assignment_validity_window():
     proposal_id = proposal["assignment_id"]
     proposal["valid_from"] = "2026-12-01T00:00:00Z"
     proposal["valid_until"] = "2026-12-10T00:00:00Z"
-    reviewed_at = "2026-12-02T10:00:00Z"
+    reviewed_at = "2026-12-09T10:05:00Z"
 
     confirmed = assignment(state="confirmed")
     confirmed.update({
@@ -463,7 +463,7 @@ def test_supersession_transition_preserves_exact_assignment_validity_window():
     prior_id = prior["assignment_id"]
     prior["valid_from"] = "2026-12-01T00:00:00Z"
     prior["valid_until"] = "2026-12-10T00:00:00Z"
-    superseded_at = "2026-12-03T10:00:00Z"
+    superseded_at = "2026-12-09T10:10:00Z"
 
     marker = assignment(state="superseded")
     marker.update({
