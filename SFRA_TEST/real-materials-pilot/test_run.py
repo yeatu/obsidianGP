@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import runpy
@@ -999,3 +1000,56 @@ def test_w1_pilot_rejects_search_results_hidden_from_user(
 def test_w1_pilot_accepts_budget_limited_pack_when_target_remains_visible() -> None:
     validate = _RUNNER_NAMESPACE["require_target_in_search_pack"]
     assert validate("synthetic-case", True, True, "included") is None
+
+
+def test_w1_pilot_requires_the_expected_open_work_section_and_all_tasks() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = "- first task\n- second task\n"
+    candidate = SimpleNamespace(
+        heading_path=(heading,),
+        raw_text=raw_text,
+    )
+    projection = [{"heading_path": [heading], "raw_text": raw_text}]
+    result = validate(
+        "synthetic-register",
+        candidate,
+        projection,
+        expected_heading=heading,
+        expected_bullet_count=2,
+    )
+    assert result["heading_path"] == [heading]
+    assert result["task_bullet_count"] == 2
+
+
+def test_w1_pilot_rejects_a_truncated_open_work_register_projection() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    candidate = SimpleNamespace(
+        heading_path=(heading,),
+        raw_text="- first task\n- second task\n",
+    )
+    projection = [{"heading_path": [heading], "raw_text": "- first task\n"}]
+    with pytest.raises(PilotFailure, match="complete task list"):
+        validate(
+            "synthetic-register",
+            candidate,
+            projection,
+            expected_heading=heading,
+            expected_bullet_count=2,
+        )
+
+
+def test_w1_pilot_rejects_an_unrelated_node_from_the_expected_document() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    candidate = SimpleNamespace(
+        heading_path=("1. Магический профиль ученика",),
+        raw_text="- a task\n",
+    )
+    with pytest.raises(PilotFailure, match="not under expected heading"):
+        validate(
+            "synthetic-register",
+            candidate,
+            [],
+            expected_heading="7. Открытые вопросы и направления дальнейшей работы",
+        )
