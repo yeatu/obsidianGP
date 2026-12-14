@@ -2343,6 +2343,62 @@ def test_v1_writer_rejects_inverted_assignment_validity_before_commit() -> None:
     assert len(port.snapshots) == before_snapshots
 
 
+def test_v1_supersession_must_preserve_exact_validity_window_before_commit() -> None:
+    port = FakeGitDataPort()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["valid_from"] = "2026-12-09T09:00:00Z"
+    proposal["valid_until"] = "2026-12-09T12:00:00Z"
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v1-window-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    superseded = dict(proposal)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-09T10:15:00Z",
+        "supersedes": proposal["assignment_id"],
+        "valid_until": "2026-12-09T11:00:00Z",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:15:00Z",
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment supersession transition failed owner/predecessor validation",
+    ):
+        store.append_record(
+            superseded,
+            record_kind="facet_assignment",
+            event_id="facet-v1-window-supersession",
+            actor_type="user",
+            actor_id="owner",
+            created_at=superseded["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head == first.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
+
+
 def test_v2_writer_rejects_inverted_assignment_validity_before_commit() -> None:
     port = make_v2_fake_port()
     taxonomy_sha = seed_candidate_assignment_environment(port)
