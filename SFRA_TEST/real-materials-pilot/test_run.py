@@ -134,6 +134,92 @@ def test_snapshot_database_hash_uses_fixed_size_reads_without_read_bytes(
     )
 
 
+def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import sqlite3
+
+    database = tmp_path / "identity.sqlite"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_nodes_node_id
+            ON structural_nodes(node_id) WHERE node_id IS NOT NULL;
+        INSERT INTO documents(document_pk, source_path)
+            VALUES (1, 'z-last.md'), (2, 'a-first.md');
+        INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
+            VALUES
+                (1, 1, 'node-z', 'sha256:' || printf('%064d', 1)),
+                (2, 2, 'node-a', 'sha256:' || printf('%064d', 2));
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    real_connect = sqlite3.connect
+
+    class CursorWithoutFetchall:
+        def __init__(self, cursor):
+            self._cursor = cursor
+
+        def __iter__(self):
+            return iter(self._cursor)
+
+        def fetchone(self):
+            return self._cursor.fetchone()
+
+    class ConnectionWithoutFetchall:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, *args, **kwargs):
+            return CursorWithoutFetchall(self._connection.execute(*args, **kwargs))
+
+        def close(self):
+            self._connection.close()
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *args, **kwargs: ConnectionWithoutFetchall(
+            real_connect(*args, **kwargs)
+        ),
+    )
+
+    rows = (
+        ("a-first.md", "node-a", "sha256:" + "0" * 63 + "2"),
+        ("z-last.md", "node-z", "sha256:" + "0" * 63 + "1"),
+    )
+    digest = hashlib.sha256()
+    digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\\0")
+    digest.update(len(rows).to_bytes(8, "big"))
+    for row in rows:
+        for value in row:
+            encoded = value.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+
+    result = _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+
+    assert result == {
+        "node_count": 2,
+        "unique_node_ids": 2,
+        "sha256": "sha256:" + digest.hexdigest(),
+    }
+
+
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
     valid = "0123456789abcdef0123456789abcdef01234567"
     assert validate_full_commit_sha(valid, "source SHA") == valid
