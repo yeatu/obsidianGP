@@ -6663,7 +6663,10 @@ def test_v3_high_level_artifact_bounds_nested_payload_metadata_mapping(monkeypat
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
+    # The outer artifact has seven fields. Let that envelope through so
+    # this test reaches the nested metadata Mapping's own traversal guard.
+    limit = 16
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", limit)
 
     class OversizedPayloadMetadata(Mapping):
         def __init__(self):
@@ -6723,13 +6726,9 @@ def test_v3_high_level_artifact_bounds_nested_payload_metadata_mapping(monkeypat
             created_at=artifact["created_at"],
         )
 
-    assert metadata.iterated == [
-        "media_type",
-        "extra-1",
-        "extra-2",
-        "extra-3",
-    ]
-    assert metadata.read == ["media_type", "extra-1", "extra-2"]
+    expected_keys = ["media_type"] + [f"extra-{index}" for index in range(1, limit)]
+    assert metadata.iterated == expected_keys + [f"extra-{limit}"]
+    assert metadata.read == expected_keys
     assert metadata.get_called is False
     assert port.head == original_head
     assert port.commits == 0
