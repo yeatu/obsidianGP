@@ -666,23 +666,42 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
             "ON structural_nodes(node_id) WHERE node_id IS NOT NULL"
         )
 
-    source_path = "../outside.md" if mutation == "unsafe-source-path" else "inside.md"
-    document_pk = 999 if mutation == "orphan-document" else 1
-    connection.execute(
-        "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
-        (1, source_path),
-    )
-    node_id = None if mutation == "null-node-id" else "node_valid"
     content_hash = (
         "sha256:invalid"
         if mutation == "malformed-content-hash"
         else "sha256:" + "a" * 64
     )
-    connection.execute(
-        "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
-        "VALUES (1, ?, ?, ?)",
-        (document_pk, node_id, content_hash),
-    )
+    if mutation in {"wrong-index-column", "narrow-index-predicate"}:
+        connection.executemany(
+            "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
+            [(1, "first.md"), (2, "second.md")],
+        )
+        duplicate_node_id = (
+            "node_valid"
+            if mutation == "wrong-index-column"
+            else "outside_narrow_index"
+        )
+        connection.executemany(
+            "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (1, 1, duplicate_node_id, content_hash),
+                (2, 2, duplicate_node_id, content_hash),
+            ],
+        )
+    else:
+        source_path = "../outside.md" if mutation == "unsafe-source-path" else "inside.md"
+        document_pk = 999 if mutation == "orphan-document" else 1
+        connection.execute(
+            "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
+            (1, source_path),
+        )
+        node_id = None if mutation == "null-node-id" else "node_valid"
+        connection.execute(
+            "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
+            "VALUES (1, ?, ?, ?)",
+            (document_pk, node_id, content_hash),
+        )
     connection.commit()
     connection.close()
 
