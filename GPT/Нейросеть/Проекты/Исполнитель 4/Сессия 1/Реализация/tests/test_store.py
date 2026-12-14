@@ -1200,7 +1200,7 @@ def test_propose_taxonomy_normalizes_nested_dict_subclasses_before_validation() 
 def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) -> None:
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 3)
     with pytest.raises(
         ValueError,
         match="record exceeds the configured object member-count limit",
@@ -4792,7 +4792,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
 
     with pytest.raises(
         MemoryStoreError,
-        match="record exceeds the single-object size limit",
+        match="configured JSON UTF-8 byte limit",
     ):
         getattr(MemoryStore(port), writer_name)(
             record,
@@ -4919,7 +4919,7 @@ def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatc
 
     with pytest.raises(
         MemoryStoreError,
-        match="taxonomy snapshot exceeds the configured object size limit",
+        match="configured JSON UTF-8 byte limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
@@ -4952,7 +4952,7 @@ def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch)
 
     with pytest.raises(
         MemoryStoreError,
-        match="taxonomy snapshot exceeds the configured object size limit",
+        match="configured JSON UTF-8 byte limit",
     ):
         store._commit_taxonomy_transition(
             head=port.head,
@@ -5064,7 +5064,7 @@ def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit(
         "body": {"content": "x" * (MAX_BLOB_BYTES + 1)},
     }
 
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         append(
             record,
             record_kind="knowledge_record",
@@ -5098,7 +5098,7 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
         store_module._MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES + 1
     )
 
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         MemoryStore(port).append_interaction_record(
             record,
             event_id="bounded-copy-preflight-oversized-transcript",
@@ -5186,7 +5186,7 @@ def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypat
 
     monkeypatch.setattr(store_module.unicodedata, "is_normalized", unexpected_normalization)
 
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         store_module._bounded_json_string_bytes(
             "é" * 100,
             maximum_bytes=16,
@@ -5198,8 +5198,8 @@ def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypat
 @pytest.mark.parametrize(
     ("invalid_key", "message"),
     [
-        ("e\\u0301", "Unicode NFC normalization"),
-        ("\\ud800", "not valid UTF-8"),
+        ("e\u0301", "Unicode NFC normalization"),
+        ("\ud800", "unpaired surrogate"),
     ],
 )
 def test_bounded_write_mapping_rejects_noncanonical_key_before_value_lookup(
