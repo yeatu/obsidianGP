@@ -683,6 +683,8 @@ def _iter_canonical_json_bytes(
                     canonical_key = str.__str__(key)
                     items.append((canonical_key, key, child))
                     expected_by_identity[id(key)] = child
+            except MemoryStoreError:
+                raise
             except RuntimeError:
                 raise CanonicalizationError(
                     "object keys changed during canonical JSON serialization"
