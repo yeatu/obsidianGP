@@ -313,7 +313,7 @@ def find_candidate(
     ]
 
     def matches_expected_content(item):
-        raw_text = item.raw_text.casefold()
+        raw_text = getattr(item, "raw_text", "").casefold()
         return all(term.casefold() in raw_text for term in required_terms)
 
     match = next(
