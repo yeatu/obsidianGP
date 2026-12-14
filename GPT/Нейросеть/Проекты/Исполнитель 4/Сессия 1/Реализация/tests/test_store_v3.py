@@ -7651,9 +7651,11 @@ def test_v3_legacy_typed_assignment_without_content_hash_replays_idempotently(
 
 
 @pytest.mark.parametrize("target_type", ["entity", "relation"])
-def test_v3_legacy_typed_assignment_replay_rejects_supplied_mismatched_hash(
+@pytest.mark.parametrize("hash_case", ["mismatched", "null"])
+def test_v3_legacy_typed_assignment_replay_rejects_supplied_invalid_hash(
     monkeypatch,
     target_type: str,
+    hash_case: str,
 ) -> None:
     port, store, taxonomy_sha, _target_record, target_id, correct_hash = (
         _prepare_v3_typed_assignment_target(target_type)
@@ -7663,20 +7665,21 @@ def test_v3_legacy_typed_assignment_replay_rejects_supplied_mismatched_hash(
         created_at="2026-12-13T00:10:00Z",
     )
     wrong_hash = "sha256:" + ("f" * 64)
+    assert correct_hash.startswith("sha256:")
     assert wrong_hash != correct_hash
     assignment["target"].update({
         "target_type": target_type,
         "target_id": target_id,
-        "content_hash": wrong_hash,
+        "content_hash": None if hash_case == "null" else wrong_hash,
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     args = _v3_assignment_args(
         assignment,
-        f"legacy-mismatched-hash-{target_type}-assignment-replay",
+        f"legacy-invalid-hash-{hash_case}-{target_type}-assignment-replay",
     )
 
-    # Simulate an already-persisted legacy/corrupt event. Replay must still
-    # validate any target hash that the persisted payload actually contains.
+    # Simulate an already-persisted legacy/corrupt event. Replay must reject
+    # both an incorrect digest and an explicitly supplied null field.
     with monkeypatch.context() as legacy_writer:
         legacy_writer.setattr(
             store,
