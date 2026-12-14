@@ -975,3 +975,27 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
     with pytest.raises(PilotFailure, match=expected_message):
         _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
 
+
+
+@pytest.mark.parametrize(
+    ("target_in_b1", "target_in_w1", "content_status", "expected_message"),
+    [
+        (False, True, "included", "not included in the B1 Context Pack"),
+        (True, False, "included", "not included in the W1 search projection"),
+        (True, True, "budget_deferred", "does not expose included content"),
+    ],
+)
+def test_w1_pilot_rejects_search_results_hidden_from_user(
+    target_in_b1: bool,
+    target_in_w1: bool,
+    content_status: str,
+    expected_message: str,
+) -> None:
+    validate = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    with pytest.raises(PilotFailure, match=expected_message):
+        validate("synthetic-case", target_in_b1, target_in_w1, content_status)
+
+
+def test_w1_pilot_accepts_budget_limited_pack_when_target_remains_visible() -> None:
+    validate = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    assert validate("synthetic-case", True, True, "included") is None

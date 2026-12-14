@@ -494,6 +494,27 @@ def extract_json_section(comment, heading):
     return json.loads(encoded)
 
 
+def require_target_in_search_pack(
+    case_label,
+    target_in_context_pack,
+    target_in_w1_projection,
+    projection_content_status,
+):
+    """Fail acceptance when a successful search hides its target from the user."""
+    if not target_in_context_pack:
+        raise PilotFailure(
+            case_label + ": target source is not included in the B1 Context Pack"
+        )
+    if not target_in_w1_projection:
+        raise PilotFailure(
+            case_label + ": target source is not included in the W1 search projection"
+        )
+    if projection_content_status != "included":
+        raise PilotFailure(
+            case_label + ": W1 search projection does not expose included content"
+        )
+
+
 def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit_sha):
     """Exercise real W1 Issue parsing, worker, handler and content projection offline."""
     from sfra_context_integrations import ReadSourceService
@@ -683,6 +704,12 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             item for item in search_projection.get("items", [])
             if item.get("source_path") == spec["expected_path"]
         ]
+        require_target_in_search_pack(
+            spec["label"],
+            bool(target_included),
+            bool(projected_target),
+            search_projection.get("content_status"),
+        )
         for item in search_projection.get("items", []):
             if sha256_text(item["raw_text"]) != item["content_hash"]:
                 raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
