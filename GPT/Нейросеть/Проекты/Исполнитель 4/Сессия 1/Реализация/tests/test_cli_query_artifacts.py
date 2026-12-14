@@ -44,6 +44,8 @@ def _sample_item():
             "state": "proposed",
             "origin": "rule",
             "confidence": 0.99,
+            "valid_from": "2026-12-09T21:00:00+03:00",
+            "valid_until": "2026-12-10T21:00:00+03:00",
             "evidence": [{"note": "must not print"}],
         }],
     }
@@ -91,6 +93,8 @@ def test_query_artifacts_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
     assert report["match_count"] == 1
     assert report["artifacts"][0]["artifact_kind"] == "b1_context_pack"
     assert report["artifacts"][0]["facet_assignments"][0]["state"] == "proposed"
+    assert report["artifacts"][0]["facet_assignments"][0]["valid_from"] == "2026-12-09T21:00:00+03:00"
+    assert report["artifacts"][0]["facet_assignments"][0]["valid_until"] == "2026-12-10T21:00:00+03:00"
     assert report["payload_contents_included"] is False
     assert report["source_paths_included"] is False
     assert report["node_ids_included"] is False

@@ -40,7 +40,10 @@ def _taxonomy():
     }
 
 
-def _item(marker, *, facet_id, value, target_type, target_id, state="proposed"):
+def _item(
+    marker, *, facet_id, value, target_type, target_id, state="proposed",
+    valid_from=None, valid_until=None,
+):
     return {
         "object_sha256": "sha256:" + marker * 64,
         "record": {
@@ -63,6 +66,8 @@ def _item(marker, *, facet_id, value, target_type, target_id, state="proposed"):
             "origin": "rule",
             "confidence": 0.91,
             "created_at": "2026-12-09T12:00:00Z",
+            "valid_from": valid_from,
+            "valid_until": valid_until,
             "evidence": [{"evidence_type": "rule", "reference": "private evidence"}],
             "review": None if state == "proposed" else {
                 "reviewer": "private reviewer",
@@ -83,6 +88,8 @@ def test_facet_review_queue_pins_commit_and_redacts_source_and_evidence(monkeypa
             value="knowledge.observation",
             target_type="node",
             target_id="node_private_fixture_001",
+            valid_from="2026-12-09T12:00:00+03:00",
+            valid_until="2026-12-10T12:00:00+03:00",
         ),
         _item(
             "3",
@@ -150,6 +157,16 @@ def test_facet_review_queue_pins_commit_and_redacts_source_and_evidence(monkeypa
     assert report["assignments"][0]["value"] in {
         "knowledge.observation", "artifact.kind.b1_context_pack"
     }
+    node_assignment = next(
+        item for item in report["assignments"] if item["facet_id"] == "knowledge.kind"
+    )
+    assert node_assignment["valid_from"] == "2026-12-09T12:00:00+03:00"
+    assert node_assignment["valid_until"] == "2026-12-10T12:00:00+03:00"
+    artifact_assignment = next(
+        item for item in report["assignments"] if item["facet_id"] == "artifact.kind"
+    )
+    assert artifact_assignment["valid_from"] is None
+    assert artifact_assignment["valid_until"] is None
     node_target = next(
         item["target"] for item in report["assignments"]
         if item["target"]["target_type"] == "node"

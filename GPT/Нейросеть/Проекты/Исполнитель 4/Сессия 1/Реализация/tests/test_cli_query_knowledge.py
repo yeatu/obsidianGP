@@ -46,6 +46,8 @@ def _sample_item():
             "state": "proposed",
             "origin": "rule",
             "confidence": 0.99,
+            "valid_from": "2026-12-09T12:00:00+03:00",
+            "valid_until": None,
             "evidence": [{"reference": "__private__/evidence.md", "note": "private evidence"}],
             "review": {"reviewer": "private reviewer"},
         }],
@@ -128,6 +130,8 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "origin": "rule",
         "value": "knowledge.observation",
         "confidence": 0.99,
+        "valid_from": "2026-12-09T12:00:00+03:00",
+        "valid_until": None,
         "taxonomy": {"taxonomy_id": "sfra.core", "version": 2},
     }]
     assert observed["branch"] == "sfra-memory"
