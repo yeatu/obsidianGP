@@ -1005,7 +1005,7 @@ def test_w1_pilot_accepts_budget_limited_pack_when_target_remains_visible() -> N
 def test_w1_pilot_requires_the_expected_open_work_section_and_all_tasks() -> None:
     validate = _RUNNER_NAMESPACE["require_expected_search_content"]
     heading = "7. Открытые вопросы и направления дальнейшей работы"
-    raw_text = "- first task\n- second task\n"
+    raw_text = "#### 7.1. Alpha\n- first task\n#### 7.2. Beta\n- second task\n"
     candidate = SimpleNamespace(
         heading_path=(heading,),
         raw_text=raw_text,
@@ -1017,9 +1017,11 @@ def test_w1_pilot_requires_the_expected_open_work_section_and_all_tasks() -> Non
         projection,
         expected_heading=heading,
         expected_bullet_count=2,
+        expected_subheadings=("7.1. Alpha", "7.2. Beta"),
     )
     assert result["heading_path"] == [heading]
     assert result["task_bullet_count"] == 2
+    assert result["subheadings"] == ["7.1. Alpha", "7.2. Beta"]
 
 
 def test_w1_pilot_rejects_a_truncated_open_work_register_projection() -> None:
@@ -1065,4 +1067,25 @@ def test_w1_pilot_reports_heading_for_cases_without_extra_content_assertions() -
     assert result == {
         "heading_path": ["ordinary heading"],
         "task_bullet_count": None,
+        "subheadings": [],
     }
+
+
+def test_w1_pilot_rejects_a_missing_register_subheading_from_projection() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = "#### 7.1. Alpha\n- first task\n#### 7.2. Beta\n- second task\n"
+    candidate = SimpleNamespace(heading_path=(heading,), raw_text=raw_text)
+    projection = [{
+        "heading_path": [heading],
+        "raw_text": "#### 7.1. Alpha\n- first task\n",
+    }]
+    with pytest.raises(PilotFailure, match="W1 projection omitted expected subheading 7.2. Beta"):
+        validate(
+            "synthetic-register",
+            candidate,
+            projection,
+            expected_heading=heading,
+            expected_bullet_count=2,
+            expected_subheadings=("7.1. Alpha", "7.2. Beta"),
+        )
