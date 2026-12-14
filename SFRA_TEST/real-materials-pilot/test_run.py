@@ -35,7 +35,9 @@ def test_current_owner_pilot_pr_is_admitted_only_with_read_only_source_guards():
     assert "contents: read" in workflow
     assert "persist-credentials: false" in workflow
     assert "pull_request.base.sha" in workflow
-    assert 'sparse-checkout: |\\n            ГП/' in workflow
+    assert "sparse-checkout: |" in workflow
+    assert "ГП/" in workflow
+    assert "git -C source-checkout status --porcelain" in workflow
     assert 'test ! -e "sfra-state"' in workflow
     assert "TemporaryDirectory(prefix=\"sfra-real-materials-pilot-\")" in _RUNNER.read_text(encoding="utf-8")
 
