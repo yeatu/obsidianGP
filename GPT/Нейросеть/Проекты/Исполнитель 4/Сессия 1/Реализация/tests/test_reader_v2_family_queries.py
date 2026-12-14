@@ -18,7 +18,7 @@ BRANCH = "sfra-memory"
 COMMIT = "d" * 40
 SOURCE_COMMIT = "e" * 40
 CATALOGUE_PATH = "memory/v1/catalogue/current.json"
-TAXONOMY_PATH = "memory/v1/taxonomy/sfra.core-v2-review.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/core-v1.json"
 FAMILIES = (
     "knowledge_records",
     "interaction_records",
@@ -109,8 +109,16 @@ def _taxonomy() -> dict:
         "format": "sfra.facet-taxonomy.v1",
         "schema_version": 1,
         "taxonomy_id": "sfra.core",
-        "version": 2,
-        "status": "review",
+        "version": 1,
+        "status": "active",
+        "created_at": "2026-12-11T00:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic genesis taxonomy for candidate V2 Reader fixtures.",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-11T00:00:00Z",
+            "outcome": "approved",
+        },
         "facets": [
             {
                 "facet_id": "knowledge.topic",
@@ -297,7 +305,7 @@ def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
             target_id=last_knowledge["source"]["node_id"],
             facet_id="knowledge.topic",
             value="knowledge.topic.one",
-            sequence=count + 1,
+            sequence=count * 3 + 1,
             content_hash=last_knowledge["source"]["content_hash"],
         ),
         _assignment(
@@ -306,7 +314,7 @@ def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
             target_id=last_interaction["interaction_id"],
             facet_id="interaction.topic",
             value="interaction.topic.one",
-            sequence=count + 2,
+            sequence=count * 3 + 2,
         ),
         _assignment(
             taxonomy,
@@ -314,7 +322,7 @@ def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
             target_id=last_artifact["artifact_id"],
             facet_id="artifact.topic",
             value="artifact.topic.one",
-            sequence=count + 3,
+            sequence=count * 3 + 3,
             content_hash=last_artifact["payload"]["sha256"],
         ),
     ]
@@ -364,6 +372,25 @@ def _v2_port(count: int = 130) -> ExactCommitFamilyPort:
         "event_head": None,
         "updated_at": _created_at(count + 4),
     })
+    from _reader_event_ledger_fixture import install_reader_event_ledger
+
+    event_entries = [
+        (record, "knowledge_record", "knowledge_record_added", "knowledge_record", record["record_id"])
+        for record in knowledge_records
+    ]
+    event_entries.extend(
+        (record, "interaction_record", "interaction_record_added", "interaction", record["interaction_id"])
+        for record in interaction_records
+    )
+    event_entries.extend(
+        (record, "computation_artifact", "computation_artifact_added", "artifact", record["artifact_id"])
+        for record in artifact_records
+    )
+    event_entries.extend(
+        (record, "facet_assignment", "facet_assignment_proposed", "facet_assignment", record["assignment_id"])
+        for record in assignments
+    )
+    install_reader_event_ledger(port, taxonomy, event_entries)
     return port
 
 

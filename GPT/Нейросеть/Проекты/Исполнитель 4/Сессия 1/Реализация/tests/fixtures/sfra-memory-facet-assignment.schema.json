@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yeatu/obsidianGP/blob/sfra-memory/memory/v1/schemas/facet-assignment.schema.json",
+  "title": "SFRA Facet Assignment v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format","schema_version","assignment_id","target","taxonomy","facet_id","value","state","origin","created_at","evidence"],
+  "properties": {
+    "format":{"const":"sfra.facet-assignment.v1"},
+    "schema_version":{"const":1},
+    "assignment_id":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},
+    "target":{"type":"object","additionalProperties":false,"required":["target_type","target_id"],"properties":{"target_type":{"enum":["document","node","passage","entity","claim","fact","event","decision","interaction","message","artifact","plan","question"]},"target_id":{"type":"string","minLength":1},"content_hash":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},"source_commit_sha":{"type":["string","null"],"pattern":"^[0-9a-f]{40}$"}}},
+    "taxonomy":{"type":"object","additionalProperties":false,"required":["taxonomy_id","version"],"properties":{"taxonomy_id":{"type":"string"},"version":{"type":"integer","minimum":1},"taxonomy_sha256":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"}}},
+    "facet_id":{"type":"string"},
+    "value":{"type":["string","number","boolean","object","null"]},
+    "state":{"enum":["proposed","confirmed","rejected","disputed","superseded"]},
+    "origin":{"enum":["user","model","rule","importer","reviewer"]},
+    "confidence":{"type":["number","null"],"minimum":0,"maximum":1},
+    "created_at":{"type":"string","format":"date-time"},
+    "valid_from":{"type":["string","null"],"format":"date-time"},
+    "valid_until":{"type":["string","null"],"format":"date-time"},
+    "supersedes":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},
+    "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["evidence_type","reference"],"properties":{"evidence_type":{"enum":["source_span","interaction","decision","rule","external_reference","human_review"]},"reference":{"type":"string"},"content_hash":{"type":["string","null"],"pattern":"^sha256:[0-9a-f]{64}$"},"note":{"type":"string"}}}},
+    "review":{"type":["object","null"],"additionalProperties":false,"required":["reviewer","reviewed_at","outcome"],"properties":{"reviewer":{"type":"string"},"reviewed_at":{"type":"string","format":"date-time"},"outcome":{"enum":["confirmed","rejected","disputed"]},"comment":{"type":"string"}}}
+  }
+}

@@ -46,6 +46,9 @@ from .facet_assignment_lineage import (
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
+    validate_assignment_reopen_transition,
+    validate_assignment_supersession_transition,
+    validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -439,12 +442,17 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} could not be normalized safely") from None
 
 
+class _CanonicalJSONContainerMutationError(RuntimeError):
+    """A caller-owned JSON container changed during canonical serialization."""
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
     maximum_bytes: int | None = None,
     maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
     initial_depth: int = 0,
+    require_builtin_containers: bool = False,
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -461,6 +469,8 @@ def _iter_canonical_json_bytes(
         raise ValueError("maximum_bytes_error must be a non-empty string")
     if type(initial_depth) is not int or initial_depth < 0:
         raise ValueError("initial_depth must be a non-negative integer")
+    if type(require_builtin_containers) is not bool:
+        raise ValueError("require_builtin_containers must be a boolean")
 
     emitted_bytes = 0
 
@@ -557,7 +567,7 @@ def _iter_canonical_json_bytes(
                         for identity, expected_value in expected_by_identity.items()
                     )
                 ):
-                    raise CanonicalizationError(
+                    raise _CanonicalJSONContainerMutationError(
                         "object keys or values changed during canonical JSON serialization"
                     )
                 active_containers.remove(id(mapping))
@@ -582,7 +592,7 @@ def _iter_canonical_json_bytes(
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count, depth = task
             if sequence_kind == "list" and list.__len__(sequence) != item_count:
-                raise CanonicalizationError(
+                raise _CanonicalJSONContainerMutationError(
                     "array changed size during canonical JSON serialization"
                 )
             if index >= item_count:
@@ -659,6 +669,10 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
+            if require_builtin_containers and type(item) is not dict:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -752,6 +766,10 @@ def _iter_canonical_json_bytes(
                 expected_by_identity,
             ))
         elif isinstance(item, list):
+            if require_builtin_containers and type(item) is not list:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -764,6 +782,10 @@ def _iter_canonical_json_bytes(
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
         elif isinstance(item, tuple):
+            if require_builtin_containers:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1037,6 +1059,7 @@ def _iter_candidate_v3_interaction_entries_json(
             maximum_bytes=remaining,
             maximum_bytes_error=maximum_bytes_error,
             initial_depth=1,
+            require_builtin_containers=True,
         ):
             yield emit(fragment)
     if list.__len__(entries) != item_count:
@@ -1062,6 +1085,10 @@ def _candidate_v3_interaction_entries_identity(
         raise ValueError("interaction entries must contain objects") from None
     except MemoryStoreError:
         raise
+    except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded size and digest were being measured"
+        ) from None
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
@@ -1091,16 +1118,31 @@ def _build_candidate_v3_interaction_manifest(
     parts: list[PayloadChunkManifestPart] = []
     additional_objects: dict[str, bytes] = {}
 
+    def next_fragment() -> bytes | None:
+        try:
+            return next(fragments)
+        except StopIteration:
+            return None
+        except MemoryStoreError:
+            raise
+        except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
+            raise MemoryStoreError(
+                "interaction transcript changed while bounded chunks were being built"
+            ) from None
+        except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
+
     for chunk_length in lengths:
         chunk_buffer = bytearray()
         while len(chunk_buffer) < chunk_length:
             if pending_offset >= len(pending):
-                try:
-                    pending = next(fragments)
-                except StopIteration:
+                pending = next_fragment()
+                if pending is None:
                     raise MemoryStoreError(
                         "interaction transcript changed while bounded chunks were being built"
-                    ) from None
+                    )
                 pending_offset = 0
             take = min(chunk_length - len(chunk_buffer), len(pending) - pending_offset)
             chunk_buffer.extend(pending[pending_offset : pending_offset + take])
@@ -1132,7 +1174,7 @@ def _build_candidate_v3_interaction_manifest(
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
-    if pending_offset < len(pending) or next(fragments, None) is not None:
+    if pending_offset < len(pending) or next_fragment() is not None:
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
@@ -1515,22 +1557,25 @@ class MemoryStore:
         knowledge_record_count: int | None = None,
         replay_reference: tuple[int, str, str] | None = None,
         require_target_content_hash: bool = False,
+        allow_proposal_continuation: bool = False,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
             state = assignment.get("state")
-            if state == "superseded":
-                raise FacetValidationError(
-                    "candidate lineage does not yet support superseded assignment transitions"
-                )
-            if state == "proposed" and assignment.get("supersedes") is not None:
-                raise FacetValidationError(
-                    "proposed assignments cannot carry a predecessor edge"
-                )
+            current_taxonomy_ref = self._taxonomy_ref(catalogue)
             taxonomy = self._read_current_taxonomy(
                 head,
-                self._taxonomy_ref(catalogue),
+                current_taxonomy_ref,
             )
+            assignment_taxonomy_ref = assignment.get("taxonomy")
+            if (
+                not isinstance(assignment_taxonomy_ref, Mapping)
+                or assignment_taxonomy_ref.get("taxonomy_sha256")
+                != current_taxonomy_ref.get("sha256")
+            ):
+                raise FacetValidationError(
+                    "assignment must reference the exact current taxonomy snapshot digest"
+                )
             validate_facet_assignment(
                 assignment,
                 taxonomy,
@@ -1563,6 +1608,149 @@ class MemoryStore:
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
+            has_predecessor = assignment.get("supersedes") is not None
+            if (
+                assignment.get("state") == "proposed"
+                and has_predecessor
+                and not allow_proposal_continuation
+            ):
+                raise FacetValidationError(
+                    "candidate v2 facet assignments cannot continue a predecessor proposal"
+                )
+
+            taxonomy_continuity_validated = False
+            if (
+                assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}
+                or (assignment.get("state") == "proposed" and has_predecessor)
+            ):
+                predecessor_id = assignment.get("supersedes")
+                predecessor_ref = lineage.get_assignment_reference(predecessor_id)
+                if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
+                    raise FacetValidationError(
+                        "facet assignment transition must reference an existing earlier assignment"
+                    )
+                predecessor = self._read_candidate_assignment_object(
+                    head,
+                    predecessor_ref.assignment_sha256,
+                    expected_assignment_id=predecessor_id,
+                )
+                if predecessor.get("taxonomy") != assignment.get("taxonomy"):
+                    current_taxonomy_sha256 = current_taxonomy_ref.get("sha256")
+                    assignment_taxonomy_ref = assignment.get("taxonomy")
+                    if (
+                        not isinstance(assignment_taxonomy_ref, Mapping)
+                        or assignment_taxonomy_ref.get("taxonomy_sha256") != current_taxonomy_sha256
+                    ):
+                        raise FacetValidationError(
+                            "successor assignment does not use the exact current taxonomy snapshot"
+                        )
+
+                    def load_taxonomy_snapshot(
+                        taxonomy_id: str,
+                        version: int,
+                        digest: str,
+                    ) -> Mapping[str, Any]:
+                        hex_digest = digest.split(":", 1)[1]
+                        paths: list[str] = []
+                        if taxonomy_id == "sfra.core" and version == 1:
+                            paths.append(f"{MEMORY_ROOT}taxonomy/core-v1.json")
+                        paths.extend((
+                            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-active-{hex_digest}.json",
+                            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-review-{hex_digest}.json",
+                        ))
+                        for snapshot_path in paths:
+                            raw = self._read_exact_candidate_file(head, snapshot_path)
+                            if (
+                                not isinstance(raw, bytes)
+                                or not raw
+                                or len(raw) > MAX_BLOB_BYTES
+                                or content_digest(raw) != digest
+                            ):
+                                continue
+                            try:
+                                snapshot = self._json_object(raw, "assignment taxonomy history")
+                                self._validate_taxonomy_snapshot(head, snapshot)
+                            except (MemoryStoreError, MemorySchemaError):
+                                continue
+                            if (
+                                snapshot.get("taxonomy_id") == taxonomy_id
+                                and type(snapshot.get("version")) is int
+                                and snapshot["version"] == version
+                            ):
+                                return snapshot
+                        raise FacetValidationError(
+                            "exact predecessor taxonomy snapshot is missing or corrupt"
+                        )
+
+                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                        predecessor,
+                        assignment,
+                        taxonomy,
+                        current_taxonomy_sha256=current_taxonomy_sha256,
+                        load_taxonomy_snapshot=load_taxonomy_snapshot,
+                    )
+                # The successor index is pinned to the first EventRecord for an
+                # immutable assignment ID. A later EventRecord may reference that
+                # same payload again, so compare an existing edge with the first
+                # indexed reference rather than the duplicate event's new sequence.
+                current_assignment_reference = lineage.get_assignment_reference(
+                    assignment["assignment_id"]
+                )
+                exact_assignment_duplicate = False
+                if (
+                    current_assignment_reference is not None
+                    and current_assignment_reference.sequence < next_sequence
+                ):
+                    exact_assignment_duplicate = (
+                        current_assignment_reference.assignment_sha256
+                        == content_digest(canonical_json_bytes(dict(assignment)))
+                    )
+
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None:
+                    expected_successor_reference = (
+                        current_assignment_reference
+                        if exact_assignment_duplicate
+                        else None
+                    )
+                    if expected_successor_reference is not None:
+                        matches_existing_edge = (
+                            successor_reference.sequence,
+                            successor_reference.event_sha256,
+                            successor_reference.assignment_sha256,
+                        ) == (
+                            expected_successor_reference.sequence,
+                            expected_successor_reference.event_sha256,
+                            expected_successor_reference.assignment_sha256,
+                        )
+                    else:
+                        matches_existing_edge = (
+                            replay_reference is not None
+                            and (
+                                successor_reference.sequence,
+                                successor_reference.event_sha256,
+                                successor_reference.assignment_sha256,
+                            ) == replay_reference
+                        )
+                    if not matches_existing_edge:
+                        raise FacetValidationError(
+                            "an assignment can have only one successor"
+                        )
+                if assignment.get("state") == "superseded":
+                    transition_validator = validate_assignment_supersession_transition
+                elif assignment.get("state") == "proposed":
+                    transition_validator = validate_assignment_reopen_transition
+                else:
+                    transition_validator = validate_assignment_review_transition
+                transition_validator(
+                    assignment,
+                    [predecessor],
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
+                )
+
             if cardinality_one:
                 validate_cardinality_one_assignment(
                     lineage,
@@ -1572,43 +1760,23 @@ class MemoryStore:
                         head,
                         digest,
                     ),
-                )
-
-            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
-                predecessor_id = assignment.get("supersedes")
-                predecessor_ref = lineage.get_assignment_reference(predecessor_id)
-                if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
-                    raise FacetValidationError(
-                        "facet review must supersede an existing earlier proposed assignment"
-                    )
-                predecessor = self._read_candidate_assignment_object(
-                    head,
-                    predecessor_ref.assignment_sha256,
-                    expected_assignment_id=predecessor_id,
-                )
-                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
-                if successor_reference is not None and (
-                    replay_reference is None
-                    or (
-                        successor_reference.sequence,
-                        successor_reference.event_sha256,
-                        successor_reference.assignment_sha256,
-                    ) != replay_reference
-                ):
-                    raise FacetValidationError(
-                        "a proposed assignment can have only one reviewed successor"
-                    )
-                validate_assignment_review_transition(
-                    assignment,
-                    [predecessor],
-                    actor_type=actor_type,
-                    actor_id=actor_id,
-                    event_created_at=event_created_at,
+                    prior_reference=(
+                        lineage.get_assignment_reference(assignment["assignment_id"])
+                        if replay_reference is not None
+                        else None
+                    ),
+                    use_prior_reference=replay_reference is not None,
+                    event_sequence=(
+                        replay_reference[0]
+                        if replay_reference is not None
+                        else next_sequence
+                    ),
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
             return cardinality_one
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
             raise MemorySchemaError(
-                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
+                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}: {exc}"
             ) from None
 
     def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
@@ -3482,6 +3650,10 @@ class MemoryStore:
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    allow_proposal_continuation=(
+                        supplied.get("state") == "proposed"
+                        and supplied.get("supersedes") is not None
+                    ),
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
