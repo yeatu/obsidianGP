@@ -345,7 +345,9 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
     entry["content"] = "x" * 300_000
     entries = [entry]
     interaction["entries"] = entries
-    original_encoder = store_module._iter_canonical_json_bytes
+    original_entries_encoder = (
+        store_module._iter_candidate_v3_interaction_entries_json
+    )
     calls = 0
 
     def mutate_real_entry_between_passes(value, **kwargs):
@@ -353,13 +355,14 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
         if value is entries:
             calls += 1
             if calls == 2:
-                # Mutate the actual builtin dict without changing encoded length.
+                # Mutate the actual builtin dict after the identity pass and
+                # before chunk construction, without changing encoded length.
                 entry["content"] = "y" * len(entry["content"])
-        yield from original_encoder(value, **kwargs)
+        yield from original_entries_encoder(value, **kwargs)
 
     monkeypatch.setattr(
         store_module,
-        "_iter_canonical_json_bytes",
+        "_iter_candidate_v3_interaction_entries_json",
         mutate_real_entry_between_passes,
     )
 
@@ -6556,7 +6559,11 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
 
         def __iter__(self):
             for index in range(100):
-                path = f"memory/v1/objects/synthetic/{index:03d}.bin"
+                path = payload_chunk_path(
+                    "interactions",
+                    "sha256:" + f"{index:064x}",
+                    SHA256_PREFIX_2_V1,
+                )
                 self.iterated_paths.append(path)
                 yield path
 
@@ -6581,17 +6588,16 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.iterated_paths == [
-        "memory/v1/objects/synthetic/000.bin",
-        "memory/v1/objects/synthetic/001.bin",
-        "memory/v1/objects/synthetic/002.bin",
-        "memory/v1/objects/synthetic/003.bin",
+    expected_paths = [
+        payload_chunk_path(
+            "interactions",
+            "sha256:" + f"{index:064x}",
+            SHA256_PREFIX_2_V1,
+        )
+        for index in range(100)
     ]
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/000.bin",
-        "memory/v1/objects/synthetic/001.bin",
-        "memory/v1/objects/synthetic/002.bin",
-    ]
+    assert additional_objects.iterated_paths == expected_paths[:4]
+    assert additional_objects.read_paths == expected_paths[:3]
 
 def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_lookup(
     monkeypatch,
@@ -6601,13 +6607,19 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
 
     monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
+    duplicate_path = payload_chunk_path(
+        "interactions",
+        "sha256:" + "a" * 64,
+        SHA256_PREFIX_2_V1,
+    )
+
     class DuplicatePathMapping(Mapping):
         def __init__(self) -> None:
             self.read_paths: list[str] = []
 
         def __iter__(self):
-            yield "memory/v1/objects/synthetic/repeated.bin"
-            yield "memory/v1/objects/synthetic/repeated.bin"
+            yield duplicate_path
+            yield duplicate_path
 
         def __len__(self) -> int:
             return 1
@@ -6615,7 +6627,6 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
         def __getitem__(self, path: str) -> bytes:
             self.read_paths.append(path)
             return b"synthetic-chunk"
-
     additional_objects = DuplicatePathMapping()
     with pytest.raises(
         MemoryStoreError,
@@ -6630,9 +6641,7 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/repeated.bin",
-    ]
+    assert additional_objects.read_paths == [duplicate_path]
 
 
 
