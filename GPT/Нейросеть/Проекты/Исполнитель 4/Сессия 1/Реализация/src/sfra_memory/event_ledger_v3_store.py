@@ -946,7 +946,9 @@ def append_record_v3(
         json.JSONDecodeError,
         RecursionError,
         UnicodeDecodeError,
-    ):
+    ) as exc:
+        if "record exceeds the single-object size limit" in str(exc):
+            raise MemoryStoreError("record exceeds the single-object size limit") from None
         raise MemoryStoreError(
             "record cannot be canonically serialized within the configured bounds"
         ) from None
