@@ -484,6 +484,511 @@ def test_taxonomy_action_cannot_be_smuggled_into_other_record_kinds(tmp_path):
         ),
     ],
 )
+
+
+
+def test_regular_file_reader_fails_closed_without_race_safe_open_capabilities(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+
+    opened = False
+    original_open = write_request_module.os.open
+
+    def observe_open(*args, **kwargs):
+        nonlocal opened
+        opened = True
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(write_request_module, "_SUPPORTS_OPEN_DIR_FD", False)
+    monkeypatch.setattr(write_request_module.os, "open", observe_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="cannot be opened safely on this platform",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert opened is False
+
+
+def test_regular_file_reader_rejects_same_size_mutation_during_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"1234")
+
+    original_read = write_request_module.os.read
+    mutated = False
+
+    def mutate_after_first_read(descriptor, byte_count):
+        nonlocal mutated
+        data = original_read(descriptor, byte_count)
+        if data and not mutated:
+            mutated = True
+            stat_before = target.stat()
+            with target.open("r+b") as writer:
+                writer.seek(0)
+                writer.write(b"WXYZ")
+                writer.flush()
+            os.utime(
+                target,
+                ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000_000),
+            )
+        return data
+
+    monkeypatch.setattr(write_request_module.os, "read", mutate_after_first_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed while being read",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=4)
+
+    assert mutated is True
+
+
+def test_regular_file_reader_rejects_final_symlink_swap_after_path_check(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    original_open = write_request_module.os.open
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        if Path(path) == Path("payload.bin") and kwargs.get("dir_fd") is not None:
+            target.unlink()
+            target.symlink_to(outside)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+def test_regular_file_reader_rejects_parent_directory_symlink_swap(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (nested / "payload.bin").write_bytes(b"inside")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload.bin").write_bytes(b"outside")
+
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_parent_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if (
+            Path(path) == Path("nested")
+            and kwargs.get("dir_fd") is not None
+            and not swapped
+        ):
+            nested.rename(root / "nested-original")
+            nested.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_parent_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(
+            nested / "payload.bin",
+            root,
+            max_bytes=16,
+        )
+
+    assert swapped is True
+
+
+@pytest.mark.parametrize(
+    ("missing_flag", "flag_value"),
+    [
+        ("O_NOFOLLOW", None),
+        ("O_NOFOLLOW", 0),
+        ("O_DIRECTORY", None),
+        ("O_DIRECTORY", 0),
+        ("O_NONBLOCK", None),
+        ("O_NONBLOCK", 0),
+    ],
+)
+def test_openat_capability_requires_each_race_safe_flag(
+    missing_flag: str,
+    flag_value: int | None,
+) -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd={synthetic_open},
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+        O_NONBLOCK=4,
+    )
+    if flag_value is None:
+        delattr(platform, missing_flag)
+    else:
+        setattr(platform, missing_flag, flag_value)
+
+    assert write_request_module._supports_open_dir_fd(platform) is False
+
+
+def test_openat_capability_requires_dir_fd_support_even_with_both_flags() -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd=set(),
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+        O_NONBLOCK=4,
+    )
+    assert write_request_module._supports_open_dir_fd(platform) is False
+
+
+def test_openat_capability_accepts_complete_race_safe_posix_support() -> None:
+    from types import SimpleNamespace
+
+    import sfra_memory.write_request as write_request_module
+
+    def synthetic_open(*_args, **_kwargs):
+        return 1
+
+    platform = SimpleNamespace(
+        name="posix",
+        open=synthetic_open,
+        supports_dir_fd={synthetic_open},
+        O_NOFOLLOW=1,
+        O_DIRECTORY=2,
+        O_NONBLOCK=4,
+    )
+    assert write_request_module._supports_open_dir_fd(platform) is True
+
+
+def test_regular_file_reader_rejects_dotdot_in_root_before_absolute(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    traversal_root = tmp_path / "parent" / ".." / "checked"
+    opened: list[object] = []
+    original_open = write_request_module.os.open
+
+    def observe_open(path, flags, *args, **kwargs):
+        opened.append(path)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", observe_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox root path contains an unsafe component",
+    ):
+        write_request_module._read_regular_file(
+            target,
+            traversal_root,
+            max_bytes=16,
+        )
+
+    assert opened == []
+
+
+def test_regular_file_reader_rejects_parent_traversal_that_reenters_root(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    traversal = root / ".." / root.name / "payload.bin"
+    opened: list[object] = []
+    original_open = write_request_module.os.open
+
+    def observe_open(path, flags, *args, **kwargs):
+        opened.append(path)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", observe_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input path contains an unsafe component",
+    ):
+        write_request_module._read_regular_file(
+            traversal,
+            root,
+            max_bytes=16,
+        )
+
+    assert opened == []
+
+
+def test_regular_file_reader_rejects_regular_file_replacement_after_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    replacement = root / "replacement.bin"
+    replacement.write_bytes(b"evil")
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_regular_file(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == Path("payload.bin") and kwargs.get("dir_fd") is not None and not swapped:
+            target.unlink()
+            replacement.rename(target)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_regular_file)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed after path preflight",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert swapped is True
+
+
+def test_regular_file_reader_rejects_directory_replacement_after_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (nested / "payload.bin").write_bytes(b"safe")
+    replacement = root / "replacement"
+    replacement.mkdir()
+    (replacement / "payload.bin").write_bytes(b"evil")
+    original_open = write_request_module.os.open
+    swapped = False
+
+    def swap_directory(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == Path("nested") and kwargs.get("dir_fd") is not None and not swapped:
+            nested.rename(root / "nested-original")
+            replacement.rename(nested)
+            swapped = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_directory)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input parent changed after path preflight",
+    ):
+        write_request_module._read_regular_file(
+            nested / "payload.bin",
+            root,
+            max_bytes=16,
+        )
+
+    assert swapped is True
+
+
+def test_regular_file_reader_normalizes_value_error_from_openat(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    original_open = write_request_module.os.open
+
+    def invalid_open(path, flags, *args, **kwargs):
+        if path == "payload.bin" and kwargs.get("dir_fd") is not None:
+            raise ValueError("embedded null byte")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", invalid_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be opened or read safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+def test_regular_file_reader_normalizes_nul_in_path(tmp_path) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    target = root / "bad\\x00name"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input could not be inspected safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+def test_regular_file_reader_normalizes_symlink_loop_in_root(tmp_path) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "inbox"
+    alternate = tmp_path / "alternate"
+    root.symlink_to(alternate, target_is_directory=True)
+    alternate.symlink_to(root, target_is_directory=True)
+    target = root / "requests" / "request.json"
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox root path must not contain symlinks|inbox input could not be inspected safely",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+
+
+def test_regular_file_reader_rejects_fifo_swap_after_path_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    from pathlib import Path
+
+    import sfra_memory.write_request as write_request_module
+
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("non-blocking FIFO opens are unavailable on this platform")
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"safe")
+    original_open = write_request_module.os.open
+    replaced = False
+
+    def replace_with_fifo_before_open(path, flags, *args, **kwargs):
+        nonlocal replaced
+        if (
+            Path(path) == Path("payload.bin")
+            and kwargs.get("dir_fd") is not None
+            and not replaced
+        ):
+            target.unlink()
+            os.mkfifo(target)
+            replaced = True
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(write_request_module.os, "open", replace_with_fifo_before_open)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input changed after path preflight",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=16)
+
+    assert replaced is True
+
+def test_regular_file_reader_rejects_growth_after_size_preflight(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    root = tmp_path / "checked"
+    root.mkdir()
+    target = root / "payload.bin"
+    target.write_bytes(b"1234")
+
+    original_read = write_request_module.os.read
+    growth_applied = False
+
+    def grow_before_read(descriptor: int, count: int) -> bytes:
+        nonlocal growth_applied
+        if not growth_applied:
+            growth_applied = True
+            with target.open("ab") as writer:
+                writer.write(b"56789")
+        return original_read(descriptor, count)
+
+    monkeypatch.setattr(write_request_module.os, "read", grow_before_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input size is outside the configured limit",
+    ):
+        write_request_module._read_regular_file(target, root, max_bytes=8)
+
+    assert growth_applied is True
+    assert target.stat().st_size == 9
+
+
 def test_write_request_parser_normalizes_request_json_bounds(tmp_path, raw: bytes) -> None:
     root = tmp_path / "inbox" / "v1"
     (root / "requests").mkdir(parents=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sqlite3
 from pathlib import Path
 from zipfile import ZipFile
@@ -20,6 +21,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.write_request import MAX_PAYLOAD_BYTES
 
 
 def _source_binding(**extra):
@@ -64,6 +66,88 @@ def test_build_request_rejects_unpinned_source_and_invalid_artifact_kind():
             producer={"component": "fixture", "version": "1"},
             payload_bytes=b"safe", media_type="application/octet-stream",
         )
+
+
+def test_write_to_inbox_rejects_dangling_symlink_root(tmp_path: Path) -> None:
+    real_root = tmp_path / "real-inbox"
+    dangling = tmp_path / "dangling-inbox"
+    dangling.symlink_to(real_root, target_is_directory=True)
+
+    request = build_computation_artifact_request(
+        request_id="dangling-inbox-root",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=b"synthetic",
+        media_type="application/octet-stream",
+    )
+
+    with pytest.raises(CaptureError, match="must not contain symlinks"):
+        write_computation_artifact_to_inbox(dangling, request, b"synthetic")
+
+    assert not real_root.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="FIFO substitution test requires POSIX")
+def test_existing_payload_reader_rejects_fifo_swap_without_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        pytest.skip("non-blocking FIFO opens are unavailable")
+
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"safe")
+    original_open = capture_module.os.open
+    replaced = False
+
+    def replace_with_fifo_before_open(path_value, flags, *args, **kwargs):
+        nonlocal replaced
+        if Path(path_value) == target and not replaced:
+            target.unlink()
+            os.mkfifo(target)
+            replaced = True
+        return original_open(path_value, flags, *args, **kwargs)
+
+    monkeypatch.setattr(capture_module.os, "open", replace_with_fifo_before_open)
+
+    with pytest.raises(CaptureError, match="changed before reading"):
+        capture_module._read_existing_payload_bounded(target, b"safe")
+
+    assert replaced is True
+
+
+def test_write_to_inbox_rejects_oversized_existing_payload_before_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    payload = b"synthetic"
+    request = build_computation_artifact_request(
+        request_id="oversized-existing-payload",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    digest = hashlib.sha256(payload).hexdigest()
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    existing = payloads / f"{digest}.bin"
+    existing.write_bytes(b"x" * (len(payload) + 1))
+
+    def unexpected_read(_descriptor: int, _size: int) -> bytes:
+        raise AssertionError("size mismatch must be rejected before os.read")
+
+    monkeypatch.setattr(capture_module.os, "read", unexpected_read)
+
+    with pytest.raises(CaptureError, match="does not match"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
 
 
 def test_write_to_inbox_is_append_only_and_reuses_exact_payload(tmp_path):
@@ -210,6 +294,143 @@ def test_e2_retrieval_result_adapter_preserves_exact_node_provenance():
     assert request["payload_ref"]["sha256"] == content_digest(canonical_json_bytes(report))
 
 
+def test_bounded_capture_json_accounts_for_json_escaping_before_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 24)
+    with pytest.raises(
+        CaptureError,
+        match="configured JSON byte limit",
+    ):
+        capture_module._bounded_capture_json(
+            {"value": chr(1) * 4},
+            label="synthetic report",
+            maximum_bytes=capture_module.MAX_PAYLOAD_BYTES,
+        )
+
+
+def test_e2_retrieval_report_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized E2 report must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    report = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {"results": []},
+        "large_extension": "x" * 128,
+    }
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.build_e2_retrieval_result_request(
+            request_id="bounded-e2-report",
+            search_report=report,
+            source_binding={
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+            },
+            producer_version="1.0",
+        )
+
+
+def test_b1_context_pack_is_bounded_before_producer_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+    validator_calls: list[object] = []
+
+    def validator(value):
+        validator_calls.append(value)
+
+    context_pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+        "large_extension": "x" * 128,
+    }
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.build_b1_context_pack_request(
+            request_id="bounded-b1-pack",
+            context_pack=context_pack,
+            source_binding={
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+            },
+            producer_version="1.0",
+            validate_context_pack=validator,
+        )
+
+    assert validator_calls == []
+
+
+def test_capture_builder_normalizes_short_string_subclasses_before_parsing() -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("overridden __len__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("overridden __hash__ must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("overridden replace must not run")
+
+    request = build_computation_artifact_request(
+        request_id=HostileString("bounded-string-input"),
+        artifact_kind=HostileString("other"),
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=b"synthetic",
+        media_type=HostileString("application/octet-stream"),
+        created_at=HostileString("2026-12-14T00:00:00Z"),
+    )
+
+    assert request["request_id"] == "bounded-string-input"
+    assert request["record"]["artifact_kind"] == "other"
+    assert request["record"]["created_at"] == "2026-12-14T00:00:00Z"
+
+
+def test_node_refs_normalizes_string_subclasses_before_deduplication() -> None:
+    from sfra_memory.capture import _node_refs
+
+    class HostileHashString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hashing must not run")
+
+    digest = "sha256:" + "a" * 64
+    refs = _node_refs([
+        {"node_id": HostileHashString("node-1"), "content_hash": HostileHashString(digest)},
+        {"node_id": "node-1", "content_hash": digest},
+    ])
+
+    assert refs == [{"node_id": "node-1", "content_hash": digest}]
+
+
+def test_digest_refs_preflight_oversized_values_before_regex_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
+    oversized = "sha256:" + ("a" * 128)
+
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._digest_refs([oversized], "interaction_refs")
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
@@ -317,6 +538,39 @@ def test_preview_rejects_payload_digest_mismatch():
     )
     with pytest.raises(CaptureError, match="payload bytes"):
         preview_computation_artifact(request, b"tampered bytes")
+
+
+def test_preview_bounds_request_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 32)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "bounded-preview",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-14T00:00:00Z",
+        "target_type": "artifact",
+        "record": {"large": "x" * 128},
+        "payload_ref": {
+            "path": "payloads/" + "a" * 64 + ".bin",
+            "sha256": "sha256:" + "a" * 64,
+            "byte_size": 1,
+            "media_type": "application/octet-stream",
+        },
+    }
+
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.preview_computation_artifact(request, b"x")
 
 
 def test_preview_rejects_high_confidence_secret_material():
@@ -455,7 +709,9 @@ def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
             request_id="capture-e1-parser-bound",
             state_dir=tmp_path,
             source_binding=_source_binding(),
-            verify_state=lambda _root: {},
+            verify_state=lambda _root: (_ for _ in ()).throw(
+                AssertionError("invalid E1 manifest must fail before verification")
+            ),
         )
 
 
@@ -474,5 +730,385 @@ def test_e1_snapshot_adapter_bounds_manifest_bytes_before_reading(tmp_path) -> N
             request_id="capture-e1-oversized-manifest",
             state_dir=tmp_path,
             source_binding=_source_binding(),
-            verify_state=lambda _root: {},
+            verify_state=lambda _root: (_ for _ in ()).throw(
+                AssertionError("oversized E1 manifest must fail before verification")
+            ),
         )
+
+
+def test_e1_snapshot_adapter_rejects_oversized_database_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(b"not-read"),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True),
+        encoding="utf-8",
+    )
+    database_path = state / "structure.sqlite3"
+    with database_path.open("wb") as database_file:
+        database_file.truncate(MAX_PAYLOAD_BYTES + 1)
+
+    def reject_database_read(_descriptor: int, _byte_count: int) -> bytes:
+        raise AssertionError(
+            "oversized E1 database must be rejected before reading its bytes"
+        )
+
+    # The bounded file reader now consumes an already-open descriptor with
+    # os.read, so intercept that exact primitive rather than Path.read_bytes.
+    monkeypatch.setattr(os, "read", reject_database_read)
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 database snapshot is unsafe or exceeds the configured size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-database",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda _root: (_ for _ in ()).throw(
+                AssertionError("oversized E1 database must fail before verification")
+            ),
+        )
+
+
+def test_e2_snapshot_adapter_preflights_size_and_exact_bytes_type_before_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_validation(*_args, **_kwargs):
+        raise AssertionError("oversized or untrusted E2 bytes must fail before SQLite validation")
+
+    monkeypatch.setattr(
+        "sfra_memory.capture._validate_sqlite_snapshot",
+        unexpected_validation,
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="payload exceeds the configured memory writer size limit",
+    ):
+        build_e2_index_snapshot_request(
+            request_id="capture-e2-oversized",
+            snapshot_bytes=b"x" * (MAX_PAYLOAD_BYTES + 1),
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+        )
+
+    class LyingBytes(bytes):
+        def __len__(self) -> int:
+            return 1
+
+    with pytest.raises(
+        CaptureError,
+        match="E2 snapshot_bytes must be non-empty bytes",
+    ):
+        build_e2_index_snapshot_request(
+            request_id="capture-e2-bytes-subclass",
+            snapshot_bytes=LyingBytes(b"synthetic sqlite"),
+            source_binding=_source_binding(),
+            producer_version="synthetic",
+        )
+
+
+def test_e1_snapshot_adapter_verifies_and_bundles_only_the_captured_bytes(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"captured sqlite snapshot bytes"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "sqlite_schema_version": 2,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "executor-1/session",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_roots: list[Path] = []
+
+    def verify_snapshot(verification_root: Path):
+        verifier_roots.append(verification_root)
+        assert verification_root != tmp_path
+        assert (
+            verification_root / "state" / "manifest.json"
+        ).read_bytes() == manifest_bytes
+        assert (
+            verification_root / "state" / "structure.sqlite3"
+        ).read_bytes() == database
+
+        # Mutate the caller-owned files while verification runs. The returned
+        # archive must still contain only the exact bytes captured at preflight.
+        (state / "manifest.json").write_bytes(b"replacement manifest")
+        (state / "structure.sqlite3").write_bytes(b"replacement database")
+        return manifest
+
+    request, payload = build_e1_index_snapshot_request(
+        request_id="capture-e1-private-verifier-snapshot",
+        state_dir=tmp_path,
+        source_binding=_source_binding(),
+        verify_state=verify_snapshot,
+        created_at="2026-12-09T18:00:00Z",
+    )
+
+    assert len(verifier_roots) == 1
+    assert not verifier_roots[0].exists()
+    with ZipFile(io.BytesIO(payload)) as archive:
+        assert archive.read("state/manifest.json") == manifest_bytes
+        assert archive.read("state/structure.sqlite3") == database
+    assert request["record"]["source_binding"]["snapshot_id"] == content_digest(database)
+
+
+def test_write_to_inbox_rejects_symlinked_existing_payload(
+    tmp_path: Path,
+) -> None:
+    payload = b"expected payload"
+    request = build_computation_artifact_request(
+        request_id="symlinked-existing-payload",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    (payloads / f"{digest}.bin").symlink_to(outside)
+
+    with pytest.raises(
+        CaptureError,
+        match="existing content-addressed payload is unsafe or does not match",
+    ):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    assert outside.read_bytes() == payload
+    assert not (inbox / "requests" / "symlinked-existing-payload.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("directory_name", "replacement"),
+    [
+        ("requests", "symlink"),
+        ("requests", "directory"),
+        ("payloads", "symlink"),
+        ("payloads", "directory"),
+    ],
+)
+def test_write_to_inbox_rejects_parent_directory_swap_before_file_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    directory_name: str,
+    replacement: str,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    if not capture_module._SUPPORTS_OPEN_DIR_FD:
+        pytest.skip("descriptor-relative no-follow directory opens are unavailable")
+
+    payload = b"descriptor-relative write regression"
+    request = build_computation_artifact_request(
+        request_id=f"parent-swap-{directory_name}-{replacement}",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    held_directory = tmp_path / f"{directory_name}-held"
+    real_open = os.open
+    swapped = False
+
+    def replace_directory_before_open(
+        path,
+        flags,
+        mode=0o777,
+        *,
+        dir_fd=None,
+    ):
+        nonlocal swapped
+        if path == directory_name and dir_fd is not None and not swapped:
+            swapped = True
+            (inbox / directory_name).rename(held_directory)
+            if replacement == "symlink":
+                (inbox / directory_name).symlink_to(
+                    outside,
+                    target_is_directory=True,
+                )
+            else:
+                (inbox / directory_name).mkdir()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(capture_module.os, "open", replace_directory_before_open)
+
+    with pytest.raises(CaptureError, match="inbox directory"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    assert swapped is True
+    payload_name = Path(request["payload_ref"]["path"]).name
+    assert not (outside / payload_name).exists()
+    assert not (inbox / "requests" / f"{request['request_id']}.json").exists()
+    assert not (inbox / "payloads" / payload_name).exists()
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_write_to_inbox_removes_request_when_payload_directory_is_detached_during_request_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: str,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    if not capture_module._SUPPORTS_OPEN_DIR_FD:
+        pytest.skip("descriptor-relative no-follow directory opens are unavailable")
+
+    payload = b"late payload directory swap regression"
+    request = build_computation_artifact_request(
+        request_id=f"late-payload-swap-{replacement}",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    held_directory = tmp_path / "payloads-held"
+    request_name = f"{request['request_id']}.json"
+    real_open = os.open
+    swapped = False
+
+    def replace_payload_directory_before_request_open(
+        path,
+        flags,
+        mode=0o777,
+        *,
+        dir_fd=None,
+    ):
+        nonlocal swapped
+        if path == request_name and dir_fd is not None and not swapped:
+            swapped = True
+            (inbox / "payloads").rename(held_directory)
+            if replacement == "symlink":
+                (inbox / "payloads").symlink_to(
+                    outside,
+                    target_is_directory=True,
+                )
+            else:
+                (inbox / "payloads").mkdir()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(
+        capture_module.os,
+        "open",
+        replace_payload_directory_before_request_open,
+    )
+
+    with pytest.raises(CaptureError, match="inbox directory changed"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    payload_name = Path(request["payload_ref"]["path"]).name
+    assert swapped is True
+    assert not (inbox / "requests" / request_name).exists()
+    assert not (outside / payload_name).exists()
+    assert not (inbox / "payloads" / payload_name).exists()
+    assert not (held_directory / payload_name).exists()
+
+
+def test_batch_preview_caps_custom_sequence_without_trusting_its_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence as SequenceABC
+    import sfra_memory.capture as capture_module
+
+    class UnboundedSequence(SequenceABC):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.length_calls = 0
+
+        def __len__(self) -> int:
+            self.length_calls += 1
+            return 1
+
+        def __getitem__(self, index: int):
+            if index < 0:
+                raise IndexError
+            self.reads += 1
+            return (index, b"x")
+
+    def preview_stub(request, payload):
+        return {
+            "request_id": f"request-{request}",
+            "artifact_kind": "other",
+            "payload": {"byte_size": len(payload)},
+        }
+
+    monkeypatch.setattr(capture_module, "preview_computation_artifact", preview_stub)
+    artifacts = UnboundedSequence()
+
+    with pytest.raises(
+        capture_module.CaptureError,
+        match="artifact batch must contain between 1 and 100 items",
+    ):
+        capture_module.preview_computation_artifact_batch(artifacts)
+
+    assert artifacts.length_calls == 0
+    assert artifacts.reads == 101
+
+
+def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 4)
+
+    class LyingBytes(bytes):
+        def __len__(self) -> int:
+            return 1
+
+    oversized = LyingBytes(b"oversized")
+    common = {
+        "artifact_kind": "other",
+        "source_binding": _binding(),
+        "producer": {"component": "fixture", "version": "1"},
+        "media_type": "application/octet-stream",
+    }
+
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        build_computation_artifact_request(
+            request_id="reject-bytes-subclass",
+            **common,
+            payload_bytes=oversized,
+        )
+
+    valid_payload = b"safe"
+    request = build_computation_artifact_request(
+        request_id="preview-reject-bytes-subclass",
+        **common,
+        payload_bytes=valid_payload,
+    )
+    with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
+        preview_computation_artifact(request, oversized)
