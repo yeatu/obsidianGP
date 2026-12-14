@@ -431,6 +431,32 @@ def test_digest_refs_preflight_oversized_values_before_regex_validation(
         capture_module._digest_refs([oversized], "interaction_refs")
 
 
+def test_digest_refs_deduplicates_linearly_after_normalizing_hostile_strings() -> None:
+    from sfra_memory.capture import _digest_refs
+
+    class HostileDigest(str):
+        __hash__ = None
+
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("caller-defined digest equality must not run")
+
+        def __ne__(self, other: object) -> bool:
+            raise AssertionError("caller-defined digest inequality must not run")
+
+    unique = ["sha256:" + f"{index:064x}" for index in range(128)]
+    supplied = [
+        HostileDigest(value)
+        for digest in unique
+        for value in (digest, digest)
+    ]
+
+    result = _digest_refs(supplied, "interaction_refs")
+
+    assert result == unique
+    assert len(result) == len(unique)
+    assert all(type(value) is str for value in result)
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
