@@ -300,16 +300,39 @@ def make_runtime(snapshot):
     return reader, adapter, SearchVaultService(pipeline), SourceReadRequest
 
 
-def find_candidate(search_result, expected_path):
+def find_candidate(search_result, expected_path, expected_heading=None):
     candidates = search_result.batch.candidates
+    path_matches = [
+        item for item in candidates if item.source_path == expected_path
+    ]
     match = next(
-        (item for item in candidates if item.source_path == expected_path),
+        (
+            item
+            for item in path_matches
+            if expected_heading is None
+            or expected_heading in item.heading_path
+        ),
         None,
     )
     if match is None:
-        observed = [item.source_path for item in candidates[:10]]
+        observed = [
+            {
+                "source_path": item.source_path,
+                "heading_path": list(item.heading_path),
+            }
+            for item in candidates[:10]
+        ]
+        requirement = (
+            "path and heading"
+            if expected_heading is not None
+            else "path"
+        )
         raise PilotFailure(
-            "expected path not retrieved: " + expected_path + "; candidates: " + str(observed)
+            "expected " + requirement + " not retrieved: "
+            + expected_path
+            + ("; heading: " + expected_heading if expected_heading is not None else "")
+            + "; candidates: "
+            + str(observed)
         )
     return match, len(candidates)
 
@@ -330,7 +353,11 @@ def run_case(spec, snapshot, runtime, second_runtime):
     # the second fresh index verifies the same logical ID without a duplicate
     # repeat search over the full corpus.
     integrated = service.search(request)
-    candidate, count = find_candidate(integrated.search, spec["expected_path"])
+    candidate, count = find_candidate(
+        integrated.search,
+        spec["expected_path"],
+        expected_heading=spec.get("expected_heading"),
+    )
 
     address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
     if address.get("status") != "ok":
@@ -742,7 +769,9 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         if search_result is None:
             raise PilotFailure(spec["label"] + ": W1 search application returned no result")
         candidate, candidate_count = find_candidate(
-            search_result.search, spec["expected_path"]
+            search_result.search,
+            spec["expected_path"],
+            expected_heading=spec.get("expected_heading"),
         )
         address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
         if (
