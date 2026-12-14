@@ -289,15 +289,22 @@ def _copy_bounded_json_value(
     *,
     label: str,
     maximum_bytes: int | None = None,
+    maximum_content_bytes: int | None = None,
 ) -> Any:
     """Normalize caller-owned JSON under shared item, depth and pre-copy byte limits."""
     if maximum_bytes is not None and (
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
+    if maximum_content_bytes is not None and (
+        type(maximum_content_bytes) is not int or maximum_content_bytes < 0
+    ):
+        raise ValueError("maximum_content_bytes must be a non-negative integer or None")
     item_count = 0
     content_limit = (
-        _MAX_WRITE_JSON_CONTENT_BYTES if maximum_bytes is None else maximum_bytes
+        _MAX_WRITE_JSON_CONTENT_BYTES
+        if maximum_content_bytes is None
+        else maximum_content_bytes
     )
     content_bytes = 0
     lower_bound_bytes = 0
@@ -1971,11 +1978,22 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_json_value(
+        candidate_mapping = _copy_bounded_write_mapping(
             taxonomy,
             label="taxonomy",
-            maximum_bytes=MAX_BLOB_BYTES,
         )
+        try:
+            candidate = _copy_bounded_json_value(
+                candidate_mapping,
+                label="taxonomy",
+                maximum_bytes=MAX_BLOB_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "taxonomy snapshot exceeds the configured object size limit"
+                ) from None
+            raise
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
         if candidate.get("created_at") != created_at:
@@ -2165,11 +2183,18 @@ class MemoryStore:
             raise ValueError("record exceeds the configured JSON item-count limit")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        interaction = _copy_bounded_json_value(
+        try:
+            interaction = _copy_bounded_json_value(
                 raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
             )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
+            raise
         entries = interaction["entries"]
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
@@ -2584,11 +2609,18 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
-            _copy_bounded_record_mapping(record),
-            label="record",
-            maximum_bytes=MAX_BLOB_BYTES,
-        )
+        try:
+            record = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="record",
+                maximum_bytes=MAX_BLOB_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -2847,11 +2879,18 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
-            _copy_bounded_record_mapping(record),
-            label="record",
-            maximum_bytes=MAX_BLOB_BYTES,
-        )
+        try:
+            record = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="record",
+                maximum_bytes=MAX_BLOB_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
@@ -3587,10 +3626,14 @@ class MemoryStore:
         try:
             interaction = _copy_bounded_json_value(
                 raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
