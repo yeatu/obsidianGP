@@ -228,9 +228,9 @@ def load_node_identity_inventory(database_path):
             """
             SELECT documents.source_path, structural_nodes.node_id,
                    structural_nodes.content_hash
-            FROM structural_nodes
+            FROM structural_nodes INDEXED BY idx_nodes_node_id
             JOIN documents USING (document_pk)
-            ORDER BY documents.source_path, structural_nodes.node_id
+            ORDER BY structural_nodes.node_id
             """
         )
         for row in cursor:
