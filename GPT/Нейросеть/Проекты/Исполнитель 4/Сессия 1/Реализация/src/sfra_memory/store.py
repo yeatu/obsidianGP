@@ -1990,7 +1990,7 @@ class MemoryStore:
             )
         except ValueError as exc:
             if "configured JSON UTF-8 byte limit" in str(exc):
-                raise MemoryStoreError(
+                raise _BoundedJsonPreflightError(
                     "taxonomy snapshot exceeds the configured object size limit"
                 ) from None
             raise
@@ -2191,7 +2191,7 @@ class MemoryStore:
             )
         except ValueError as exc:
             if "configured JSON UTF-8 byte limit" in str(exc):
-                raise MemoryStoreError(
+                raise _BoundedJsonPreflightError(
                     "interaction transcript exceeds the configured total size limit"
                 ) from None
             raise
@@ -2617,7 +2617,7 @@ class MemoryStore:
             )
         except ValueError as exc:
             if "configured JSON UTF-8 byte limit" in str(exc):
-                raise MemoryStoreError(
+                raise _BoundedJsonPreflightError(
                     "record exceeds the single-object size limit"
                 ) from None
             raise
@@ -2887,7 +2887,7 @@ class MemoryStore:
             )
         except ValueError as exc:
             if "configured JSON UTF-8 byte limit" in str(exc):
-                raise MemoryStoreError(
+                raise _BoundedJsonPreflightError(
                     "record exceeds the single-object size limit"
                 ) from None
             raise
@@ -3631,7 +3631,7 @@ class MemoryStore:
             )
         except (RecursionError, ValueError) as exc:
             if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
-                raise MemoryStoreError(
+                raise _BoundedJsonPreflightError(
                     "interaction transcript exceeds the configured total size limit"
                 ) from None
             raise MemoryStoreError(
