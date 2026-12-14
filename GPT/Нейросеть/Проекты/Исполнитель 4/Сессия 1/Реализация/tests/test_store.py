@@ -5186,9 +5186,6 @@ def test_record_writers_reject_overlong_additional_object_path_before_value_look
 
 
 
-@pytest.mark.parametrize("writer_version", ["v1", "v2"])
-@pytest.mark.parametrize("operation", ["interaction", "artifact"])
-
 def test_additional_object_mapping_allows_multiple_bounded_canonical_paths() -> None:
     from sfra_memory.store import _copy_bounded_write_mapping
 
