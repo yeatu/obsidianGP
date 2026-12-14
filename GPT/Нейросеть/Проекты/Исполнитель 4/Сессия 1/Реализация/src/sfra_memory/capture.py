@@ -44,6 +44,10 @@ _ARTIFACT_KINDS = {
     "snapshot_bundle", "diagnostics", "other", "snapshot_manifest",
 }
 
+# The E1/E2/B1 producer flow emits at most four individually bounded payloads.
+# Bound the total source-bearing bytes retained by one preview/staging batch.
+_MAX_CAPTURE_BATCH_PAYLOAD_BYTES = 4 * MAX_PAYLOAD_BYTES
+
 
 class CaptureError(ValueError):
     """An input does not satisfy the computation-artifact capture contract."""
@@ -623,13 +627,21 @@ def preview_computation_artifact_batch(
                 f"artifact batch item {index} must contain a request and payload"
             )
 
+        if type(payload) is not bytes or not payload:
+            raise CaptureError("payload_bytes must be non-empty bytes")
+        payload_size = bytes.__len__(payload)
+        if payload_size > MAX_PAYLOAD_BYTES:
+            raise CaptureError("payload exceeds the configured memory writer size limit")
+        if total_payload_bytes + payload_size > _MAX_CAPTURE_BATCH_PAYLOAD_BYTES:
+            raise CaptureError("artifact batch exceeds configured aggregate payload size limit")
+
         report = preview_computation_artifact(request, payload)
         request_id = report["request_id"]
         if request_id in request_ids:
             raise CaptureError("artifact batch contains duplicate request IDs")
         request_ids.add(request_id)
         reports.append(report)
-        total_payload_bytes += report["payload"]["byte_size"]
+        total_payload_bytes += payload_size
         artifact_kind = report["artifact_kind"]
         counts[artifact_kind] = counts.get(artifact_kind, 0) + 1
 
