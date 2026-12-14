@@ -10122,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="successor proposal cannot change an active cardinality-one value",
+        match="single-cardinality facet already has a different active value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: successor proposal cannot change an active cardinality-one value",
+        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11802,7 +11802,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         )
     )
     reopened_result = MemoryReader(port).query_memory_records(
-        [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
         states=("proposed",),
         families=("artifacts",),
         limit=10,
