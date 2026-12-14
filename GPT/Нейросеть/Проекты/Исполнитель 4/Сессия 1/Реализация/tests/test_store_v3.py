@@ -350,7 +350,7 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
 
     def mutate_real_entry_between_passes(value, **kwargs):
         nonlocal calls
-        if value is entries:
+        if value is entry:
             calls += 1
             if calls == 2:
                 # Mutate the actual builtin dict without changing encoded length.
@@ -650,8 +650,11 @@ def _append_args(
 
 
 
-def test_v3_store_bounds_caller_record_mapping_before_copying():
+def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -730,8 +733,11 @@ def test_v3_store_bypasses_dict_subclass_methods_for_inputs():
 
 
 
-def test_v3_store_bounds_caller_payload_mapping_before_copying():
+def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
     payload = b"synthetic artifact payload"
     payload_digest = content_digest(payload)
@@ -780,10 +786,16 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying():
         def __iter__(self):
             for index in range(60_000):
                 self.iterated += 1
-                yield f"untrusted/{index}"
+                payload_bytes = f"synthetic-artifact-chunk-{index}".encode("ascii")
+                digest = content_digest(payload_bytes)
+                yield payload_chunk_path(
+                    "artifacts",
+                    digest,
+                    SHA256_PREFIX_2_V1,
+                )
 
         def __getitem__(self, key):
-            return b"x"
+            return f"synthetic-artifact-chunk-{self.iterated - 1}".encode("ascii")
 
         def __len__(self):
             # Deliberately lie so a len()-only preflight cannot avoid testing
