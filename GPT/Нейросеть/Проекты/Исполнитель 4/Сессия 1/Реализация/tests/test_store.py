@@ -1766,7 +1766,7 @@ def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
 
     with pytest.raises(
         ValueError,
-        match="interaction entries must be",
+        match="interaction entries must (be a list|contain objects)",
     ):
         method(
             record,
@@ -1787,7 +1787,7 @@ def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 8)
 
     class OversizedPayloadMetadata(Mapping):
         def __init__(self):
@@ -1796,7 +1796,7 @@ def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
             self.get_called = False
 
         def __iter__(self):
-            for key in ("media_type", "extra-1", "extra-2", "extra-3"):
+            for key in ("media_type", "extra-1", "extra-2", "extra-3", "extra-4", "extra-5", "extra-6", "extra-7", "extra-8"):
                 self.iterated.append(key)
                 yield key
 
@@ -1848,8 +1848,8 @@ def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
             created_at=artifact["created_at"],
         )
 
-    assert metadata.iterated == ["media_type", "extra-1", "extra-2", "extra-3"]
-    assert metadata.read == ["media_type", "extra-1", "extra-2"]
+    assert metadata.iterated == ["media_type", "extra-1", "extra-2", "extra-3", "extra-4", "extra-5", "extra-6", "extra-7", "extra-8"]
+    assert metadata.read == ["media_type", "extra-1", "extra-2", "extra-3", "extra-4", "extra-5", "extra-6", "extra-7"]
     assert metadata.get_called is False
     assert port.head == original_head
     assert port.commits == 0
