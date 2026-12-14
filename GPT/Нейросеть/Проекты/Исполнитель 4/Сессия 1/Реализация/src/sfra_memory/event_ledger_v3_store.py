@@ -1123,19 +1123,25 @@ def append_record_v3(
                             not has_additional_objects
                             and type(additional_objects) is not dict
                         ):
-                            # An empty dict subclass can still expose virtual keys
-                            # through an overridden Mapping iterator.
+                            # A subclass can expose virtual keys or report a
+                            # positive length despite empty builtin storage.
+                            has_additional_objects = len(additional_objects) > 0
+                            if not has_additional_objects:
+                                iterator = iter(additional_objects)
+                                sentinel = object()
+                                has_additional_objects = (
+                                    next(iterator, sentinel) is not sentinel
+                                )
+                    else:
+                        # A positive reported length is enough to reject. If a
+                        # Mapping reports zero, inspect one key as it may lie.
+                        has_additional_objects = len(additional_objects) > 0
+                        if not has_additional_objects:
                             iterator = iter(additional_objects)
                             sentinel = object()
                             has_additional_objects = (
                                 next(iterator, sentinel) is not sentinel
                             )
-                    else:
-                        # Mapping.__len__ is caller-controlled. Inspect at most
-                        # one yielded key because any extra object is forbidden.
-                        iterator = iter(additional_objects)
-                        sentinel = object()
-                        has_additional_objects = next(iterator, sentinel) is not sentinel
                 except Exception:
                     raise MemoryStoreError(
                         "additional payload object mapping could not be enumerated safely"
