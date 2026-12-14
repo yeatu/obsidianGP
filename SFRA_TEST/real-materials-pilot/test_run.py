@@ -71,6 +71,43 @@ def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(
 
 
 
+def test_pinned_markdown_inventory_uses_existing_membership_without_copying_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    tracked = source_root / "tracked.md"
+    tracked.write_text("# tracked" + chr(10), encoding="utf-8")
+    pinned_sha = "a" * 40
+    validator = _RUNNER_NAMESPACE["validate_pinned_markdown_inventory"]
+    monkeypatch.setitem(validator.__globals__, "git", lambda *_args: pinned_sha)
+
+    class ExistingGitPathSet:
+        def __init__(self) -> None:
+            self.membership_checks = 0
+
+        def __len__(self) -> int:
+            return 1
+
+        def __contains__(self, value: str) -> bool:
+            self.membership_checks += 1
+            return value == "tracked.md"
+
+        def __iter__(self):
+            raise AssertionError("the existing Git path set must not be copied or re-enumerated")
+
+    tracked_paths = ExistingGitPathSet()
+    validator(
+        tmp_path,
+        source_root,
+        [tracked],
+        tracked_paths,
+        pinned_sha,
+    )
+    assert tracked_paths.membership_checks == 1
+
+
 def test_list_markdown_files_rejects_nested_file_symlink(tmp_path: Path) -> None:
     source_root = tmp_path / "ГП"
     source_root.mkdir()
