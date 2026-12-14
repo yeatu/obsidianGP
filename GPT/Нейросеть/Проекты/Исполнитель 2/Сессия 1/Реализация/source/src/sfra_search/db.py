@@ -955,11 +955,16 @@ class SFRAIndex:
                         allowed_ids.update(best_span_ids)
                     return allowed_ids
 
+                # A unique exact full-name anchor is independently selective.
+                # Evaluate it even when other query terms have exact hits in
+                # unrelated documents; those hits must not suppress the identity
+                # exception described by unique_identity_anchor_versions().
+                identity_versions = unique_identity_anchor_versions()
+                if identity_versions:
+                    identity_anchor_selected[0] = True
+                    return identity_versions
+
                 if len(term_hits) < 2:
-                    identity_versions = unique_identity_anchor_versions()
-                    if identity_versions:
-                        identity_anchor_selected[0] = True
-                        return identity_versions
                     # Preserve legacy exact partial search only when exactly one
                     # original query token has hits across exact AND morphology.
                     # The same token's two channels remain one logical query term.
