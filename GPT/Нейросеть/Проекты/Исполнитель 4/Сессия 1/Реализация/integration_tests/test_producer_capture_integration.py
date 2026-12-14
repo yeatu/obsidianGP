@@ -260,6 +260,27 @@ def test_local_capture_producers_cli_previews_then_stages_and_submits_separately
     assert staged["stage_files_written"] is True
     assert staged["github_push_performed"] is False
     assert (bundle / "capture-manifest.json").is_file()
+    preview_path = bundle / "preview.json"
+    assert preview_path.is_file()
+    staged_preview = json.loads(preview_path.read_text(encoding="utf-8"))
+    expected_preview = {
+        key: preview[key]
+        for key in (
+            "format",
+            "artifact_count",
+            "total_payload_bytes",
+            "artifact_kind_counts",
+            "batch_sha256",
+            "artifacts",
+            "write_performed",
+            "inbox_modified",
+            "network_accessed",
+        )
+    }
+    assert staged_preview == expected_preview
+    assert staged_preview["write_performed"] is False
+    assert staged_preview["inbox_modified"] is False
+    assert staged_preview["network_accessed"] is False
 
     # Submit only appends to a local inbox. It still performs no GitHub call.
     inbox = tmp_path / "repo-checkout" / "inbox" / "v1"
