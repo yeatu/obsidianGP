@@ -547,6 +547,49 @@ def test_reference_helpers_normalize_custom_sequence_iteration_errors(
         _digest_refs(BrokenSequence(), "interaction_refs")
 
 
+
+@pytest.mark.parametrize("failure_phase", ["iter", "next", "getitem"])
+def test_bounded_capture_json_normalizes_custom_mapping_access_errors(
+    failure_phase: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    class BrokenMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller mapping iterator setup failed")
+
+            def keys():
+                yield "repository"
+                if failure_phase == "next":
+                    raise RuntimeError("caller mapping iterator failed during traversal")
+
+            return keys()
+
+        def __getitem__(self, key: str):
+            if failure_phase == "getitem":
+                raise RuntimeError("caller mapping lookup failed")
+            assert key == "repository"
+            return "yeatu/obsidianGP"
+
+    supplied = BrokenMapping()
+    expected_error = (
+        "mapping value could not be retrieved safely"
+        if failure_phase == "getitem"
+        else "mapping could not be enumerated safely"
+    )
+    with pytest.raises(CaptureError, match=expected_error):
+        capture_module._bounded_capture_json(
+            supplied,
+            label="source_binding",
+            maximum_bytes=1024,
+        )
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
