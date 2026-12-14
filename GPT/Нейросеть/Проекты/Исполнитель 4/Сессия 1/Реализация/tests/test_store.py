@@ -5194,6 +5194,41 @@ def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypat
         )
 
 
+
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [
+        ("e\\u0301", "Unicode NFC normalization"),
+        ("\\ud800", "not valid UTF-8"),
+    ],
+)
+def test_bounded_write_mapping_rejects_noncanonical_key_before_value_lookup(
+    invalid_key: str,
+    message: str,
+) -> None:
+    from collections.abc import Mapping
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield invalid_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            raise AssertionError("non-canonical key must fail before value lookup")
+
+    mapping = UntrustedMapping()
+    with pytest.raises(ValueError, match=message):
+        _copy_bounded_write_mapping(mapping, label="record")
+
+    assert mapping.reads == []
+
 def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
     from collections.abc import Mapping
     from sfra_memory.store import _copy_bounded_write_mapping
