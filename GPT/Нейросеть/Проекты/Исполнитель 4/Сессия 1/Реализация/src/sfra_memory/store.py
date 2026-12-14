@@ -57,6 +57,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
+    validate_assignment_validity_window,
     validate_taxonomy,
 )
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
@@ -1784,7 +1785,13 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
     ) -> None:
-        """Bind a review outcome to the authenticated owner and one exact proposal."""
+        """Validate every V1 assignment window and bind review outcomes to exact proposals."""
+        try:
+            validate_assignment_validity_window(assignment)
+        except FacetValidationError:
+            raise MemorySchemaError(
+                "facet assignment failed taxonomy, cardinality or review validation"
+            ) from None
         if assignment.get("state") not in {"confirmed", "rejected", "disputed"}:
             return
         digests = catalogue.get("facet_assignments")

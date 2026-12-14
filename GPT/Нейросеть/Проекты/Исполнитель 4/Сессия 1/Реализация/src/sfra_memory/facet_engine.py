@@ -89,6 +89,13 @@ def _assignment_validity_window(
     return valid_from, valid_until
 
 
+def validate_assignment_validity_window(
+    assignment: Mapping[str, Any],
+) -> None:
+    """Validate one optional half-open assignment valid-time interval."""
+    _assignment_validity_window(assignment)
+
+
 def assignment_validity_intervals_overlap(
     left: Mapping[str, Any],
     right: Mapping[str, Any],
