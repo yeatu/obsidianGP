@@ -6,6 +6,9 @@ from sfra_memory.facet_engine import (
     facet_descendants,
     filter_candidates_by_facets,
     normalize_facet_as_of,
+    validate_assignment_reopen_transition,
+    validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -412,6 +415,123 @@ def test_facet_filter_rejects_naive_as_of_before_examining_candidates():
             [],
             [],
             as_of="2026-12-10T00:00:00",
+        )
+
+
+def test_review_transition_preserves_exact_assignment_validity_window():
+    proposal = assignment(state="proposed")
+    proposal_id = proposal["assignment_id"]
+    proposal["valid_from"] = "2026-12-01T00:00:00Z"
+    proposal["valid_until"] = "2026-12-10T00:00:00Z"
+    reviewed_at = "2026-12-02T10:00:00Z"
+
+    confirmed = assignment(state="confirmed")
+    confirmed.update({
+        "assignment_id": "sha256:" + "b" * 64,
+        "origin": "reviewer",
+        "created_at": reviewed_at,
+        "valid_from": proposal["valid_from"],
+        "valid_until": proposal["valid_until"],
+        "supersedes": proposal_id,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "confirmed",
+        },
+    })
+    validate_assignment_review_transition(
+        confirmed,
+        [proposal],
+        actor_type="user",
+        actor_id="owner",
+        event_created_at=reviewed_at,
+    )
+
+    changed_window = dict(confirmed, valid_until="2026-12-11T00:00:00Z")
+    with pytest.raises(FacetValidationError, match="validity window"):
+        validate_assignment_review_transition(
+            changed_window,
+            [proposal],
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=reviewed_at,
+        )
+
+
+def test_supersession_transition_preserves_exact_assignment_validity_window():
+    prior = assignment(state="confirmed")
+    prior_id = prior["assignment_id"]
+    prior["valid_from"] = "2026-12-01T00:00:00Z"
+    prior["valid_until"] = "2026-12-10T00:00:00Z"
+    superseded_at = "2026-12-03T10:00:00Z"
+
+    marker = assignment(state="superseded")
+    marker.update({
+        "assignment_id": "sha256:" + "c" * 64,
+        "origin": "reviewer",
+        "created_at": superseded_at,
+        "valid_from": prior["valid_from"],
+        "valid_until": prior["valid_until"],
+        "supersedes": prior_id,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": superseded_at,
+            "outcome": "rejected",
+        },
+    })
+    validate_assignment_supersession_transition(
+        marker,
+        [prior],
+        actor_type="user",
+        actor_id="owner",
+        event_created_at=superseded_at,
+    )
+
+    changed_window = dict(marker, valid_from="2026-12-02T00:00:00Z")
+    with pytest.raises(FacetValidationError, match="validity window"):
+        validate_assignment_supersession_transition(
+            changed_window,
+            [prior],
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=superseded_at,
+        )
+
+
+def test_reopen_transition_allows_new_value_only_after_prior_validity_window_ends():
+    prior = assignment(state="confirmed", value="person")
+    prior_id = prior["assignment_id"]
+    prior["valid_from"] = "2026-12-01T00:00:00Z"
+    prior["valid_until"] = "2026-12-10T00:00:00Z"
+    proposed_at = "2026-12-10T00:00:00Z"
+
+    next_proposal = assignment(state="proposed", value="organisation")
+    next_proposal.update({
+        "assignment_id": "sha256:" + "d" * 64,
+        "created_at": proposed_at,
+        "valid_from": proposed_at,
+        "valid_until": "2026-12-20T00:00:00Z",
+        "supersedes": prior_id,
+    })
+    validate_assignment_reopen_transition(
+        next_proposal,
+        [prior],
+        actor_type="user",
+        actor_id="writer",
+        event_created_at=proposed_at,
+    )
+
+    overlapping = dict(
+        next_proposal,
+        valid_from="2026-12-09T23:59:59Z",
+    )
+    with pytest.raises(FacetValidationError, match="overlapping validity window"):
+        validate_assignment_reopen_transition(
+            overlapping,
+            [prior],
+            actor_type="user",
+            actor_id="writer",
+            event_created_at=proposed_at,
         )
 
 
