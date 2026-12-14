@@ -7269,3 +7269,57 @@ def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materializ
                 maximum_bytes_error="record exceeds the configured object size limit",
             )
         )
+
+
+def test_v3_knowledge_append_rejects_nonempty_underreported_additional_objects() -> None:
+    from collections.abc import Mapping
+
+    class UnderreportedAdditionalObjects(Mapping):
+        def __init__(self) -> None:
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __iter__(self):
+            self.iterated += 1
+            yield "memory/v1/artifacts/chunks/ignored.bin"
+
+        def __len__(self) -> int:
+            # Deliberately lie: truthiness must not decide whether the mapping
+            # contains payload objects.
+            return 0
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("forbidden payload values must not be retrieved")
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    record = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-underreported-additional-objects",
+        "Synthetic underreported-mapping guard",
+    )
+    original_head = port.head
+    additional = UnderreportedAdditionalObjects()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="knowledge_record records cannot add payload chunk objects",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id="store-v3-knowledge-underreported-additional-objects",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="entity",
+            additional_objects=additional,
+        )
+
+    assert additional.iterated == 1
+    assert additional.looked_up == []
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
