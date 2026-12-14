@@ -3,6 +3,7 @@ import pytest
 from sfra_memory.facet_engine import (
     FacetValidationError,
     assignment_validity_intervals_overlap,
+    effective_facet_assignments,
     facet_descendants,
     filter_candidates_by_facets,
     normalize_facet_as_of,
@@ -1020,3 +1021,37 @@ def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_chang
             current_taxonomy_sha256="sha256:" + "c" * 64,
             load_taxonomy_snapshot=must_not_guess_snapshot,
         )
+
+
+def test_effective_assignment_projection_respects_half_open_as_of_successor_windows():
+    prior = assignment(state="proposed")
+    prior["assignment_id"] = "sha256:" + "a" * 64
+    prior["valid_from"] = "2026-12-10T00:00:00Z"
+    prior["valid_until"] = "2026-12-20T00:00:00Z"
+
+    successor = assignment(state="rejected")
+    successor["assignment_id"] = "sha256:" + "b" * 64
+    successor["supersedes"] = prior["assignment_id"]
+    successor["valid_from"] = "2026-12-15T00:00:00Z"
+    successor["valid_until"] = "2026-12-25T00:00:00Z"
+
+    validated = {successor["assignment_id"]}
+    before_successor = effective_facet_assignments(
+        [prior, successor],
+        validated_successor_assignment_ids=validated,
+        as_of="2026-12-14T23:59:59Z",
+    )
+    at_successor_start = effective_facet_assignments(
+        [prior, successor],
+        validated_successor_assignment_ids=validated,
+        as_of="2026-12-15T00:00:00Z",
+    )
+    at_successor_end = effective_facet_assignments(
+        [prior, successor],
+        validated_successor_assignment_ids=validated,
+        as_of="2026-12-25T00:00:00Z",
+    )
+
+    assert before_successor == [prior]
+    assert at_successor_start == [successor]
+    assert at_successor_end == []
