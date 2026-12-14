@@ -191,7 +191,7 @@ def load_node_identity_inventory(database_path):
             )
 
         digest = hashlib.sha256()
-        digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\\0")
+        digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\0")
         digest.update(int(total_rows).to_bytes(8, "big"))
         observed_rows = 0
         cursor = connection.execute(
