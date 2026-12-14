@@ -46,6 +46,9 @@ from .facet_assignment_lineage import (
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
+    validate_assignment_reopen_transition,
+    validate_assignment_supersession_transition,
+    validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -1554,22 +1557,25 @@ class MemoryStore:
         knowledge_record_count: int | None = None,
         replay_reference: tuple[int, str, str] | None = None,
         require_target_content_hash: bool = False,
+        allow_proposal_continuation: bool = False,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
             state = assignment.get("state")
-            if state == "superseded":
-                raise FacetValidationError(
-                    "candidate lineage does not yet support superseded assignment transitions"
-                )
-            if state == "proposed" and assignment.get("supersedes") is not None:
-                raise FacetValidationError(
-                    "proposed assignments cannot carry a predecessor edge"
-                )
+            current_taxonomy_ref = self._taxonomy_ref(catalogue)
             taxonomy = self._read_current_taxonomy(
                 head,
-                self._taxonomy_ref(catalogue),
+                current_taxonomy_ref,
             )
+            assignment_taxonomy_ref = assignment.get("taxonomy")
+            if (
+                not isinstance(assignment_taxonomy_ref, Mapping)
+                or assignment_taxonomy_ref.get("taxonomy_sha256")
+                != current_taxonomy_ref.get("sha256")
+            ):
+                raise FacetValidationError(
+                    "assignment must reference the exact current taxonomy snapshot digest"
+                )
             validate_facet_assignment(
                 assignment,
                 taxonomy,
@@ -1602,6 +1608,149 @@ class MemoryStore:
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
+            has_predecessor = assignment.get("supersedes") is not None
+            if (
+                assignment.get("state") == "proposed"
+                and has_predecessor
+                and not allow_proposal_continuation
+            ):
+                raise FacetValidationError(
+                    "candidate v2 facet assignments cannot continue a predecessor proposal"
+                )
+
+            taxonomy_continuity_validated = False
+            if (
+                assignment.get("state") in {"confirmed", "rejected", "disputed", "superseded"}
+                or (assignment.get("state") == "proposed" and has_predecessor)
+            ):
+                predecessor_id = assignment.get("supersedes")
+                predecessor_ref = lineage.get_assignment_reference(predecessor_id)
+                if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
+                    raise FacetValidationError(
+                        "facet assignment transition must reference an existing earlier assignment"
+                    )
+                predecessor = self._read_candidate_assignment_object(
+                    head,
+                    predecessor_ref.assignment_sha256,
+                    expected_assignment_id=predecessor_id,
+                )
+                if predecessor.get("taxonomy") != assignment.get("taxonomy"):
+                    current_taxonomy_sha256 = current_taxonomy_ref.get("sha256")
+                    assignment_taxonomy_ref = assignment.get("taxonomy")
+                    if (
+                        not isinstance(assignment_taxonomy_ref, Mapping)
+                        or assignment_taxonomy_ref.get("taxonomy_sha256") != current_taxonomy_sha256
+                    ):
+                        raise FacetValidationError(
+                            "successor assignment does not use the exact current taxonomy snapshot"
+                        )
+
+                    def load_taxonomy_snapshot(
+                        taxonomy_id: str,
+                        version: int,
+                        digest: str,
+                    ) -> Mapping[str, Any]:
+                        hex_digest = digest.split(":", 1)[1]
+                        paths: list[str] = []
+                        if taxonomy_id == "sfra.core" and version == 1:
+                            paths.append(f"{MEMORY_ROOT}taxonomy/core-v1.json")
+                        paths.extend((
+                            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-active-{hex_digest}.json",
+                            f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-review-{hex_digest}.json",
+                        ))
+                        for snapshot_path in paths:
+                            raw = self._read_exact_candidate_file(head, snapshot_path)
+                            if (
+                                not isinstance(raw, bytes)
+                                or not raw
+                                or len(raw) > MAX_BLOB_BYTES
+                                or content_digest(raw) != digest
+                            ):
+                                continue
+                            try:
+                                snapshot = self._json_object(raw, "assignment taxonomy history")
+                                self._validate_taxonomy_snapshot(head, snapshot)
+                            except (MemoryStoreError, MemorySchemaError):
+                                continue
+                            if (
+                                snapshot.get("taxonomy_id") == taxonomy_id
+                                and type(snapshot.get("version")) is int
+                                and snapshot["version"] == version
+                            ):
+                                return snapshot
+                        raise FacetValidationError(
+                            "exact predecessor taxonomy snapshot is missing or corrupt"
+                        )
+
+                    taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                        predecessor,
+                        assignment,
+                        taxonomy,
+                        current_taxonomy_sha256=current_taxonomy_sha256,
+                        load_taxonomy_snapshot=load_taxonomy_snapshot,
+                    )
+                # The successor index is pinned to the first EventRecord for an
+                # immutable assignment ID. A later EventRecord may reference that
+                # same payload again, so compare an existing edge with the first
+                # indexed reference rather than the duplicate event's new sequence.
+                current_assignment_reference = lineage.get_assignment_reference(
+                    assignment["assignment_id"]
+                )
+                exact_assignment_duplicate = False
+                if (
+                    current_assignment_reference is not None
+                    and current_assignment_reference.sequence < next_sequence
+                ):
+                    exact_assignment_duplicate = (
+                        current_assignment_reference.assignment_sha256
+                        == content_digest(canonical_json_bytes(dict(assignment)))
+                    )
+
+                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
+                if successor_reference is not None:
+                    expected_successor_reference = (
+                        current_assignment_reference
+                        if exact_assignment_duplicate
+                        else None
+                    )
+                    if expected_successor_reference is not None:
+                        matches_existing_edge = (
+                            successor_reference.sequence,
+                            successor_reference.event_sha256,
+                            successor_reference.assignment_sha256,
+                        ) == (
+                            expected_successor_reference.sequence,
+                            expected_successor_reference.event_sha256,
+                            expected_successor_reference.assignment_sha256,
+                        )
+                    else:
+                        matches_existing_edge = (
+                            replay_reference is not None
+                            and (
+                                successor_reference.sequence,
+                                successor_reference.event_sha256,
+                                successor_reference.assignment_sha256,
+                            ) == replay_reference
+                        )
+                    if not matches_existing_edge:
+                        raise FacetValidationError(
+                            "an assignment can have only one successor"
+                        )
+                if assignment.get("state") == "superseded":
+                    transition_validator = validate_assignment_supersession_transition
+                elif assignment.get("state") == "proposed":
+                    transition_validator = validate_assignment_reopen_transition
+                else:
+                    transition_validator = validate_assignment_review_transition
+                transition_validator(
+                    assignment,
+                    [predecessor],
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
+                )
+
             if cardinality_one:
                 validate_cardinality_one_assignment(
                     lineage,
@@ -1611,43 +1760,23 @@ class MemoryStore:
                         head,
                         digest,
                     ),
-                )
-
-            if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
-                predecessor_id = assignment.get("supersedes")
-                predecessor_ref = lineage.get_assignment_reference(predecessor_id)
-                if predecessor_ref is None or predecessor_ref.sequence >= next_sequence:
-                    raise FacetValidationError(
-                        "facet review must supersede an existing earlier proposed assignment"
-                    )
-                predecessor = self._read_candidate_assignment_object(
-                    head,
-                    predecessor_ref.assignment_sha256,
-                    expected_assignment_id=predecessor_id,
-                )
-                successor_reference = lineage.get_reviewed_successor_reference(predecessor_id)
-                if successor_reference is not None and (
-                    replay_reference is None
-                    or (
-                        successor_reference.sequence,
-                        successor_reference.event_sha256,
-                        successor_reference.assignment_sha256,
-                    ) != replay_reference
-                ):
-                    raise FacetValidationError(
-                        "a proposed assignment can have only one reviewed successor"
-                    )
-                validate_assignment_review_transition(
-                    assignment,
-                    [predecessor],
-                    actor_type=actor_type,
-                    actor_id=actor_id,
-                    event_created_at=event_created_at,
+                    prior_reference=(
+                        lineage.get_assignment_reference(assignment["assignment_id"])
+                        if replay_reference is not None
+                        else None
+                    ),
+                    use_prior_reference=replay_reference is not None,
+                    event_sequence=(
+                        replay_reference[0]
+                        if replay_reference is not None
+                        else next_sequence
+                    ),
+                    taxonomy_continuity_validated=taxonomy_continuity_validated,
                 )
             return cardinality_one
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
             raise MemorySchemaError(
-                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
+                f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}: {exc}"
             ) from None
 
     def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
