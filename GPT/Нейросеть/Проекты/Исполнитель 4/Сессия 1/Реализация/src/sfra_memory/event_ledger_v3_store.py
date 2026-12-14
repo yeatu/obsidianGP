@@ -1021,7 +1021,7 @@ def append_record_v3(
         and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         and target_type != supplied.get("record_kind")
     ):
-        raise MemoryStoreError("entity/relation knowledge events require a matching target_type")
+        raise ValueError("entity/relation knowledge events require a matching target_type")
     try:
         # Compute the logical ID incrementally under the same Blob ceiling.
         # Do not call logical_record_id(), which materializes an unbounded byte string.

@@ -32,6 +32,7 @@ class PinnedOnlyReader:
             "memory_commit_sha": PINNED_SHA,
             "taxonomy_id": "sfra.core",
             "taxonomy_version": 2,
+            "as_of": kwargs["as_of"],
             "results": [],
             "total_matches": 0,
         }
@@ -71,6 +72,7 @@ class PinnedOnlyReader:
             "memory_commit_sha": PINNED_SHA,
             "taxonomy_id": "sfra.core",
             "taxonomy_version": 2,
+            "as_of": kwargs["as_of"],
             "match_mode": kwargs["mode"],
             "assignment_states": list(kwargs["states"]),
             "families": list(kwargs["families"]),
