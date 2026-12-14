@@ -58,7 +58,14 @@ def _interaction():
     return record
 
 
-def _assignment(taxonomy, interaction_id, *, target_id=None):
+def _assignment(
+    taxonomy,
+    interaction_id,
+    *,
+    target_id=None,
+    valid_from=None,
+    valid_until=None,
+):
     assignment = {
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
@@ -77,8 +84,8 @@ def _assignment(taxonomy, interaction_id, *, target_id=None):
         "origin": "rule",
         "confidence": 0.9,
         "created_at": CREATED_AT,
-        "valid_from": None,
-        "valid_until": None,
+        "valid_from": valid_from,
+        "valid_until": valid_until,
         "supersedes": None,
         "evidence": [{"evidence_type": "rule", "reference": "synthetic-fixture"}],
         "review": None,
@@ -88,13 +95,21 @@ def _assignment(taxonomy, interaction_id, *, target_id=None):
 
 
 class InteractionFacetPort:
-    def __init__(self, *, orphan_assignment=False):
+    def __init__(
+        self,
+        *,
+        orphan_assignment=False,
+        valid_from=None,
+        valid_until=None,
+    ):
         taxonomy = _taxonomy()
         record = _interaction()
         assignment = _assignment(
             taxonomy,
             record["interaction_id"],
             target_id=("sha256:" + "1" * 64) if orphan_assignment else None,
+            valid_from=valid_from,
+            valid_until=valid_until,
         )
         taxonomy_raw = canonical_json_bytes(taxonomy)
         assignment_raw = canonical_json_bytes(assignment)
@@ -158,6 +173,48 @@ def test_query_interactions_hydrates_catalogue_assignment_and_defaults_to_confir
     assert proposed["total_matches"] == 1
     assert len(proposed["results"]) == 1
     assert proposed["results"][0]["facet_assignments"][0]["state"] == "proposed"
+
+
+def test_query_interactions_applies_half_open_assignment_validity_at_explicit_as_of():
+    reader = MemoryReader(InteractionFacetPort(
+        valid_from="2026-12-10T00:00:00Z",
+        valid_until="2026-12-11T00:00:00Z",
+    ))
+
+    before = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        as_of="2026-12-09T23:59:59Z",
+    )
+    at_start = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        as_of="2026-12-10T00:00:00Z",
+    )
+    at_end = reader.query_interactions(
+        [INTERACTION_FACET],
+        states=("proposed",),
+        as_of="2026-12-11T00:00:00Z",
+    )
+
+    assert before["total_matches"] == 0
+    assert at_start["total_matches"] == 1
+    assert at_start["as_of"] == "2026-12-10T00:00:00Z"
+    assert at_end["total_matches"] == 0
+
+
+def test_query_interactions_rejects_naive_as_of_before_snapshot_lookup():
+    class NoReadPort:
+        def branch_head(self, branch=BRANCH):
+            raise AssertionError("invalid as_of must fail before resolving a snapshot")
+
+    reader = MemoryReader(NoReadPort())
+    with pytest.raises(ValueError, match="timezone-aware RFC3339"):
+        reader.query_interactions(
+            [INTERACTION_FACET],
+            states=("proposed",),
+            as_of="2026-12-10T00:00:00",
+        )
 
 
 def test_query_interactions_fails_closed_on_orphaned_catalogue_assignment():
