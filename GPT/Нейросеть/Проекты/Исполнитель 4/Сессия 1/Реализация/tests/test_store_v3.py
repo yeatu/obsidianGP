@@ -10122,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="different active value",
+        match="single-cardinality facet already has a different active value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="different active value",
+        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11829,7 +11829,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
     ):
         legacy_reader.query_memory_records(
-            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
             states=("proposed",),
             families=("artifacts",),
             limit=10,
@@ -14041,9 +14041,8 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert active_catalogue["taxonomy"]["status"] == "active"
 
     # The v1 assignment remains in the append-only catalogue. Reader must
-    # validate it against the v1 snapshot at sequence 2, then retain it in the
-    # current projection only because the exact v1 -> v2 taxonomy edge preserves
-    # this facet's meaning and the assigned value.
+    # validate it against the v1 snapshot at sequence 2, then exclude it from
+    # v2 queries because its exact taxonomy reference is historical.
     after_activation = MemoryReader(port).query_memory_records(
         [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
         states=("proposed",),
@@ -14052,11 +14051,8 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
         commit_sha=activated_taxonomy.commit_sha,
     )
     assert after_activation["memory_commit_sha"] == activated_taxonomy.commit_sha
-    assert after_activation["total_matches"] == 1
-    assert after_activation["family_match_counts"] == {"artifacts": 1}
-    historical_projection = after_activation["results"][0]
-    assert historical_projection["record"]["artifact_id"] == appended_artifact.logical_id
-    assert historical_projection["facet_assignments"] == [assignment_v1]
+    assert after_activation["total_matches"] == 0
+    assert after_activation["family_match_counts"] == {"artifacts": 0}
 
     assignment_v2 = _v3_assignment_with_taxonomy(
         taxonomy_v2_sha,
@@ -14090,7 +14086,7 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert current_result["family_match_counts"] == {"artifacts": 1}
     selected = current_result["results"][0]
     assert selected["record"]["artifact_id"] == appended_artifact.logical_id
-    assert selected["facet_assignments"] == [assignment_v1, assignment_v2]
+    assert selected["facet_assignments"] == [assignment_v2]
 
     sidecar_head = json.loads(
         port.read_file(
@@ -14532,9 +14528,11 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
         commit_sha=appended_v3_proposal.commit_sha,
     )
     assert after_proposal["memory_commit_sha"] == appended_v3_proposal.commit_sha
-    assert after_proposal["total_matches"] == 1
-    assert after_proposal["family_match_counts"] == {"artifacts": 1}
-    assert after_proposal["results"][0]["facet_assignments"] == [assignment_v2_active]
+    # A taxonomy version boundary starts a new classification namespace.
+    # The prior v2 assignment remains in immutable history but is no longer
+    # query-effective under the v3 proposal until a v3 assignment is appended.
+    assert after_proposal["total_matches"] == 0
+    assert after_proposal["results"] == []
 
     preflight_replay_audit = audit_event_ledger_stream(
         port,
@@ -14555,3 +14553,133 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
     assert preflight_replay_audit.orphan_facet_assignment_reference_count == 0
 
 
+
+
+
+def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.facet_assignment_lineage import (
+        FacetAssignmentLineageIndex,
+        cardinality_group_key_for_assignment,
+    )
+    from sfra_memory.facet_engine import filter_candidates_by_facets
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-14T01:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-rejected-reopen-first-proposal")
+    )
+
+    rejected_at = "2026-12-14T01:01:00Z"
+    rejected = dict(first)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": rejected_at,
+        "supersedes": first["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": rejected_at,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    rejected_result = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-rejected-reopen-owner-decision",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        origin="model",
+        created_at="2026-12-14T01:02:00Z",
+        supersedes=rejected["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-rejected-reopen-new-proposal",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    assert [
+        first_result.sequence,
+        rejected_result.sequence,
+        reopened_result.sequence,
+    ] == [1, 2, 3]
+    assert port.head == reopened_result.commit_sha
+
+    sidecar = json.loads(
+        port.read_file(reopened_result.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    )
+    lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 3
+    assert lineage.assignment_id_count == 3
+    assert lineage.successor_edge_count == 2
+    assert lineage.reviewed_successor_count == 1
+    assert lineage.cardinality_group_count == 1
+    group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
+    assert group_key is not None
+    current = lineage.get_cardinality_representative(group_key)
+    assert current is not None
+    assert current.sequence == reopened_result.sequence
+    assert current.assignment_sha256 == reopened_result.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        reopened_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 3
+    assert audit.facet_assignment_events_verified == 3
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+    reader = MemoryReader(port)
+    head, catalogue = reader._snapshot(reopened_result.commit_sha, allow_v2=True)
+    taxonomy = reader._load_current_taxonomy(head, catalogue)
+    assignments = reader._candidate_v2_facet_assignments(head, catalogue, taxonomy)
+    successors = reader._validated_assignment_successor_ids[head]
+    assert len(successors) == 2
+    candidate = {"facet_assignments": [assignment for _digest, assignment in assignments]}
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        taxonomy=taxonomy,
+        validated_successor_assignment_ids=successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+        states=("proposed",),
+        taxonomy=taxonomy,
+        validated_successor_assignment_ids=successors,
+    ) == [candidate]
