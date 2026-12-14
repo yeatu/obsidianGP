@@ -30,6 +30,10 @@ def _parse_facet_datetime(value: Any, label: str) -> datetime:
     """Parse one RFC3339 instant and normalize it to UTC."""
     if not isinstance(value, str) or not _RFC3339_DATETIME_RE.fullmatch(value):
         raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    if value.endswith("-00:00"):
+        # RFC 3339 uses -00:00 to signal an unknown local offset, not a
+        # known instant suitable for deterministic valid-time comparisons.
+        raise FacetValidationError(f"{label} must include a known UTC offset")
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         parsed = datetime.fromisoformat(normalized)
