@@ -2,8 +2,10 @@ import pytest
 
 from sfra_memory.facet_engine import (
     FacetValidationError,
+    assignment_validity_intervals_overlap,
     facet_descendants,
     filter_candidates_by_facets,
+    normalize_facet_as_of,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -259,6 +261,157 @@ def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
             conflicting,
             value,
             existing_assignments=[rule_proposal],
+        )
+
+
+@pytest.mark.parametrize(
+    ("valid_from", "valid_until", "message"),
+    [
+        ("2026-12-10T00:00:00", None, "timezone-aware RFC3339"),
+        ("2026-02-30T00:00:00Z", None, "valid timezone-aware RFC3339"),
+        (
+            "2026-12-10T03:00:00+03:00",
+            "2026-12-10T00:00:00Z",
+            "valid_from must be earlier than valid_until",
+        ),
+        (
+            "2026-12-11T00:00:00Z",
+            "2026-12-10T00:00:00Z",
+            "valid_from must be earlier than valid_until",
+        ),
+    ],
+)
+def test_assignment_validity_window_requires_ordered_timezone_aware_instants(
+    valid_from,
+    valid_until,
+    message,
+):
+    candidate = assignment()
+    candidate["valid_from"] = valid_from
+    candidate["valid_until"] = valid_until
+
+    with pytest.raises(FacetValidationError, match=message):
+        validate_facet_assignment(candidate, taxonomy())
+
+
+def test_assignment_validity_window_accepts_offsets_and_uses_half_open_bounds():
+    candidate = assignment()
+    candidate["valid_from"] = "2026-12-10T03:00:00+03:00"
+    candidate["valid_until"] = "2026-12-11T00:00:00Z"
+
+    validate_facet_assignment(candidate, taxonomy())
+    assert normalize_facet_as_of("2026-12-10T00:00:00Z") == "2026-12-10T00:00:00Z"
+    assert assignment_validity_intervals_overlap(
+        candidate,
+        {
+            "valid_from": "2026-12-10T12:00:00+00:00",
+            "valid_until": None,
+        },
+    ) is True
+    assert assignment_validity_intervals_overlap(
+        candidate,
+        {
+            "valid_from": "2026-12-11T00:00:00Z",
+            "valid_until": None,
+        },
+    ) is False
+
+
+def test_single_cardinality_allows_distinct_values_only_in_non_overlapping_validity_windows():
+    value = taxonomy()
+    value["facets"][0]["cardinality"] = "one"
+    value["facets"][0]["values"].append(
+        {"value_id": "organisation", "label": "Organisation"}
+    )
+
+    prior = assignment(state="confirmed", value="person")
+    prior["valid_from"] = "2026-12-01T00:00:00Z"
+    prior["valid_until"] = "2026-12-10T00:00:00Z"
+
+    adjacent = assignment(state="proposed", value="organisation")
+    adjacent["assignment_id"] = "sha256:" + "e" * 64
+    adjacent["valid_from"] = "2026-12-10T00:00:00Z"
+    adjacent["valid_until"] = None
+
+    validate_facet_assignment(adjacent, value, existing_assignments=[prior])
+
+    overlapping = assignment(state="proposed", value="organisation")
+    overlapping["assignment_id"] = "sha256:" + "f" * 64
+    overlapping["valid_from"] = "2026-12-09T23:59:59Z"
+    with pytest.raises(FacetValidationError, match="different active value"):
+        validate_facet_assignment(overlapping, value, existing_assignments=[prior])
+
+
+def test_facet_filter_evaluates_validity_boundaries_and_successor_effectivity():
+    prior = assignment(state="confirmed", value="person")
+    prior_id = "sha256:" + "a" * 64
+    prior["assignment_id"] = prior_id
+    prior["valid_from"] = "2026-12-01T00:00:00Z"
+    prior["valid_until"] = "2026-12-10T00:00:00Z"
+
+    pending = assignment(state="proposed", value="organisation")
+    pending_id = "sha256:" + "b" * 64
+    pending["assignment_id"] = pending_id
+    pending["supersedes"] = prior_id
+    pending["valid_from"] = "2026-12-10T00:00:00Z"
+    pending["valid_until"] = "2026-12-11T00:00:00Z"
+
+    confirmed = assignment(state="confirmed", value="organisation")
+    confirmed_id = "sha256:" + "c" * 64
+    confirmed["assignment_id"] = confirmed_id
+    confirmed["supersedes"] = pending_id
+    confirmed["valid_from"] = pending["valid_from"]
+    confirmed["valid_until"] = pending["valid_until"]
+
+    candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [prior, pending, confirmed],
+    }
+    validated_successors = {pending_id, confirmed_id}
+
+    before = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+        as_of="2026-12-09T23:59:59Z",
+    )
+    assert before == [candidate]
+
+    at_start_old = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+        as_of="2026-12-10T00:00:00Z",
+    )
+    assert at_start_old == []
+
+    at_start_new = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "organisation"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+        as_of="2026-12-10T00:00:00Z",
+    )
+    assert at_start_new == [candidate]
+
+    at_end = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        states=("confirmed",),
+        validated_successor_assignment_ids=validated_successors,
+        as_of="2026-12-11T00:00:00Z",
+    )
+    assert at_end == []
+
+
+def test_facet_filter_rejects_naive_as_of_before_examining_candidates():
+    with pytest.raises(FacetValidationError, match="timezone-aware RFC3339"):
+        filter_candidates_by_facets(
+            [],
+            [],
+            as_of="2026-12-10T00:00:00",
         )
 
 
