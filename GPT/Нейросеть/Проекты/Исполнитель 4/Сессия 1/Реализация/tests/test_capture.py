@@ -545,7 +545,8 @@ def test_reference_helpers_normalize_custom_sequence_iteration_errors(
         match="sequence could not be enumerated safely",
     ):
         _digest_refs(BrokenSequence(), "interaction_refs")
-\n
+
+
 
 @pytest.mark.parametrize("failure_phase", ["iter", "next", "getitem"])
 def test_bounded_capture_json_normalizes_custom_mapping_access_errors(
