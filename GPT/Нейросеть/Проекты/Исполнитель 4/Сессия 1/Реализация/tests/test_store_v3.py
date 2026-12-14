@@ -791,7 +791,14 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
         def __iter__(self):
             for index in range(60_000):
                 self.iterated += 1
-                yield f"untrusted/{index}"
+                chunk = f"untrusted-{index}".encode()
+                    path = payload_chunk_path(
+                        "artifacts",
+                        content_digest(chunk),
+                        SHA256_PREFIX_2_V1,
+                    )
+                    self.values[path] = chunk
+                    yield path
 
         def __getitem__(self, key):
             self.read.append(key)
@@ -6207,9 +6214,9 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
 
 def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6253,9 +6260,9 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
 
 def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6659,7 +6666,11 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
         )
 
     assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/repeated.bin",
+        payload_chunk_path(
+            "interactions",
+            content_digest(b"synthetic-chunk"),
+            SHA256_PREFIX_2_V1,
+        ),
     ]
 
 
