@@ -200,7 +200,7 @@ def load_node_identity_inventory(database_path):
             and index_metadata[2] == 1
             and index_metadata[4] == 1
             and len(index_columns) == 1
-            and index_columns[0][2] == "node_id"
+            and index_columns == ("node_id",)
             and index_sql
             == (
                 "create unique index idx_nodes_node_id "
