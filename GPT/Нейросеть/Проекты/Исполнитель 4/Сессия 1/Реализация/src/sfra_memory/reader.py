@@ -362,6 +362,7 @@ class MemoryReader:
         # to immutable commit SHAs and kept to the same small snapshot bound.
         self._validated_assignment_successor_ids: dict[str, frozenset[str]] = {}
         self._taxonomy_compatible_assignment_ids: dict[str, frozenset[str]] = {}
+        self._query_taxonomy_by_head: dict[str, dict[str, Any]] = {}
         # A compact exact-commit timeline: (first sequence, snapshot digest,
         # path, taxonomy ID, version, status). Taxonomy contents are loaded
         # lazily as the assignment stream advances through those revisions.
@@ -1985,6 +1986,27 @@ class MemoryReader:
         taxonomy_schema_validator = self._taxonomy_schema_validator_cache.get(head)
         if not taxonomy_timeline or taxonomy_schema_validator is None:
             raise MemoryReadError("candidate event-time taxonomy timeline is unavailable")
+        # A review-state proposal is not yet the taxonomy that governs public
+        # retrieval. Keep validating the exact catalogue pointer above, but use
+        # the latest draft/active snapshot for query compatibility until the
+        # proposal is explicitly activated.
+        query_taxonomy_entry = next(
+            (
+                entry for entry in reversed(taxonomy_timeline)
+                if entry[5] in {"draft", "active"}
+            ),
+            None,
+        )
+        if query_taxonomy_entry is None:
+            raise MemoryReadError("candidate active taxonomy snapshot is unavailable")
+        query_taxonomy = self._load_candidate_taxonomy_timeline_snapshot(
+            head,
+            query_taxonomy_entry,
+            taxonomy_schema_validator,
+        )
+        self._query_taxonomy_by_head[head] = query_taxonomy
+        while len(self._query_taxonomy_by_head) > 8:
+            self._query_taxonomy_by_head.pop(next(iter(self._query_taxonomy_by_head)))
         current_taxonomy_ref = catalogue.get("taxonomy")
         if (
             not isinstance(current_taxonomy_ref, Mapping)
@@ -2001,7 +2023,8 @@ class MemoryReader:
             entry[1]: entry for entry in taxonomy_timeline
         }
         taxonomy_snapshots_by_digest: dict[str, dict[str, Any]] = {
-            current_taxonomy_sha256: dict(taxonomy)
+            current_taxonomy_sha256: dict(taxonomy),
+            query_taxonomy_entry[1]: query_taxonomy,
         }
 
         def load_taxonomy_snapshot(
@@ -2087,15 +2110,11 @@ class MemoryReader:
                     "candidate facet assignment does not reference the taxonomy active at its EventRecord sequence"
                 )
             taxonomy_snapshots_by_digest[event_time_taxonomy_entry[1]] = event_time_taxonomy
-            # Semantic compatibility across taxonomy versions authorizes a
-            # successor transition, not direct participation in current-version
-            # queries. Historical assignments remain immutable and auditable,
-            # but only records from the exact current taxonomy version may
-            # satisfy a query until a successor assignment is explicitly added.
-            if (
-                event_time_taxonomy_entry[3] == taxonomy.get("taxonomy_id")
-                and event_time_taxonomy_entry[4] == taxonomy.get("version")
-            ):
+            # Taxonomy proposals do not become query-authoritative until
+            # activation. Only assignments bound to the exact latest active
+            # (or initial draft) snapshot participate in retrieval; lineage
+            # validation still authenticates every historical event-time edge.
+            if event_time_taxonomy_entry[1] == query_taxonomy_entry[1]:
                 taxonomy_compatible_assignment_ids.add(assignment.get("assignment_id"))
 
             target = assignment["target"]
@@ -3302,6 +3321,8 @@ class MemoryReader:
             candidate_v2_assignment_items=candidate_v2_assignment_items,
             taxonomy=taxonomy,
         )
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            taxonomy = self._query_taxonomy_by_head.get(head, taxonomy)
         selected = filter_candidates_by_facets(
             records,
             required_facets,
@@ -3453,6 +3474,9 @@ class MemoryReader:
                 if not self._assignment_targets_record(assignment, item["record"]):
                     raise MemoryReadError("interaction facet assignment target does not match its interaction")
                 item["facet_assignments"].append(assignment)
+
+        if candidate_v2:
+            taxonomy = self._query_taxonomy_by_head.get(head, taxonomy)
 
         selected = [
             item for item in records
@@ -4144,6 +4168,9 @@ class MemoryReader:
                     continue
                 assignments_by_artifact.setdefault(target_id, []).append(assignment)
 
+        if candidate_v2:
+            taxonomy = self._query_taxonomy_by_head.get(head, taxonomy)
+
         if has_facet_filter and candidate_v2:
             validated_successors = self._validated_assignment_successor_ids.get(
                 head,
@@ -4246,6 +4273,7 @@ class MemoryReader:
                 taxonomy,
                 digests=assignment_digests,
             )
+            taxonomy = self._query_taxonomy_by_head.get(head, taxonomy)
 
         grouped: dict[str, list[dict[str, Any]]] = {
             "knowledge": [],
