@@ -849,7 +849,11 @@ def _candidate_v3_interaction_entries_identity(
             digest.update(fragment)
     except MemoryStoreError:
         raise
-    except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
+    except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError) as exc:
+        if "interaction transcript exceeds the configured total size limit" in str(exc):
+            raise MemoryStoreError(
+                "interaction transcript exceeds the configured total size limit"
+            ) from None
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
         ) from None
