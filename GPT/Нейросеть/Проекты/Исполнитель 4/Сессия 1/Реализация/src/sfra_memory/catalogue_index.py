@@ -478,6 +478,63 @@ class PersistentBPlusTree:
             self._store_internal(updated_children[middle:]),
         ]
 
+    def _replace(self, ref: NodeRef, key: int | str, value: str) -> NodeRef:
+        """Path-copy one existing mapping value without changing tree topology.
+
+        This is intentionally narrower than insert(): it is used for immutable
+        roots whose key set is stable but whose selected representative moves
+        to a newer content-addressed reference. Unchanged sibling subtrees are
+        reused verbatim, and the caller decides when to publish the returned
+        root.
+        """
+        if self.kind != "mapping":
+            raise CatalogueIndexError("value replacement is supported only by mapping indexes")
+        if not isinstance(key, str):
+            raise CatalogueIndexError("mapping index keys must be SHA-256 references")
+        _validate_ref(key)
+        _validate_ref(value)
+
+        node = self._load(ref)
+        if node["leaf"]:
+            entries = node["entries"]
+            at = bisect.bisect_left(entries, [key])
+            if at >= len(entries) or entries[at][0] != key:
+                raise CatalogueIndexError("mapping index key to replace does not exist")
+            if entries[at][1] == value:
+                return ref
+            updated_entries = list(entries)
+            updated_entries[at] = [key, value]
+            return self._store_leaf(updated_entries)
+
+        children = node["children"]
+        low = 0
+        high = len(children)
+        while low < high:
+            middle = (low + high) // 2
+            if children[middle]["max"] < key:
+                low = middle + 1
+            else:
+                high = middle
+        if low == len(children) or key < children[low]["min"]:
+            raise CatalogueIndexError("mapping index key to replace does not exist")
+
+        selected = children[low]
+        selected_ref = NodeRef(
+            selected["sha256"],
+            selected["min"],
+            selected["max"],
+            selected["count"],
+        )
+        replacement = self._replace(selected_ref, key, value)
+        if replacement == selected_ref:
+            return ref
+        updated_children = [
+            NodeRef(child["sha256"], child["min"], child["max"], child["count"])
+            for child in children
+        ]
+        updated_children[low] = replacement
+        return self._store_internal(updated_children)
+
     def append(self, value: str) -> bool:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
