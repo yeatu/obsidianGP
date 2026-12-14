@@ -204,7 +204,18 @@ def load_node_identity_inventory(database_path):
             """
         )
         for row in cursor:
-            if not all(isinstance(value, str) and value for value in row):
+            source_path, node_id, content_hash = row
+            if (
+                not isinstance(source_path, str)
+                or not source_path
+                or source_path.startswith("/")
+                or "\\" in source_path
+                or any(part in {"", ".", ".."} for part in source_path.split("/"))
+                or not isinstance(node_id, str)
+                or not node_id
+                or not isinstance(content_hash, str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash) is None
+            ):
                 raise PilotFailure(
                     "full-corpus E1 identity inventory contains malformed values"
                 )

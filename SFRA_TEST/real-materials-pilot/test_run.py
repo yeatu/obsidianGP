@@ -614,3 +614,66 @@ def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> N
 def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -> None:
     with pytest.raises(PilotFailure, match="cannot be resolved safely"):
         resolve_path_without_symlinks(tmp_path / "missing", "source root")
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_message"),
+    [
+        ("missing-index", "lacks its unique Node ID index"),
+        ("null-node-id", "contains missing Node IDs"),
+        ("malformed-content-hash", "contains malformed values"),
+        ("unsafe-source-path", "contains malformed values"),
+        ("orphan-document", "contains unlinked or missing rows"),
+    ],
+)
+def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
+    tmp_path: Path,
+    mutation: str,
+    expected_message: str,
+) -> None:
+    import sqlite3
+
+    database = tmp_path / "identity-invalid.sqlite"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        """
+    )
+    if mutation != "missing-index":
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_nodes_node_id "
+            "ON structural_nodes(node_id) WHERE node_id IS NOT NULL"
+        )
+
+    source_path = "../outside.md" if mutation == "unsafe-source-path" else "inside.md"
+    document_pk = 999 if mutation == "orphan-document" else 1
+    connection.execute(
+        "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
+        (1, source_path),
+    )
+    node_id = None if mutation == "null-node-id" else "node_valid"
+    content_hash = (
+        "sha256:invalid"
+        if mutation == "malformed-content-hash"
+        else "sha256:" + "a" * 64
+    )
+    connection.execute(
+        "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
+        "VALUES (1, ?, ?, ?)",
+        (document_pk, node_id, content_hash),
+    )
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(PilotFailure, match=expected_message):
+        _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+
