@@ -496,6 +496,66 @@ def test_cardinality_lineage_allows_non_overlapping_distinct_values():
         )
 
 
+
+
+def test_cardinality_lineage_allows_non_overlapping_distinct_values():
+    index = make_index()
+    prior_id = sha(b"temporal-prior-id")
+    prior = assignment(
+        assignment_id=prior_id,
+        state="confirmed",
+        value="author",
+    )
+    prior["valid_from"] = "2026-12-01T00:00:00Z"
+    prior["valid_until"] = "2026-12-10T00:00:00Z"
+    prior_sha = sha(b"temporal-prior-object")
+    group_key = cardinality_group_key_for_assignment(prior, cardinality_one=True)
+    assert group_key is not None
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"temporal-prior-event"),
+        assignment_sha256=prior_sha,
+        assignment_id=prior_id,
+        cardinality_group_key=group_key,
+    )
+
+    next_assignment = assignment(
+        assignment_id=sha(b"temporal-next-id"),
+        state="proposed",
+        value="editor",
+    )
+    next_assignment["supersedes"] = prior_id
+    next_assignment["valid_from"] = "2026-12-10T00:00:00Z"
+    next_assignment["valid_until"] = "2026-12-20T00:00:00Z"
+    validate_cardinality_one_assignment(
+        index,
+        next_assignment,
+        cardinality_one=True,
+        load_assignment=lambda digest: prior if digest == prior_sha else {},
+        event_sequence=2,
+    )
+
+    overlapping = assignment(
+        assignment_id=sha(b"temporal-overlap-id"),
+        state="proposed",
+        value="editor",
+    )
+    overlapping["supersedes"] = prior_id
+    overlapping["valid_from"] = "2026-12-09T23:59:59Z"
+    overlapping["valid_until"] = "2026-12-20T00:00:00Z"
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value during an overlapping validity window",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            overlapping,
+            cardinality_one=True,
+            load_assignment=lambda digest: prior if digest == prior_sha else {},
+            event_sequence=2,
+        )
+
+
 @pytest.mark.parametrize("review_decision", [False, True])
 def test_duplicate_successor_event_reuses_the_original_predecessor_edge(
     review_decision: bool,
