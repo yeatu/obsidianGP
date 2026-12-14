@@ -5186,9 +5186,6 @@ def test_record_writers_reject_overlong_additional_object_path_before_value_look
 
 
 
-@pytest.mark.parametrize("writer_version", ["v1", "v2"])
-@pytest.mark.parametrize("operation", ["interaction", "artifact"])
-
 def test_additional_object_mapping_allows_multiple_bounded_canonical_paths() -> None:
     from sfra_memory.store import _copy_bounded_write_mapping
 
@@ -5200,8 +5197,34 @@ def test_additional_object_mapping_allows_multiple_bounded_canonical_paths() -> 
         paths,
         label="additional objects",
         maximum_items=2,
-        maximum_key_bytes=200,
-        maximum_key_bytes_per_entry=100,
+        maximum_key_bytes=204,
+        maximum_key_bytes_per_entry=102,
     )
     assert copied == paths
+
+def test_additional_object_path_budget_counts_raw_utf8_bytes_without_json_quotes() -> None:
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    maximum_path = "x" * 100
+    assert _copy_bounded_write_mapping(
+        {maximum_path: b"chunk"},
+        label="additional objects",
+        maximum_items=1,
+        maximum_key_bytes=102,
+        maximum_key_bytes_per_entry=102,
+    ) == {maximum_path: b"chunk"}
+
+    overlong_path = "x" * 101
+    class OverlongMapping(dict):
+        def __getitem__(self, key):
+            raise AssertionError("overlong key must fail before value lookup")
+
+    with pytest.raises(ValueError, match="additional objects key exceeds"):
+        _copy_bounded_write_mapping(
+            OverlongMapping({overlong_path: b"chunk"}),
+            label="additional objects",
+            maximum_items=1,
+            maximum_key_bytes=102,
+            maximum_key_bytes_per_entry=102,
+        )
 

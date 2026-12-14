@@ -2620,8 +2620,8 @@ class MemoryStore:
             _copy_bounded_write_mapping(
                 additional_objects,
                 label="additional objects",
-                maximum_key_bytes=_MAX_WRITE_MAPPING_ITEMS * 100,
-                maximum_key_bytes_per_entry=100,
+                maximum_key_bytes=_MAX_WRITE_MAPPING_ITEMS * 102,
+                maximum_key_bytes_per_entry=102,
             )
             if additional_objects is not None
             else {}
@@ -2892,8 +2892,8 @@ class MemoryStore:
             _copy_bounded_write_mapping(
                 additional_objects,
                 label="additional objects",
-                maximum_key_bytes=_MAX_WRITE_MAPPING_ITEMS * 100,
-                maximum_key_bytes_per_entry=100,
+                maximum_key_bytes=_MAX_WRITE_MAPPING_ITEMS * 102,
+                maximum_key_bytes_per_entry=102,
             )
             if additional_objects is not None
             else {}
