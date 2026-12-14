@@ -1091,33 +1091,66 @@ def test_w1_pilot_rejects_a_missing_register_subheading_from_projection() -> Non
         )
 
 
-def test_w1_pilot_requires_student_memory_open_questions_section() -> None:
-    from types import SimpleNamespace
-
+def test_w1_pilot_requires_student_memory_intervention_content_in_selected_node() -> None:
     validate = _RUNNER_NAMESPACE["require_expected_search_content"]
     heading = "7. Что установлено и что ещё требует решения"
-    raw_text = (
-        "Открытые параметры механики\n"
-        "Сохраняются ли приобретённые привычки и практические навыки; "
-        "какой объём учебных знаний остаётся доступен; "
+    text = (
+        "Сохраняются ли приобретённые привычки, автоматические реакции и "
+        "практические навыки; какой объём учебных знаний остаётся доступен; "
         "нормально ли запоминаются события после пробуждения."
     )
-    candidate = SimpleNamespace(
-        heading_path=(heading,),
-        raw_text=raw_text,
+    terms = (
+        "приобретённые привычки",
+        "практические навыки",
+        "учебных знаний",
+        "после пробуждения",
     )
-    projection = [{"heading_path": [heading], "raw_text": raw_text}]
+    candidate = SimpleNamespace(
+        node_id="student-memory-node",
+        heading_path=(heading,),
+        raw_text=text,
+    )
+    projection = [{
+        "node_id": "student-memory-node",
+        "heading_path": [heading],
+        "raw_text": text,
+    }]
 
     result = validate(
         "student-memory-intervention-open-questions",
         candidate,
         projection,
         expected_heading=heading,
-        expected_subheadings=("Открытые параметры механики",),
+        expected_content_terms=terms,
     )
 
     assert result["heading_path"] == [heading]
-    assert result["subheadings"] == ["Открытые параметры механики"]
+    assert result["content_terms"] == list(terms)
+
+
+def test_w1_pilot_rejects_student_memory_projection_without_selected_node_content() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    terms = ("приобретённые привычки", "практические навыки")
+    candidate = SimpleNamespace(
+        node_id="student-memory-node",
+        heading_path=(heading,),
+        raw_text="Сохраняются ли приобретённые привычки и практические навыки.",
+    )
+    projection = [{
+        "node_id": "different-node",
+        "heading_path": [heading],
+        "raw_text": "unrelated sibling paragraph",
+    }]
+
+    with pytest.raises(PilotFailure, match="W1 projection omitted the selected content node"):
+        validate(
+            "student-memory-intervention-open-questions",
+            candidate,
+            projection,
+            expected_heading=heading,
+            expected_content_terms=terms,
+        )
 
 
 def test_find_candidate_selects_expected_heading_within_expected_source_path() -> None:
