@@ -843,16 +843,20 @@ def effective_facet_assignments(
     assignments: Sequence[Mapping[str, Any]],
     *,
     validated_successor_assignment_ids: Iterable[str] = (),
+    as_of: str | None = None,
 ) -> list[Mapping[str, Any]]:
-    """Return the exact current assignment projection for a validated lineage.
+    """Return the effective assignment projection at one valid-time instant.
 
     Historical assignment objects remain in the immutable catalogue and audit
-    stream. Consumer-facing record payloads, however, should expose only the
-    effective representatives. Pending proposals do not retire an already
-    confirmed or disputed assertion until an owner review decision exists.
+    stream. Consumer-facing record payloads expose only assignments valid at
+    the query instant and not retired by a verified successor in that same
+    valid-time view. Pending proposals do not retire an already confirmed or
+    disputed assertion until an owner review decision exists.
     """
     if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence):
         raise ValueError("facet assignments must be a finite sequence")
+    resolved_as_of = normalize_facet_as_of(as_of)
+    as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if any(not isinstance(item, Mapping) for item in assignments):
         raise ValueError("facet assignments must contain mapping objects")
     if (
@@ -871,6 +875,8 @@ def effective_facet_assignments(
     }
     consumed_assignment_ids: set[str] = set()
     for successor in assignments:
+        if not _assignment_is_valid_at(successor, as_of_instant):
+            continue
         successor_id = successor.get("assignment_id")
         predecessor_id = successor.get("supersedes")
         if (
@@ -919,6 +925,7 @@ def effective_facet_assignments(
         item
         for item in assignments
         if item.get("assignment_id") not in consumed_assignment_ids
+        and _assignment_is_valid_at(item, as_of_instant)
     ]
 
 
