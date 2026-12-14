@@ -7409,3 +7409,88 @@ def test_v3_public_auditor_rejects_typed_target_hash_from_another_revision(monke
 
     assert appended_assignment.sequence == appended_entity.sequence + 1
     assert port.head == appended_assignment.commit_sha
+
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+def test_v3_legacy_typed_assignment_without_content_hash_replays_idempotently(
+    monkeypatch,
+    target_type: str,
+) -> None:
+    port, store, taxonomy_sha, _target_record, target_id, correct_hash = (
+        _prepare_v3_typed_assignment_target(target_type)
+    )
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:09:00Z",
+    )
+    assignment["target"].update({
+        "target_type": target_type,
+        "target_id": target_id,
+    })
+    assignment["target"].pop("content_hash", None)
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    args = _v3_assignment_args(
+        assignment,
+        f"legacy-hashless-{target_type}-assignment-replay",
+    )
+
+    # Persist the pre-upgrade shape: the old writer validated the stable target
+    # but did not require a content_hash for typed assignments.
+    with monkeypatch.context() as legacy_writer:
+        legacy_writer.setattr(
+            store,
+            "_validate_candidate_entity_registry_append",
+            lambda *_args, **_kwargs: None,
+        )
+        appended = store.append_record_v3(**args)
+
+    replayed = store.append_record_v3(**args)
+    assert correct_hash.startswith("sha256:")
+    assert appended.idempotent_replay is False
+    assert replayed.idempotent_replay is True
+    assert replayed.commit_sha == appended.commit_sha
+    assert replayed.event_sha256 == appended.event_sha256
+
+
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+def test_v3_legacy_typed_assignment_replay_rejects_supplied_mismatched_hash(
+    monkeypatch,
+    target_type: str,
+) -> None:
+    port, store, taxonomy_sha, _target_record, target_id, correct_hash = (
+        _prepare_v3_typed_assignment_target(target_type)
+    )
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T00:10:00Z",
+    )
+    wrong_hash = "sha256:" + ("f" * 64)
+    assert wrong_hash != correct_hash
+    assignment["target"].update({
+        "target_type": target_type,
+        "target_id": target_id,
+        "content_hash": wrong_hash,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    args = _v3_assignment_args(
+        assignment,
+        f"legacy-mismatched-hash-{target_type}-assignment-replay",
+    )
+
+    # Simulate an already-persisted historical/corrupt event so replay reaches
+    # the exact Registry membership check with the same immutable event bytes.
+    with monkeypatch.context() as legacy_writer:
+        legacy_writer.setattr(
+            store,
+            "_validate_candidate_entity_registry_append",
+            lambda *_args, **_kwargs: None,
+        )
+        appended = store.append_record_v3(**args)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match=rf"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision",
+    ):
+        store.append_record_v3(**args)
+
+    assert appended.idempotent_replay is False
+    assert port.head == appended.commit_sha
