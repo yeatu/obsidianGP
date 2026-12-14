@@ -5161,7 +5161,7 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
     ("invalid_key", "message"),
     [
         ("e\\u0301", "Unicode NFC normalization"),
-        ("\\ud800", "unpaired surrogate"),
+        ("\\ud800", "not valid UTF-8"),
     ],
 )
 def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
