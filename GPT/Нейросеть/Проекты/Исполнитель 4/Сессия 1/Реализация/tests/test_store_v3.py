@@ -10122,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="successor proposal cannot change an active cardinality-one value",
+        match="overlapping validity window",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
+        match="candidate facet-assignment lineage replay failed:.*overlapping validity window",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -14683,3 +14683,34 @@ def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditabl
         taxonomy=taxonomy,
         validated_successor_assignment_ids=successors,
     ) == [candidate]
+
+
+def test_v3_store_rejects_inverted_assignment_validity_window_before_commit() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T05:00:00Z",
+    )
+    assignment["valid_from"] = "2026-12-11T00:00:00Z"
+    assignment["valid_until"] = "2026-12-10T00:00:00Z"
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                "store-v3-reject-inverted-validity-window",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
