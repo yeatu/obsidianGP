@@ -444,3 +444,13 @@ def test_v2_payload_index_rejects_v3_location_reference_iteration() -> None:
     ):
         _ = index.location_reference_count
 
+
+def test_v3_location_descriptor_parser_rejects_overlong_value_before_json_parsing() -> None:
+    digest = "sha256:" + "a" * 64
+    oversized_integer = '{"format":' + "9" * 5000 + "}"
+    with pytest.raises(PayloadChunkPathError, match="empty or oversized"):
+        parse_payload_chunk_location_value(
+            oversized_integer,
+            namespace="interactions",
+            digest=digest,
+        )
