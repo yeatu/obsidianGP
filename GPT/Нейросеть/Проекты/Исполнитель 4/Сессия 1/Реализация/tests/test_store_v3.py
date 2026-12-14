@@ -14878,14 +14878,10 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     original_iter = store_module._iter_canonical_json_bytes
     calls = 0
 
-    def mutate_during_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+    def mutate_during_selected_pass(value, **kwargs):
         nonlocal calls
         calls += 1
-        iterator = original_iter(
-            value,
-            maximum_bytes=maximum_bytes,
-            require_builtin_containers=require_builtin_containers,
-        )
+        iterator = original_iter(value, **kwargs)
         if calls != pass_number:
             yield from iterator
             return
@@ -14964,16 +14960,12 @@ def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     original_iter = store_module._iter_canonical_json_bytes
     calls = 0
 
-    def fail_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+    def fail_selected_pass(value, **kwargs):
         nonlocal calls
         calls += 1
         if calls == pass_number:
             raise RecursionError("synthetic bounded transcript recursion overflow")
-        yield from original_iter(
-            value,
-            maximum_bytes=maximum_bytes,
-            require_builtin_containers=require_builtin_containers,
-        )
+        yield from original_iter(value, **kwargs)
 
     monkeypatch.setattr(
         store_module,
