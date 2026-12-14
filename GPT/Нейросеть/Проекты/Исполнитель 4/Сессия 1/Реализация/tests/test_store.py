@@ -3625,6 +3625,7 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
+    proposed_child["value"] = "artifact.kind.two"
     proposed_child["assignment_id"] = logical_record_id(
         proposed_child,
         "assignment_id",
@@ -3646,10 +3647,14 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
     superseded_child = dict(proposal)
     superseded_child.update({
         "state": "superseded",
-        "origin": "model",
+        "origin": "reviewer",
         "created_at": "2026-12-09T10:02:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:02:00Z",
+            "outcome": "rejected",
+        },
     })
     superseded_child["assignment_id"] = logical_record_id(
         superseded_child,
@@ -3703,6 +3708,7 @@ def test_v2_writer_rejects_unsupported_assignment_predecessor_shapes_before_comm
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
+    proposed_child["value"] = "artifact.kind.two"
     proposed_child["assignment_id"] = logical_record_id(
         proposed_child,
         "assignment_id",
@@ -3721,10 +3727,14 @@ def test_v2_writer_rejects_unsupported_assignment_predecessor_shapes_before_comm
     superseded_child = dict(proposal)
     superseded_child.update({
         "state": "superseded",
-        "origin": "model",
+        "origin": "reviewer",
         "created_at": "2026-12-09T10:02:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:02:00Z",
+            "outcome": "rejected",
+        },
     })
     superseded_child["assignment_id"] = logical_record_id(
         superseded_child,

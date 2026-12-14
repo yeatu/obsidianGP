@@ -442,7 +442,7 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} could not be normalized safely") from None
 
 
-class _CanonicalJSONContainerMutationError(RuntimeError):
+class _CanonicalJSONContainerMutationError(CanonicalizationError):
     """A caller-owned JSON container changed during canonical serialization."""
 
 
@@ -675,7 +675,7 @@ def _iter_canonical_json_bytes(
                 )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
-                    "JSON nesting exceeds the configured streaming depth limit"
+                    "JSON nesting exceeds maximum JSON nesting depth (configured streaming depth limit)"
                 )
             identity = id(item)
             if identity in active_containers:
@@ -695,7 +695,7 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(maximum_bytes_error)
                 try:
                     for key in dict.keys(item):
-                        if not isinstance(key, str):
+                        if type(key) is not str:
                             raise CanonicalizationError("object has a non-string key")
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
@@ -723,7 +723,7 @@ def _iter_canonical_json_bytes(
                         raise CanonicalizationError(
                             "object keys changed during canonical JSON serialization"
                         )
-                    if not isinstance(key, str):
+                    if type(key) is not str:
                         raise CanonicalizationError("object has a non-string key")
                     key_length = str.__len__(key)
                     if remaining_bytes is not None:
@@ -738,11 +738,11 @@ def _iter_canonical_json_bytes(
                 # bounded-size rejection instead of misreporting it as mutation.
                 raise
             except RuntimeError:
-                raise CanonicalizationError(
+                raise _CanonicalJSONContainerMutationError(
                     "object keys changed during canonical JSON serialization"
                 ) from None
             if len(items) != member_count:
-                raise CanonicalizationError(
+                raise _CanonicalJSONContainerMutationError(
                     "object keys changed during canonical JSON serialization"
                 )
 
@@ -772,7 +772,7 @@ def _iter_canonical_json_bytes(
                 )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
-                    "JSON nesting exceeds the configured streaming depth limit"
+                    "JSON nesting exceeds maximum JSON nesting depth (configured streaming depth limit)"
                 )
             identity = id(item)
             if identity in active_containers:
@@ -788,7 +788,7 @@ def _iter_canonical_json_bytes(
                 )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
-                    "JSON nesting exceeds the configured streaming depth limit"
+                    "JSON nesting exceeds maximum JSON nesting depth (configured streaming depth limit)"
                 )
             identity = id(item)
             if identity in active_containers:
@@ -1015,7 +1015,7 @@ def _iter_candidate_v3_interaction_entries_json(
     serialization of the complete top-level list.
     """
     if type(entries) is not list:
-        raise ValueError("interaction entries must be a list")
+        raise MemoryStoreError("interaction entries must be a list")
     if type(maximum_bytes) is not int or maximum_bytes < 2:
         raise MemoryStoreError(maximum_bytes_error)
 
@@ -1082,7 +1082,7 @@ def _candidate_v3_interaction_entries_identity(
             total_bytes += len(fragment)
             digest.update(fragment)
     except _InvalidInteractionEntry:
-        raise ValueError("interaction entries must contain objects") from None
+        raise MemoryStoreError("interaction entries must contain objects") from None
     except MemoryStoreError:
         raise
     except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
@@ -3970,9 +3970,9 @@ class MemoryStore:
         # len/getitem access and validates each exact-dict entry incrementally
         # while consuming the shared byte ceiling, without a separate full scan.
         if type(entries) is not list:
-            raise ValueError("interaction entries must be a list")
+            raise MemoryStoreError("interaction entries must be a list")
         if "transcript_payload" in interaction:
-            raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
+            raise MemoryStoreError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
         entries_byte_size, entries_sha256 = _candidate_v3_interaction_entries_identity(
             entries

@@ -4346,6 +4346,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
+    proposed_with_predecessor["value"] = "artifact.kind.two"
     proposed_with_predecessor["assignment_id"] = logical_record_id(
         proposed_with_predecessor,
         "assignment_id",
@@ -4367,16 +4368,20 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
     superseded = dict(proposal)
     superseded.update({
         "state": "superseded",
-        "origin": "model",
+        "origin": "reviewer",
         "created_at": "2026-12-09T10:17:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:17:00Z",
+            "outcome": "rejected",
+        },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
 
     with pytest.raises(
         MemorySchemaError,
-        match="does not yet support superseded assignment records",
+        match="facet supersession must be an authenticated owner decision",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -11747,7 +11752,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="different active value",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -11784,7 +11789,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="different active value",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11865,7 +11870,7 @@ def test_v3_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypat
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="candidate facet-assignment lineage replay failed: facet assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -11935,7 +11940,7 @@ def test_taxonomy_replay_requires_cardinality_one_representative(monkeypatch) ->
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: cardinality-one assignment has no prior indexed representative",
+        match="candidate cardinality root does not point to the first or latest lineage reference",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -12707,7 +12712,7 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="candidate facet-assignment lineage replay failed: facet assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -12716,6 +12721,7 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
         )
 
 
+@pytest.mark.parametrize("digest_case", ["missing", "null", "mismatched"])
 def test_v3_store_rejects_assignment_without_exact_current_taxonomy_digest(
     digest_case: str,
 ) -> None:
@@ -14518,9 +14524,12 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
 
 
 
-def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
+def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from sfra_memory import store as store_module
 
+    monkeypatch.setattr(store_module, "_MAX_STREAMING_JSON_DEPTH", 4096)
     nested: dict[str, object] = {"leaf": "canonical"}
     for index in range(3000):
         nested = {"level": index, "nested": nested}
@@ -14646,6 +14655,8 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
         value,
         *,
         maximum_bytes=None,
+        maximum_bytes_error="interaction transcript exceeds the configured total size limit",
+        initial_depth=0,
         require_builtin_containers=False,
     ):
         nonlocal calls
@@ -14655,6 +14666,8 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
         yield from original_iter(
             value,
             maximum_bytes=maximum_bytes,
+            maximum_bytes_error=maximum_bytes_error,
+            initial_depth=initial_depth,
             require_builtin_containers=require_builtin_containers,
         )
 
@@ -15120,9 +15133,12 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
 
 
 
-def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values() -> None:
+def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from sfra_memory import store as store_module
 
+    monkeypatch.setattr(store_module, "_MAX_STREAMING_JSON_DEPTH", 4096)
     depth = 3000
     nested: dict[str, object] = {"leaf": "canonical"}
     for index in range(depth):
@@ -15308,33 +15324,35 @@ def test_v3_auditor_shared_api_get_budget_scales_linearly_with_assignment_chain(
 def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sfra_memory import event_ledger_v3_store as v3_store_module
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
     original_commits = port.commits
     interaction = sample_interaction(content="identity-bound snapshot before mutation")
-    original_logical_record_id = v3_store_module.logical_record_id
+    original_iter = store_module._iter_canonical_json_bytes
     mutation = {"applied": False}
+    calls = 0
 
-    def mutate_after_logical_id(record, id_field):
-        logical_id = original_logical_record_id(record, id_field)
-        if id_field == "interaction_id" and not mutation["applied"]:
+    def mutate_after_identity_pass(value, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
             mutation["applied"] = True
-            record["entries"][0]["content"] = (
+            value["entries"][0]["content"] = (
                 "different content inserted after the logical ID was computed"
             )
-        return logical_id
+        yield from original_iter(value, **kwargs)
 
     monkeypatch.setattr(
-        v3_store_module,
-        "logical_record_id",
-        mutate_after_logical_id,
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_after_identity_pass,
     )
 
     with pytest.raises(
         MemoryStoreError,
-        match="record changed while its logical ID and canonical object bytes were being prepared",
+        match="record changed during canonical serialization",
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -15345,6 +15363,7 @@ def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serializa
         )
 
     assert mutation["applied"] is True
+    assert calls >= 4
     assert port.head == original_head
     assert port.commits == original_commits == 0
     assert len(port.snapshots) == 1
