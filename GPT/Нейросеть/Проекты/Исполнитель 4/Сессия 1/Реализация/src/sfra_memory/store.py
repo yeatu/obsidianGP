@@ -1564,6 +1564,7 @@ class MemoryStore:
                         head,
                         digest,
                     ),
+                    event_sequence=next_sequence,
                 )
 
             if assignment.get("state") in {"confirmed", "rejected", "disputed"}:
