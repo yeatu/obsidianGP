@@ -230,6 +230,7 @@ def load_node_identity_inventory(database_path):
                    structural_nodes.content_hash
             FROM structural_nodes INDEXED BY idx_nodes_node_id
             JOIN documents USING (document_pk)
+            WHERE structural_nodes.node_id IS NOT NULL
             ORDER BY structural_nodes.node_id
             """
         )
