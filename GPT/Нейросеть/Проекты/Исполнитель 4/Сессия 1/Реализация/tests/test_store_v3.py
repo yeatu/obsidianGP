@@ -350,7 +350,7 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
 
     def mutate_real_entry_between_passes(value, **kwargs):
         nonlocal calls
-        if value is entry:
+        if value is entries:
             calls += 1
             if calls == 2:
                 # Mutate the actual builtin dict without changing encoded length
