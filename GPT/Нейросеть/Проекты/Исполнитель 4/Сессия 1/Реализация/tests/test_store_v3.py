@@ -7814,3 +7814,78 @@ def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
                 maximum_bytes_error="record exceeds the single-object size limit",
             )
         )
+
+
+@pytest.mark.parametrize("record_kind", ["knowledge_record", "facet_assignment"])
+@pytest.mark.parametrize("mapping_kind", ["custom_mapping", "dict_subclass"])
+def test_v3_non_payload_append_rejects_underreported_additional_objects(
+    record_kind: str,
+    mapping_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class UnderreportedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __iter__(self):
+            self.iterated += 1
+            yield "memory/v1/artifacts/chunks/ignored.bin"
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("forbidden payload values must not be retrieved")
+
+    class UnderreportedDict(dict):
+        def __len__(self) -> int:
+            return 0
+
+    port = _candidate_port()
+    if record_kind == "knowledge_record":
+        _install_candidate_knowledge_schema(port)
+        record = _candidate_entity_record(
+            "sfra",
+            "person",
+            "fixture/person/v3-underreported-additional-objects",
+            "Synthetic underreported-mapping guard",
+        )
+        target_type = "entity"
+    else:
+        taxonomy_sha = _seed_v3_assignment_environment(port)
+        record = _v3_assignment_with_taxonomy(taxonomy_sha)
+        target_type = "facet_assignment"
+
+    original_head = port.head
+    original_commits = port.commits
+    if mapping_kind == "custom_mapping":
+        additional = UnderreportedMapping()
+    else:
+        additional = UnderreportedDict({
+            "memory/v1/artifacts/chunks/ignored.bin": b"synthetic-payload",
+        })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match=f"{record_kind} records cannot add payload chunk objects",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind=record_kind,
+            event_id=f"store-v3-{record_kind}-{mapping_kind}-underreported-additional-objects",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+            additional_objects=additional,
+        )
+
+    if mapping_kind == "custom_mapping":
+        assert additional.iterated == 1
+        assert additional.looked_up == []
+    assert port.head == original_head
+    assert port.commits == original_commits
+    assert len(port.snapshots) == 1
