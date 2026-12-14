@@ -697,7 +697,6 @@ def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
 
 
 
-
 def test_v3_store_bypasses_dict_subclass_methods_for_inputs():
     class UntrustedDict(dict):
         def __iter__(self):
@@ -2741,7 +2740,6 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     assert port.head == before
     assert port.commits == 0
     assert len(port.snapshots) == 1
-
 
 
 def test_v3_high_level_interaction_rejects_deeply_nested_entries_before_commit() -> None:
@@ -6373,7 +6371,6 @@ def test_v3_direct_record_append_rejects_logical_id_overhead_at_blob_boundary() 
     assert len(port.snapshots) == 1
 
 
-
 def test_v3_direct_record_append_rejects_nested_mutation_between_id_and_serialization(monkeypatch) -> None:
     from sfra_memory import store as store_module
 
@@ -6623,7 +6620,6 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
     assert len(additional_objects.iterated_paths) == 4
     assert additional_objects.read_paths == additional_objects.iterated_paths[:3]
 
-
 def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_lookup(
     monkeypatch,
 ) -> None:
@@ -6667,8 +6663,13 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.read_paths == [additional_objects.path]
-
+    assert additional_objects.read_paths == [
+        payload_chunk_path(
+            "interactions",
+            content_digest(b"synthetic-chunk"),
+            SHA256_PREFIX_2_V1,
+        ),
+    ]
 
 
 
