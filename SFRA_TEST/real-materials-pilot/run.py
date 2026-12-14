@@ -166,11 +166,35 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
 
 
 def load_node_identity_inventory(database_path):
-    """Read only the persisted source-path/Node-ID/Content-Hash tuples."""
+    """Return a streaming digest of the persisted source-path/Node-ID/Content-Hash tuples."""
     connection = sqlite3.connect(database_path)
     try:
         connection.execute("PRAGMA query_only = ON")
-        rows = connection.execute(
+        # E1 creates this partial unique index for source-address-v1. Require
+        # it explicitly, so uniqueness is enforced by SQLite rather than by
+        # allocating a Python set containing every Node ID.
+        has_unique_node_id_index = any(
+            row[1] == "idx_nodes_node_id" and row[2] == 1 and row[4] == 1
+            for row in connection.execute("PRAGMA index_list(structural_nodes)")
+        )
+        if not has_unique_node_id_index:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory lacks its unique Node ID index"
+            )
+
+        total_rows, non_null_node_ids = connection.execute(
+            "SELECT COUNT(*), COUNT(node_id) FROM structural_nodes"
+        ).fetchone()
+        if total_rows != non_null_node_ids:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory contains missing Node IDs"
+            )
+
+        digest = hashlib.sha256()
+        digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\\0")
+        digest.update(int(total_rows).to_bytes(8, "big"))
+        observed_rows = 0
+        cursor = connection.execute(
             """
             SELECT documents.source_path, structural_nodes.node_id,
                    structural_nodes.content_hash
@@ -178,22 +202,28 @@ def load_node_identity_inventory(database_path):
             JOIN documents USING (document_pk)
             ORDER BY documents.source_path, structural_nodes.node_id
             """
-        ).fetchall()
+        )
+        for row in cursor:
+            if not all(isinstance(value, str) and value for value in row):
+                raise PilotFailure(
+                    "full-corpus E1 identity inventory contains malformed values"
+                )
+            for value in row:
+                encoded = value.encode("utf-8")
+                digest.update(len(encoded).to_bytes(8, "big"))
+                digest.update(encoded)
+            observed_rows += 1
+        if observed_rows != total_rows:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory contains unlinked or missing rows"
+            )
+        return {
+            "node_count": observed_rows,
+            "unique_node_ids": observed_rows,
+            "sha256": "sha256:" + digest.hexdigest(),
+        }
     finally:
         connection.close()
-
-    inventory = tuple(
-        (source_path, node_id, content_hash)
-        for source_path, node_id, content_hash in rows
-    )
-    if any(
-        not all(isinstance(value, str) and value for value in row)
-        for row in inventory
-    ):
-        raise PilotFailure("full-corpus E1 identity inventory contains malformed values")
-    if len({node_id for _, node_id, _ in inventory}) != len(inventory):
-        raise PilotFailure("persisted full-corpus E1 Node IDs are not unique")
-    return inventory
 
 
 def make_runtime(snapshot):
@@ -914,9 +944,10 @@ def main():
                 "source-path/Node-ID/Content-Hash inventories"
             )
         full_corpus_identity_stability = {
-            "first_node_count": len(first_inventory),
-            "second_node_count": len(second_inventory),
-            "unique_node_ids": len({node_id for _, node_id, _ in first_inventory}),
+            "first_node_count": first_inventory["node_count"],
+            "second_node_count": second_inventory["node_count"],
+            "unique_node_ids": first_inventory["unique_node_ids"],
+            "source_path_node_id_content_hash_inventory_sha256": first_inventory["sha256"],
             "source_path_node_id_content_hash_inventory_matches": True,
         }
 
