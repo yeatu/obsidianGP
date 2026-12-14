@@ -396,8 +396,8 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         state="superseded",
         value=2,
     )
-    assert cardinality_group_key_for_assignment(rejected, cardinality_one=True) is None
-    assert cardinality_group_key_for_assignment(superseded, cardinality_one=True) is None
+    assert cardinality_group_key_for_assignment(rejected, cardinality_one=True) == group_key
+    assert cardinality_group_key_for_assignment(superseded, cardinality_one=True) == group_key
     assert cardinality_group_key_for_assignment(existing, cardinality_one=False) is None
 
     # Taxonomy version is intentionally absent from the v1 target+facet group key.
@@ -406,6 +406,85 @@ def test_cardinality_one_representative_preserves_v1_value_equality_and_grouping
         changed_taxonomy,
         cardinality_one=True,
     ) == group_key
+
+
+
+def test_terminal_cardinality_representative_releases_slot_for_new_unlinked_proposal() -> None:
+    index = make_index()
+    first = assignment(
+        assignment_id=sha(b"first-proposal-id"),
+        value="artifact.kind.one",
+    )
+    first_object_sha = sha(b"first-proposal-object")
+    group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
+    assert group_key is not None
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"first-proposal-event"),
+        assignment_sha256=first_object_sha,
+        assignment_id=first["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+
+    rejected = assignment(
+        assignment_id=sha(b"rejected-assignment-id"),
+        state="rejected",
+        value="artifact.kind.one",
+    )
+    rejected_object_sha = sha(b"rejected-assignment-object")
+    index.append_assignment_event(
+        sequence=2,
+        event_sha256=sha(b"rejected-assignment-event"),
+        assignment_sha256=rejected_object_sha,
+        assignment_id=rejected["assignment_id"],
+        predecessor_assignment_id=first["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+    assert index.get_reviewed_successor_reference(first["assignment_id"]).sequence == 2
+    assert index.get_cardinality_representative(group_key).sequence == 2
+
+    objects = {
+        first_object_sha: first,
+        rejected_object_sha: rejected,
+    }
+    reopened = assignment(
+        assignment_id=sha(b"reopened-proposal-id"),
+        value="artifact.kind.two",
+    )
+    validate_cardinality_one_assignment(
+        index,
+        reopened,
+        cardinality_one=True,
+        load_assignment=lambda digest: objects[digest],
+        event_sequence=3,
+    )
+
+    reopened_object_sha = sha(b"reopened-proposal-object")
+    index.append_assignment_event(
+        sequence=3,
+        event_sha256=sha(b"reopened-proposal-event"),
+        assignment_sha256=reopened_object_sha,
+        assignment_id=reopened["assignment_id"],
+        cardinality_group_key=group_key,
+    )
+    objects[reopened_object_sha] = reopened
+    current = index.get_cardinality_representative(group_key)
+    assert current is not None
+    assert current.sequence == 3
+    assert current.assignment_sha256 == reopened_object_sha
+
+    conflicting = assignment(
+        assignment_id=sha(b"conflicting-proposal-id"),
+        value="artifact.kind.three",
+    )
+    with pytest.raises(FacetAssignmentLineageConflict, match="different active value"):
+        validate_cardinality_one_assignment(
+            index,
+            conflicting,
+            cardinality_one=True,
+            load_assignment=lambda digest: objects[digest],
+            event_sequence=4,
+        )
 
 
 def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
