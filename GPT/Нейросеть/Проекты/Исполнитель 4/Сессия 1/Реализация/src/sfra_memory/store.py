@@ -56,6 +56,7 @@ from .facet_engine import (
     validate_assignment_reopen_transition,
     validate_assignment_supersession_transition,
     validate_assignment_taxonomy_lineage,
+    validate_assignment_validity_window,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -725,8 +726,18 @@ class MemoryStore:
         except (SchemaError, ValidationError, TypeError, ValueError, RecursionError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
-        if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
-            self._validate_facet_assignment(head, record)
+        if schema_name == "facet-assignment.schema.json":
+            try:
+                # Temporal validity is part of the schema-level contract for
+                # every writer, including legacy V1 where taxonomy/review
+                # semantics are deliberately handled by a separate lineage path.
+                validate_assignment_validity_window(record)
+            except FacetValidationError:
+                raise MemorySchemaError(
+                    "record failed validation against facet-assignment.schema.json: FacetValidationError"
+                ) from None
+            if validate_facet_semantics:
+                self._validate_facet_assignment(head, record)
         return validator
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
