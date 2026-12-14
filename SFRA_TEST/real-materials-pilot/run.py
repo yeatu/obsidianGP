@@ -239,6 +239,8 @@ def load_node_identity_inventory(database_path):
                 not isinstance(source_path, str)
                 or not source_path
                 or source_path.startswith("/")
+                or re.match(r"^[A-Za-z]:", source_path) is not None
+                or "\x00" in source_path
                 or "\\" in source_path
                 or any(part in {"", ".", ".."} for part in source_path.split("/"))
                 or not isinstance(node_id, str)
