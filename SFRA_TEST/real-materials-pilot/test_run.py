@@ -586,6 +586,9 @@ def test_compare_node_identity_inventories_uses_bounded_fetchmany_batches(
             observed_batch_sizes.append(size)
             return self.cursor.fetchmany(size)
 
+        def fetchone(self):
+            return self.cursor.fetchone()
+
         def fetchall(self):
             fetchall_calls.append("fetchall")
             raise AssertionError("the pilot must not materialize a full identity inventory")
@@ -674,6 +677,29 @@ def test_compare_node_identity_inventories_rejects_malformed_identity_values(
     malformed = [("document.md", "", "sha256:" + "1" * 64)]
     _create_identity_inventory_database(first, malformed)
     _create_identity_inventory_database(second, malformed)
+
+    with pytest.raises(
+        PilotFailure,
+        match="contains malformed values",
+    ):
+        _RUNNER_NAMESPACE["compare_node_identity_inventories"](first, second)
+
+
+
+def test_compare_node_identity_inventories_rejects_null_node_id(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.sqlite3"
+    second = tmp_path / "second.sqlite3"
+    malformed = [("document.md", None, "sha256:" + "1" * 64)]
+    _create_identity_inventory_database(
+        first,
+        malformed,  # type: ignore[arg-type]
+    )
+    _create_identity_inventory_database(
+        second,
+        malformed,  # type: ignore[arg-type]
+    )
 
     with pytest.raises(
         PilotFailure,
