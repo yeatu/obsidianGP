@@ -128,10 +128,36 @@ def test_snapshot_database_hash_uses_fixed_size_reads_without_read_bytes(
         raise AssertionError("snapshot database hashing must not materialize the full file")
 
     monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    real_open = Path.open
+    read_sizes = []
+
+    class FixedReadGuard:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def read(self, size=-1):
+            read_sizes.append(size)
+            assert 0 < size <= _RUNNER_NAMESPACE["_HASH_READ_CHUNK_BYTES"]
+            return self.handle.read(size)
+
+    monkeypatch.setattr(
+        Path,
+        "open",
+        lambda path, *args, **kwargs: FixedReadGuard(real_open(path, *args, **kwargs)),
+    )
 
     assert _RUNNER_NAMESPACE["sha256_file_streaming"](database) == (
         "sha256:" + hashlib.sha256(payload).hexdigest()
     )
+    assert len(read_sizes) >= 2
+    assert all(size == _RUNNER_NAMESPACE["_HASH_READ_CHUNK_BYTES"] for size in read_sizes)
 
 
 def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
@@ -234,6 +260,59 @@ def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
         "unique_node_ids": 2,
         "sha256": "sha256:" + digest.hexdigest(),
     }
+
+
+def test_node_identity_inventory_python_heap_is_bounded_for_large_row_counts(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    import tracemalloc
+
+    database = tmp_path / "large-identity.sqlite"
+    row_count = 40_000
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_nodes_node_id
+            ON structural_nodes(node_id) WHERE node_id IS NOT NULL;
+        INSERT INTO documents(document_pk, source_path) VALUES (1, 'corpus.md');
+        """
+    )
+    connection.executemany(
+        """
+        INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
+        VALUES (?, 1, ?, ?)
+        """,
+        (
+            (index, f"node-{index:08d}", "sha256:" + f"{index:064x}")
+            for index in range(1, row_count + 1)
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    tracemalloc.start()
+    try:
+        result = _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result["node_count"] == row_count
+    assert result["unique_node_ids"] == row_count
+    # A list/tuple inventory or a Python-wide Node ID set would exceed this
+    # budget at 40k rows. This measures Python allocations, not SQLite RSS.
+    assert peak < 2 * 1024 * 1024
 
 
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
