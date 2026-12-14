@@ -938,7 +938,7 @@ def _remove_created_file_if_owned(
         pass
 
 
-def _write_new_file(
+def _write_new_file_at_dirfd(
     parent_descriptor: int,
     name: str,
     content: bytes,
@@ -1026,6 +1026,44 @@ def _write_new_file(
         if descriptor is not None:
             os.close(descriptor)
 
+
+def _write_new_file(path: str | Path, content: bytes) -> None:
+    """Compatibility wrapper for internal bundle files, using pinned dirfds."""
+    target = Path(path).expanduser()
+    name = target.name
+    if (
+        not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise CaptureError("new inbox file name or content is invalid")
+
+    root, root_descriptor = _open_inbox_directory_chain(
+        target.parent,
+        create=False,
+    )
+    created_identity: tuple[int, int] | None = None
+    try:
+        _verify_inbox_root_path(root, root_descriptor)
+        created_identity = _write_new_file_at_dirfd(
+            root_descriptor,
+            name,
+            content,
+        )
+        _verify_inbox_root_path(root, root_descriptor)
+    except CaptureError:
+        _remove_created_file_if_owned(
+            root_descriptor,
+            name,
+            created_identity,
+        )
+        raise
+    finally:
+        os.close(root_descriptor)
+
+
 def write_computation_artifact_to_inbox(
     inbox_root: str | Path,
     request: Mapping[str, Any],
@@ -1100,7 +1138,7 @@ def write_computation_artifact_to_inbox(
                 "payloads",
                 payloads_descriptor,
             )
-            created_payload_identity = _write_new_file(
+            created_payload_identity = _write_new_file_at_dirfd(
                 payloads_descriptor,
                 payload_name,
                 payload_bytes,
@@ -1136,7 +1174,7 @@ def write_computation_artifact_to_inbox(
             payloads_descriptor,
         )
         _verify_inbox_root_path(root, root_descriptor)
-        created_request_identity = _write_new_file(
+        created_request_identity = _write_new_file_at_dirfd(
             requests_descriptor,
             request_name,
             request_bytes + b"\n",
