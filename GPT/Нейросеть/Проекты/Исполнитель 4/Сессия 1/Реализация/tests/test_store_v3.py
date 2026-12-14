@@ -10122,7 +10122,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="single-cardinality facet already has a different active value",
+        match="cardinality-one value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -10159,7 +10159,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
+        match="cardinality-one value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -14041,8 +14041,9 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
     assert active_catalogue["taxonomy"]["status"] == "active"
 
     # The v1 assignment remains in the append-only catalogue. Reader must
-    # validate it against the v1 snapshot at sequence 2, then exclude it from
-    # v2 queries because its exact taxonomy reference is historical.
+    # validate it against the v1 snapshot at sequence 2, then retain it in the
+    # current projection only because the exact v1 -> v2 taxonomy edge preserves
+    # this facet's meaning and the assigned value.
     after_activation = MemoryReader(port).query_memory_records(
         [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
         states=("proposed",),
@@ -14051,8 +14052,11 @@ def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_r
         commit_sha=activated_taxonomy.commit_sha,
     )
     assert after_activation["memory_commit_sha"] == activated_taxonomy.commit_sha
-    assert after_activation["total_matches"] == 0
-    assert after_activation["family_match_counts"] == {"artifacts": 0}
+    assert after_activation["total_matches"] == 1
+    assert after_activation["family_match_counts"] == {"artifacts": 1}
+    historical_projection = after_activation["results"][0]
+    assert historical_projection["record"]["artifact_id"] == appended_artifact.logical_id
+    assert historical_projection["facet_assignments"] == [assignment_v1]
 
     assignment_v2 = _v3_assignment_with_taxonomy(
         taxonomy_v2_sha,
