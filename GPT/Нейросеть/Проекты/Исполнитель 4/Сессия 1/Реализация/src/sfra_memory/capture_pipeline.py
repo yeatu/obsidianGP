@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import stat
 import re
 import shutil
 import tempfile
@@ -503,17 +504,66 @@ def submit_capture_bundle(
         request_path = requests_dir / f"{request_id}.json"
         payload_path = payloads_dir / f"{digest}.bin"
         expected_request = canonical_json_bytes(request) + b"\n"
-        if request_path.exists() or request_path.is_symlink():
-            if request_path.is_symlink() or not request_path.is_file() or request_path.read_bytes() != expected_request:
+        try:
+            request_info = request_path.lstat()
+        except FileNotFoundError:
+            request_info = None
+        except OSError:
+            raise CaptureError("local inbox request path could not be inspected safely") from None
+
+        if request_info is not None:
+            if not stat.S_ISREG(request_info.st_mode):
                 raise CaptureError("local inbox contains a conflicting request ID")
-            if not payload_path.is_file() or payload_path.is_symlink() or payload_path.read_bytes() != payload:
+            try:
+                existing_request = _read_regular_file(
+                    request_path,
+                    root,
+                    max_bytes=MAX_REQUEST_BYTES,
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox request is unsafe or exceeds its size limit") from None
+            if existing_request != expected_request:
+                raise CaptureError("local inbox contains a conflicting request ID")
+
+            try:
+                payload_info = payload_path.lstat()
+            except FileNotFoundError:
+                payload_info = None
+            except OSError:
+                raise CaptureError("local inbox payload path could not be inspected safely") from None
+            if payload_info is None or not stat.S_ISREG(payload_info.st_mode):
+                raise CaptureError("local inbox replay is missing its exact payload bytes")
+            try:
+                existing_payload = _read_regular_file(
+                    payload_path,
+                    root,
+                    max_bytes=bytes.__len__(payload),
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox replay payload is unsafe or does not match") from None
+            if existing_payload != payload:
                 raise CaptureError("local inbox replay is missing its exact payload bytes")
             replays += 1
         else:
-            if payload_path.exists() and (
-                payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload
-            ):
-                raise CaptureError("local inbox contains a conflicting content-addressed payload")
+            try:
+                payload_info = payload_path.lstat()
+            except FileNotFoundError:
+                payload_info = None
+            except OSError:
+                raise CaptureError("local inbox payload path could not be inspected safely") from None
+            if payload_info is not None:
+                if not stat.S_ISREG(payload_info.st_mode):
+                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
+                try:
+                    existing_payload = _read_regular_file(
+                        payload_path,
+                        root,
+                        max_bytes=bytes.__len__(payload),
+                    )
+                except MemoryWriteRequestError:
+                    raise CaptureError("local inbox payload is unsafe or does not match") from None
+                if existing_payload != payload:
+                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
             pending.append((dict(request), payload))
 
     for request, payload in pending:
