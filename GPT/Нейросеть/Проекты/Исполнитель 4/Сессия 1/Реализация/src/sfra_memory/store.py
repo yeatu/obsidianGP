@@ -170,11 +170,11 @@ def _bounded_json_string_bytes(
     if maximum_bytes is None:
         return codepoints + 2
     if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
-        raise ValueError(f"{label} exceeds the configured JSON byte limit")
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     if str.isascii(value):
         size = codepoints + 2
         if size > maximum_bytes:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         return size
     size = 2
     for character in str.__iter__(value):
@@ -186,7 +186,7 @@ def _bounded_json_string_bytes(
             else 4
         )
         if width > maximum_bytes - size:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         size += width
     return size
 
@@ -308,7 +308,7 @@ def _copy_bounded_json_value(
         if maximum_bytes is None:
             return
         if amount > maximum_bytes - lower_bound_bytes:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         lower_bound_bytes += amount
 
     def copy_item(item: Any, depth: int) -> Any:
@@ -719,6 +719,8 @@ def _iter_canonical_json_bytes(
                     canonical_key = str.__str__(key)
                     items.append((canonical_key, key, child))
                     expected_by_identity[id(key)] = child
+            except MemoryStoreError:
+                raise
             except RuntimeError:
                 raise CanonicalizationError(
                     "object keys changed during canonical JSON serialization"
