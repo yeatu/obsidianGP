@@ -1026,7 +1026,7 @@ def validate_cardinality_one_assignment(
     if group_key is None:
         return
     if type(use_prior_reference) is not bool:
-        raise FacetAssignmentLineageError("explicit prior-reference flag is boolean")
+        raise FacetAssignmentLineageError("explicit prior-reference flag must be boolean")
     if prior_reference is not None and not isinstance(
         prior_reference,
         FacetAssignmentLineageReference,
@@ -1072,45 +1072,53 @@ def validate_cardinality_one_assignment(
         reference = prior_reference
     else:
         reference = index.get_cardinality_representative(group_key)
-        if reference is not None:
-            # A legacy root can point at the first record in a reviewed chain.
-            # Follow only that explicit chain; a middle node is never a valid
-            # group root because it has both a predecessor and a successor.
-            root_assignment = load_assignment(reference.assignment_sha256)
-            if not isinstance(root_assignment, Mapping):
-                raise FacetAssignmentLineageError("cardinality root assignment is invalid")
-            root_id = root_assignment.get("assignment_id")
-            if not isinstance(root_id, str):
-                raise FacetAssignmentLineageError("cardinality root assignment ID is invalid")
-            root_predecessor = root_assignment.get("supersedes")
-            root_successor = index.get_reviewed_successor_reference(root_id)
-            if root_predecessor is not None and root_successor is not None:
+    if (
+        reference is not None
+        and event_sequence is not None
+        and reference.sequence >= event_sequence
+    ):
+        raise FacetAssignmentLineageError(
+            "cardinality predecessor reference must occur before the current event"
+        )
+    if not use_prior_reference and reference is not None:
+        # A legacy root may still be anchored at the first assignment in the
+        # chain; resolve its reviewed successors before comparing the current
+        # event. The incremental audit path above intentionally skips this walk.
+        root_assignment = load_assignment(reference.assignment_sha256)
+        if not isinstance(root_assignment, Mapping):
+            raise FacetAssignmentLineageError("cardinality root assignment is invalid")
+        root_id = root_assignment.get("assignment_id")
+        if not isinstance(root_id, str):
+            raise FacetAssignmentLineageError("cardinality root assignment ID is invalid")
+        root_predecessor = root_assignment.get("supersedes")
+        root_successor = index.get_reviewed_successor_reference(root_id)
+        if root_predecessor is not None and root_successor is not None:
+            raise FacetAssignmentLineageError(
+                "cardinality root points to a middle assignment transition"
+            )
+        steps = 0
+        while root_successor is not None:
+            steps += 1
+            if steps > 300_000:
                 raise FacetAssignmentLineageError(
-                    "cardinality root points to a middle assignment transition"
+                    "legacy cardinality root successor chain exceeds the bounded transition limit"
                 )
-            steps = 0
-            while root_successor is not None:
-                steps += 1
-                if steps > 300_000:
-                    raise FacetAssignmentLineageError(
-                        "legacy cardinality root successor chain exceeds the bounded transition limit"
-                    )
-                if root_successor.sequence <= reference.sequence:
-                    raise FacetAssignmentLineageError(
-                        "cardinality successor sequence is not strictly increasing"
-                    )
-                reference = root_successor
-                prior = load_assignment(reference.assignment_sha256)
-                if not isinstance(prior, Mapping):
-                    raise FacetAssignmentLineageError(
-                        "cardinality successor assignment is invalid"
-                    )
-                prior_id = prior.get("assignment_id")
-                if not isinstance(prior_id, str):
-                    raise FacetAssignmentLineageError(
-                        "cardinality successor assignment ID is invalid"
-                    )
-                root_successor = index.get_reviewed_successor_reference(prior_id)
+            if root_successor.sequence <= reference.sequence:
+                raise FacetAssignmentLineageError(
+                    "cardinality successor sequence is not strictly increasing"
+                )
+            reference = root_successor
+            prior = load_assignment(reference.assignment_sha256)
+            if not isinstance(prior, Mapping):
+                raise FacetAssignmentLineageError(
+                    "cardinality successor assignment is invalid"
+                )
+            prior_id = prior.get("assignment_id")
+            if not isinstance(prior_id, str):
+                raise FacetAssignmentLineageError(
+                    "cardinality successor assignment ID is invalid"
+                )
+            root_successor = index.get_reviewed_successor_reference(prior_id)
 
     if reference is None:
         # The first member of a cardinality-one group must be an unlinked
