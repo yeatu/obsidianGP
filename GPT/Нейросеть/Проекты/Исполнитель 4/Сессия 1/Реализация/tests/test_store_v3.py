@@ -11788,7 +11788,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         "state": "proposed",
         "origin": "model",
         "created_at": reopened_at,
-        "value": "artifact.kind.reopened",
+        "value": "artifact.kind.two",
         "supersedes": superseded["assignment_id"],
         "review": None,
     })
@@ -11829,7 +11829,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
     ):
         legacy_reader.query_memory_records(
-            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
             states=("proposed",),
             families=("artifacts",),
             limit=10,
