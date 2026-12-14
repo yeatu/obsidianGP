@@ -471,7 +471,7 @@ def _copy_bounded_store_json(
             "exceeds the configured JSON UTF-8 byte limit" in str(exc)
             or "exceeds the configured JSON integer byte limit" in str(exc)
         ):
-            raise MemoryStoreError(size_error_message) from None
+            raise _BoundedJsonPreflightError(size_error_message) from None
         raise
 
 
