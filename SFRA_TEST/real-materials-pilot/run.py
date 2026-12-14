@@ -181,6 +181,37 @@ def load_node_identity_inventory(database_path):
             raise PilotFailure(
                 "full-corpus E1 identity inventory lacks its unique Node ID index"
             )
+        index_columns = [
+            row[2]
+            for row in connection.execute(
+                "PRAGMA index_info(idx_nodes_node_id)"
+            )
+        ]
+        if index_columns != ["node_id"]:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory index does not cover exactly the Node ID column"
+            )
+
+        # The index name/UNIQUE/PARTIAL flags do not prove its WHERE clause
+        # covers every non-NULL Node ID. Independently verify uniqueness with
+        # an ordered cursor and O(1) Python memory before using row count as
+        # the unique-ID count.
+        previous_node_id = None
+        has_previous_node_id = False
+        for (node_id,) in connection.execute(
+            """
+            SELECT node_id
+            FROM structural_nodes
+            WHERE node_id IS NOT NULL
+            ORDER BY node_id
+            """
+        ):
+            if has_previous_node_id and node_id == previous_node_id:
+                raise PilotFailure(
+                    "full-corpus E1 identity inventory contains duplicate Node IDs"
+                )
+            previous_node_id = node_id
+            has_previous_node_id = True
 
         total_rows, non_null_node_ids = connection.execute(
             "SELECT COUNT(*), COUNT(node_id) FROM structural_nodes"
