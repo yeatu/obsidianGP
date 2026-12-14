@@ -1465,14 +1465,12 @@ def test_record_writers_bound_caller_controlled_additional_object_mappings(
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    limit = 64
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", limit)
     payload = b"synthetic bounded mapping payload"
-    payload_digest = content_digest(payload).split(":", 1)[1]
     paths = [
-        f"memory/v1/interactions/chunks/{payload_digest}.bin",
-        f"memory/v1/interactions/chunks/{'1' * 64}.bin",
-        f"memory/v1/interactions/chunks/{'2' * 64}.bin",
-        f"memory/v1/interactions/chunks/{'3' * 64}.bin",
+        f"memory/v1/interactions/chunks/{index:064x}.bin"
+        for index in range(limit + 1)
     ]
 
     class OversizedAdditionalObjects(Mapping):
@@ -1516,8 +1514,8 @@ def test_record_writers_bound_caller_controlled_additional_object_mappings(
         else:
             store.append_record_v2(**arguments)
 
-    assert additional.iterated_paths == paths[:4]
-    assert additional.read_paths == paths[:3]
+    assert additional.iterated_paths == paths[:limit + 1]
+    assert additional.read_paths == paths[:limit]
     assert port.head == original_head
     assert port.commits == 0
 
