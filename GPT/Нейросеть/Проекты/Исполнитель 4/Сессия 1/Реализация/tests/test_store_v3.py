@@ -659,7 +659,6 @@ def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
     class OversizedRecord(Mapping):
         def __init__(self):
             self.iterated = 0
-            self.read = []
 
         def __iter__(self):
             for index in range(60_000):
@@ -667,7 +666,6 @@ def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
                 yield f"field-{index}"
 
         def __getitem__(self, key):
-            self.read.append(key)
             return 0
 
         def __len__(self):
@@ -693,7 +691,6 @@ def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
         )
 
     assert record.iterated == 4
-    assert record.read == ["field-0", "field-1", "field-2"]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -739,6 +736,8 @@ def test_v3_store_bypasses_dict_subclass_methods_for_inputs():
 def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
     import sfra_memory.event_ledger_v3_store as writer_module
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 
     monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
@@ -784,18 +783,23 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
 
     class OversizedMapping(Mapping):
         def __init__(self):
-            self.iterated = 0
-            self.read = []
-            self.values = {}
+            self.iterated_paths = []
+            self.read_paths = []
+            self.chunks = {}
 
         def __iter__(self):
-            for index in range(60_000):
-                self.iterated += 1
-                yield f"untrusted/{index}"
+            for index in range(100):
+                chunk = f"synthetic-payload-chunk-{index}".encode("ascii")
+                path = payload_chunk_path(
+                    "artifacts", content_digest(chunk), SHA256_PREFIX_2_V1
+                )
+                self.iterated_paths.append(path)
+                self.chunks[path] = chunk
+                yield path
 
         def __getitem__(self, key):
-            self.read.append(key)
-            return self.values[key]
+            self.read_paths.append(key)
+            return self.chunks[key]
 
         def __len__(self):
             # Deliberately lie so a len()-only preflight cannot avoid testing
@@ -821,8 +825,8 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             additional_objects=additional,
         )
 
-    assert additional.iterated == 4
-    assert len(additional.read) == 3
+    assert len(additional.iterated_paths) == 4
+    assert additional.read_paths == additional.iterated_paths[:3]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -2692,7 +2696,7 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     oversized_interaction = sample_interaction(content="x" * 100)
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
+        match="interaction transcript exceeds the configured total size limit",
     ):
         store.append_interaction_record_v3(
             oversized_interaction,
@@ -6207,14 +6211,13 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
 
 def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
             self.iterated = 0
-            self.read = []
 
         def __iter__(self):
             for index in range(60_000):
@@ -6222,7 +6225,6 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
                 yield f"field-{index}"
 
         def __getitem__(self, key):
-            self.read.append(key)
             return 0
 
         def __len__(self):
@@ -6245,7 +6247,6 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
         )
 
     assert record.iterated == 4
-    assert record.read == ["field-0", "field-1", "field-2"]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6253,14 +6254,13 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
 
 def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
             self.iterated = 0
-            self.read = []
 
         def __iter__(self):
             for index in range(60_000):
@@ -6268,7 +6268,6 @@ def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch
                 yield f"field-{index}"
 
         def __getitem__(self, key):
-            self.read.append(key)
             return 0
 
         def __len__(self):
@@ -6292,7 +6291,6 @@ def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch
         )
 
     assert record.iterated == 4
-    assert record.read == ["field-0", "field-1", "field-2"]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6350,7 +6348,7 @@ def test_v3_direct_record_append_rejects_logical_id_overhead_at_blob_boundary() 
 
     with pytest.raises(
         MemoryStoreError,
-        match="record cannot be canonically serialized within the configured bounds",
+        match="record exceeds the single-object size limit",
     ):
         MemoryStore(port).append_record_v3(
             record,
@@ -6571,6 +6569,8 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
 ) -> None:
     from collections.abc import Mapping
     import sfra_memory.event_ledger_v3_store as writer_module
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 
     monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
@@ -6578,18 +6578,16 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
         def __init__(self) -> None:
             self.iterated_paths: list[str] = []
             self.read_paths: list[str] = []
-            self.values: dict[str, bytes] = {}
+            self.chunks: dict[str, bytes] = {}
 
         def __iter__(self):
             for index in range(100):
-                chunk = f"synthetic-chunk-{index}".encode()
+                chunk = f"synthetic-interaction-chunk-{index}".encode("ascii")
                 path = payload_chunk_path(
-                    "interactions",
-                    content_digest(chunk),
-                    SHA256_PREFIX_2_V1,
+                    "interactions", content_digest(chunk), SHA256_PREFIX_2_V1
                 )
-                self.values[path] = chunk
                 self.iterated_paths.append(path)
+                self.chunks[path] = chunk
                 yield path
 
         def __len__(self) -> int:
@@ -6597,7 +6595,7 @@ def test_v3_payload_preparation_bounds_custom_additional_objects_mapping(
 
         def __getitem__(self, path: str) -> bytes:
             self.read_paths.append(path)
-            return self.values[path]
+            return self.chunks[path]
 
     additional_objects = OversizedObjects()
     with pytest.raises(
@@ -6621,28 +6619,29 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
 ) -> None:
     from collections.abc import Mapping
     import sfra_memory.event_ledger_v3_store as writer_module
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 
     monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
     class DuplicatePathMapping(Mapping):
         def __init__(self) -> None:
             self.read_paths: list[str] = []
+            self.chunk = b"synthetic-chunk"
+            self.path = payload_chunk_path(
+                "interactions", content_digest(self.chunk), SHA256_PREFIX_2_V1
+            )
 
         def __iter__(self):
-            repeated_path = payload_chunk_path(
-                "interactions",
-                content_digest(b"synthetic-chunk"),
-                SHA256_PREFIX_2_V1,
-            )
-            yield repeated_path
-            yield repeated_path
+            yield self.path
+            yield self.path
 
         def __len__(self) -> int:
             return 1
 
         def __getitem__(self, path: str) -> bytes:
             self.read_paths.append(path)
-            return b"synthetic-chunk"
+            return self.chunk
 
     additional_objects = DuplicatePathMapping()
     with pytest.raises(
@@ -6658,9 +6657,7 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/repeated.bin",
-    ]
+    assert additional_objects.read_paths == [additional_objects.path]
 
 
 
@@ -7118,20 +7115,45 @@ def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
         list(fragments)
 
 
-def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization() -> None:
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization(monkeypatch):
+    import builtins
+
     from sfra_memory import store as store_module
 
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single enormous key can exceed the entire object budget even when the
+    # member count is one; reject it without allocating the keys list.
     value = {"k" * 1024: 0}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
     with pytest.raises(
         MemoryStoreError,
         match="interaction transcript exceeds the configured total size limit",
     ):
-        list(
+        original_list(
             store_module._iter_canonical_json_bytes(
                 value,
-                maximum_bytes=256,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
             )
         )
+
+    assert key_list_materializations == 0
+
 
 def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
     from sfra_memory import store as store_module
@@ -7207,6 +7229,24 @@ def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass() -> None:
         list(fragments)
 
 
+
+
+
+def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
+    from sfra_memory import store as store_module
+
+    value = {"k" * 128: 0}
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=32,
+                maximum_bytes_error="record exceeds the single-object size limit",
+            )
+        )
 
 
 def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materialization(

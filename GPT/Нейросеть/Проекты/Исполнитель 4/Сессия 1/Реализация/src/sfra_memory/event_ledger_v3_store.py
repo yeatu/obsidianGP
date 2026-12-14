@@ -557,6 +557,7 @@ def _prepare_payload(
     # Do not materialize an unbounded dict before checking its size.
     extras: dict[str, bytes] = {}
     total_extra_bytes = 0
+    additional_object_count = 0
     if additional_objects is not None:
         try:
             # Bypass caller overrides on dict subclasses. For other Mapping
@@ -568,10 +569,11 @@ def _prepare_payload(
                 iterator = iter(additional_objects)
                 is_builtin_dict = False
             for item in iterator:
-                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                if additional_object_count >= _MAX_V3_INPUT_MAPPING_ITEMS:
                     raise MemoryStoreError(
                         "additional payload object set exceeds its hard item limit"
                     )
+                additional_object_count += 1
                 if is_builtin_dict:
                     path, chunk = item
                 else:
