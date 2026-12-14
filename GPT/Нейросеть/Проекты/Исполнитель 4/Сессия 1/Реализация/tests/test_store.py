@@ -5082,7 +5082,10 @@ def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit(
         "body": {"content": "x" * (MAX_BLOB_BYTES + 1)},
     }
 
-    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
         append(
             record,
             record_kind="knowledge_record",
