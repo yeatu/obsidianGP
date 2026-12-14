@@ -338,6 +338,49 @@ def test_path_copy_splits_keep_previous_roots_and_exact_replay_is_idempotent() -
     assert tree.page(0, 40) == [(i, digest_for(i)) for i in range(40)]
 
 
+def test_mapping_value_replacement_path_copies_only_the_selected_path() -> None:
+    keys = sorted(digest_for(number) for number in range(100))
+    entries = [
+        (key, digest_for(10_000 + position))
+        for position, key in enumerate(keys)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "mapping",
+        entries,
+        leaf_capacity=4,
+        fanout=3,
+    )
+    assert tree.height >= 3
+
+    key, old_value = entries[54]
+    replacement_value = digest_for(20_000)
+    old_root = tree.root
+    old_count = tree.root.count
+    before_nodes = len(tree.nodes)
+
+    new_root = tree._replace(old_root, key, replacement_value)
+    assert new_root != old_root
+    assert new_root.count == old_count
+    assert len(tree.nodes) > before_nodes
+
+    tree.root = new_root
+    assert tree.get(key) == replacement_value
+    assert tree.get(entries[0][0]) == entries[0][1]
+    assert tree.get(entries[-1][0]) == entries[-1][1]
+    assert tree.validate().count == old_count
+    assert tree.validate(old_root.sha256).count == old_count
+
+    unchanged_nodes = len(tree.nodes)
+    assert tree._replace(new_root, key, replacement_value) == new_root
+    assert len(tree.nodes) == unchanged_nodes
+
+    with pytest.raises(CatalogueIndexError, match="does not exist"):
+        tree._replace(new_root, digest_for(99_999), replacement_value)
+
+    assert old_value != replacement_value
+
+
+
 def test_recursive_root_split_and_path_copy_work_with_membership_tree() -> None:
     tree = PersistentBPlusTree("membership", leaf_capacity=2, fanout=3)
     for sequence in range(80):
