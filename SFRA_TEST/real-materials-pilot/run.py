@@ -971,6 +971,13 @@ def main():
             "search_budget_tokens": 1200,
             "read_budget_tokens": 1200,
         },
+        {
+            "label": "hogwarts-open-work-register",
+            "query": "Открытые вопросы и направления дальнейшей работы: магическая система и факультеты, Кубок Хогвартса, ученическая экономика, награды и школьные пространства.",
+            "expected_path": "Хоггвартс/Устройство Хогвартса.md",
+            "search_budget_tokens": 1200,
+            "read_budget_tokens": 1200,
+        },
     )
 
     # Inspect every Markdown file before E1 persistence, then confirm that
