@@ -506,6 +506,8 @@ def _iter_canonical_json_bytes(
                         id(key): child
                         for key, child in dict.items(mapping)
                     }
+                except MemoryStoreError:
+                    raise
                 except RuntimeError:
                     raise CanonicalizationError(
                         "object keys changed during canonical JSON serialization"
@@ -648,6 +650,8 @@ def _iter_canonical_json_bytes(
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
                             raise MemoryStoreError(maximum_bytes_error)
+                except MemoryStoreError:
+                    raise
                 except RuntimeError:
                     raise CanonicalizationError(
                         "object keys changed during canonical JSON serialization"
