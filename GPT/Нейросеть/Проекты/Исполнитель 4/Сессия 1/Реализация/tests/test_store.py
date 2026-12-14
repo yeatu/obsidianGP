@@ -2343,6 +2343,57 @@ def test_v1_writer_rejects_inverted_assignment_validity_before_commit() -> None:
     assert len(port.snapshots) == before_snapshots
 
 
+def test_v1_reopened_proposal_rejects_overlapping_cardinality_change_before_commit() -> None:
+    port = FakeGitDataPort()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["valid_from"] = "2026-12-09T10:00:00Z"
+    proposal["valid_until"] = "2026-12-09T12:00:00Z"
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v1-window-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    successor = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:05:00Z",
+        supersedes=proposal["assignment_id"],
+    )
+    successor["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    successor["valid_from"] = proposal["valid_from"]
+    successor["valid_until"] = proposal["valid_until"]
+    successor["assignment_id"] = logical_record_id(successor, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment proposal transition failed lineage validation",
+    ):
+        store.append_record(
+            successor,
+            record_kind="facet_assignment",
+            event_id="facet-v1-overlapping-successor-proposal",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=successor["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head == first.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
+
+
 def test_v1_supersession_must_preserve_exact_validity_window_before_commit() -> None:
     port = FakeGitDataPort()
     taxonomy_sha = seed_candidate_assignment_environment(port)

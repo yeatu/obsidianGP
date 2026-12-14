@@ -1792,7 +1792,9 @@ class MemoryStore:
             raise MemorySchemaError(
                 "facet assignment failed taxonomy, cardinality or review validation"
             ) from None
-        if assignment.get("state") not in {"confirmed", "rejected", "disputed", "superseded"}:
+        state = assignment.get("state")
+        is_proposal_successor = state == "proposed" and assignment.get("supersedes") is not None
+        if state not in {"confirmed", "rejected", "disputed", "superseded"} and not is_proposal_successor:
             return
         digests = catalogue.get("facet_assignments")
         if not isinstance(digests, list) or len(digests) > 5000:
@@ -1813,8 +1815,16 @@ class MemoryStore:
                 raise MemorySchemaError("facet review predecessor identity is invalid")
             existing.append(previous)
         try:
-            if assignment.get("state") == "superseded":
+            if state == "superseded":
                 validate_assignment_supersession_transition(
+                    assignment,
+                    existing,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                )
+            elif is_proposal_successor:
+                validate_assignment_reopen_transition(
                     assignment,
                     existing,
                     actor_type=actor_type,
@@ -1832,7 +1842,9 @@ class MemoryStore:
         except FacetValidationError:
             message = (
                 "facet assignment supersession transition failed owner/predecessor validation"
-                if assignment.get("state") == "superseded"
+                if state == "superseded"
+                else "facet assignment proposal transition failed lineage validation"
+                if is_proposal_successor
                 else "facet assignment review transition failed owner/predecessor validation"
             )
             raise MemorySchemaError(message) from None
