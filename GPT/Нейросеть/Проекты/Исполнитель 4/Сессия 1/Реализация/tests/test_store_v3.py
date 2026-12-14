@@ -14528,9 +14528,11 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
         commit_sha=appended_v3_proposal.commit_sha,
     )
     assert after_proposal["memory_commit_sha"] == appended_v3_proposal.commit_sha
-    assert after_proposal["total_matches"] == 1
-    assert after_proposal["family_match_counts"] == {"artifacts": 1}
-    assert after_proposal["results"][0]["facet_assignments"] == [assignment_v2_active]
+    # A taxonomy version boundary starts a new classification namespace.
+    # The prior v2 assignment remains in immutable history but is no longer
+    # query-effective under the v3 proposal until a v3 assignment is appended.
+    assert after_proposal["total_matches"] == 0
+    assert after_proposal["results"] == []
 
     preflight_replay_audit = audit_event_ledger_stream(
         port,
