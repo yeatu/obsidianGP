@@ -2066,14 +2066,6 @@ class MemoryReader:
             compatible = True
             for next_index in range(start_index + 1, len(taxonomy_timeline)):
                 next_entry = taxonomy_timeline[next_index]
-                # A new taxonomy version is a new classification namespace.
-                # Historical assignments are validated at their exact
-                # EventLedger sequence, but require a fresh proposal in the
-                # newer version even when facet/value semantics are unchanged.
-                # Same-version review -> active snapshots remain compatible.
-                if next_entry[4] != previous_entry[4]:
-                    compatible = False
-                    break
                 next_snapshot = load_taxonomy_snapshot(
                     next_entry[3],
                     next_entry[4],
