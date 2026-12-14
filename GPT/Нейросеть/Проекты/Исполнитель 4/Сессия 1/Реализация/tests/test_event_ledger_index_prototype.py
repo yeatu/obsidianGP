@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -7121,11 +7122,30 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     port.read_file = observe_exact_read
     port.path_scan_calls.clear()
 
-    report = audit_event_ledger_stream(
-        port,
-        exact_commit,
-        page_size=page_size,
-        scan_orphan_event_records=True,
+    if tracemalloc.is_tracing():
+        raise RuntimeError("large public-audit test requires exclusive tracemalloc ownership")
+    tracemalloc.start()
+    try:
+        report = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=page_size,
+            scan_orphan_event_records=True,
+        )
+        _current_bytes, peak_traced_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Snapshot fixture storage and Git blobs were built before tracing and are
+    # intentionally excluded. This measures only the public Auditor's Python
+    # working set while replaying 4,097/65,537 events through 64-entry pages.
+    # A materialized ledger-sized list/set of event identities would exceed
+    # this fixed ceiling; index and record reads remain page/cache bounded.
+    max_audit_working_set_bytes = 2 * 1024 * 1024
+    assert peak_traced_bytes <= max_audit_working_set_bytes, (
+        "public Auditor working set grew with the complete EventLedger: "
+        f"{event_count:,} events peaked at {peak_traced_bytes:,} bytes "
+        f"(limit {max_audit_working_set_bytes:,})"
     )
 
     assert expected_pages == (event_count + page_size - 1) // page_size
