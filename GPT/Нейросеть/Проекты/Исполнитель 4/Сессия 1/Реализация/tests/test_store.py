@@ -2311,6 +2311,38 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
 
 
 
+def test_v1_writer_rejects_inverted_assignment_validity_before_commit() -> None:
+    port = FakeGitDataPort()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = make_candidate_assignment()
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["valid_from"] = "2026-12-11T00:00:00Z"
+    assignment["valid_until"] = "2026-12-10T00:00:00Z"
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        store.append_record(
+            assignment,
+            record_kind="facet_assignment",
+            event_id="facet-v1-invalid-validity-window",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=assignment["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
 def test_v2_writer_rejects_inverted_assignment_validity_before_commit() -> None:
     port = make_v2_fake_port()
     taxonomy_sha = seed_candidate_assignment_environment(port)
