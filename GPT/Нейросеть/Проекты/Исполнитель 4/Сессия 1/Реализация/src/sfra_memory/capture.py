@@ -262,6 +262,44 @@ def _bounded_capture_json(
             finally:
                 active.remove(identity)
 
+        # Public Capture APIs accept collections.abc.Sequence, not only
+        # builtin list/tuple. Stream other Sequence implementations directly
+        # and enforce the item budget without consulting their possibly
+        # under-reported (or hostile) __len__ implementation.
+        if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
+            identity = id(item)
+            if identity in active:
+                raise CaptureError(f"{label} contains a circular JSON sequence")
+            active.add(identity)
+            try:
+                total = 2
+                if total > remaining_bytes:
+                    raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+                copied: list[Any] = []
+                iterator = iter(item)
+                while True:
+                    try:
+                        child = next(iterator)
+                    except StopIteration:
+                        break
+                    if item_count >= _MAX_CAPTURE_JSON_ITEMS:
+                        raise CaptureError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    item_count += 1
+                    if copied:
+                        total += 1
+                    normalized_child, child_size = copy_value(
+                        child,
+                        depth + 1,
+                        remaining_bytes - total,
+                    )
+                    total += child_size
+                    copied.append(normalized_child)
+                return copied, total
+            finally:
+                active.remove(identity)
+
         raise CaptureError(f"{label} contains a value that is not JSON-compatible")
 
     normalized, measured_bytes = copy_value(value, 0, maximum_bytes)
@@ -1548,6 +1586,10 @@ def build_b1_context_pack_request(
         label="B1 Context Pack",
         maximum_bytes=MAX_PAYLOAD_BYTES,
     )
+    if payload != _preflight_payload:
+        raise CaptureError(
+            "B1 Context Pack changed during producer validation"
+        )
 
     refs: list[dict[str, str]] = []
     for section, role in (("Included", "included"), ("Deferred", "deferred"), ("Known", "known")):
