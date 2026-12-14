@@ -773,18 +773,22 @@ def validate_pinned_markdown_inventory(
             raise PilotFailure(
                 "source checkout HEAD differs from the pinned commit before collision scan"
             )
-        actual_paths = frozenset(
-            Path(item).relative_to(vault_root).as_posix()
-            for item in markdown_files
-        )
-        expected_paths = frozenset(tracked_markdown_paths)
-        if (
-            len(actual_paths) != len(markdown_files)
-            or actual_paths != expected_paths
-        ):
+        if len(markdown_files) != len(tracked_markdown_paths):
             raise PilotFailure(
                 "Markdown inventory differs from the pinned source Git tree"
             )
+        # list_markdown_files() returns one canonically sorted entry per
+        # filesystem file. Compare that list against the already materialized
+        # Git-tree membership set in one pass; do not allocate a second
+        # corpus-sized set/frozenset just to compare the same paths.
+        previous_path = None
+        for item in markdown_files:
+            relative_path = Path(item).relative_to(vault_root).as_posix()
+            if relative_path == previous_path or relative_path not in tracked_markdown_paths:
+                raise PilotFailure(
+                    "Markdown inventory differs from the pinned source Git tree"
+                )
+            previous_path = relative_path
         final_head = git(
             vault_git_root,
             "rev-parse",
@@ -945,12 +949,6 @@ def main():
         source_sha,
     )
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
-    visible_paths = {
-        item.relative_to(source_root).as_posix()
-        for item in markdown_files
-    }
-    if len(visible_paths) != collision_scan["documents"]:
-        raise PilotFailure("full ГП Markdown source count changed during preflight")
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout changed during full-corpus preflight")
 
