@@ -740,7 +740,10 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
     import sfra_memory.event_ledger_v3_store as writer_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    # The outer artifact envelope has eight fields. Let it pass so this test
+    # reaches the independent caller-controlled additional-object mapping cap.
+    limit = 16
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", limit)
 
     payload = b"synthetic artifact payload"
     payload_digest = content_digest(payload)
@@ -784,22 +787,28 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
 
     class OversizedMapping(Mapping):
         def __init__(self):
-            self.iterated = 0
-            self.read = []
-            self.values = {}
+            self.iterated_paths = []
+            self.read_paths = []
+            self.chunks = {}
 
         def __iter__(self):
-            for index in range(60_000):
-                self.iterated += 1
-                yield f"untrusted/{index}"
+            for index in range(100):
+                chunk = f"synthetic-payload-chunk-{index}".encode("ascii")
+                path = payload_chunk_path(
+                    "artifacts",
+                    content_digest(chunk),
+                    SHA256_PREFIX_2_V1,
+                )
+                self.iterated_paths.append(path)
+                self.chunks[path] = chunk
+                yield path
 
         def __getitem__(self, key):
-            self.read.append(key)
-            return self.values[key]
+            self.read_paths.append(key)
+            return self.chunks[key]
 
         def __len__(self):
-            # Deliberately lie so a len()-only preflight cannot avoid testing
-            # the bounded iterator traversal.
+            # Deliberately under-report so len() cannot bypass bounded traversal.
             return 1
 
     additional = OversizedMapping()
@@ -821,8 +830,8 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             additional_objects=additional,
         )
 
-    assert additional.iterated == 4
-    assert len(additional.read) == 3
+    assert len(additional.iterated_paths) == limit + 1
+    assert additional.read_paths == additional.iterated_paths[:limit]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6298,9 +6307,9 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
 
 def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6344,9 +6353,9 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
 
 def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6718,22 +6727,23 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
     class DuplicatePathMapping(Mapping):
         def __init__(self) -> None:
             self.read_paths: list[str] = []
-
-        def __iter__(self):
-            repeated_path = payload_chunk_path(
+            self.chunk = b"synthetic-chunk"
+            self.path = payload_chunk_path(
                 "interactions",
-                content_digest(b"synthetic-chunk"),
+                content_digest(self.chunk),
                 SHA256_PREFIX_2_V1,
             )
-            yield repeated_path
-            yield repeated_path
+
+        def __iter__(self):
+            yield self.path
+            yield self.path
 
         def __len__(self) -> int:
             return 1
 
         def __getitem__(self, path: str) -> bytes:
             self.read_paths.append(path)
-            return b"synthetic-chunk"
+            return self.chunk
 
     additional_objects = DuplicatePathMapping()
     with pytest.raises(
@@ -6749,9 +6759,7 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/repeated.bin",
-    ]
+    assert additional_objects.read_paths == [additional_objects.path]
 
 
 
