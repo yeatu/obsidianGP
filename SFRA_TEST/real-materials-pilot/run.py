@@ -147,35 +147,77 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
     )
 
 
-def load_node_identity_inventory(database_path):
-    """Read only the persisted source-path/Node-ID/Content-Hash tuples."""
-    connection = sqlite3.connect(database_path)
-    try:
-        connection.execute("PRAGMA query_only = ON")
-        rows = connection.execute(
-            """
-            SELECT documents.source_path, structural_nodes.node_id,
-                   structural_nodes.content_hash
-            FROM structural_nodes
-            JOIN documents USING (document_pk)
-            ORDER BY documents.source_path, structural_nodes.node_id
-            """
-        ).fetchall()
-    finally:
-        connection.close()
+# The real-materials pilot compares two independent full-corpus E1 builds.
+# Keep only a fixed batch from each SQLite cursor in Python memory.
+_NODE_IDENTITY_INVENTORY_BATCH_SIZE = 256
 
-    inventory = tuple(
-        (source_path, node_id, content_hash)
-        for source_path, node_id, content_hash in rows
-    )
-    if any(
-        not all(isinstance(value, str) and value for value in row)
-        for row in inventory
-    ):
-        raise PilotFailure("full-corpus E1 identity inventory contains malformed values")
-    if len({node_id for _, node_id, _ in inventory}) != len(inventory):
-        raise PilotFailure("persisted full-corpus E1 Node IDs are not unique")
-    return inventory
+
+def compare_node_identity_inventories(first_database_path, second_database_path):
+    """Compare exact source-path/Node-ID/Content-Hash inventories in bounded batches.
+
+    E1 enforces a unique index on structural_nodes.node_id. Ordering by that
+    indexed column makes duplicate IDs adjacent while allowing both SQLite
+    cursors to stream without materializing the corpus or a Python set.
+    """
+    query = """
+        SELECT structural_nodes.node_id, documents.source_path,
+               structural_nodes.content_hash
+        FROM structural_nodes
+        JOIN documents USING (document_pk)
+        ORDER BY structural_nodes.node_id
+    """
+    connections = []
+    cursors = []
+    try:
+        for database_path in (first_database_path, second_database_path):
+            connection = sqlite3.connect(database_path)
+            connections.append(connection)
+            connection.execute("PRAGMA query_only = ON")
+            cursors.append(connection.execute(query))
+
+        previous_node_id = None
+        node_count = 0
+        while True:
+            first_batch = cursors[0].fetchmany(
+                _NODE_IDENTITY_INVENTORY_BATCH_SIZE
+            )
+            second_batch = cursors[1].fetchmany(
+                _NODE_IDENTITY_INVENTORY_BATCH_SIZE
+            )
+            if first_batch != second_batch:
+                raise PilotFailure(
+                    "independent full-corpus E1 builds produced different "
+                    "source-path/Node-ID/Content-Hash inventories"
+                )
+            if not first_batch:
+                break
+
+            for node_id, source_path, content_hash in first_batch:
+                if not all(
+                    isinstance(value, str) and value
+                    for value in (node_id, source_path, content_hash)
+                ):
+                    raise PilotFailure(
+                        "full-corpus E1 identity inventory contains malformed values"
+                    )
+                if node_id == previous_node_id:
+                    raise PilotFailure(
+                        "persisted full-corpus E1 Node IDs are not unique"
+                    )
+                previous_node_id = node_id
+                node_count += 1
+
+        return {
+            "first_node_count": node_count,
+            "second_node_count": node_count,
+            "unique_node_ids": node_count,
+            "source_path_node_id_content_hash_inventory_matches": True,
+        }
+    finally:
+        for cursor in cursors:
+            cursor.close()
+        for connection in connections:
+            connection.close()
 
 
 def make_runtime(snapshot):
@@ -888,19 +930,10 @@ def main():
         snapshot.verify_current()
         snapshot2.verify_current()
 
-        first_inventory = load_node_identity_inventory(first.index_result.database_path)
-        second_inventory = load_node_identity_inventory(second.index_result.database_path)
-        if first_inventory != second_inventory:
-            raise PilotFailure(
-                "independent full-corpus E1 builds produced different "
-                "source-path/Node-ID/Content-Hash inventories"
-            )
-        full_corpus_identity_stability = {
-            "first_node_count": len(first_inventory),
-            "second_node_count": len(second_inventory),
-            "unique_node_ids": len({node_id for _, node_id, _ in first_inventory}),
-            "source_path_node_id_content_hash_inventory_matches": True,
-        }
+        full_corpus_identity_stability = compare_node_identity_inventories(
+            first.index_result.database_path,
+            second.index_result.database_path,
+        )
 
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
         counts = get_database_summary(first.index_result.database_path)
