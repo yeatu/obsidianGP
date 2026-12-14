@@ -1968,7 +1968,7 @@ class MemoryStore:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
         candidate = _copy_bounded_json_value(
-            taxonomy,
+            _copy_bounded_write_mapping(taxonomy, label="taxonomy"),
             label="taxonomy",
             maximum_bytes=MAX_BLOB_BYTES,
         )
