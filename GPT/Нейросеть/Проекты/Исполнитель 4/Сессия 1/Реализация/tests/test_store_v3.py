@@ -740,7 +740,10 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
     from sfra_memory.canonical import content_digest
     from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 16)
+    # Let the outer record envelope (eight fields) pass, then exercise the
+    # same shared hard limit on the caller-controlled additional-object map.
+    limit = 16
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", limit)
 
     payload = b"synthetic artifact payload"
     payload_digest = content_digest(payload)
@@ -789,15 +792,13 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             self.chunks = {}
 
         def __iter__(self):
-            for index in range(60_000):
-                self.iterated += 1
-                chunk = f"untrusted-{index}".encode("ascii")
+            for index in range(100):
+                chunk = f"synthetic-payload-chunk-{index}".encode("ascii")
                 path = payload_chunk_path(
-                    "artifacts",
-                    content_digest(chunk),
-                    SHA256_PREFIX_2_V1,
+                    "artifacts", content_digest(chunk), SHA256_PREFIX_2_V1
                 )
-                self.values[path] = chunk
+                self.iterated_paths.append(path)
+                self.chunks[path] = chunk
                 yield path
 
         def __getitem__(self, key):
@@ -828,8 +829,8 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             additional_objects=additional,
         )
 
-    assert additional.iterated == 17
-    assert len(additional.read) == 16
+    assert len(additional.iterated_paths) == limit + 1
+    assert additional.read_paths == additional.iterated_paths[:limit]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6218,9 +6219,9 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
 
 def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6262,9 +6263,9 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
 
 def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
