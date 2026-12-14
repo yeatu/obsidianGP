@@ -203,7 +203,7 @@ def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
         ("z-last.md", "node-z", "sha256:" + "0" * 63 + "1"),
     )
     digest = hashlib.sha256()
-    digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\\0")
+    digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\0")
     digest.update(len(rows).to_bytes(8, "big"))
     for row in rows:
         for value in row:
