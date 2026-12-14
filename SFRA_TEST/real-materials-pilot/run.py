@@ -494,6 +494,61 @@ def extract_json_section(comment, heading):
     return json.loads(encoded)
 
 
+def require_expected_search_content(
+    case_label,
+    candidate,
+    projected_items,
+    expected_heading=None,
+    expected_bullet_count=None,
+):
+    """Require the returned W1 node to contain the requested source section."""
+    if expected_heading is None and expected_bullet_count is None:
+        return None
+    if expected_heading is not None:
+        if expected_heading not in candidate.heading_path:
+            raise PilotFailure(
+                case_label + ": retrieved node is not under expected heading "
+                + expected_heading
+            )
+        projected_heading_items = [
+            item for item in projected_items
+            if expected_heading in item.get("heading_path", [])
+        ]
+        if not projected_heading_items:
+            raise PilotFailure(
+                case_label + ": W1 projection omitted expected heading "
+                + expected_heading
+            )
+    else:
+        projected_heading_items = projected_items
+
+    def bullet_count(raw_text):
+        return sum(
+            1 for line in raw_text.splitlines()
+            if line.startswith("- ")
+        )
+
+    if expected_bullet_count is not None:
+        actual = bullet_count(candidate.raw_text)
+        if actual != expected_bullet_count:
+            raise PilotFailure(
+                case_label + ": expected "
+                + str(expected_bullet_count) + " task bullets, got " + str(actual)
+            )
+        for item in projected_heading_items:
+            if bullet_count(item.get("raw_text", "")) != expected_bullet_count:
+                raise PilotFailure(
+                    case_label + ": W1 projection did not expose the complete task list"
+                )
+    return {
+        "heading_path": list(candidate.heading_path),
+        "task_bullet_count": (
+            bullet_count(candidate.raw_text)
+            if expected_bullet_count is not None else None
+        ),
+    }
+
+
 def require_target_in_search_pack(
     case_label,
     target_in_context_pack,
@@ -710,6 +765,13 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             bool(projected_target),
             search_projection.get("content_status"),
         )
+        expected_content = require_expected_search_content(
+            spec["label"],
+            candidate,
+            projected_target,
+            expected_heading=spec.get("expected_heading"),
+            expected_bullet_count=spec.get("expected_bullet_count"),
+        )
         for item in search_projection.get("items", []):
             if sha256_text(item["raw_text"]) != item["content_hash"]:
                 raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
@@ -768,6 +830,8 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "deferred": len(search_result.context_pack.get("Deferred", [])),
             "stable_node_id_on_fresh_build": stable,
             "relevance_tier": candidate.relevance_tier,
+            "matched_heading_path": expected_content["heading_path"],
+            "expected_task_bullet_count": expected_content["task_bullet_count"],
             "search_budget_tokens": spec.get("search_budget_tokens", 6000),
             "read_budget_tokens": spec.get("read_budget_tokens", 6000),
             "search_comment_bytes": len(search_comment.encode("utf-8")),
@@ -975,6 +1039,8 @@ def main():
             "label": "hogwarts-open-work-register",
             "query": "Открытые вопросы и направления дальнейшей работы: магическая система и факультеты, Кубок Хогвартса, ученическая экономика, награды и школьные пространства.",
             "expected_path": "Хоггвартс/Устройство Хогвартса.md",
+            "expected_heading": "7. Открытые вопросы и направления дальнейшей работы",
+            "expected_bullet_count": 21,
             "search_budget_tokens": 1200,
             "read_budget_tokens": 1200,
         },
