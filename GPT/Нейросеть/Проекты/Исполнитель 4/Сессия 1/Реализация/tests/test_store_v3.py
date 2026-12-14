@@ -739,7 +739,10 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
     from sfra_memory.canonical import content_digest
     from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    # Let the outer record envelope (eight fields) pass, then exercise the
+    # same shared hard limit on the caller-controlled additional-object map.
+    limit = 16
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", limit)
 
     payload = b"synthetic artifact payload"
     payload_digest = content_digest(payload)
@@ -825,8 +828,8 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             additional_objects=additional,
         )
 
-    assert len(additional.iterated_paths) == 4
-    assert additional.read_paths == additional.iterated_paths[:3]
+    assert len(additional.iterated_paths) == limit + 1
+    assert additional.read_paths == additional.iterated_paths[:limit]
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
