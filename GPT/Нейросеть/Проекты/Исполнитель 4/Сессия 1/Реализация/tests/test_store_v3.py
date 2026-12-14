@@ -791,14 +791,14 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
         def __iter__(self):
             for index in range(60_000):
                 self.iterated += 1
-                chunk = f"untrusted-{index}".encode()
-                    path = payload_chunk_path(
-                        "artifacts",
-                        content_digest(chunk),
-                        SHA256_PREFIX_2_V1,
-                    )
-                    self.values[path] = chunk
-                    yield path
+                chunk = f"untrusted-{index}".encode("ascii")
+                path = payload_chunk_path(
+                    "artifacts",
+                    content_digest(chunk),
+                    SHA256_PREFIX_2_V1,
+                )
+                self.values[path] = chunk
+                yield path
 
         def __getitem__(self, key):
             self.read.append(key)
