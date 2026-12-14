@@ -3475,9 +3475,6 @@ class MemoryReader:
                     raise MemoryReadError("interaction facet assignment target does not match its interaction")
                 item["facet_assignments"].append(assignment)
 
-        if candidate_v2:
-            taxonomy = self._query_taxonomy_by_head.get(head, taxonomy)
-
         selected = [
             item for item in records
             if (session_id is None or item["record"].get("session_id") == session_id)
@@ -3541,6 +3538,8 @@ class MemoryReader:
             candidate_v2_assignment_items=candidate_v2_assignment_items,
             taxonomy=taxonomy,
         )
+        if catalogue.get("format") == "sfra.memory.catalogue.v2":
+            taxonomy = self._query_taxonomy_by_head.get(head, taxonomy)
         selected = filter_candidates_by_facets(
             records,
             required_facets,
