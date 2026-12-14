@@ -1119,6 +1119,17 @@ def append_record_v3(
                     if isinstance(additional_objects, dict):
                         # Bypass a dict subclass's caller-controlled __len__.
                         has_additional_objects = dict.__len__(additional_objects) > 0
+                        if (
+                            not has_additional_objects
+                            and type(additional_objects) is not dict
+                        ):
+                            # An empty dict subclass can still expose virtual keys
+                            # through an overridden Mapping iterator.
+                            iterator = iter(additional_objects)
+                            sentinel = object()
+                            has_additional_objects = (
+                                next(iterator, sentinel) is not sentinel
+                            )
                     else:
                         # Mapping.__len__ is caller-controlled. Inspect at most
                         # one yielded key because any extra object is forbidden.
