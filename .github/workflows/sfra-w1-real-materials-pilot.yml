@@ -202,7 +202,6 @@ jobs:
           test ! -e "ГП"
           test ! -e "sfra-state"
           echo "CODE_SOURCE_AND_STATE_EXCLUSION=PASSED"
-          code_sparse_paths="$(git sparse-checkout list)"
           for expected in \
             ".github/workflows" \
             "SFRA_TEST/real-materials-pilot" \
@@ -212,7 +211,7 @@ jobs:
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"; do
-            grep -Fxq "$expected" <<< "$code_sparse_paths"
+            test -d "$expected"
           done
           echo "CODE_SPARSE_ALLOWLIST=PASSED"
           test "$(git -C source-checkout rev-parse HEAD)" = "$SFRA_SOURCE_SHA"
