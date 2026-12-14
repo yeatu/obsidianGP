@@ -336,7 +336,7 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
 
 
 def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
-    from sfra_memory import store as store_module
+    from sfra_memory import event_ledger_v3_store as writer_module
 
     port = _candidate_port()
     original_head = port.head
@@ -345,9 +345,7 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
     entry["content"] = "x" * 300_000
     entries = [entry]
     interaction["entries"] = entries
-    original_entries_encoder = (
-        store_module._iter_candidate_v3_interaction_entries_json
-    )
+    original_encoder = writer_module._iter_canonical_json_bytes
     calls = 0
 
     def mutate_real_entry_between_passes(value, **kwargs):
@@ -358,11 +356,11 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
                 # Mutate the actual builtin dict after the identity pass and
                 # before chunk construction, without changing encoded length.
                 entry["content"] = "y" * len(entry["content"])
-        yield from original_entries_encoder(value, **kwargs)
+        yield from original_encoder(value, **kwargs)
 
     monkeypatch.setattr(
-        store_module,
-        "_iter_candidate_v3_interaction_entries_json",
+        writer_module,
+        "_iter_canonical_json_bytes",
         mutate_real_entry_between_passes,
     )
 
