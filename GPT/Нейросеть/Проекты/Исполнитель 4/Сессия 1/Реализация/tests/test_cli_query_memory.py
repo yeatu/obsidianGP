@@ -216,6 +216,25 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
     assert output.err == ""
 
 
+def test_facet_query_clis_reject_timezone_naive_as_of_before_github(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "read-token")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("invalid as_of must fail before GitHub access")
+
+    monkeypatch.setattr(cli, "GitHubGitDataPort", forbidden)
+    cases = [
+        ("query-artifacts", "SFRA_MEMORY_ARTIFACT_QUERY_FAILED"),
+        ("query-knowledge", "SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED"),
+        ("query-memory", "SFRA_MEMORY_COMBINED_QUERY_FAILED"),
+    ]
+    for command, expected_error in cases:
+        assert cli.main([command, "--as-of", "2026-12-10T00:00:00"]) == 1
+        output = capsys.readouterr()
+        assert expected_error in output.err
+        assert output.out == ""
+
+
 def test_query_memory_cli_requires_explicit_facet_filter(monkeypatch, capsys):
     monkeypatch.setenv("GITHUB_TOKEN", "read-token")
 
