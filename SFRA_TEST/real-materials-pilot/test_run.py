@@ -703,7 +703,9 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     indexer.__path__ = []
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
     indexer.read_vault_markdown_file = lambda _root, _path: "# one\\n"
-    indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "final-node-id"}
+    indexer.source_address_node_ids = lambda _namespace, _parsed: {
+        "one": "sha256:" + "b" * 64
+    }
     identity = ModuleType("sfra_indexer.identity")
     identity.deterministic_node_id = lambda _namespace, _node: "base-node-id"
     indexer.identity = identity
@@ -719,7 +721,10 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
 
     assert result["documents"] == 1
     assert result["nodes"] == 1
-    assert result["final_unique_node_ids"] == 1
+    assert result["base_address_duplicate_count"] == 0
+    assert result["disambiguated_node_count"] == 0
+    assert result["colliding_documents"] == []
+    assert "final_unique_node_ids" not in result
 
 
 def test_list_markdown_files_rejects_parent_traversal_before_absolute(
