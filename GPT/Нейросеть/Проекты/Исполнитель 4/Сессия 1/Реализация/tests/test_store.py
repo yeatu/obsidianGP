@@ -5094,7 +5094,7 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
         store_module._MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES + 1
     )
 
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         MemoryStore(port).append_interaction_record(
             record,
             event_id="bounded-copy-preflight-oversized-transcript",
