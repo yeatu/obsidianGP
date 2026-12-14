@@ -205,6 +205,15 @@ def _copy_bounded_write_mapping(
     return copied
 
 
+def _copy_bounded_record_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Shallow-copy the record envelope before inspecting special nested fields.
+
+    High-level Interaction and Artifact writers must validate caller-owned
+    transcript lists, entry objects and payload metadata mappings before the
+    recursive JSON normalizer turns subclasses into builtin containers.
+    """
+    return _copy_bounded_write_mapping(value, label="record")
+
 
 _MAX_WRITE_JSON_DEPTH = 64
 # The iterative streaming encoder has the same input nesting contract as the
