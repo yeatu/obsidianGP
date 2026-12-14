@@ -650,8 +650,13 @@ def _append_args(
 
 
 
-def test_v3_store_bounds_caller_record_mapping_before_copying():
+def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -687,7 +692,7 @@ def test_v3_store_bounds_caller_record_mapping_before_copying():
             target_type="interaction",
         )
 
-    assert record.iterated == 50_001
+    assert record.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6205,8 +6210,11 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
+def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6239,14 +6247,17 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying():
             created_at="2026-12-11T12:00:00Z",
         )
 
-    assert record.iterated == 50_001
+    assert record.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
 
 
-def test_v3_high_level_artifact_bounds_record_mapping_before_copying():
+def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6280,7 +6291,7 @@ def test_v3_high_level_artifact_bounds_record_mapping_before_copying():
             created_at="2026-12-11T12:00:00Z",
         )
 
-    assert record.iterated == 50_001
+    assert record.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
