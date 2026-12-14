@@ -16,6 +16,29 @@ list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
 
+
+def test_current_owner_pilot_pr_is_admitted_only_with_read_only_source_guards():
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow_path = (
+        repository_root
+        / ".github"
+        / "workflows"
+        / "sfra-w1-real-materials-pilot.yml"
+    )
+    workflow = workflow_path.read_text(encoding="utf-8")
+
+    assert "github.event.pull_request.number == 505" in workflow
+    assert "github.event.pull_request.number == 1224" in workflow
+    assert "github.event.pull_request.base.ref == 'main'" in workflow
+    assert "github.event.pull_request.head.repo.full_name == 'yeatu/obsidianGP'" in workflow
+    assert "permissions: {}" in workflow
+    assert "contents: read" in workflow
+    assert "persist-credentials: false" in workflow
+    assert "pull_request.base.sha" in workflow
+    assert 'sparse-checkout: |\\n            ГП/' in workflow
+    assert 'test ! -e "sfra-state"' in workflow
+    assert "TemporaryDirectory(prefix=\"sfra-real-materials-pilot-\")" in _RUNNER.read_text(encoding="utf-8")
+
 def test_pilot_rejects_markdown_outside_the_pinned_git_inventory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
