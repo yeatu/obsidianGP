@@ -1259,7 +1259,8 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
     import sfra_memory.capture as capture_module
     from sfra_memory.capture import CaptureError, build_computation_artifact_request
 
-    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 64)
+    # Leave room for source_binding; the producer value alone exceeds this cap.
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 256)
 
     class UntrustedUnicode(str):
         def __len__(self) -> int:
@@ -1278,7 +1279,7 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
             source_binding=_source_binding(),
             producer={
                 "component": "fixture",
-                "version": UntrustedUnicode("é" * 20),
+                "version": UntrustedUnicode("é" * 140),
             },
             payload_bytes=b"small payload",
             media_type="application/octet-stream",
