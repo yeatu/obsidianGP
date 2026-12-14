@@ -86,7 +86,17 @@ def _artifact(kind, component, version, node_id, node_hash, snapshot_id, refs=()
     return record, content_digest(raw), raw
 
 
-def _assignment(taxonomy, artifact, facet_id, value, state, marker):
+def _assignment(
+    taxonomy,
+    artifact,
+    facet_id,
+    value,
+    state,
+    marker,
+    *,
+    valid_from=None,
+    valid_until=None,
+):
     assignment = {
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
@@ -107,8 +117,8 @@ def _assignment(taxonomy, artifact, facet_id, value, state, marker):
         "origin": "reviewer" if state == "confirmed" else "model",
         "confidence": 1.0 if state == "confirmed" else 0.8,
         "created_at": "2026-12-09T12:00:00Z",
-        "valid_from": None,
-        "valid_until": None,
+        "valid_from": valid_from,
+        "valid_until": valid_until,
         "supersedes": None,
         "evidence": [{
             "evidence_type": "human_review" if state == "confirmed" else "rule",
@@ -130,7 +140,14 @@ def _assignment(taxonomy, artifact, facet_id, value, state, marker):
 
 
 class ArtifactFacetPort:
-    def __init__(self, *, orphan_assignment=False, mismatched_artifact_content=False):
+    def __init__(
+        self,
+        *,
+        orphan_assignment=False,
+        mismatched_artifact_content=False,
+        b1_valid_from=None,
+        b1_valid_until=None,
+    ):
         self.files = {}
         taxonomy = _taxonomy()
         taxonomy_raw = canonical_json_bytes(taxonomy)
@@ -169,6 +186,8 @@ class ArtifactFacetPort:
             "artifact.context.detail.index",
             "confirmed",
             "b1-confirmed",
+            valid_from=b1_valid_from,
+            valid_until=b1_valid_until,
         )
         e2_assignment, e2_assignment_digest, e2_assignment_raw = _assignment(
             taxonomy,
@@ -322,3 +341,36 @@ def test_artifact_facet_query_fails_closed_on_payload_hash_mismatch():
         reader.query_artifacts(
             required_facets=[{"facet_id": "artifact.domain"}],
         )
+
+
+def test_artifact_facet_query_applies_half_open_validity_at_as_of():
+    reader = MemoryReader(ArtifactFacetPort(
+        b1_valid_from="2026-12-10T00:00:00Z",
+        b1_valid_until="2026-12-11T00:00:00Z",
+    ))
+    required = [{
+        "facet_id": "artifact.domain.context.detail",
+        "value": "artifact.context.detail.index",
+    }]
+
+    before_start = reader.query_artifacts(
+        required_facets=required,
+        states=("confirmed",),
+        as_of="2026-12-09T23:59:59Z",
+    )
+    at_start = reader.query_artifacts(
+        required_facets=required,
+        states=("confirmed",),
+        as_of="2026-12-10T00:00:00Z",
+    )
+    at_end = reader.query_artifacts(
+        required_facets=required,
+        states=("confirmed",),
+        as_of="2026-12-11T00:00:00Z",
+    )
+
+    assert before_start == []
+    assert len(at_start) == 1
+    assert at_start[0]["record"]["artifact_kind"] == "b1_context_pack"
+    assert at_start[0]["facet_assignments"][0]["valid_from"] == "2026-12-10T00:00:00Z"
+    assert at_end == []
