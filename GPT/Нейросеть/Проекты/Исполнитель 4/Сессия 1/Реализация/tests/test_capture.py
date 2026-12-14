@@ -972,6 +972,71 @@ def test_write_to_inbox_rejects_parent_directory_swap_before_file_creation(
     assert not (inbox / "payloads" / payload_name).exists()
 
 
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_write_to_inbox_removes_request_when_payload_directory_is_detached_during_request_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: str,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    if not capture_module._SUPPORTS_OPEN_DIR_FD:
+        pytest.skip("descriptor-relative no-follow directory opens are unavailable")
+
+    payload = b"late payload directory swap regression"
+    request = build_computation_artifact_request(
+        request_id=f"late-payload-swap-{replacement}",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    inbox = tmp_path / "inbox"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    held_directory = tmp_path / "payloads-held"
+    request_name = f"{request['request_id']}.json"
+    real_open = os.open
+    swapped = False
+
+    def replace_payload_directory_before_request_open(
+        path,
+        flags,
+        mode=0o777,
+        *,
+        dir_fd=None,
+    ):
+        nonlocal swapped
+        if path == request_name and dir_fd is not None and not swapped:
+            swapped = True
+            (inbox / "payloads").rename(held_directory)
+            if replacement == "symlink":
+                (inbox / "payloads").symlink_to(
+                    outside,
+                    target_is_directory=True,
+                )
+            else:
+                (inbox / "payloads").mkdir()
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(
+        capture_module.os,
+        "open",
+        replace_payload_directory_before_request_open,
+    )
+
+    with pytest.raises(CaptureError, match="inbox directory changed"):
+        write_computation_artifact_to_inbox(inbox, request, payload)
+
+    payload_name = Path(request["payload_ref"]["path"]).name
+    assert swapped is True
+    assert not (inbox / "requests" / request_name).exists()
+    assert not (outside / payload_name).exists()
+    assert not (inbox / "payloads" / payload_name).exists()
+    assert not (held_directory / payload_name).exists()
+
+
 def test_batch_preview_caps_custom_sequence_without_trusting_its_length(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
