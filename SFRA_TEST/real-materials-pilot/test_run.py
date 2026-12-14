@@ -217,8 +217,8 @@ def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
             VALUES (1, 'z-last.md'), (2, 'a-first.md');
         INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
             VALUES
-                (1, 1, 'node-a', 'sha256:' || printf('%064d', 1)),
-                (2, 2, 'node-z', 'sha256:' || printf('%064d', 2));
+                (1, 1, 'node_' || printf('%064d', 1), 'sha256:' || printf('%064d', 1)),
+                (2, 2, 'node_' || printf('%064d', 2), 'sha256:' || printf('%064d', 2));
         """
     )
     plan = connection.execute(
@@ -271,8 +271,8 @@ def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
     # The digest is ordered by the verified unique Node ID index, not by
     # source path. These fixtures deliberately make the two orders disagree.
     rows = (
-        ("z-last.md", "node-a", "sha256:" + "0" * 63 + "1"),
-        ("a-first.md", "node-z", "sha256:" + "0" * 63 + "2"),
+        ("z-last.md", "node_" + "0" * 63 + "1", "sha256:" + "0" * 63 + "1"),
+        ("a-first.md", "node_" + "0" * 63 + "2", "sha256:" + "0" * 63 + "2"),
     )
     digest = hashlib.sha256()
     digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\0")
@@ -324,7 +324,7 @@ def test_node_identity_inventory_python_heap_is_bounded_for_large_row_counts(
         VALUES (?, 1, ?, ?)
         """,
         (
-            (index, f"node-{index:08d}", "sha256:" + f"{index:064x}")
+            (index, f"node_{index:064x}", "sha256:" + f"{index:064x}")
             for index in range(1, row_count + 1)
         ),
     )
@@ -392,12 +392,12 @@ def test_node_id_collision_preflight_bounds_python_heap_across_many_documents(
         # The first two nodes deliberately collide within each document. The
         # source-address resolver disambiguates them using their source path.
         if node.local_key.endswith("#node-000") or node.local_key.endswith("#node-001"):
-            return "sha256:" + "a" * 64
-        return "sha256:" + hashlib.sha256(node.local_key.encode("utf-8")).hexdigest()
+            return "node_" + "a" * 64
+        return "node_" + hashlib.sha256(node.local_key.encode("utf-8")).hexdigest()
 
     def source_address_node_ids(namespace, parsed):
         return {
-            node.local_key: "sha256:" + hashlib.sha256(
+            node.local_key: "node_" + hashlib.sha256(
                 (namespace + "/" + node.local_key).encode("utf-8")
             ).hexdigest()
             for node in parsed.nodes
@@ -709,10 +709,10 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
     indexer.read_vault_markdown_file = lambda _root, _path: "# one\\n"
     indexer.source_address_node_ids = lambda _namespace, _parsed: {
-        "one": "sha256:" + "b" * 64
+        "one": "node_" + "b" * 64
     }
     identity = ModuleType("sfra_indexer.identity")
-    identity.deterministic_node_id = lambda _namespace, _node: "base-node-id"
+    identity.deterministic_node_id = lambda _namespace, _node: "node_" + "c" * 64
     indexer.identity = identity
     monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
     monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
@@ -842,6 +842,7 @@ def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -
         ("narrow-index-predicate", "lacks its canonical unique Node ID index"),
         ("null-node-id", "contains missing Node IDs"),
         ("malformed-content-hash", "contains malformed values"),
+        ("malformed-node-id", "contains malformed values"),
         ("unsafe-source-path", "contains malformed values"),
         ("drive-prefixed-source-path", "contains malformed values"),
         ("nul-source-path", "contains malformed values"),
@@ -898,9 +899,9 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
             [(1, "first.md"), (2, "second.md")],
         )
         duplicate_node_id = (
-            "node_valid"
+            "node_" + "a" * 64
             if mutation == "wrong-index-column"
-            else "outside_narrow_index"
+            else "node_" + "b" * 64
         )
         connection.executemany(
             "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
@@ -921,7 +922,11 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
             "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
             (1, source_path),
         )
-        node_id = None if mutation == "null-node-id" else "node_valid"
+        node_id = (
+            None if mutation == "null-node-id"
+            else "not-a-canonical-node-id" if mutation == "malformed-node-id"
+            else "node_" + "a" * 64
+        )
         connection.execute(
             "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
             "VALUES (1, ?, ?, ?)",
