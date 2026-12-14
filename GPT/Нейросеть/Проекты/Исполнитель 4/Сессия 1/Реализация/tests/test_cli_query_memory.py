@@ -10,6 +10,7 @@ def _query_result(memory_sha="b" * 40):
         "format": "sfra.memory.query-result.v1",
         "memory_branch": "sfra-memory",
         "memory_commit_sha": memory_sha,
+        "as_of": "2026-12-10T00:00:00Z",
         "taxonomy_id": "sfra.core",
         "taxonomy_version": 2,
         "match_mode": "all",
@@ -148,11 +149,13 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
         "--family", "interactions",
         "--family", "artifacts",
         "--limit", "20",
+        "--as-of", "2026-12-10T00:00:00Z",
     ]) == 0
 
     output = capsys.readouterr()
     report = json.loads(output.out)
     assert report["memory_commit_sha"] == "b" * 40
+    assert report["as_of"] == "2026-12-10T00:00:00Z"
     assert report["taxonomy"] == {"taxonomy_id": "sfra.core", "version": 2}
     assert report["families"] == ["knowledge", "interactions", "artifacts"]
     assert report["match_count"] == 3
@@ -175,6 +178,7 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
     assert report["results"][2]["artifact_kind"] == "b1_context_pack"
     assert observed["branch"] == "sfra-memory"
     assert observed["query"]["commit_sha"] == "b" * 40
+    assert observed["query"]["as_of"] == "2026-12-10T00:00:00Z"
     assert observed["query"]["families"] == ("knowledge", "interactions", "artifacts")
     assert observed["query"]["states"] == ("proposed",)
     assert observed["query"]["limit"] == 20
