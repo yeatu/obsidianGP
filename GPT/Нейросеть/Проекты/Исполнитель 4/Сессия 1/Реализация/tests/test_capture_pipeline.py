@@ -193,3 +193,53 @@ def test_submit_replay_uses_bounded_no_follow_reader_for_existing_files(
                for name, limit in observed)
     assert any(name.endswith(".bin") and limit == len(b"bounded-payload")
                for name, limit in observed)
+
+
+
+def test_stage_bundle_rejects_aggregate_payload_limit_before_creating_output(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as pipeline_module
+
+    monkeypatch.setattr(pipeline_module, "_MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
+    artifacts = [
+        _artifact("aggregate-stage-one", "E1", "other", b"123456"),
+        _artifact("aggregate-stage-two", "E2", "other", b"abcdef"),
+    ]
+    output = tmp_path / "oversized-aggregate"
+    with pytest.raises(CaptureError, match="aggregate payload size limit"):
+        stage_capture_bundle(output, artifacts)
+    assert not output.exists()
+
+
+def test_submit_bundle_rejects_aggregate_payload_limit_before_inbox_writes(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as pipeline_module
+
+    artifacts = [
+        _artifact("aggregate-submit-one", "E1", "other", b"123456"),
+        _artifact("aggregate-submit-two", "E2", "other", b"abcdef"),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    inbox = tmp_path / "inbox"
+
+    monkeypatch.setattr(pipeline_module, "_MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
+    observed_limits: list[int] = []
+    original_reader = pipeline_module._read_regular_file
+
+    def recording_reader(path, root, *, max_bytes):
+        if Path(path).suffix == ".bin":
+            observed_limits.append(max_bytes)
+        return original_reader(path, root, max_bytes=max_bytes)
+
+    monkeypatch.setattr(pipeline_module, "_read_regular_file", recording_reader)
+
+    with pytest.raises(CaptureError, match="aggregate payload size limit"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert observed_limits == [10, 4]
+    assert not inbox.exists()
