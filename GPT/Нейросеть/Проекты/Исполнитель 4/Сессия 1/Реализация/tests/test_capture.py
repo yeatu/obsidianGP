@@ -457,6 +457,61 @@ def test_digest_refs_deduplicates_linearly_after_normalizing_hostile_strings() -
     assert all(type(value) is str for value in result)
 
 
+def test_reference_helpers_accept_custom_sequences_without_calling_len() -> None:
+    from collections.abc import Sequence
+    from sfra_memory.capture import _digest_refs, _node_refs
+
+    class OpaqueSequence(Sequence):
+        def __init__(self, values):
+            self.values = values
+
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, index):
+            if index >= len(self.values):
+                raise IndexError
+            return self.values[index]
+
+    digest = "sha256:" + "a" * 64
+    refs = OpaqueSequence([
+        {"node_id": "node-1", "content_hash": digest},
+    ])
+
+    assert _node_refs(refs) == [{"node_id": "node-1", "content_hash": digest}]
+    assert _digest_refs(OpaqueSequence([digest]), "interaction_refs") == [digest]
+
+
+def test_digest_refs_bounds_underreported_custom_sequence_with_one_lookahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_JSON_ITEMS", 2)
+
+    class UnderreportedSequence(Sequence):
+        def __init__(self):
+            self.read = 0
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index >= 5:
+                raise IndexError
+            self.read += 1
+            return "sha256:" + f"{index:064x}"
+
+    supplied = UnderreportedSequence()
+    with pytest.raises(CaptureError, match="configured JSON item-count limit"):
+        capture_module._digest_refs(supplied, "interaction_refs")
+
+    # One extra value is consumed to prove that the caller sequence exceeded
+    # the cap; enumeration stops immediately after that bounded look-ahead.
+    assert supplied.read == 3
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
