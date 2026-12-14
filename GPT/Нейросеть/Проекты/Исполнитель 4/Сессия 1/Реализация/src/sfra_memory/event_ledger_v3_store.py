@@ -42,6 +42,7 @@ from .event_ledger import (
     _EVENT_TYPES_BY_RECORD_KIND,
     _TAXONOMY_SNAPSHOT_RE,
     EventLedgerIndexError,
+    _build_taxonomy_facet_index,
     _strict_json_object,
     _validated_event_record,
     event_id_key,
@@ -75,7 +76,10 @@ from .github_gitdata import (
 )
 from .facet_engine import (
     FacetValidationError,
+    validate_assignment_reopen_transition,
     validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
+    validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
     validate_taxonomy_activation_preserves_review_snapshot,
 )
@@ -150,6 +154,13 @@ _KIND_METADATA = {
         None,
     ),
 }
+
+
+def _is_entity_or_relation_record_kind(value: Any) -> bool:
+    """Recognize only plain typed Registry discriminators from untrusted JSON."""
+    return type(value) is str and value in ("entity", "relation")
+
+
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
 _MAX_V3_INPUT_MAPPING_ITEMS = 50_000
@@ -799,9 +810,14 @@ def _prepare_payload(
         # validator. Reuse only its validated entry subschema for each
         # streamed object, avoiding repeated validation/copying of unrelated
         # top-level arrays such as decisions, questions and intents.
-        interaction_entry_validator = record_schema_validator.evolve(
-            schema=entry_schema
-        )
+        try:
+            interaction_entry_validator = record_schema_validator.evolve(
+                schema=entry_schema
+            )
+        except RecursionError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry exceeds the schema recursion limit"
+            ) from None
 
     def validate_interaction_entry(item: Mapping[str, Any]) -> None:
         if interaction_entry_validator is None:
@@ -813,6 +829,10 @@ def _prepare_payload(
         except ValidationError:
             raise MemoryStoreError(
                 "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+        except RecursionError:
+            raise MemoryStoreError(
+                "chunked interaction transcript entry exceeds the schema recursion limit"
             ) from None
 
     transcript_projector = (
@@ -998,7 +1018,7 @@ def append_record_v3(
         ) from None
     if (
         record_kind == "knowledge_record"
-        and supplied.get("record_kind") in {"entity", "relation"}
+        and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         and target_type != supplied.get("record_kind")
     ):
         raise ValueError("entity/relation knowledge events require a matching target_type")
@@ -1051,6 +1071,14 @@ def append_record_v3(
         # Validate and plan only against a detached snapshot parsed from the
         # exact bytes. The caller may still mutate its original nested objects.
         supplied = serialized_record
+        if (
+            record_kind == "knowledge_record"
+            and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
+            and target_type != supplied.get("record_kind")
+        ):
+            raise MemoryStoreError(
+                "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
+            )
     except (
         CanonicalizationError,
         json.JSONDecodeError,
@@ -1073,18 +1101,6 @@ def append_record_v3(
             supplied,
             validate_facet_semantics=(record_kind != "facet_assignment"),
         )
-        if record_kind == "facet_assignment":
-            assignment_state = supplied.get("state")
-            if assignment_state == "superseded":
-                raise MemorySchemaError(
-                    "candidate v3 Store does not yet support superseded assignment records; "
-                    "the public Auditor only accepts explicit confirmed/rejected/disputed review successors"
-                )
-            if assignment_state == "proposed" and supplied.get("supersedes") is not None:
-                raise MemorySchemaError(
-                    "candidate v3 proposed assignments cannot carry a supersedes predecessor; "
-                    "predecessor edges are reserved for explicit confirmed/rejected/disputed review successors"
-                )
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -1268,7 +1284,7 @@ def append_record_v3(
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
             if (
                 record_kind == "knowledge_record"
-                and supplied.get("record_kind") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
             ):
                 # An exact event/object replay is not sufficient when the
                 # current descendant's Entity Registry is damaged. Reconcile
@@ -1311,7 +1327,7 @@ def append_record_v3(
                 assignment_target = supplied.get("target")
                 if (
                     isinstance(assignment_target, Mapping)
-                    and assignment_target.get("target_type") in {"entity", "relation"}
+                    and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
                 ):
                     (
                         knowledge_index_pair,
@@ -1337,6 +1353,7 @@ def append_record_v3(
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
                     require_target_content_hash=True,
+                    allow_proposal_continuation=True,
                     replay_reference=(
                         assignment_lineage_reference.sequence,
                         assignment_lineage_reference.event_sha256,
@@ -1358,7 +1375,7 @@ def append_record_v3(
 
         if (
             record_kind == "knowledge_record"
-            and supplied.get("record_kind") in {"entity", "relation"}
+            and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         ):
             store._validate_candidate_entity_registry_append(
                 head,
@@ -1378,7 +1395,7 @@ def append_record_v3(
             assignment_target = supplied.get("target")
             if (
                 isinstance(assignment_target, Mapping)
-                and assignment_target.get("target_type") in {"entity", "relation"}
+                and _is_entity_or_relation_record_kind(assignment_target.get("target_type"))
             ):
                 (
                     knowledge_index_pair,
@@ -1404,6 +1421,7 @@ def append_record_v3(
                 knowledge_index_pair=knowledge_index_pair,
                 knowledge_record_count=knowledge_record_count,
                 require_target_content_hash=True,
+                allow_proposal_continuation=True,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
@@ -1452,6 +1470,9 @@ def append_record_v3(
                     assignment_id=computed_id,
                     predecessor_assignment_id=predecessor_id,
                     cardinality_group_key=cardinality_group_key,
+                    review_decision=supplied.get("state") in {
+                        "confirmed", "rejected", "disputed", "superseded",
+                    },
                 ):
                     raise MemoryStoreError(
                         "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
@@ -1685,7 +1706,7 @@ def _validate_non_taxonomy_event_payload_reference(
         )
         or (
             record_kind == "knowledge_record"
-            and payload_record.get("record_kind") in {"entity", "relation"}
+            and _is_entity_or_relation_record_kind(payload_record.get("record_kind"))
             and target.get("target_type") != payload_record.get("record_kind")
         )
     ):
@@ -1926,7 +1947,6 @@ def _preflight_taxonomy_snapshot_event_references(
             raise MemoryStoreError(
                 "candidate taxonomy replay cannot proceed without an assignment lineage anchor"
             )
-
     read_only_writer: EventLedgerV3IndexWriter | None = None
     payload_index = None
     if indexed_event_count == 0:
@@ -2017,15 +2037,40 @@ def _preflight_taxonomy_snapshot_event_references(
 
     timeline_digest = content_digest(initial_bytes)
     timeline_path = TAXONOMY_INITIAL_PATH
+    # Retain exact taxonomy snapshots already verified in EventLedger order.
+    # Assignment successor replay can then prove every parent edge, including
+    # the same-version review-to-active activation edge.
+    taxonomy_snapshots_by_digest: dict[str, Mapping[str, Any]] = {
+        timeline_digest: timeline_taxonomy,
+    }
     referenced_paths = {TAXONOMY_INITIAL_PATH}
     previous_event_sha: str | None = None
     expected_sequence = 1
     replayed_event_count = 0
     facet_assignment_events_verified = 0
     facet_assignment_reviews_verified = 0
+    facet_assignment_successor_edges_verified = 0
     facet_assignment_id_entries_verified = 0
     facet_assignment_cardinality_groups_verified = 0
+    cardinality_first_references: dict[str, Any] = {}
+    cardinality_current_references: dict[str, Any] = {}
     last_facet_assignment_sequence: int | None = None
+    timeline_facet_index_digest: str | None = None
+    timeline_facet_index: dict[str, Mapping[str, Any]] = {}
+
+    def facet_for_event_time_taxonomy(facet_id: Any) -> Mapping[str, Any] | None:
+        nonlocal timeline_facet_index_digest, timeline_facet_index
+        if not isinstance(facet_id, str) or not facet_id:
+            return None
+        if timeline_facet_index_digest != timeline_digest:
+            try:
+                timeline_facet_index = _build_taxonomy_facet_index(timeline_taxonomy)
+            except EventLedgerIndexError as exc:
+                raise MemoryStoreError(
+                    f"candidate event-time taxonomy facet index is invalid: {exc}"
+                ) from None
+            timeline_facet_index_digest = timeline_digest
+        return timeline_facet_index.get(facet_id)
     from .entity_registry_stream import (
         EntityRegistryStreamAudit,
         EntityRegistryStreamAuditError,
@@ -2231,6 +2276,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 timeline_taxonomy = snapshot
                 timeline_path = taxonomy_path
                 timeline_digest = payload_sha
+                taxonomy_snapshots_by_digest[timeline_digest] = snapshot
             else:
                 metadata = event.get("metadata")
                 record_kind = (
@@ -2282,7 +2328,7 @@ def _preflight_taxonomy_snapshot_event_references(
                         raise MemoryStoreError(
                             "facet assignment relation target is missing from prior Entity Registry events"
                         )
-                    if assignment_target_type in {"entity", "relation"}:
+                    if _is_entity_or_relation_record_kind(assignment_target_type):
                         target_content_hash = assignment_target.get("content_hash")
                         # Legacy records may omit/null the optional hash. Every
                         # non-null value must identify an exact prior Registry
@@ -2325,12 +2371,62 @@ def _preflight_taxonomy_snapshot_event_references(
                         if first_assignment_reference.sequence == expected_sequence:
                             facet_assignment_id_entries_verified += 1
 
-                        facet = next(
-                            (
-                                item for item in timeline_taxonomy.get("facets", [])
-                                if item.get("facet_id") == payload_record.get("facet_id")
-                            ),
-                            None,
+                        # Resolve the exact predecessor and prove taxonomy
+                        # continuity before cardinality validation.
+                        assignment_state = payload_record.get("state")
+                        predecessor_id = payload_record.get("supersedes")
+                        predecessor_reference = None
+                        predecessor = None
+                        actor = None
+                        taxonomy_continuity_validated = False
+                        if predecessor_id is not None:
+                            predecessor_reference = lineage_index.get_assignment_reference(
+                                predecessor_id
+                            )
+                            if (
+                                predecessor_reference is None
+                                or predecessor_reference.sequence >= expected_sequence
+                            ):
+                                raise FacetAssignmentLineageError(
+                                    "facet-assignment predecessor is missing or not earlier than its successor"
+                                )
+                            predecessor = store._read_candidate_assignment_object(
+                                commit_sha,
+                                predecessor_reference.assignment_sha256,
+                                expected_assignment_id=predecessor_id,
+                            )
+                            actor = event.get("actor")
+                            if not isinstance(actor, Mapping):
+                                raise FacetAssignmentLineageError(
+                                    "facet-assignment successor event actor identity is invalid"
+                                )
+                            if predecessor.get("taxonomy") != payload_record.get("taxonomy"):
+                                def load_taxonomy_snapshot(
+                                    taxonomy_id: str,
+                                    version: int,
+                                    digest: str,
+                                ) -> Mapping[str, Any]:
+                                    snapshot = taxonomy_snapshots_by_digest.get(digest)
+                                    if (
+                                        not isinstance(snapshot, Mapping)
+                                        or snapshot.get("taxonomy_id") != taxonomy_id
+                                        or snapshot.get("version") != version
+                                    ):
+                                        raise FacetValidationError(
+                                            "predecessor taxonomy snapshot was not verified earlier in the EventLedger"
+                                        )
+                                    return snapshot
+
+                                taxonomy_continuity_validated = validate_assignment_taxonomy_lineage(
+                                    predecessor,
+                                    payload_record,
+                                    timeline_taxonomy,
+                                    current_taxonomy_sha256=timeline_digest,
+                                    load_taxonomy_snapshot=load_taxonomy_snapshot,
+                                )
+
+                        facet = facet_for_event_time_taxonomy(
+                            payload_record.get("facet_id")
                         )
                         if not isinstance(facet, Mapping):
                             raise FacetAssignmentLineageError(
@@ -2342,65 +2438,41 @@ def _preflight_taxonomy_snapshot_event_references(
                             cardinality_one=cardinality_one,
                         )
                         if group_key is not None:
-                            representative = lineage_index.get_cardinality_representative(
-                                group_key
+                            prior_reference = cardinality_current_references.get(group_key)
+                            validate_cardinality_one_assignment(
+                                lineage_index,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: store._read_candidate_assignment_object(
+                                    commit_sha,
+                                    digest,
+                                ),
+                                prior_reference=prior_reference,
+                                use_prior_reference=True,
+                                event_sequence=expected_sequence,
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
                             )
-                            if (
-                                representative is None
-                                or representative.sequence > expected_sequence
-                            ):
-                                raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
-                                )
-                            if representative.sequence == expected_sequence:
-                                if representative.assignment_sha256 != payload_sha:
-                                    raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
-                                    )
+                            if prior_reference is None:
+                                cardinality_first_references[group_key] = assignment_reference
                                 facet_assignment_cardinality_groups_verified += 1
-                            else:
-                                validate_cardinality_one_assignment(
-                                    lineage_index,
-                                    payload_record,
-                                    cardinality_one=True,
-                                    load_assignment=lambda digest: store._read_candidate_assignment_object(
-                                        commit_sha,
-                                        digest,
-                                    ),
-                                )
+                                cardinality_current_references[group_key] = assignment_reference
+                            elif first_assignment_reference.sequence == expected_sequence:
+                                cardinality_current_references[group_key] = assignment_reference
 
-                        if payload_record.get("state") in {
-                            "confirmed",
-                            "rejected",
-                            "disputed",
-                        }:
-                            predecessor_id = payload_record.get("supersedes")
-                            predecessor_reference = lineage_index.get_assignment_reference(
-                                predecessor_id
-                            )
-                            if (
-                                predecessor_reference is None
-                                or predecessor_reference.sequence >= expected_sequence
-                            ):
-                                raise FacetAssignmentLineageError(
-                                    "facet review predecessor is missing or not earlier than its decision"
-                                )
-                            predecessor = store._read_candidate_assignment_object(
-                                commit_sha,
-                                predecessor_reference.assignment_sha256,
-                                expected_assignment_id=predecessor_id,
-                            )
-                            actor = event.get("actor")
-                            if not isinstance(actor, Mapping):
-                                raise FacetAssignmentLineageError(
-                                    "facet review event actor identity is invalid"
-                                )
-                            validate_assignment_review_transition(
+                        if predecessor is not None:
+                            if assignment_state == "superseded":
+                                transition_validator = validate_assignment_supersession_transition
+                            elif assignment_state == "proposed":
+                                transition_validator = validate_assignment_reopen_transition
+                            else:
+                                transition_validator = validate_assignment_review_transition
+                            transition_validator(
                                 payload_record,
                                 [predecessor],
                                 actor_type=actor.get("actor_type"),
                                 actor_id=actor.get("actor_id"),
                                 event_created_at=event.get("created_at"),
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
                             )
                             if (
                                 lineage_index.get_reviewed_successor_reference(
@@ -2409,9 +2481,13 @@ def _preflight_taxonomy_snapshot_event_references(
                                 != assignment_reference
                             ):
                                 raise FacetAssignmentLineageError(
-                                    "reviewed assignment is not the exact unique successor indexed for its predecessor"
+                                    "facet assignment is not the exact unique successor indexed for its predecessor"
                                 )
-                            facet_assignment_reviews_verified += 1
+                            facet_assignment_successor_edges_verified += 1
+                            if assignment_state in {
+                                "confirmed", "rejected", "disputed", "superseded",
+                            }:
+                                facet_assignment_reviews_verified += 1
                     except (FacetAssignmentLineageError, FacetValidationError) as exc:
                         raise MemoryStoreError(
                             f"candidate facet-assignment lineage replay failed: {exc}"
@@ -2421,7 +2497,7 @@ def _preflight_taxonomy_snapshot_event_references(
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"
-                    and payload_record.get("record_kind") in {"entity", "relation"}
+                    and _is_entity_or_relation_record_kind(payload_record.get("record_kind"))
                 ):
                     try:
                         entity_registry_audit.add_knowledge_record(
@@ -2467,8 +2543,17 @@ def _preflight_taxonomy_snapshot_event_references(
             "candidate taxonomy EventLedger references could not be verified at the exact commit"
         ) from None
 
+    for group_key, first_reference in cardinality_first_references.items():
+        current_reference = cardinality_current_references[group_key]
+        root_reference = lineage_index.get_cardinality_representative(group_key)
+        if root_reference not in {first_reference, current_reference}:
+            raise MemoryStoreError(
+                "candidate cardinality root does not point to the first or latest lineage reference"
+            )
+
     if (
         facet_assignment_events_verified != lineage_index.assignment_event_count
+        or facet_assignment_successor_edges_verified != lineage_index.successor_edge_count
         or facet_assignment_reviews_verified != lineage_index.reviewed_successor_count
         or facet_assignment_id_entries_verified != lineage_index.assignment_id_count
         or facet_assignment_cardinality_groups_verified != lineage_index.cardinality_group_count
@@ -3139,7 +3224,6 @@ def propose_taxonomy_v3(
         "taxonomy proposal lost each bounded candidate V3 update attempt"
     )
 
-
 def activate_taxonomy_v3(
     store: Any,
     *,
@@ -3229,17 +3313,14 @@ def activate_taxonomy_v3(
                 raise MemoryStoreError(
                     "candidate v3 facet-assignment catalogue pointer is malformed"
                 )
-            # Activation replays every EventRecord below. Avoid a separate
-            # full history scan when no sidecar exists; the bounded replay will
-            # reject the first assignment that lacks its exact sequence ref.
             lineage_index = store._load_candidate_facet_assignment_lineage(
                 head,
                 writer._pair,
-                incoming_record_kind="knowledge_record",
+                incoming_record_kind="facet_assignment",
             )
             if lineage_index is None:
-                lineage_index = FacetAssignmentLineageIndex.create_empty(
-                    commit_sha=head,
+                raise MemoryStoreError(
+                    "candidate taxonomy activation cannot proceed without a lineage anchor"
                 )
             if lineage_index.assignment_id_count != assignment_pointer["count"]:
                 raise MemoryStoreError(
