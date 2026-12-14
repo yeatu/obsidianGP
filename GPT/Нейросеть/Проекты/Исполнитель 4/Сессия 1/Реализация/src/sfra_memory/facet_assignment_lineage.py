@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
+from .facet_engine import FacetValidationError, assignment_validity_intervals_overlap
 from .catalogue_index import (
     CatalogueIndexReadPort,
     GIT_SHA_RE,
@@ -1421,6 +1422,13 @@ def validate_cardinality_one_assignment(
             "single-cardinality assignment must link to the current group predecessor"
         )
     if prior.get("value") != assignment.get("value"):
-        raise FacetAssignmentLineageConflict(
-            "single-cardinality facet already has a different active value"
-        )
+        try:
+            overlaps = assignment_validity_intervals_overlap(prior, assignment)
+        except FacetValidationError as exc:
+            raise FacetAssignmentLineageError(
+                "cardinality assignment validity interval is invalid"
+            ) from exc
+        if overlaps:
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet already has a different active value during an overlapping validity window"
+            )

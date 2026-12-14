@@ -38,6 +38,7 @@ from .capture import (
 from .canonical import logical_record_id
 from .facet_engine import (
     FacetValidationError,
+    normalize_facet_as_of,
     validate_assignment_review_transition,
     validate_facet_assignment,
 )
@@ -196,6 +197,7 @@ def _parser() -> argparse.ArgumentParser:
         help="facet state to include; repeatable; defaults to confirmed",
     )
     query.add_argument("--include-descendants", action="store_true")
+    query.add_argument("--as-of", help="optional timezone-aware RFC3339 valid-time instant; defaults to current UTC")
     query.add_argument("--limit", type=int, default=100)
 
     knowledge_query = commands.add_parser(
@@ -219,6 +221,7 @@ def _parser() -> argparse.ArgumentParser:
         help="facet state to include; repeatable; defaults to confirmed",
     )
     knowledge_query.add_argument("--include-descendants", action="store_true")
+    knowledge_query.add_argument("--as-of", help="optional timezone-aware RFC3339 valid-time instant; defaults to current UTC")
     knowledge_query.add_argument("--limit", type=int, default=100)
 
     list_entities = commands.add_parser(
@@ -279,6 +282,7 @@ def _parser() -> argparse.ArgumentParser:
         help="record family to include; repeatable; defaults to all three",
     )
     memory_query.add_argument("--include-descendants", action="store_true")
+    memory_query.add_argument("--as-of", help="optional timezone-aware RFC3339 valid-time instant; defaults to current UTC")
     memory_query.add_argument("--limit", type=int, default=100)
 
     review_queue = commands.add_parser(
@@ -536,6 +540,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
         excluded_facets = _parse_query_facets(args.exclude_facets)
+        resolved_as_of = normalize_facet_as_of(args.as_of)
     except (MemoryWriteRequestError, ValueError, UnicodeError):
         print("SFRA_MEMORY_ARTIFACT_QUERY_FAILED", file=sys.stderr)
         return 1
@@ -580,6 +585,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
             include_descendants=args.include_descendants,
             limit=args.limit,
             commit_sha=memory_commit_sha,
+            as_of=resolved_as_of,
         )
         artifacts = [_artifact_query_metadata(item) for item in matches]
     except Exception:
@@ -588,6 +594,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
 
     report = {
         "memory_commit_sha": memory_commit_sha,
+        "as_of": resolved_as_of,
         "match_count": len(artifacts),
         "payload_contents_included": False,
         "source_paths_included": False,
@@ -680,6 +687,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
         excluded_facets = _parse_query_facets(args.exclude_facets)
+        resolved_as_of = normalize_facet_as_of(args.as_of)
     except (MemoryWriteRequestError, ValueError, UnicodeError):
         print("SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED", file=sys.stderr)
         return 1
@@ -712,6 +720,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
             include_descendants=args.include_descendants,
             limit=args.limit,
             commit_sha=memory_commit_sha,
+            as_of=resolved_as_of,
         )
         if not isinstance(result, dict) or result.get("memory_commit_sha") != memory_commit_sha:
             raise MemoryReadError("knowledge query did not retain the pinned memory commit")
@@ -720,6 +729,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
             or type(result.get("total_matches")) is not int
             or not isinstance(result.get("taxonomy_id"), str)
             or type(result.get("taxonomy_version")) is not int
+            or result.get("as_of") != resolved_as_of
         ):
             raise MemoryReadError("knowledge query result metadata is malformed")
         records = [_knowledge_query_metadata(item) for item in result["results"]]
@@ -733,6 +743,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
             "taxonomy_id": result["taxonomy_id"],
             "version": result["taxonomy_version"],
         },
+        "as_of": resolved_as_of,
         "match_mode": args.mode,
         "assignment_states": list(states),
         "match_count": len(records),
@@ -807,6 +818,7 @@ def _query_memory(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
         excluded_facets = _parse_query_facets(args.exclude_facets)
+        resolved_as_of = normalize_facet_as_of(args.as_of)
     except (MemoryWriteRequestError, ValueError, UnicodeError):
         print("SFRA_MEMORY_COMBINED_QUERY_FAILED", file=sys.stderr)
         return 1
@@ -836,6 +848,7 @@ def _query_memory(args: argparse.Namespace) -> int:
             include_descendants=args.include_descendants,
             limit=args.limit,
             commit_sha=memory_commit_sha,
+            as_of=resolved_as_of,
         )
         if (
             not isinstance(result, dict)
@@ -845,6 +858,7 @@ def _query_memory(args: argparse.Namespace) -> int:
             or not isinstance(result.get("taxonomy_id"), str)
             or type(result.get("taxonomy_version")) is not int
             or not isinstance(result.get("family_match_counts"), dict)
+            or result.get("as_of") != resolved_as_of
             or type(result.get("candidate_window_full")) is not bool
             or result.get("total_matches") is not None and type(result.get("total_matches")) is not int
             or result.get("total_matches_lower_bound") is not None and type(result.get("total_matches_lower_bound")) is not int
@@ -874,6 +888,7 @@ def _query_memory(args: argparse.Namespace) -> int:
             "taxonomy_id": result["taxonomy_id"],
             "version": result["taxonomy_version"],
         },
+        "as_of": resolved_as_of,
         "match_mode": args.mode,
         "assignment_states": list(states),
         "families": list(families),
