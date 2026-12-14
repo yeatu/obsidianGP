@@ -1200,7 +1200,7 @@ def test_propose_taxonomy_normalizes_nested_dict_subclasses_before_validation() 
 def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) -> None:
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
     with pytest.raises(
         ValueError,
         match="record exceeds the configured JSON item-count limit",
