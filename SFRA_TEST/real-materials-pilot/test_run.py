@@ -1053,3 +1053,16 @@ def test_w1_pilot_rejects_an_unrelated_node_from_the_expected_document() -> None
             [],
             expected_heading="7. Открытые вопросы и направления дальнейшей работы",
         )
+
+
+def test_w1_pilot_reports_heading_for_cases_without_extra_content_assertions() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    candidate = SimpleNamespace(
+        heading_path=("ordinary heading",),
+        raw_text="ordinary content",
+    )
+    result = validate("ordinary-case", candidate, [])
+    assert result == {
+        "heading_path": ["ordinary heading"],
+        "task_bullet_count": None,
+    }
