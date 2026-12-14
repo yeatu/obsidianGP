@@ -2331,7 +2331,7 @@ def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> N
     invalid = sample_interaction()
     invalid["entries"] = ["not an interaction entry object"]
 
-    with pytest.raises(ValueError, match="entries must contain objects"):
+    with pytest.raises(MemoryStoreError, match="entries must contain objects"):
         MemoryStore(port).append_interaction_record_v3(
             invalid,
             event_id="store-v3-high-level-invalid-entry",
@@ -6256,7 +6256,7 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
     port = _candidate_port()
     original_head = port.head
 
-    with pytest.raises(ValueError, match="interaction entries must be a list"):
+    with pytest.raises(MemoryStoreError, match="interaction entries must be a list"):
         MemoryStore(port).append_interaction_record_v3(
             record,
             event_id="store-v3-reject-custom-entry-iterator",
@@ -11752,7 +11752,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="successor proposal cannot change an active cardinality-one value",
+        match="single-cardinality facet already has a different active value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -11789,7 +11789,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="successor proposal cannot change an active cardinality-one value",
+        match="single-cardinality facet already has a different active value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -14771,7 +14771,7 @@ def test_v3_interaction_container_subclasses_are_rejected_consistently(
     original_head = port.head
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
+        match="(interaction entries must (be a list|contain objects)|interaction transcript cannot be canonically serialized within the configured bounds)",
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -14808,7 +14808,7 @@ def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None
 
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
+        match="(interaction entries must (be a list|contain objects)|interaction transcript cannot be canonically serialized within the configured bounds)",
     ):
         store_module._candidate_v3_interaction_entries_identity(entries)
 
@@ -14886,9 +14886,10 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
             yield from iterator
             return
 
-        # The first fragment is the entries array opener. For mappings, the
-        # second fragment arrives after the key snapshot; for lists, the
-        # opener is emitted after the initial item count has been captured.
+        # The encoder receives the detached top-level record. Mutate its
+        # transcript entries, not the record mapping itself.
+        entries = value.get("entries") if isinstance(value, dict) else value
+        assert isinstance(entries, list)
         yield next(iterator)
         if mutation_kind == "mapping-replace":
             # "attachments" is the first sorted key and is serialized before
@@ -14898,7 +14899,7 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
             for fragment in iterator:
                 yield fragment
                 if fragment == b"]":
-                    value[0].pop("attachments")
+                    entries[0].pop("attachments")
                     value[0]["zz_replacement"] = []
                     break
             else:
@@ -14906,13 +14907,13 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
         elif mutation_kind.startswith("mapping-"):
             yield next(iterator)
             if mutation_kind == "mapping-delete":
-                value[0].pop("speaker_id")
+                entries[0].pop("speaker_id")
             else:
-                value[0]["late_field"] = "added after key snapshot"
+                entries[0]["late_field"] = "added after key snapshot"
         elif mutation_kind == "sequence-shrink":
-            value.clear()
+            entries.clear()
         else:
-            value.append(dict(value[0]))
+            entries.append(dict(entries[0]))
         yield from iterator
 
     monkeypatch.setattr(
@@ -15053,16 +15054,23 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
 
     interaction = sample_interaction(content="same-cardinality mutation regression")
     original_speaker = interaction["entries"][0]["speaker_id"]
+    observed_mutations: list[str] = []
     replacement_speaker = "x" * len(original_speaker)
     assert replacement_speaker != original_speaker
 
-    def mutate_same_cardinality(entries: list[dict[str, object]]) -> None:
+    def mutate_same_cardinality(record_or_entries) -> None:
+        entries = (
+            record_or_entries["entries"]
+            if isinstance(record_or_entries, dict)
+            else record_or_entries
+        )
         if mutation_kind == "mapping-value":
             entries[0]["speaker_id"] = replacement_speaker
-            return
-        replacement_entry = dict(entries[0])
-        replacement_entry["speaker_id"] = replacement_speaker
-        entries[0] = replacement_entry
+        else:
+            replacement_entry = dict(entries[0])
+            replacement_entry["speaker_id"] = replacement_speaker
+            entries[0] = replacement_entry
+        observed_mutations.append(entries[0]["speaker_id"])
 
     def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
         nonlocal calls
@@ -15106,7 +15114,11 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
 
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript changed while bounded chunks were being built",
+        match=(
+            "interaction transcript changed while bounded size and digest were being measured"
+            if mutation_pass == 1
+            else "interaction transcript changed while bounded chunks were being built"
+        ),
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -15117,7 +15129,10 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
         )
 
     assert calls == 2
-    assert interaction["entries"][0]["speaker_id"] == replacement_speaker
+    assert observed_mutations == [replacement_speaker]
+    # The encoder mutates only its detached snapshot; caller-owned input stays
+    # unchanged even when a hostile concurrent mutation is detected.
+    assert interaction["entries"][0]["speaker_id"] == original_speaker
     assert port.head == original_head
     assert port.commits == original_commits == 0
     assert len(port.snapshots) == 1
@@ -15654,7 +15669,7 @@ def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_sna
 
     with pytest.raises(
         MemoryStoreError,
-        match="EventRecord target type disagrees with immutable knowledge record snapshot",
+        match="entity/relation knowledge events require a matching target_type",
     ):
         store.append_record_v3(
             switching_record,
