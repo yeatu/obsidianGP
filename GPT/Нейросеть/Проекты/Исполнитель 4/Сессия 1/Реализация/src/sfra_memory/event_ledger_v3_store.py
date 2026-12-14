@@ -11,14 +11,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import codecs
+import hashlib
 import json
 import re
+import unicodedata
 from importlib.resources import files as resource_files
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
-from .canonical import canonical_json_bytes, content_digest, logical_record_id
+from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
+
 from .audit_contract import (
     MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION,
     MAX_EVENT_LEDGER_V3_MANIFEST_PART_REFERENCES,
@@ -91,11 +94,26 @@ from .facet_assignment_lineage import (
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
-from .payload_chunks import SHA256_PREFIX_2_V1
+from .payload_chunks import (
+    PayloadChunkPathError,
+    SHA256_PREFIX_2_V1,
+    parse_payload_chunk_inventory_path,
+    payload_chunk_path,
+)
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+_MAX_CANONICAL_PAYLOAD_PATH_BYTES = max(
+    len(
+        payload_chunk_path(
+            namespace,
+            "sha256:" + ("0" * 64),
+            SHA256_PREFIX_2_V1,
+        )
+    )
+    for namespace in ("interactions", "artifacts")
+)
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -136,6 +154,8 @@ _KIND_METADATA = {
         None,
     ),
 }
+
+
 def _is_entity_or_relation_record_kind(value: Any) -> bool:
     """Recognize only plain typed Registry discriminators from untrusted JSON."""
     return type(value) is str and value in ("entity", "relation")
@@ -143,6 +163,7 @@ def _is_entity_or_relation_record_kind(value: Any) -> bool:
 
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 _LEGACY_HEAD_PATH = f"{MEMORY_ROOT}ledger/HEAD.json"
+_MAX_V3_INPUT_MAPPING_ITEMS = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,19 +602,92 @@ def _prepare_payload(
     *,
     record_schema_validator: Any | None = None,
 ) -> _PreparedPayload:
-    from .store import MemoryStoreError
+    from .store import MemoryStoreError, _bounded_utf8_key_bytes
 
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
-    extras = dict(additional_objects or {})
-    if len(extras) > 50_000:
-        raise MemoryStoreError("additional payload object set exceeds its hard item limit")
-    for path, chunk in extras.items():
-        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
-            raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
-        if len(chunk) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
+    # Enforce the item ceiling while traversing the caller-controlled Mapping.
+    # Do not materialize an unbounded dict before checking its size.
+    extras: dict[str, bytes] = {}
+    total_extra_bytes = 0
+    if additional_objects is not None:
+        try:
+            # Bypass caller overrides on dict subclasses. For other Mapping
+            # implementations, validate each key before looking up its value.
+            if isinstance(additional_objects, dict):
+                iterator = iter(dict.items(additional_objects))
+                is_builtin_dict = True
+            else:
+                iterator = iter(additional_objects)
+                is_builtin_dict = False
+            for item in iterator:
+                if len(extras) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its hard item limit"
+                    )
+                if is_builtin_dict:
+                    path, chunk = item
+                else:
+                    path = item
+                    chunk = None
+                if not isinstance(path, str):
+                    raise MemoryStoreError(
+                        "additional payload chunks must map bounded canonical paths"
+                    )
+                try:
+                    _bounded_utf8_key_bytes(
+                        path,
+                        _MAX_CANONICAL_PAYLOAD_PATH_BYTES,
+                    )
+                    canonical_path = str.encode(
+                        path,
+                        "utf-8",
+                        "strict",
+                    ).decode("utf-8")
+                except (MemoryStoreError, UnicodeError):
+                    raise MemoryStoreError(
+                        "additional payload chunks must map bounded canonical paths"
+                    ) from None
+                if not unicodedata.is_normalized("NFC", canonical_path):
+                    raise MemoryStoreError(
+                        "additional payload chunks must map bounded canonical paths"
+                    )
+                if canonical_path in extras:
+                    raise MemoryStoreError(
+                        "additional payload object mapping contains a duplicate path"
+                    )
+                try:
+                    parse_payload_chunk_inventory_path(
+                        canonical_path,
+                        namespace=namespace,
+                    )
+                except PayloadChunkPathError:
+                    raise MemoryStoreError(
+                        "additional payload chunks must use canonical paths in their record namespace"
+                    ) from None
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
+                if type(chunk) is not bytes or not chunk:
+                    raise MemoryStoreError(
+                        "additional payload chunks must map canonical paths to non-empty bytes"
+                    )
+                if len(chunk) > MAX_BLOB_BYTES:
+                    raise MemoryStoreError(
+                        "additional payload chunk exceeds the single-blob size limit"
+                    )
+                total_extra_bytes += len(chunk)
+                if total_extra_bytes > _MAX_ARTIFACT_BYTES:
+                    raise MemoryStoreError(
+                        "additional payload object set exceeds its aggregate byte limit"
+                    )
+                extras[canonical_path] = chunk
+        except MemoryStoreError:
+            raise
+        except Exception:
+            raise MemoryStoreError(
+                "additional payload object mapping could not be enumerated safely"
+            ) from None
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
@@ -826,6 +920,9 @@ def append_record_v3(
         IdempotencyConflict,
         MemorySchemaError,
         MemoryStoreError,
+        _bounded_canonical_json_bytes,
+        _bounded_utf8_key_bytes,
+        _iter_canonical_json_bytes,
     )
 
     if (
@@ -857,59 +954,142 @@ def append_record_v3(
         raise ValueError("target_type is required")
     if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
-    if (
-        record_kind == "knowledge_record"
-        and _is_entity_or_relation_record_kind(record.get("record_kind"))
-        and target_type != record.get("record_kind")
-    ):
-        raise ValueError("entity/relation knowledge events require a matching target_type")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
 
     id_field, schema_name, catalogue_key, default_event_type, _target, _namespace = _KIND_METADATA[record_kind]
-    supplied = dict(record)
-    computed_id = logical_record_id(supplied, id_field)
-    existing_id = supplied.get(id_field)
-    if existing_id is not None and existing_id != computed_id:
-        raise IdempotencyConflict("supplied logical ID does not match the record content")
-    supplied[id_field] = computed_id
-    object_bytes = canonical_json_bytes(supplied)
-    if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
-        raise MemoryStoreError("record exceeds the single-object size limit")
+    supplied: dict[str, Any] = {}
+    minimum_object_bytes = 1
     try:
-        # Validate identity against the exact bytes that will be persisted.
-        # The input may contain nested caller-owned mutable containers; a
-        # concurrent change between logical_record_id() and serialization
-        # must not leave a stale logical ID attached to a different object.
-        serialized_record = _parse_object(
-            store,
-            object_bytes,
-            "candidate v3 immutable record snapshot",
-        )
-        serialized_id = logical_record_id(serialized_record, id_field)
-    except (TypeError, ValueError, RecursionError):
+        # Validate and bound each canonical key before retrieving a value from
+        # an untrusted Mapping. A caller-controlled __len__ is not a preflight.
+        if isinstance(record, dict):
+            iterator = iter(dict.items(record))
+            is_builtin_dict = True
+        else:
+            iterator = iter(record)
+            is_builtin_dict = False
+        for item in iterator:
+            if len(supplied) >= _MAX_V3_INPUT_MAPPING_ITEMS:
+                raise MemoryStoreError(
+                    "record exceeds the configured object member-count limit"
+                )
+            if is_builtin_dict:
+                key, item_value = item
+            else:
+                key = item
+                item_value = None
+            if not isinstance(key, str):
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            key_byte_limit = MAX_BLOB_BYTES - minimum_object_bytes - 5
+            key_bytes = _bounded_utf8_key_bytes(key, key_byte_limit)
+            try:
+                canonical_key = str.encode(
+                    key,
+                    "utf-8",
+                    "strict",
+                ).decode("utf-8")
+            except UnicodeError:
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                ) from None
+            if not unicodedata.is_normalized("NFC", canonical_key):
+                raise MemoryStoreError(
+                    "record mapping contains a non-canonical top-level key"
+                )
+            if canonical_key in supplied:
+                raise MemoryStoreError(
+                    "record mapping has a non-string or duplicate top-level key"
+                )
+            minimum_object_bytes += 5 + key_bytes
+            if minimum_object_bytes > MAX_BLOB_BYTES:
+                raise MemoryStoreError("record exceeds the single-object size limit")
+            if not is_builtin_dict:
+                item_value = record[key]
+            supplied[canonical_key] = item_value
+    except MemoryStoreError:
+        raise
+    except Exception:
         raise MemoryStoreError(
-            "candidate v3 immutable record snapshot cannot be revalidated"
+            "record mapping could not be enumerated safely"
         ) from None
-    if (
-        serialized_record.get(id_field) != computed_id
-        or serialized_id != computed_id
-    ):
-        raise MemoryStoreError(
-            "record changed while its logical ID and canonical object bytes were being prepared"
-        )
-    # All later schema/semantic validation must consume the same immutable
-    # value represented by object_bytes, not the original mutable input tree.
-    supplied = serialized_record
     if (
         record_kind == "knowledge_record"
         and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
         and target_type != supplied.get("record_kind")
     ):
+        raise ValueError("entity/relation knowledge events require a matching target_type")
+    try:
+        # Compute the logical ID incrementally under the same Blob ceiling.
+        # Do not call logical_record_id(), which materializes an unbounded byte string.
+        unsigned_record = {
+            key: value for key, value in supplied.items() if key != id_field
+        }
+        identity_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            unsigned_record,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            identity_digest.update(fragment)
+        computed_id = "sha256:" + identity_digest.hexdigest()
+
+        existing_id = supplied.get(id_field)
+        if existing_id is not None and existing_id != computed_id:
+            raise IdempotencyConflict("supplied logical ID does not match the record content")
+        supplied[id_field] = computed_id
+
+        # Serialize in bounded fragments; retain no more than one Git Blob.
+        object_buffer = bytearray()
+        for fragment in _iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            object_buffer.extend(fragment)
+        object_bytes = bytes(object_buffer)
+
+        # Re-derive the ID from the exact immutable bytes. This detects nested
+        # mutation between the identity and object serialization passes.
+        serialized_record = json.loads(object_bytes.decode("utf-8"))
+        serialized_unsigned = {
+            key: value for key, value in serialized_record.items() if key != id_field
+        }
+        serialized_digest = hashlib.sha256()
+        for fragment in _iter_canonical_json_bytes(
+            serialized_unsigned,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="record exceeds the single-object size limit",
+        ):
+            serialized_digest.update(fragment)
+        serialized_id = "sha256:" + serialized_digest.hexdigest()
+        if serialized_record.get(id_field) != serialized_id or serialized_id != computed_id:
+            raise MemoryStoreError("record changed during canonical serialization")
+        # Validate and plan only against a detached snapshot parsed from the
+        # exact bytes. The caller may still mutate its original nested objects.
+        supplied = serialized_record
+        if (
+            record_kind == "knowledge_record"
+            and _is_entity_or_relation_record_kind(supplied.get("record_kind"))
+            and target_type != supplied.get("record_kind")
+        ):
+            raise MemoryStoreError(
+                "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
+            )
+    except (
+        CanonicalizationError,
+        json.JSONDecodeError,
+        RecursionError,
+        UnicodeDecodeError,
+    ):
         raise MemoryStoreError(
-            "candidate v3 EventRecord target type disagrees with immutable knowledge record snapshot"
-        )
+            "record cannot be canonically serialized within the configured bounds"
+        ) from None
+    if not object_bytes or len(object_bytes) > MAX_BLOB_BYTES:
+        raise MemoryStoreError("record exceeds the single-object size limit")
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
@@ -1260,7 +1440,11 @@ def append_record_v3(
             "previous_event_sha256": previous_event_sha,
             "metadata": {"record_kind": record_kind},
         }
-        event_bytes = canonical_json_bytes(event)
+        event_bytes = _bounded_canonical_json_bytes(
+            event,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="event record exceeds the configured object size limit",
+        )
         event_sha = content_digest(event_bytes)
         try:
             if not writer.append_event(
@@ -1355,8 +1539,16 @@ def append_record_v3(
         updates[event_record_path(event_sha)] = event_bytes
         updates[event_payload_object_path(object_sha)] = object_bytes
         updates[object_path] = object_bytes
-        updates[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(event_head)
-        updates[_CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+        updates[EVENT_LEDGER_HEAD_PATH] = _bounded_canonical_json_bytes(
+            event_head,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="event-ledger HEAD exceeds the configured object size limit",
+        )
+        updates[_CATALOGUE_PATH] = _bounded_canonical_json_bytes(
+            catalogue,
+            maximum_bytes=MAX_BLOB_BYTES,
+            maximum_bytes_error="catalogue snapshot exceeds the configured object size limit",
+        )
 
         if lineage_index is not None:
             try:
@@ -2302,44 +2494,6 @@ def _preflight_taxonomy_snapshot_event_references(
                         ) from None
                     facet_assignment_events_verified += 1
                     last_facet_assignment_sequence = expected_sequence
-
-                    assignment_target = payload_record.get("target")
-                    if not isinstance(assignment_target, Mapping):
-                        raise MemoryStoreError(
-                            "candidate facet assignment target is malformed"
-                        )
-                    assignment_target_type = assignment_target.get("target_type")
-                    assignment_target_id = assignment_target.get("target_id")
-                    if assignment_target_type == "entity" and not (
-                        isinstance(assignment_target_id, str)
-                        and entity_registry_audit.contains_entity(assignment_target_id)
-                    ):
-                        raise MemoryStoreError(
-                            "facet assignment entity target is missing from prior Entity Registry events"
-                        )
-                    if assignment_target_type == "relation" and not (
-                        isinstance(assignment_target_id, str)
-                        and entity_registry_audit.contains_relation(assignment_target_id)
-                    ):
-                        raise MemoryStoreError(
-                            "facet assignment relation target is missing from prior Entity Registry events"
-                        )
-                    if _is_entity_or_relation_record_kind(assignment_target_type):
-                        target_content_hash = assignment_target.get("content_hash")
-                        # Legacy records may omit/null the optional hash. Every
-                        # non-null value must identify an exact prior Registry
-                        # revision, matching the public Auditor's event-time rule.
-                        if (
-                            target_content_hash is not None
-                            and not entity_registry_audit.contains_target_revision(
-                                assignment_target_type,
-                                assignment_target_id,
-                                target_content_hash,
-                            )
-                        ):
-                            raise MemoryStoreError(
-                                f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
-                            )
                 if (
                     isinstance(metadata, Mapping)
                     and metadata.get("record_kind") == "knowledge_record"

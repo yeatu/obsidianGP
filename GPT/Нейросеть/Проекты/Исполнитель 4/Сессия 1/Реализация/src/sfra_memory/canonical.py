@@ -94,6 +94,11 @@ def _format_unicode_path(path: Any) -> str:
     )
 
 
+
+def _format_path(path: Any) -> str:
+    """Compatibility seam for the parent-linked Unicode path formatter."""
+    return _format_unicode_path(path)
+
 def _check_unicode(value: Any, path: str = "$") -> None:
     """Validate nested strings and keys without recursion or quadratic path copies."""
     # A linked (parent, segment) path keeps one small node per active traversal
@@ -118,9 +123,9 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 continue
             pending.append(("mapping", iterator, current_path, depth, identity))
             if type(key) is not str:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
-                    f"{location} object keys must be plain strings"
+                    f"{location} has a non-string object key; object keys must be plain strings"
                 )
             pending.append((
                 "value",
@@ -146,7 +151,7 @@ def _check_unicode(value: Any, path: str = "$") -> None:
         _kind, current, current_path, depth = task
         if isinstance(current, str):
             if not unicodedata.is_normalized("NFC", current):
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use Unicode NFC normalization"
                 )
@@ -154,18 +159,18 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 unicodedata.category(char) == "Cs"
                 for char in str.__iter__(current)
             ):
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} contains an unpaired surrogate"
                 )
         elif isinstance(current, dict):
             if type(current) is not dict:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use a built-in JSON object"
                 )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} exceeds maximum JSON nesting depth "
                     f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
@@ -186,12 +191,12 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 ))
         elif isinstance(current, list):
             if type(current) is not list:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use a built-in JSON array"
                 )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} exceeds maximum JSON nesting depth "
                     f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
@@ -212,12 +217,12 @@ def _check_unicode(value: Any, path: str = "$") -> None:
                 ))
         elif isinstance(current, tuple):
             if type(current) is not tuple:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} must use a built-in JSON sequence"
                 )
             if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
-                location = _format_unicode_path(current_path)
+                location = _format_path(current_path)
                 raise CanonicalizationError(
                     f"{location} exceeds maximum JSON nesting depth "
                     f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"

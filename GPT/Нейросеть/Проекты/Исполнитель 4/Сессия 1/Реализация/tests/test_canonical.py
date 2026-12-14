@@ -330,3 +330,35 @@ def test_canonical_json_preflight_rechecks_shared_container_at_deeper_path() -> 
         match="maximum JSON nesting depth",
     ):
         _check_unicode(value)
+
+
+def test_canonical_json_defers_deep_diagnostic_path_materialization(monkeypatch) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    depth = 2_500
+    root: dict[object, object] = {}
+    current = root
+    for _ in range(depth):
+        child: dict[object, object] = {}
+        current["nested"] = child
+        current = child
+    current[1] = "invalid key"
+
+    rendered_path_depths: list[int] = []
+    original_format_path = canonical_module._format_path
+
+    def observe_linked_path(path_node):
+        node_count = 0
+        node = path_node
+        while node is not None:
+            node, _segment = node
+            node_count += 1
+        rendered_path_depths.append(node_count)
+        return original_format_path(path_node)
+
+    monkeypatch.setattr(canonical_module, "_format_path", observe_linked_path)
+
+    with pytest.raises(CanonicalizationError, match="non-string object key"):
+        canonical_module._check_unicode(root)
+
+    assert rendered_path_depths == [depth + 1]

@@ -586,19 +586,6 @@ def test_v2_entity_registry_rejects_non_string_assignment_target_id():
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
 
 
-
-def test_v2_entity_registry_rejects_non_string_assignment_target_type():
-    entity = _entity_record("fixture/person/assignment-target-field", "Synthetic Person")
-    assignment = _assignment(entity["body"]["entity"]["entity_id"])
-    assignment["target"]["target_type"] = ["entity"]
-    assignment.pop("assignment_id")
-    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
-    port = _registry_port([entity], [assignment])
-
-    with pytest.raises(MemoryReadError, match="target identity is malformed"):
-        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
-
-
 @pytest.mark.parametrize("target_type", ["entity", "relation"])
 def test_v2_entity_registry_accepts_exact_hash_of_prior_typed_revision(
     target_type: str,
@@ -878,3 +865,16 @@ def test_legacy_v2_reader_rejects_missing_event_ledger_head_when_catalogue_decla
             commit_sha=COMMIT,
         )
 
+
+
+
+def test_v2_entity_registry_rejects_non_string_assignment_target_type():
+    entity = _entity_record("fixture/person/assignment-target-field", "Synthetic Person")
+    assignment = _assignment(entity["body"]["entity"]["entity_id"])
+    assignment["target"]["target_type"] = ["entity"]
+    assignment.pop("assignment_id")
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    port = _registry_port([entity], [assignment])
+
+    with pytest.raises(MemoryReadError, match="target identity is malformed"):
+        MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
