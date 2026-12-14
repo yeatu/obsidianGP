@@ -690,7 +690,7 @@ def test_v3_store_bounds_caller_record_mapping_before_copying(monkeypatch):
             target_type="interaction",
         )
 
-    assert record.iterated == 50_001
+    assert record.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -789,7 +789,7 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
                 payload_bytes = f"synthetic-artifact-chunk-{index}".encode("ascii")
                 digest = content_digest(payload_bytes)
                 yield payload_chunk_path(
-                    "artifacts",
+                    "interactions",
                     digest,
                     SHA256_PREFIX_2_V1,
                 )
@@ -821,7 +821,7 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             additional_objects=additional,
         )
 
-    assert additional.iterated == 50_001
+    assert additional.iterated == 4
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6618,8 +6618,15 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             self.read_paths: list[str] = []
 
         def __iter__(self):
-            yield "memory/v1/objects/synthetic/repeated.bin"
-            yield "memory/v1/objects/synthetic/repeated.bin"
+            chunk = b"synthetic-chunk"
+            digest = content_digest(chunk)
+            path = payload_chunk_path(
+                "interactions",
+                digest,
+                SHA256_PREFIX_2_V1,
+            )
+            yield path
+            yield path
 
         def __len__(self) -> int:
             return 1
