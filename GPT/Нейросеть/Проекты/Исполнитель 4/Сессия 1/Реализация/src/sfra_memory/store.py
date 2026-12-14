@@ -302,10 +302,8 @@ def _copy_bounded_json_value(
         raise ValueError("maximum_content_bytes must be a non-negative integer or None")
     item_count = 0
     content_limit = (
-        _MAX_WRITE_JSON_CONTENT_BYTES
-        if maximum_content_bytes is None
-        else maximum_content_bytes
-    )
+        _MAX_WRITE_JSON_CONTENT_BYTES if maximum_bytes is None else maximum_bytes
+    ) if maximum_content_bytes is None else maximum_content_bytes
     content_bytes = 0
     lower_bound_bytes = 0
     active: set[int] = set()
