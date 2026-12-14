@@ -1329,7 +1329,7 @@ def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 3)
 
     class OversizedTaxonomy(Mapping):
         def __init__(self):
@@ -1355,7 +1355,7 @@ def test_propose_taxonomy_bounds_caller_controlled_mapping(monkeypatch) -> None:
 
     with pytest.raises(
         ValueError,
-        match="taxonomy exceeds the configured object member-count limit",
+        match="taxonomy exceeds the configured JSON item-count limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
@@ -1872,7 +1872,7 @@ def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
 
     with pytest.raises(
         ValueError,
-        match="interaction entries must",
+        match="interaction entries must (be|contain objects)",
     ):
         method(
             record,
@@ -4984,9 +4984,9 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
     from collections import UserDict
 
     port = (
-        make_v2_fake_port()
-        if writer_name == "append_interaction_record_v2"
-        else FakeGitDataPort()
+        FakeGitDataPort()
+        if writer_name == "append_interaction_record"
+        else make_v2_fake_port()
     )
     record = sample_interaction()
     attachment = {
@@ -5028,7 +5028,7 @@ def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalizatio
     }
     # Guaranteed canonical JSON lower bound is 64 bytes:
     # braces + quoted keys + colons + quoted values + comma.
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         _copy_bounded_json_value(
             value,
             label="record",
@@ -5129,7 +5129,7 @@ def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
         def __getitem__(self, key):
             raise AssertionError("oversized key must be rejected before value lookup")
 
-    with pytest.raises(ValueError, match="configured JSON byte limit"):
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
         _copy_bounded_write_mapping(
             OneItem(),
             label="record",
@@ -5178,7 +5178,7 @@ def test_record_writers_reject_overlong_additional_object_path_before_value_look
         "additional_objects": additional,
     }
 
-    with pytest.raises(ValueError, match="key exceeds the configured JSON byte limit"):
+    with pytest.raises(ValueError, match="key exceeds the configured JSON UTF-8 byte limit"):
         if writer_version == "v1":
             store.append_record(**arguments)
         else:
