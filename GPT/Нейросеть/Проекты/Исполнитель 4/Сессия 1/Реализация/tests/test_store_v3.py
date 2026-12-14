@@ -2701,7 +2701,7 @@ def test_v3_high_level_payload_helpers_reject_total_size_over_limit_before_commi
     oversized_interaction = sample_interaction(content="x" * 100)
     with pytest.raises(
         MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
+        match="interaction transcript exceeds the configured total size limit",
     ):
         store.append_interaction_record_v3(
             oversized_interaction,
@@ -6450,7 +6450,7 @@ def test_v3_direct_record_append_rejects_logical_id_overhead_at_blob_boundary() 
 
     with pytest.raises(
         MemoryStoreError,
-        match="record cannot be canonically serialized within the configured bounds",
+        match="record exceeds the single-object size limit",
     ):
         MemoryStore(port).append_record_v3(
             record,
@@ -7217,20 +7217,44 @@ def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
         list(fragments)
 
 
-def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization() -> None:
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_keys_materialization(monkeypatch):
+    import builtins
+
     from sfra_memory import store as store_module
 
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single enormous key can exceed the entire object budget even when the
+    # member count is one; reject it without allocating the keys list.
     value = {"k" * 1024: 0}
+    key_list_materializations = 0
+    original_list = builtins.list
+
+    def track_key_list_materialization(iterable=()):
+        nonlocal key_list_materializations
+        if type(iterable).__name__ == "dict_keys":
+            key_list_materializations += 1
+            raise AssertionError("object keys were materialized before size rejection")
+        return original_list(iterable)
+
+    monkeypatch.setattr(
+        store_module,
+        "list",
+        track_key_list_materialization,
+        raising=False,
+    )
+
     with pytest.raises(
         MemoryStoreError,
         match="interaction transcript exceeds the configured total size limit",
     ):
-        list(
+        original_list(
             store_module._iter_canonical_json_bytes(
                 value,
-                maximum_bytes=256,
+                maximum_bytes=store_module._MAX_ARTIFACT_BYTES,
             )
         )
+
+    assert key_list_materializations == 0
 
 def test_v3_streaming_encoder_rejects_cyclic_builtin_containers_without_walking_to_size_cap() -> None:
     from sfra_memory import store as store_module
@@ -7306,6 +7330,23 @@ def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass() -> None:
         list(fragments)
 
 
+
+
+def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
+    from sfra_memory import store as store_module
+
+    value = {"k" * 128: 0}
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
+        list(
+            store_module._iter_canonical_json_bytes(
+                value,
+                maximum_bytes=32,
+                maximum_bytes_error="record exceeds the single-object size limit",
+            )
+        )
 
 
 def test_v3_streaming_encoder_preflights_large_integer_before_decimal_materialization(
