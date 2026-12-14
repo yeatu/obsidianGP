@@ -159,6 +159,51 @@ class InteractionFacetPort:
         return self.files.get(path)
 
 
+def test_reader_effective_projection_applies_verified_successor_at_one_as_of_instant():
+    class NoReadPort:
+        def branch_head(self, branch=BRANCH):
+            raise AssertionError("projection must use its already-validated assignment context")
+
+    predecessor = {
+        "assignment_id": "sha256:" + "a" * 64,
+        "state": "confirmed",
+        "valid_from": "2026-12-01T00:00:00Z",
+        "valid_until": "2026-12-10T00:00:00Z",
+        "supersedes": None,
+    }
+    successor = {
+        "assignment_id": "sha256:" + "b" * 64,
+        "state": "confirmed",
+        "valid_from": "2026-12-10T00:00:00Z",
+        "valid_until": "2026-12-11T00:00:00Z",
+        "supersedes": predecessor["assignment_id"],
+    }
+    reader = MemoryReader(NoReadPort())
+    reader._validated_assignment_successor_ids[HEAD] = frozenset({
+        successor["assignment_id"],
+    })
+
+    before_start = reader._effective_assignment_projection(
+        HEAD,
+        [predecessor, successor],
+        as_of="2026-12-09T23:59:59Z",
+    )
+    at_start = reader._effective_assignment_projection(
+        HEAD,
+        [predecessor, successor],
+        as_of="2026-12-10T00:00:00Z",
+    )
+    at_end = reader._effective_assignment_projection(
+        HEAD,
+        [predecessor, successor],
+        as_of="2026-12-11T00:00:00Z",
+    )
+
+    assert before_start == [predecessor]
+    assert at_start == [successor]
+    assert at_end == []
+
+
 def test_query_interactions_hydrates_catalogue_assignment_and_defaults_to_confirmed_only():
     reader = MemoryReader(InteractionFacetPort())
 
