@@ -407,7 +407,7 @@ def test_facet_filter_evaluates_validity_boundaries_and_successor_effectivity():
         validated_successor_assignment_ids=validated_successors,
         as_of="2026-12-09T23:59:59Z",
     )
-    assert before == [candidate]
+    assert before == [{"id": "knowledge-record", "facet_assignments": [prior]}]
 
     at_start_old = filter_candidates_by_facets(
         [candidate],
@@ -425,7 +425,7 @@ def test_facet_filter_evaluates_validity_boundaries_and_successor_effectivity():
         validated_successor_assignment_ids=validated_successors,
         as_of="2026-12-10T00:00:00Z",
     )
-    assert at_start_new == [candidate]
+    assert at_start_new == [{"id": "knowledge-record", "facet_assignments": [confirmed]}]
 
     at_end = filter_candidates_by_facets(
         [candidate],
@@ -766,6 +766,11 @@ def test_rejected_successor_proposal_keeps_earlier_confirmed_assignment_effectiv
     validated_successors = {pending_id, rejected_id}
     query = [{"facet_id": "subject", "value": "person"}]
 
+    effective_candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [confirmed, rejected],
+    }
+
     # Rejecting an update proposal retires that proposal, not the previously
     # confirmed assertion which the proposal never replaced.
     assert filter_candidates_by_facets(
@@ -773,7 +778,7 @@ def test_rejected_successor_proposal_keeps_earlier_confirmed_assignment_effectiv
         query,
         states=("confirmed",),
         validated_successor_assignment_ids=validated_successors,
-    ) == [candidate]
+    ) == [effective_candidate]
     assert filter_candidates_by_facets(
         [candidate],
         query,
@@ -785,7 +790,7 @@ def test_rejected_successor_proposal_keeps_earlier_confirmed_assignment_effectiv
         query,
         states=("rejected",),
         validated_successor_assignment_ids=validated_successors,
-    ) == [candidate]
+    ) == [effective_candidate]
 
 def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
     confirmed_old = assignment(state="confirmed", value="old")
@@ -829,6 +834,11 @@ def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
         confirmed_new_id,
     }
 
+    effective_candidate = {
+        "id": "knowledge-record",
+        "facet_assignments": [confirmed_new],
+    }
+
     # Rejecting an update proposal preserves the original confirmed value. A
     # later reopened proposal can replace it only when the new value is
     # explicitly confirmed, even when the lineage contains terminal nodes.
@@ -843,7 +853,7 @@ def test_confirmed_reopened_proposal_consumes_prior_confirmed_value() -> None:
         [{"facet_id": "subject", "value": "new"}],
         states=("confirmed",),
         validated_successor_assignment_ids=validated_successors,
-    ) == [candidate]
+    ) == [effective_candidate]
 
 
 def test_taxonomy_version_continuity_rejects_boolean_parent_version():
