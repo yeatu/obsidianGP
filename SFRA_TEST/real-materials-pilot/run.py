@@ -62,6 +62,24 @@ def sha256_text(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+_HASH_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def sha256_file_streaming(path: Path) -> str:
+    """Hash a local snapshot file in fixed-size reads, never materializing it."""
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as handle:
+            while True:
+                chunk = handle.read(_HASH_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        raise PilotFailure("temporary snapshot database cannot be hashed safely") from None
+    return "sha256:" + digest.hexdigest()
+
+
 def list_markdown_files(vault_root: Path) -> list[Path]:
     """Enumerate Markdown files without following symlinks or special files."""
     if ".." in vault_root.parts:
@@ -952,13 +970,9 @@ def main():
                 "first_id": snapshot.ref.snapshot_id,
                 "second_id": snapshot2.ref.snapshot_id,
                 "first_manifest_sha256": snapshot.ref.manifest_sha256,
-                "first_database_sha256": "sha256:" + hashlib.sha256(
-                    snapshot.database_path.read_bytes()
-                ).hexdigest(),
+                "first_database_sha256": sha256_file_streaming(snapshot.database_path),
                 "second_manifest_sha256": snapshot2.ref.manifest_sha256,
-                "second_database_sha256": "sha256:" + hashlib.sha256(
-                    snapshot2.database_path.read_bytes()
-                ).hexdigest(),
+                "second_database_sha256": sha256_file_streaming(snapshot2.database_path),
             },
             "queries": results,
             "w1_offline": {
