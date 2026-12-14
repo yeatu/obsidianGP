@@ -276,12 +276,25 @@ def _bounded_capture_json(
                 if total > remaining_bytes:
                     raise CaptureError(f"{label} exceeds the configured JSON byte limit")
                 copied: list[Any] = []
-                iterator = iter(item)
+                try:
+                    iterator = iter(item)
+                except CaptureError:
+                    raise
+                except Exception:
+                    raise CaptureError(
+                        f"{label} sequence could not be enumerated safely"
+                    ) from None
                 while True:
                     try:
                         child = next(iterator)
                     except StopIteration:
                         break
+                    except CaptureError:
+                        raise
+                    except Exception:
+                        raise CaptureError(
+                            f"{label} sequence could not be enumerated safely"
+                        ) from None
                     if item_count >= _MAX_CAPTURE_JSON_ITEMS:
                         raise CaptureError(
                             f"{label} exceeds the configured JSON item-count limit"

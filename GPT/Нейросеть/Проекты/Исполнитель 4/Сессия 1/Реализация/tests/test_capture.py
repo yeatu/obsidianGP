@@ -512,6 +512,41 @@ def test_digest_refs_bounds_underreported_custom_sequence_with_one_lookahead(
     assert supplied.read == 3
 
 
+@pytest.mark.parametrize("failure_phase", ["iter", "next"])
+def test_reference_helpers_normalize_custom_sequence_iteration_errors(
+    failure_phase: str,
+) -> None:
+    from collections.abc import Sequence
+    from sfra_memory.capture import _digest_refs
+
+    digest = "sha256:" + "a" * 64
+
+    class BrokenSequence(Sequence):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index == 0:
+                return digest
+            raise IndexError
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller iterator setup failed")
+
+            def values():
+                yield digest
+                raise RuntimeError("caller iterator failed during traversal")
+
+            return values()
+
+    with pytest.raises(
+        CaptureError,
+        match="sequence could not be enumerated safely",
+    ):
+        _digest_refs(BrokenSequence(), "interaction_refs")
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
