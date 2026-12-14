@@ -872,7 +872,7 @@ def test_regular_file_reader_normalizes_nul_in_path(tmp_path) -> None:
 
     root = tmp_path / "inbox"
     root.mkdir()
-    target = root / "bad\\x00name"
+    target = root / "bad\x00name"
 
     with pytest.raises(
         MemoryWriteRequestError,
