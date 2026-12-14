@@ -336,7 +336,7 @@ def test_v3_high_level_interaction_rejects_single_oversized_string_before_nfc_sc
 
 
 def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_passes(monkeypatch):
-    from sfra_memory import event_ledger_v3_store as writer_module
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
@@ -345,7 +345,7 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
     entry["content"] = "x" * 300_000
     entries = [entry]
     interaction["entries"] = entries
-    original_encoder = writer_module._iter_canonical_json_bytes
+    original_encoder = store_module._iter_canonical_json_bytes
     calls = 0
 
     def mutate_real_entry_between_passes(value, **kwargs):
@@ -359,7 +359,7 @@ def test_v3_high_level_interaction_rejects_same_size_mutation_between_streaming_
         yield from original_encoder(value, **kwargs)
 
     monkeypatch.setattr(
-        writer_module,
+        store_module,
         "_iter_canonical_json_bytes",
         mutate_real_entry_between_passes,
     )
