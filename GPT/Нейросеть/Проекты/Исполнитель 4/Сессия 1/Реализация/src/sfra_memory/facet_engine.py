@@ -397,8 +397,15 @@ def validate_facet_assignment(
     taxonomy: Mapping[str, Any],
     *,
     existing_assignments: Iterable[Mapping[str, Any]] = (),
+    allow_proposal_continuation: bool = False,
 ) -> None:
-    """Validate an assignment against one exact taxonomy version."""
+    """Validate an assignment against one exact taxonomy version.
+
+    Proposal continuations are an explicit candidate-lineage capability. They
+    still require the Store's separate predecessor/reopen transition proof.
+    """
+    if type(allow_proposal_continuation) is not bool:
+        raise FacetValidationError("proposal-continuation marker must be boolean")
     assignment = _mapping(assignment, "assignment")
     validate_taxonomy(taxonomy)
     if taxonomy.get("status") == "retired":
@@ -436,7 +443,11 @@ def validate_facet_assignment(
             raise FacetValidationError("review outcome must match the assignment state")
     elif state == "proposed" and review is not None:
         raise FacetValidationError("proposed assignments must not carry a review decision")
-    elif state == "proposed" and assignment.get("supersedes") is not None:
+    elif (
+        state == "proposed"
+        and assignment.get("supersedes") is not None
+        and not allow_proposal_continuation
+    ):
         raise FacetValidationError(
             "proposed assignments cannot carry a supersedes predecessor"
         )
