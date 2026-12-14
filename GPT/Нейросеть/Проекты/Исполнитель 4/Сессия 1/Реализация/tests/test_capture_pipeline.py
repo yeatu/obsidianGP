@@ -96,3 +96,56 @@ def test_submit_preflights_conflicting_request_ids_without_partial_append(tmp_pa
         submit_capture_bundle(bundle, inbox)
 
     assert not (inbox / "requests" / "bundle-conflict-a.json").exists()
+
+
+
+def test_stage_bundle_bounds_underreported_sequence_even_with_supplied_preview(tmp_path):
+    from collections.abc import Sequence
+
+    items = [
+        _artifact(f"bounded-stage-{index}", "E2", "other", f"payload-{index}".encode("ascii"))
+        for index in range(101)
+    ]
+
+    class UnderreportedBatch(Sequence):
+        def __init__(self):
+            self.iterated = 0
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            return items[index]
+
+        def __iter__(self):
+            for item in items:
+                self.iterated += 1
+                yield item
+
+    batch = UnderreportedBatch()
+    preview = preview_computation_artifact_batch([items[0]])
+    output = tmp_path / "too-many-artifacts"
+
+    with pytest.raises(
+        CaptureError,
+        match="artifact batch must contain between 1 and 100 items",
+    ):
+        stage_capture_bundle(output, batch, preview)
+
+    assert batch.iterated == 101
+    assert not output.exists()
+
+
+def test_stage_bundle_rejects_preview_for_a_different_artifact_batch(tmp_path):
+    previewed = _artifact("previewed-request", "E2", "other", b"payload-a")
+    staged = _artifact("different-request", "E2", "other", b"payload-b")
+    preview = preview_computation_artifact_batch([previewed])
+    output = tmp_path / "mismatched-preview"
+
+    with pytest.raises(
+        CaptureError,
+        match="supplied preview report does not match the staged artifact",
+    ):
+        stage_capture_bundle(output, [staged], preview)
+
+    assert not output.exists()
