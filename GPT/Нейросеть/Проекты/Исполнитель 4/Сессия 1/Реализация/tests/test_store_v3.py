@@ -7817,7 +7817,10 @@ def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
 
 
 @pytest.mark.parametrize("record_kind", ["knowledge_record", "facet_assignment"])
-@pytest.mark.parametrize("mapping_kind", ["custom_mapping", "dict_subclass"])
+@pytest.mark.parametrize(
+    "mapping_kind",
+    ["custom_mapping", "dict_subclass", "dict_subclass_virtual_iterator"],
+  )
 def test_v3_non_payload_append_rejects_underreported_additional_objects(
     record_kind: str,
     mapping_kind: str,
@@ -7844,6 +7847,23 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
         def __len__(self) -> int:
             return 0
 
+    class VirtualKeyDict(dict):
+        def __init__(self) -> None:
+            super().__init__()
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __len__(self) -> int:
+            return 0
+
+        def __iter__(self):
+            self.iterated += 1
+            yield "memory/v1/artifacts/chunks/virtual.bin"
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("virtual forbidden payload values must not be retrieved")
+
     port = _candidate_port()
     if record_kind == "knowledge_record":
         _install_candidate_knowledge_schema(port)
@@ -7863,10 +7883,12 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
     original_commits = port.commits
     if mapping_kind == "custom_mapping":
         additional = UnderreportedMapping()
-    else:
+    elif mapping_kind == "dict_subclass":
         additional = UnderreportedDict({
             "memory/v1/artifacts/chunks/ignored.bin": b"synthetic-payload",
         })
+    else:
+        additional = VirtualKeyDict()
 
     with pytest.raises(
         MemoryStoreError,
@@ -7883,7 +7905,7 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
             additional_objects=additional,
         )
 
-    if mapping_kind == "custom_mapping":
+    if mapping_kind in {"custom_mapping", "dict_subclass_virtual_iterator"}:
         assert additional.iterated == 1
         assert additional.looked_up == []
     assert port.head == original_head
