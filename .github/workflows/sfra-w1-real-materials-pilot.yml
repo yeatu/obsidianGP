@@ -28,9 +28,10 @@ permissions: {}
 
 jobs:
   real-materials-pilot:
-    # PR #505 retains its historical one-shot path. Manual dispatch additionally
-    # requires admin-set authorization for the exact source and workflow-code SHAs.
-    # Missing or stale repository variables make the real-materials job skip.
+    # The owner granted standing authorization for bounded read-only source
+    # validation in issue #436 and the SFRA collaboration regulation.
+    # Manual dispatch still pins exact source/code SHAs and checks the read-only boundary;
+    # those SHAs are integrity/provenance controls, not per-run approval tokens.
     if: >-
       github.repository == 'yeatu/obsidianGP' &&
       (
@@ -43,9 +44,7 @@ jobs:
         (
           github.event_name == 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' &&
-          inputs.confirm_read_only == true &&
-          vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA == inputs.source_sha &&
-          vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA == github.sha
+          inputs.confirm_read_only == true
         )
       )
     runs-on: ubuntu-latest
@@ -59,8 +58,6 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           CODE_SHA: ${{ github.sha }}
-          AUTHORIZED_SOURCE_SHA: ${{ vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_SOURCE_SHA }}
-          AUTHORIZED_CODE_SHA: ${{ vars.SFRA_W1_READONLY_PILOT_AUTHORIZED_CODE_SHA }}
           DISPATCH_REF: ${{ github.ref }}
           REPOSITORY: ${{ github.repository }}
           CONFIRM_READ_ONLY: ${{ inputs.confirm_read_only }}
@@ -69,8 +66,6 @@ jobs:
           test "$REPOSITORY" = "yeatu/obsidianGP"
           test "$DISPATCH_REF" = "refs/heads/main"
           test "$CONFIRM_READ_ONLY" = "true"
-          test "$AUTHORIZED_SOURCE_SHA" = "$SOURCE_SHA"
-          test "$AUTHORIZED_CODE_SHA" = "$CODE_SHA"
           python - <<'PY'
           import os
           import re
@@ -151,6 +146,35 @@ jobs:
           set -euo pipefail
           E2_TESTS="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/tests/test_search_index.py"
           python -m pytest -q "$E2_TESTS" -k "partial_fallback_keeps_unique_full_name_anchor_in_32_document_index or partial_fallback_rejects_exact_name_above_rare_anchor_threshold or partial_fallback_does_not_promote_unique_title_case_word_without_full_name or unique_name_anchor_suppresses_unrelated_exact_group_candidates or partial_fallback_keeps_unique_name_when_other_exact_terms_hit_unrelated_documents"
+
+      - name: Verify source SHA belongs to canonical main history
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/github-script@v7
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        with:
+          script: |
+            const sourceSha = process.env.SOURCE_SHA;
+            const { data } = await github.request(
+              "GET /repos/{owner}/{repo}/compare/{base}...{head}",
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                base: sourceSha,
+                head: "main",
+              },
+            );
+            if (
+              !["ahead", "identical"].includes(data.status) ||
+              data.behind_by !== 0 ||
+              data.base_commit?.sha !== sourceSha
+            ) {
+              core.setFailed(
+                "source_sha must be a commit reachable from canonical main",
+              );
+              return;
+            }
+            core.info(`CANONICAL_SOURCE_SHA=VERIFIED ${sourceSha}`);
 
       - name: Check out canonical source at the exact source SHA
         uses: actions/checkout@v4
