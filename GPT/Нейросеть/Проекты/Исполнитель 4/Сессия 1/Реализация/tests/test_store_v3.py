@@ -6607,13 +6607,19 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
 
     monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
+    duplicate_path = payload_chunk_path(
+        "interactions",
+        "sha256:" + "a" * 64,
+        SHA256_PREFIX_2_V1,
+    )
+
     class DuplicatePathMapping(Mapping):
         def __init__(self) -> None:
             self.read_paths: list[str] = []
 
         def __iter__(self):
-            yield "memory/v1/objects/synthetic/repeated.bin"
-            yield "memory/v1/objects/synthetic/repeated.bin"
+            yield duplicate_path
+            yield duplicate_path
 
         def __len__(self) -> int:
             return 1
@@ -6621,13 +6627,6 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
         def __getitem__(self, path: str) -> bytes:
             self.read_paths.append(path)
             return b"synthetic-chunk"
-
-    duplicate_path = payload_chunk_path(
-        "interactions",
-        "sha256:" + "a" * 64,
-        SHA256_PREFIX_2_V1,
-    )
-    DuplicatePathMapping.__iter__ = lambda self: iter((duplicate_path, duplicate_path))
     additional_objects = DuplicatePathMapping()
     with pytest.raises(
         MemoryStoreError,
