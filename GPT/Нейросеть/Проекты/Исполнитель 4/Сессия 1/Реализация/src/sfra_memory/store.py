@@ -289,15 +289,22 @@ def _copy_bounded_json_value(
     *,
     label: str,
     maximum_bytes: int | None = None,
+    maximum_content_bytes: int | None = None,
 ) -> Any:
     """Normalize caller-owned JSON under shared item, depth and pre-copy byte limits."""
     if maximum_bytes is not None and (
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
+    if maximum_content_bytes is not None and (
+        type(maximum_content_bytes) is not int or maximum_content_bytes < 0
+    ):
+        raise ValueError("maximum_content_bytes must be a non-negative integer or None")
     item_count = 0
     content_limit = (
-        _MAX_WRITE_JSON_CONTENT_BYTES if maximum_bytes is None else maximum_bytes
+        _MAX_WRITE_JSON_CONTENT_BYTES
+        if maximum_content_bytes is None
+        else maximum_content_bytes
     )
     content_bytes = 0
     lower_bound_bytes = 0
@@ -2165,11 +2172,18 @@ class MemoryStore:
             raise ValueError("record exceeds the configured JSON item-count limit")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        interaction = _copy_bounded_json_value(
+        try:
+            interaction = _copy_bounded_json_value(
                 raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
             )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
+            raise
         entries = interaction["entries"]
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
@@ -3587,10 +3601,14 @@ class MemoryStore:
         try:
             interaction = _copy_bounded_json_value(
                 raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
