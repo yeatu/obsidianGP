@@ -7409,3 +7409,78 @@ def test_v3_public_auditor_rejects_typed_target_hash_from_another_revision(monke
 
     assert appended_assignment.sequence == appended_entity.sequence + 1
     assert port.head == appended_assignment.commit_sha
+
+
+
+def test_v3_legacy_typed_assignment_without_hash_replays_idempotently_and_checks_supplied_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port, store, taxonomy_sha, _target_record, target_id, _target_hash = (
+        _prepare_v3_typed_assignment_target("entity")
+    )
+    original_validator = store._validate_candidate_facet_assignment_append
+
+    def assignment(*, content_hash_marker: str | None, created_at: str) -> dict:
+        value = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            created_at=created_at,
+        )
+        value["target"].update({
+            "target_type": "entity",
+            "target_id": target_id,
+        })
+        if content_hash_marker is None:
+            value["target"].pop("content_hash", None)
+        else:
+            value["target"]["content_hash"] = content_hash_marker
+        value["assignment_id"] = logical_record_id(value, "assignment_id")
+        return value
+
+    def legacy_validation(*args, **kwargs):
+        # Model the pre-change writer contract for an already-persisted event.
+        # The validator must still reject a supplied but incorrect hash.
+        kwargs["require_target_content_hash"] = False
+        return original_validator(*args, **kwargs)
+
+    wrong_hash_assignment = assignment(
+        content_hash_marker="sha256:" + "f" * 64,
+        created_at="2026-12-13T00:10:00Z",
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_validate_candidate_facet_assignment_append", legacy_validation)
+        with pytest.raises(
+            MemorySchemaError,
+            match="target content hash does not match an exact knowledge registry revision",
+        ):
+            store.append_record_v3(
+                **_v3_assignment_args(
+                    wrong_hash_assignment,
+                    "legacy-typed-assignment-wrong-hash",
+                )
+            )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+    legacy_assignment = assignment(
+        content_hash_marker=None,
+        created_at="2026-12-13T00:11:00Z",
+    )
+    legacy_args = _v3_assignment_args(
+        legacy_assignment,
+        "legacy-typed-assignment-exact-replay",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_validate_candidate_facet_assignment_append", legacy_validation)
+        appended = store.append_record_v3(**legacy_args)
+
+    assert appended.idempotent_replay is False
+    replayed = store.append_record_v3(**legacy_args)
+    assert replayed.idempotent_replay is True
+    assert replayed.commit_sha == appended.commit_sha
+    assert replayed.event_sha256 == appended.event_sha256
+    assert port.head == appended.commit_sha
