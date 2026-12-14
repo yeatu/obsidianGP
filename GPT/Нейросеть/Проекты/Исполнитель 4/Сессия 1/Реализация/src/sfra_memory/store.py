@@ -2923,10 +2923,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
+        record = _copy_bounded_store_json(
             _copy_bounded_record_mapping(record),
             label="record",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="record exceeds the single-object size limit",
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
