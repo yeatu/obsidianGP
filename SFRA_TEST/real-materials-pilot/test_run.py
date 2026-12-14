@@ -114,6 +114,26 @@ def test_list_markdown_files_stops_directory_scan_at_entry_budget(
     assert consumed == [0, 1, 2]
 
 
+def test_snapshot_database_hash_uses_fixed_size_reads_without_read_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    database = tmp_path / "snapshot.sqlite"
+    payload = (b"synthetic-snapshot-page-" * 50_000) + b"tail"
+    database.write_bytes(payload)
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("snapshot database hashing must not materialize the full file")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+
+    assert _RUNNER_NAMESPACE["sha256_file_streaming"](database) == (
+        "sha256:" + hashlib.sha256(payload).hexdigest()
+    )
+
+
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
     valid = "0123456789abcdef0123456789abcdef01234567"
     assert validate_full_commit_sha(valid, "source SHA") == valid
