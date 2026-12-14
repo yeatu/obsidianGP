@@ -5107,13 +5107,6 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
     assert len(port.snapshots) == 1
 
 
-@pytest.mark.parametrize(
-    ("invalid_key", "message"),
-    [
-        ("e\u0301", "Unicode NFC normalization"),
-        ("\ud800", "unpaired surrogate"),
-    ],
-)
 def test_bounded_json_copy_skips_unicode_normalization_for_ascii_mapping_keys(
     monkeypatch,
 ) -> None:
@@ -5146,6 +5139,13 @@ def test_bounded_json_copy_skips_unicode_normalization_for_ascii_mapping_keys(
     ) == {"safe_key": "safe_value"}
 
 
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [
+        ("e\u0301", "Unicode NFC normalization"),
+        ("\ud800", "unpaired surrogate"),
+    ],
+)
 def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
     invalid_key: str,
     message: str,
