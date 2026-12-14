@@ -1426,7 +1426,8 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
     def fail(*_args, **_kwargs):
         raise EventLedgerV3WriterError(f"synthetic {failure_point} failure")
 
-    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
+    replacement = property(fail) if failure_point == "tail_event_sha256" else fail
+    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, replacement)
 
     with pytest.raises(MemoryStoreError, match="synthetic .* failure"):
         store.append_record_v3(
@@ -2951,10 +2952,9 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     assert len(reviewed_result["results"]) == 1
     reviewed_selected = reviewed_result["results"][0]
     assert reviewed_selected["object_sha256"] == appended_artifact.object_sha256
-    assert reviewed_selected["facet_assignments"] == [
-        assignment,
-        reviewed_assignment,
-    ]
+    # Consumer-facing records expose the effective representative only.
+    # Immutable history remains auditable through EventLedger and lineage.
+    assert reviewed_selected["facet_assignments"] == [reviewed_assignment]
     assert MemoryReader(port).load_artifact_payload(
         appended_artifact.object_sha256,
         commit_sha=appended_review.commit_sha,
@@ -10092,6 +10092,11 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         "validate_assignment_reopen_transition",
         lambda *_args, **_kwargs: None,
     )
+    monkeypatch.setattr(
+        v3_store_module,
+        "validate_assignment_reopen_transition",
+        lambda *_args, **_kwargs: None,
+    )
     second = _v3_assignment_with_taxonomy(
         taxonomy_sha,
         value="artifact.kind.two",
@@ -11249,7 +11254,7 @@ def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor()
         taxonomy_sha,
         state="proposed",
         origin="model",
-        value="artifact.kind.reopened",
+        value="artifact.kind.two",
         created_at="2026-12-13T04:32:00Z",
         supersedes=rejected["assignment_id"],
     )
@@ -11782,7 +11787,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         "state": "proposed",
         "origin": "model",
         "created_at": reopened_at,
-        "value": "artifact.kind.reopened",
+        "value": "artifact.kind.two",
         "supersedes": superseded["assignment_id"],
         "review": None,
     })
@@ -11796,7 +11801,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         )
     )
     reopened_result = MemoryReader(port).query_memory_records(
-        [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
         states=("proposed",),
         families=("artifacts",),
         limit=10,
@@ -11823,7 +11828,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
     ):
         legacy_reader.query_memory_records(
-            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
             states=("proposed",),
             families=("artifacts",),
             limit=10,
@@ -14522,9 +14527,9 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
         commit_sha=appended_v3_proposal.commit_sha,
     )
     assert after_proposal["memory_commit_sha"] == appended_v3_proposal.commit_sha
-    assert after_proposal["total_matches"] == 1
-    assert after_proposal["family_match_counts"] == {"artifacts": 1}
-    assert after_proposal["results"][0]["facet_assignments"] == [assignment_v2_active]
+    assert after_proposal["total_matches"] == 0
+    assert after_proposal["family_match_counts"] == {}
+    assert after_proposal["results"] == []
 
     preflight_replay_audit = audit_event_ledger_stream(
         port,
