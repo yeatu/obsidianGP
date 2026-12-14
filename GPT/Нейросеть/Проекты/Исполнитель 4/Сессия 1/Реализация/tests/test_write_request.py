@@ -688,7 +688,7 @@ def test_regular_file_reader_normalizes_value_error_from_openat(tmp_path, monkey
 
     with pytest.raises(
         MemoryWriteRequestError,
-        match="inbox root path must not contain symlinks",
+        match="inbox input could not be opened or read safely",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=1024)
 
@@ -718,7 +718,7 @@ def test_regular_file_reader_normalizes_root_symlink_loop(tmp_path) -> None:
 
     with pytest.raises(
         MemoryWriteRequestError,
-        match="inbox input could not be opened or read safely",
+        match="inbox root path must not contain symlinks",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=1024)
 
