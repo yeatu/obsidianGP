@@ -503,7 +503,10 @@ def require_expected_search_content(
 ):
     """Require the returned W1 node to contain the requested source section."""
     if expected_heading is None and expected_bullet_count is None:
-        return None
+        return {
+            "heading_path": list(candidate.heading_path),
+            "task_bullet_count": None,
+        }
     if expected_heading is not None:
         if expected_heading not in candidate.heading_path:
             raise PilotFailure(
