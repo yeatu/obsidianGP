@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
 from .capture import (
+    _MAX_CAPTURE_BATCH_PAYLOAD_BYTES,
     CaptureError,
     _bounded_capture_json,
     _check_no_symlink_components,
@@ -238,6 +239,7 @@ def _snapshot_stage_artifacts(
         raise CaptureError("artifact batch could not be enumerated safely") from None
 
     snapshot: list[tuple[dict[str, Any], bytes]] = []
+    total_payload_bytes = 0
     for index in range(101):
         try:
             item = next(iterator)
@@ -271,8 +273,12 @@ def _snapshot_stage_artifacts(
             raise CaptureError("request must be a mapping")
         if type(payload) is not bytes or not payload:
             raise CaptureError("payload_bytes must be non-empty bytes")
-        if bytes.__len__(payload) > MAX_PAYLOAD_BYTES:
+        payload_size = bytes.__len__(payload)
+        if payload_size > MAX_PAYLOAD_BYTES:
             raise CaptureError("payload exceeds the configured memory writer size limit")
+        total_payload_bytes += payload_size
+        if total_payload_bytes > _MAX_CAPTURE_BATCH_PAYLOAD_BYTES:
+            raise CaptureError("artifact batch exceeds configured aggregate payload size limit")
 
         normalized_request, _request_bytes = _bounded_capture_json(
             request,
@@ -448,6 +454,7 @@ def _load_capture_bundle(
         raise CaptureError("capture bundle manifest does not match the v1 contract")
 
     artifacts: list[tuple[dict[str, Any], bytes]] = []
+    total_payload_bytes = 0
     for item in manifest["artifacts"]:
         if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
             raise CaptureError("capture bundle manifest entry is malformed")
@@ -464,9 +471,22 @@ def _load_capture_bundle(
         request_raw = _read_regular_file(
             root / item["request_file"], root, max_bytes=MAX_REQUEST_BYTES
         )
-        payload = _read_regular_file(
-            root / item["payload_file"], root, max_bytes=MAX_PAYLOAD_BYTES
-        )
+        remaining_payload_bytes = _MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+        if remaining_payload_bytes <= 0:
+            raise CaptureError("capture bundle exceeds configured aggregate payload size limit")
+        try:
+            payload = _read_regular_file(
+                root / item["payload_file"],
+                root,
+                max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError(
+                "capture bundle payload is unsafe, oversized or exceeds aggregate payload size limit"
+            ) from None
+        total_payload_bytes += bytes.__len__(payload)
+        if total_payload_bytes > _MAX_CAPTURE_BATCH_PAYLOAD_BYTES:
+            raise CaptureError("capture bundle exceeds configured aggregate payload size limit")
         request = _parse_json_object(request_raw, "write request")
         artifacts.append((request, payload))
     preview = preview_computation_artifact_batch(artifacts)
