@@ -12464,11 +12464,14 @@ def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_or
         successor_result.object_sha256,
         first_result.object_sha256,
     }
+    # Supply digest order opposite to the EventLedger append order and
+    # opposite to the catalogue's lexicographic order. Reader must replay by
+    # authenticated EventRecord sequence, not trust the supplied digest order.
     reversed_digest_input = [
-        successor_result.object_sha256,
         first_result.object_sha256,
+        successor_result.object_sha256,
     ]
-    assert reversed_digest_input == sorted(reversed_digest_input)
+    assert reversed_digest_input != sorted(reversed_digest_input)
 
     assignments = reader._candidate_v2_facet_assignments(
         head,
