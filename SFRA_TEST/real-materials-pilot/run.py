@@ -500,12 +500,19 @@ def require_expected_search_content(
     projected_items,
     expected_heading=None,
     expected_bullet_count=None,
+    expected_subheadings=None,
 ):
     """Require the returned W1 node to contain the requested source section."""
-    if expected_heading is None and expected_bullet_count is None:
+    required_subheadings = tuple(expected_subheadings or ())
+    if (
+        expected_heading is None
+        and expected_bullet_count is None
+        and not required_subheadings
+    ):
         return {
             "heading_path": list(candidate.heading_path),
             "task_bullet_count": None,
+            "subheadings": [],
         }
     if expected_heading is not None:
         if expected_heading not in candidate.heading_path:
@@ -543,12 +550,25 @@ def require_expected_search_content(
                 raise PilotFailure(
                     case_label + ": W1 projection did not expose the complete task list"
                 )
+
+    for subheading in required_subheadings:
+        if subheading not in candidate.raw_text:
+            raise PilotFailure(
+                case_label + ": retrieved node omitted expected subheading " + subheading
+            )
+        for item in projected_heading_items:
+            if subheading not in item.get("raw_text", ""):
+                raise PilotFailure(
+                    case_label + ": W1 projection omitted expected subheading " + subheading
+                )
+
     return {
         "heading_path": list(candidate.heading_path),
         "task_bullet_count": (
             bullet_count(candidate.raw_text)
             if expected_bullet_count is not None else None
         ),
+        "subheadings": list(required_subheadings),
     }
 
 
@@ -774,6 +794,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             projected_target,
             expected_heading=spec.get("expected_heading"),
             expected_bullet_count=spec.get("expected_bullet_count"),
+            expected_subheadings=spec.get("expected_subheadings"),
         )
         for item in search_projection.get("items", []):
             if sha256_text(item["raw_text"]) != item["content_hash"]:
@@ -835,6 +856,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "relevance_tier": candidate.relevance_tier,
             "matched_heading_path": expected_content["heading_path"],
             "expected_task_bullet_count": expected_content["task_bullet_count"],
+            "expected_task_subheadings": expected_content["subheadings"],
             "search_budget_tokens": spec.get("search_budget_tokens", 6000),
             "read_budget_tokens": spec.get("read_budget_tokens", 6000),
             "search_comment_bytes": len(search_comment.encode("utf-8")),
@@ -1044,6 +1066,12 @@ def main():
             "expected_path": "Хоггвартс/Устройство Хогвартса.md",
             "expected_heading": "7. Открытые вопросы и направления дальнейшей работы",
             "expected_bullet_count": 21,
+            "expected_subheadings": [
+                "7.1. Магическая система и факультеты",
+                "7.2. Кубок",
+                "7.3. Ученическая экономика",
+                "7.4. Награды и школьные пространства",
+            ],
             "search_budget_tokens": 1200,
             "read_budget_tokens": 1200,
         },
