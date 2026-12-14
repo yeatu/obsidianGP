@@ -272,6 +272,8 @@ def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
     [
         ("2026-12-10T00:00:00", None, "timezone-aware RFC3339"),
         ("2026-02-30T00:00:00Z", None, "valid timezone-aware RFC3339"),
+        ("2026-12-10T00:00:00-00:00", None, "known UTC offset"),
+        ("2026-12-10T00:00:00.1234567Z", None, "timezone-aware RFC3339"),
         (
             "2026-12-10T03:00:00+03:00",
             "2026-12-10T00:00:00Z",
@@ -318,6 +320,12 @@ def test_assignment_validity_window_accepts_offsets_and_uses_half_open_bounds():
             "valid_until": None,
         },
     ) is False
+
+
+def test_normalize_facet_as_of_normalizes_offset_and_microsecond_precision():
+    assert normalize_facet_as_of(
+        "2026-12-10T03:00:00.123456+03:00"
+    ) == "2026-12-10T00:00:00.123456Z"
 
 
 def test_single_cardinality_allows_distinct_values_only_in_non_overlapping_validity_windows():
