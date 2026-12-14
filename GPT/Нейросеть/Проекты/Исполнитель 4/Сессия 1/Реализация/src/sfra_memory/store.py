@@ -439,12 +439,17 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} could not be normalized safely") from None
 
 
+class _CanonicalJSONContainerMutationError(RuntimeError):
+    """A caller-owned JSON container changed during canonical serialization."""
+
+
 def _iter_canonical_json_bytes(
     value: Any,
     *,
     maximum_bytes: int | None = None,
     maximum_bytes_error: str = "interaction transcript exceeds the configured total size limit",
     initial_depth: int = 0,
+    require_builtin_containers: bool = False,
 ) -> Iterator[bytes]:
     """Yield canonical JSON fragments under an optional aggregate byte ceiling.
 
@@ -461,6 +466,8 @@ def _iter_canonical_json_bytes(
         raise ValueError("maximum_bytes_error must be a non-empty string")
     if type(initial_depth) is not int or initial_depth < 0:
         raise ValueError("initial_depth must be a non-negative integer")
+    if type(require_builtin_containers) is not bool:
+        raise ValueError("require_builtin_containers must be a boolean")
 
     emitted_bytes = 0
 
@@ -557,7 +564,7 @@ def _iter_canonical_json_bytes(
                         for identity, expected_value in expected_by_identity.items()
                     )
                 ):
-                    raise CanonicalizationError(
+                    raise _CanonicalJSONContainerMutationError(
                         "object keys or values changed during canonical JSON serialization"
                     )
                 active_containers.remove(id(mapping))
@@ -582,7 +589,7 @@ def _iter_canonical_json_bytes(
         if task_kind == "sequence-next":
             _kind, sequence, index, sequence_kind, item_count, depth = task
             if sequence_kind == "list" and list.__len__(sequence) != item_count:
-                raise CanonicalizationError(
+                raise _CanonicalJSONContainerMutationError(
                     "array changed size during canonical JSON serialization"
                 )
             if index >= item_count:
@@ -659,6 +666,10 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
         elif isinstance(item, dict):
+            if require_builtin_containers and type(item) is not dict:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -752,6 +763,10 @@ def _iter_canonical_json_bytes(
                 expected_by_identity,
             ))
         elif isinstance(item, list):
+            if require_builtin_containers and type(item) is not list:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -764,6 +779,10 @@ def _iter_canonical_json_bytes(
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
         elif isinstance(item, tuple):
+            if require_builtin_containers:
+                raise CanonicalizationError(
+                    "interaction transcript containers must be built-in JSON objects and arrays"
+                )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1037,6 +1056,7 @@ def _iter_candidate_v3_interaction_entries_json(
             maximum_bytes=remaining,
             maximum_bytes_error=maximum_bytes_error,
             initial_depth=1,
+            require_builtin_containers=True,
         ):
             yield emit(fragment)
     if list.__len__(entries) != item_count:
@@ -1062,6 +1082,10 @@ def _candidate_v3_interaction_entries_identity(
         raise ValueError("interaction entries must contain objects") from None
     except MemoryStoreError:
         raise
+    except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
+        raise MemoryStoreError(
+            "interaction transcript changed while bounded size and digest were being measured"
+        ) from None
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
         raise MemoryStoreError(
             "interaction transcript cannot be canonically serialized within the configured bounds"
@@ -1091,16 +1115,31 @@ def _build_candidate_v3_interaction_manifest(
     parts: list[PayloadChunkManifestPart] = []
     additional_objects: dict[str, bytes] = {}
 
+    def next_fragment() -> bytes | None:
+        try:
+            return next(fragments)
+        except StopIteration:
+            return None
+        except MemoryStoreError:
+            raise
+        except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
+            raise MemoryStoreError(
+                "interaction transcript changed while bounded chunks were being built"
+            ) from None
+        except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
+
     for chunk_length in lengths:
         chunk_buffer = bytearray()
         while len(chunk_buffer) < chunk_length:
             if pending_offset >= len(pending):
-                try:
-                    pending = next(fragments)
-                except StopIteration:
+                pending = next_fragment()
+                if pending is None:
                     raise MemoryStoreError(
                         "interaction transcript changed while bounded chunks were being built"
-                    ) from None
+                    )
                 pending_offset = 0
             take = min(chunk_length - len(chunk_buffer), len(pending) - pending_offset)
             chunk_buffer.extend(pending[pending_offset : pending_offset + take])
@@ -1132,7 +1171,7 @@ def _build_candidate_v3_interaction_manifest(
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
-    if pending_offset < len(pending) or next(fragments, None) is not None:
+    if pending_offset < len(pending) or next_fragment() is not None:
         raise MemoryStoreError(
             "interaction transcript changed while bounded chunks were being built"
         )
