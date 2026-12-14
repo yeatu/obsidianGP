@@ -19,6 +19,7 @@ from .canonical import canonical_json_bytes, content_digest
 from .capture import (
     CaptureError,
     _check_no_symlink_components,
+    _open_inbox_directory_chain,
     _write_new_file,
     build_b1_context_pack_request,
     build_e1_index_snapshot_request,
@@ -256,8 +257,15 @@ def stage_capture_bundle(
         }
         manifest_bytes = canonical_json_bytes(manifest) + b"\n"
         preview_bytes = canonical_json_bytes(dict(preview)) + b"\n"
-        _write_new_file(temporary_root / "capture-manifest.json", manifest_bytes)
-        _write_new_file(temporary_root / "preview.json", preview_bytes)
+        _pinned_root, root_descriptor = _open_inbox_directory_chain(
+            temporary_root,
+            create=False,
+        )
+        try:
+            _write_new_file(root_descriptor, "capture-manifest.json", manifest_bytes)
+            _write_new_file(root_descriptor, "preview.json", preview_bytes)
+        finally:
+            os.close(root_descriptor)
         if root.exists() or root.is_symlink():
             raise CaptureError("bundle output directory appeared during staging")
         os.rename(temporary_root, root)
