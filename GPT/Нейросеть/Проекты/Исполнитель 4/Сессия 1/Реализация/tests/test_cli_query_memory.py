@@ -5,12 +5,12 @@ import json
 from sfra_memory import cli
 
 
-def _query_result(memory_sha="b" * 40):
+def _query_result(memory_sha="b" * 40, as_of="2026-12-10T00:00:00Z"):
     return {
         "format": "sfra.memory.query-result.v1",
         "memory_branch": "sfra-memory",
         "memory_commit_sha": memory_sha,
-        "as_of": "2026-12-10T00:00:00Z",
+        "as_of": as_of,
         "taxonomy_id": "sfra.core",
         "taxonomy_version": 2,
         "match_mode": "all",
@@ -134,7 +134,7 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
 
         def query_memory_records(self, **kwargs):
             observed["query"] = kwargs
-            return _query_result()
+            return _query_result(as_of=kwargs["as_of"])
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "MemoryReader", FakeReader)
@@ -287,7 +287,7 @@ def test_query_memory_cli_rejects_result_from_different_memory_commit(monkeypatc
             pass
 
         def query_memory_records(self, **_kwargs):
-            return _query_result(memory_sha="c" * 40)
+            return _query_result(memory_sha="c" * 40, as_of=_kwargs["as_of"])
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "MemoryReader", FakeReader)
