@@ -396,13 +396,20 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
     if type(values) is not list:
         raise CaptureError(f"{label} must be a JSON array")
     result: list[str] = []
+    seen: set[bytes] = set()
     for index, value in enumerate(values):
         if index >= _MAX_CAPTURE_JSON_ITEMS:
             raise CaptureError(f"{label} exceeds the configured item-count limit")
-        if not isinstance(value, str) or len(value) != 71 or not _SHA256_RE.fullmatch(value):
+        # _bounded_capture_json() has already converted caller-owned string
+        # subclasses to builtin str values. Require that invariant explicitly,
+        # then use immutable ASCII bytes for hash-based linear de-duplication.
+        if type(value) is not str or str.__len__(value) != 71 or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
-        if value not in result:
-            result.append(value)
+        digest_key = str.encode(value, "ascii")
+        if digest_key in seen:
+            continue
+        seen.add(digest_key)
+        result.append(value)
     return result
 
 
