@@ -498,6 +498,7 @@ def test_cardinality_lineage_allows_non_overlapping_distinct_values():
 
 
 
+@pytest.mark.parametrize("review_decision", [False, True])
 def test_duplicate_successor_event_reuses_the_original_predecessor_edge(
     review_decision: bool,
 ) -> None:
