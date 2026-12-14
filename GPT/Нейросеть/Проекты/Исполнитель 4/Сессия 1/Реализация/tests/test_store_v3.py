@@ -11788,7 +11788,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         "state": "proposed",
         "origin": "model",
         "created_at": reopened_at,
-        "value": "artifact.kind.reopened",
+        "value": "artifact.kind.two",
         "supersedes": superseded["assignment_id"],
         "review": None,
     })
@@ -11802,7 +11802,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         )
     )
     reopened_result = MemoryReader(port).query_memory_records(
-        [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
         states=("proposed",),
         families=("artifacts",),
         limit=10,
@@ -11829,7 +11829,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
         match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
     ):
         legacy_reader.query_memory_records(
-            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
             states=("proposed",),
             families=("artifacts",),
             limit=10,
@@ -14528,9 +14528,12 @@ def test_v3_reader_validates_assignment_across_review_to_active_same_version() -
         commit_sha=appended_v3_proposal.commit_sha,
     )
     assert after_proposal["memory_commit_sha"] == appended_v3_proposal.commit_sha
-    assert after_proposal["total_matches"] == 1
-    assert after_proposal["family_match_counts"] == {"artifacts": 1}
-    assert after_proposal["results"][0]["facet_assignments"] == [assignment_v2_active]
+    # A taxonomy version boundary starts a new classification namespace.
+    # The prior v2 assignment remains auditable but is no longer query-effective
+    # under the new v3 proposal until a v3 proposal is created.
+    assert after_proposal["total_matches"] == 0
+    assert after_proposal["family_match_counts"] == {"artifacts": 0}
+    assert after_proposal["results"] == []
 
     preflight_replay_audit = audit_event_ledger_stream(
         port,
