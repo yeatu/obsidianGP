@@ -39,6 +39,9 @@ def test_current_owner_pilot_pr_is_admitted_only_with_read_only_source_guards():
     assert "ГП/" in workflow
     assert 'test -d "$expected"' in workflow
     assert "git -C source-checkout status --porcelain" in workflow
+    assert 'test ! -e "source-checkout/GPT"' in workflow
+    assert 'test ! -e "source-checkout/.github"' in workflow
+    assert 'test ! -e "source-checkout/SFRA_TEST"' in workflow
     assert 'test ! -e "sfra-state"' in workflow
     assert "TemporaryDirectory(prefix=\"sfra-real-materials-pilot-\")" in _RUNNER.read_text(encoding="utf-8")
 
