@@ -933,7 +933,7 @@ def test_regular_file_reader_rejects_fifo_swap_after_path_preflight(
 
     with pytest.raises(
         MemoryWriteRequestError,
-        match="inbox input is not a regular file",
+        match="inbox input changed after path preflight",
     ):
         write_request_module._read_regular_file(target, root, max_bytes=16)
 
