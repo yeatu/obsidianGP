@@ -486,7 +486,7 @@ def test_record_writers_reject_bytes_subclasses_in_additional_objects(writer_ver
     store = MemoryStore(port)
     original_head = port.head
     arguments = {
-        "record": sample_interaction(),
+        "record": {"entries": []},
         "record_kind": "interaction_record",
         "event_id": f"{writer_version}-additional-bytes-subclass-rejected",
         "actor_type": "user",
