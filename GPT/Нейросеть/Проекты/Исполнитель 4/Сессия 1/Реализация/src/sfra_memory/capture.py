@@ -1158,14 +1158,50 @@ def write_computation_artifact_to_inbox(
         # remove only files created by this invocation from their original
         # directory descriptors. Never unlink a replacement file by name.
         root_is_current = _inbox_root_path_matches(root, root_descriptor)
+        requests_are_current = (
+            requests_descriptor is not None
+            and _directory_link_matches(
+                root_descriptor,
+                "requests",
+                requests_descriptor,
+            )
+        )
+        payloads_are_current = (
+            payloads_descriptor is not None
+            and _directory_link_matches(
+                root_descriptor,
+                "payloads",
+                payloads_descriptor,
+            )
+        )
+
+        # A request is valid only while both directories remain linked: it
+        # references the content-addressed payload created above. If either
+        # side of the pair was detached, remove the request we just created.
+        if (
+            created_request_identity is not None
+            and (
+                not root_is_current
+                or not requests_are_current
+                or not payloads_are_current
+            )
+        ):
+            _remove_created_file_if_owned(
+                requests_descriptor,
+                request_name,
+                created_request_identity,
+            )
+
+        # If the request was never created and its parent was replaced, the
+        # new payload would otherwise be an orphan. Remove only our own inode.
         if (
             created_payload_identity is not None
             and (
                 not root_is_current
-                or not _directory_link_matches(
-                    root_descriptor,
-                    "payloads",
-                    payloads_descriptor,
+                or not payloads_are_current
+                or (
+                    created_request_identity is None
+                    and not requests_are_current
                 )
             )
         ):
@@ -1173,22 +1209,6 @@ def write_computation_artifact_to_inbox(
                 payloads_descriptor,
                 payload_name,
                 created_payload_identity,
-            )
-        if (
-            created_request_identity is not None
-            and (
-                not root_is_current
-                or not _directory_link_matches(
-                    root_descriptor,
-                    "requests",
-                    requests_descriptor,
-                )
-            )
-        ):
-            _remove_created_file_if_owned(
-                requests_descriptor,
-                request_name,
-                created_request_identity,
             )
         raise
     finally:
