@@ -3650,6 +3650,10 @@ class MemoryStore:
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    allow_proposal_continuation=(
+                        supplied.get("state") == "proposed"
+                        and supplied.get("supersedes") is not None
+                    ),
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
