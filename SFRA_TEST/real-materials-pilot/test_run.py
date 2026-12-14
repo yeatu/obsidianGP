@@ -1089,3 +1089,32 @@ def test_w1_pilot_rejects_a_missing_register_subheading_from_projection() -> Non
             expected_bullet_count=2,
             expected_subheadings=("7.1. Alpha", "7.2. Beta"),
         )
+
+
+def test_w1_pilot_requires_student_memory_open_questions_section() -> None:
+    from types import SimpleNamespace
+
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    raw_text = (
+        "Открытые параметры механики\n"
+        "Сохраняются ли приобретённые привычки и практические навыки; "
+        "какой объём учебных знаний остаётся доступен; "
+        "нормально ли запоминаются события после пробуждения."
+    )
+    candidate = SimpleNamespace(
+        heading_path=(heading,),
+        raw_text=raw_text,
+    )
+    projection = [{"heading_path": [heading], "raw_text": raw_text}]
+
+    result = validate(
+        "student-memory-intervention-open-questions",
+        candidate,
+        projection,
+        expected_heading=heading,
+        expected_subheadings=("Открытые параметры механики",),
+    )
+
+    assert result["heading_path"] == [heading]
+    assert result["subheadings"] == ["Открытые параметры механики"]
