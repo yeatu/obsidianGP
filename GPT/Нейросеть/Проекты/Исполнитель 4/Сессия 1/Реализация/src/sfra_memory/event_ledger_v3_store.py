@@ -559,7 +559,6 @@ def _prepare_payload(
                     path, chunk = item
                 else:
                     path = item
-                    chunk = additional_objects[path]
                 if not isinstance(path, str):
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -573,6 +572,8 @@ def _prepare_payload(
                     raise MemoryStoreError(
                         "additional payload object mapping contains a duplicate path"
                     )
+                if not is_builtin_dict:
+                    chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
