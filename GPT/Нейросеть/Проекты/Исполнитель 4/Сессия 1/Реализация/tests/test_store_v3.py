@@ -1,5 +1,6 @@
 import hashlib
 import json
+from typing import Any
 
 import pytest
 
@@ -19,6 +20,7 @@ from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
+    cardinality_group_key_for_assignment,
 )
 from sfra_memory.payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -12669,3 +12671,3649 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
             reviewed.commit_sha,
             writer,
         )
+
+
+def test_v3_store_rejects_assignment_without_exact_current_taxonomy_digest(
+    digest_case: str,
+) -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T05:00:00Z",
+    )
+    if digest_case == "missing":
+        assignment["taxonomy"].pop("taxonomy_sha256")
+    elif digest_case == "null":
+        assignment["taxonomy"]["taxonomy_sha256"] = None
+    else:
+        assignment["taxonomy"]["taxonomy_sha256"] = "sha256:" + ("f" * 64)
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"store-v3-reject-taxonomy-digest-{digest_case}",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_reader_rejects_unverified_supersession_before_facet_suppression(
+    monkeypatch,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-13T03:10:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic assignment target for unverified successor"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="store-v3-reader-unverified-successor-artifact",
+        actor_type="system",
+        actor_id="synthetic-reader-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-13T03:11:00Z",
+    )
+    proposal["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    appended_proposal = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-reader-unverified-successor-proposal",
+        )
+    )
+
+    valid_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_proposal.commit_sha,
+    )
+    assert valid_result["total_matches"] == 1
+    assert valid_result["results"][0]["object_sha256"] == appended_artifact.object_sha256
+
+    # Bypass only the Store's semantic transition guard to synthesize a
+    # schema-valid but historically unauthenticated successor. Canonical
+    # objects, EventRecord classification and lineage indexes remain real.
+    monkeypatch.setattr(
+        store,
+        "_validate_candidate_facet_assignment_append",
+        lambda *_args, **_kwargs: True,
+    )
+    review_time = "2026-12-13T03:12:00Z"
+    invalid_successor = dict(proposal)
+    invalid_successor.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    invalid_successor["assignment_id"] = logical_record_id(
+        invalid_successor,
+        "assignment_id",
+    )
+    corrupted = store.append_record_v3(
+        **_v3_assignment_args(
+            invalid_successor,
+            "store-v3-reader-unverified-successor-supersession",
+            actor_type="user",
+            actor_id="different-owner",
+        )
+    )
+    assert corrupted.sequence == appended_proposal.sequence + 1
+    assert corrupted.commit_sha == port.head
+
+    # The Reader must fail closed before an unverified supersedes edge can
+    # suppress the original assignment from the public facet query.
+    with pytest.raises(
+        MemoryReadError,
+        match="candidate facet-assignment successor lacks valid provenance or transition semantics",
+    ):
+        MemoryReader(port).query_memory_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+            states=("confirmed",),
+            families=("artifacts",),
+            limit=10,
+            commit_sha=corrupted.commit_sha,
+        )
+
+
+
+
+def test_v3_store_requires_owner_review_for_supersession_and_allows_reopen() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-09T10:15:00Z",
+    )
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
+    )
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    unreviewed = dict(proposal)
+    unreviewed.update({
+        "state": "superseded",
+        "origin": "model",
+        "created_at": "2026-12-09T10:16:00Z",
+        "supersedes": proposal["assignment_id"],
+        "review": None,
+    })
+    unreviewed["assignment_id"] = logical_record_id(unreviewed, "assignment_id")
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                unreviewed,
+                "store-v3-superseded-without-owner-review",
+                actor_type="system",
+                actor_id="synthetic-system",
+            )
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+    reviewed_at = "2026-12-09T10:17:00Z"
+    superseded = dict(proposal)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": reviewed_at,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+    retired = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-superseded-owner-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    assert retired.sequence == 2
+
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        state="proposed",
+        origin="model",
+        created_at="2026-12-09T10:18:00Z",
+        supersedes=superseded["assignment_id"],
+    )
+    next_proposal = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-superseded-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert next_proposal.sequence == 3
+    assert port.head == next_proposal.commit_sha
+
+
+
+
+def test_v3_superseded_assignment_releases_cardinality_slot_and_preserves_auditable_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.facet_assignment_lineage import (
+        cardinality_group_key_for_assignment,
+    )
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-superseded-first-proposal")
+    )
+
+    same_value_successor = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        origin="rule",
+        created_at="2026-12-13T02:01:00Z",
+        supersedes=first["assignment_id"],
+    )
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(
+            same_value_successor,
+            "store-v3-superseded-same-value-successor",
+            actor_type="system",
+            actor_id="synthetic-rule-engine",
+        )
+    )
+
+    supersession_time = "2026-12-13T02:02:00Z"
+    superseded = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="superseded",
+        origin="reviewer",
+        value="artifact.kind.one",
+        created_at=supersession_time,
+        supersedes=same_value_successor["assignment_id"],
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": supersession_time,
+            "outcome": "rejected",
+        },
+    )
+    superseded_result = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-superseded-owner-marker",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    reopened_time = "2026-12-13T02:03:00Z"
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.two",
+        created_at=reopened_time,
+        supersedes=superseded["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-superseded-reopen-with-new-value",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    assert [
+        first_result.sequence,
+        second_result.sequence,
+        superseded_result.sequence,
+        reopened_result.sequence,
+    ] == [1, 2, 3, 4]
+    assert all(
+        result.idempotent_replay is False
+        for result in (
+            first_result,
+            second_result,
+            superseded_result,
+            reopened_result,
+        )
+    )
+
+    sidecar = json.loads(
+        port.read_file(
+            reopened_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 4
+    assert lineage.assignment_id_count == 4
+    assert lineage.successor_edge_count == 3
+    assert lineage.reviewed_successor_count == 1
+    assert lineage.cardinality_group_count == 1
+
+    group_key = cardinality_group_key_for_assignment(first, cardinality_one=True)
+    assert group_key is not None
+    # New writes keep the cardinality root on the latest transition so
+    # append validation stays O(log N); the Auditor still verifies the full
+    # first-to-latest successor chain in event order.
+    representative = lineage.get_cardinality_representative(group_key)
+    assert representative is not None
+    assert representative.sequence == reopened_result.sequence
+    assert representative.assignment_sha256 == reopened_result.object_sha256
+
+    expected_edges = (
+        (first, second_result),
+        (same_value_successor, superseded_result),
+        (superseded, reopened_result),
+    )
+    for predecessor, successor_result in expected_edges:
+        reference = lineage.get_reviewed_successor_reference(
+            predecessor["assignment_id"]
+        )
+        assert reference is not None
+        assert reference.sequence == successor_result.sequence
+        assert reference.assignment_sha256 == successor_result.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        reopened_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 4
+    assert audit.facet_assignment_events_verified == 4
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+    # The public Reader must apply the same terminal-slot semantics as Store
+    # and Auditor: consumed historical values no longer occupy cardinality one.
+    from sfra_memory.facet_engine import filter_candidates_by_facets
+    from sfra_memory.reader import MemoryReader
+
+    reader = MemoryReader(port)
+    reader_head, reader_catalogue = reader._snapshot(
+        reopened_result.commit_sha,
+        allow_v2=True,
+    )
+    reader_taxonomy = reader._load_current_taxonomy(reader_head, reader_catalogue)
+    reader_assignments = reader._candidate_v2_facet_assignments(
+        reader_head,
+        reader_catalogue,
+        reader_taxonomy,
+    )
+    reader_candidate = {
+        "facet_assignments": [assignment for _digest, assignment in reader_assignments]
+    }
+    verified_successors = reader._validated_assignment_successor_ids[reader_head]
+    assert len(verified_successors) == 3
+    assert filter_candidates_by_facets(
+        [reader_candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        taxonomy=reader_taxonomy,
+        validated_successor_assignment_ids=verified_successors,
+    ) == []
+    assert filter_candidates_by_facets(
+        [reader_candidate],
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+        states=("proposed",),
+        taxonomy=reader_taxonomy,
+        validated_successor_assignment_ids=verified_successors,
+    ) == [reader_candidate]
+
+    # Replays of every historical node remain idempotent after the chain has
+    # advanced. In particular, cardinality validation must use each replay's
+    # original EventLedger sequence, not the current HEAD sequence.
+    replay_head = port.head
+    replay_cases = (
+        (
+            first,
+            "store-v3-superseded-first-proposal",
+            "assistant",
+            "model",
+        ),
+        (
+            same_value_successor,
+            "store-v3-superseded-same-value-successor",
+            "system",
+            "synthetic-rule-engine",
+        ),
+        (
+            superseded,
+            "store-v3-superseded-owner-marker",
+            "user",
+            "synthetic-owner",
+        ),
+        (
+            reopened,
+            "store-v3-superseded-reopen-with-new-value",
+            "assistant",
+            "synthetic-model",
+        ),
+    )
+    for record, event_id, actor_type, actor_id in replay_cases:
+        replayed = store.append_record_v3(
+            **_v3_assignment_args(
+                record,
+                event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+            )
+        )
+        assert replayed.idempotent_replay is True
+        assert replayed.sequence == (
+            1 if record is first
+            else 2 if record is same_value_successor
+            else 3 if record is superseded
+            else 4
+        )
+        assert replayed.commit_sha == replay_head
+    assert port.head == replay_head
+    assert port.commits == 4
+
+    # Taxonomy proposal performs a separate bounded EventLedger/lineage
+    # preflight. It must replay this complete supersession/reopen history too.
+    current_taxonomy = json.loads(
+        port.read_file(
+            replay_head,
+            "memory/v1/taxonomy/core-v1.json",
+        )
+    )
+    proposal_time = "2026-12-13T02:05:00Z"
+    taxonomy_proposal = dict(current_taxonomy)
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_sha,
+        },
+        "description": "Synthetic taxonomy proposal after assignment supersession history.",
+        "review": None,
+    })
+    taxonomy_result = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-proposal-after-supersession-chain",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert taxonomy_result.sequence == 5
+    assert taxonomy_result.commit_sha == port.head
+
+    taxonomy_audit = audit_event_ledger_stream(
+        port,
+        taxonomy_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert taxonomy_audit.complete is True
+    assert taxonomy_audit.event_count == taxonomy_audit.verified_event_count == 5
+    assert taxonomy_audit.facet_assignment_events_verified == 4
+    assert taxonomy_audit.facet_assignment_reviews_verified == 1
+    assert taxonomy_audit.orphan_facet_assignment_reference_count == 0
+
+
+
+
+def test_v3_store_allows_exact_historical_assignment_duplicate_after_successor() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:30:00Z",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-historical-duplicate-root-original",
+        )
+    )
+
+    review_time = "2026-12-13T04:31:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-historical-duplicate-root-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    # A second event may reference the exact same reviewed successor object.
+    # It is not a second transition and must keep the original predecessor
+    # edge, cardinality leaf and owner-review counter unchanged.
+    duplicate_reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-historical-duplicate-root-review-duplicate-event",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    assert duplicate_reviewed.sequence == 3
+    assert duplicate_reviewed.idempotent_replay is False
+    assert duplicate_reviewed.object_sha256 == reviewed.object_sha256
+
+    # A distinct EventRecord may also reference the same immutable proposal
+    # after that proposal already has a successor. It is historical, not a
+    # new cardinality transition, and must not move the current group leaf.
+    duplicate = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-historical-duplicate-root-later-event",
+        )
+    )
+    assert [
+        first.sequence,
+        reviewed.sequence,
+        duplicate_reviewed.sequence,
+        duplicate.sequence,
+    ] == [1, 2, 3, 4]
+    assert duplicate.idempotent_replay is False
+    assert duplicate.object_sha256 == first.object_sha256
+    assert duplicate.commit_sha == port.head
+
+    sidecar = json.loads(
+        port.read_file(
+            duplicate.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        duplicate.commit_sha,
+        sidecar["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        duplicate.commit_sha,
+        lineage_root,
+    )
+    assert lineage.assignment_event_count == 4
+    assert lineage.assignment_id_count == 2
+    assert lineage.reviewed_successor_count == 1
+    assert lineage.successor_edge_count == 1
+    assert lineage.get_reviewed_successor_reference(
+        proposal["assignment_id"]
+    ).sequence == reviewed.sequence
+    assert lineage.cardinality_group_count == 1
+
+    group_key = cardinality_group_key_for_assignment(proposal, cardinality_one=True)
+    assert group_key is not None
+    cardinality_root_reference = lineage.get_cardinality_representative(group_key)
+    assert cardinality_root_reference is not None
+    # Neither repeated EventRecord moves the root away from the rejection
+    # that consumed the first proposal.
+    assert cardinality_root_reference.sequence == reviewed.sequence
+    assert cardinality_root_reference.assignment_sha256 == reviewed.object_sha256
+
+    # A proposal may reopen the cardinality-one slot after the rejected
+    # terminal state, using the true terminal predecessor even though later
+    # EventRecords repeated both the proposal and its reviewed successor.
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.two",
+        created_at="2026-12-13T04:32:00Z",
+        supersedes=rejected["assignment_id"],
+    )
+    reopened_result = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-historical-duplicate-root-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert reopened_result.sequence == 5
+    assert reopened_result.commit_sha == port.head
+
+    final_sidecar = json.loads(
+        port.read_file(
+            reopened_result.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    final_lineage_root = port.read_file(
+        reopened_result.commit_sha,
+        final_sidecar["lineage_root_path"],
+    )
+    final_lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        reopened_result.commit_sha,
+        final_lineage_root,
+    )
+    final_cardinality_leaf = final_lineage.get_cardinality_representative(group_key)
+    assert final_lineage.assignment_event_count == 5
+    assert final_lineage.assignment_id_count == 3
+    assert final_lineage.successor_edge_count == 2
+    # Proposal continuation is a lineage edge, not an owner review decision;
+    # the duplicate reviewed EventRecord does not increment the review count.
+    assert final_lineage.reviewed_successor_count == 1
+    assert final_lineage.cardinality_group_count == 1
+    assert final_cardinality_leaf is not None
+    assert final_cardinality_leaf.sequence == reopened_result.sequence
+    assert final_cardinality_leaf.assignment_sha256 == reopened_result.object_sha256
+    audit = audit_event_ledger_stream(
+        port,
+        reopened_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 5
+    assert audit.facet_assignment_events_verified == 5
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+
+
+def test_v3_auditor_accepts_repeated_successor_event_without_duplicate_lineage_edge() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:40:00Z",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-duplicate-successor-audit-proposal",
+        )
+    )
+
+    review_time = "2026-12-13T04:41:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    first_successor = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-duplicate-successor-audit-first-review",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    duplicate_successor = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-duplicate-successor-audit-second-review-event",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    assert [first.sequence, first_successor.sequence, duplicate_successor.sequence] == [1, 2, 3]
+    assert duplicate_successor.idempotent_replay is False
+    assert duplicate_successor.object_sha256 == first_successor.object_sha256
+
+    audit = audit_event_ledger_stream(
+        port,
+        duplicate_successor.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 3
+    assert audit.facet_assignment_events_verified == 3
+    assert audit.facet_assignment_reviews_verified == 1
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+
+
+
+def test_authoritative_sfra_memory_assignment_schema_fixture_is_pinned_and_accepts_supersession() -> None:
+    from pathlib import Path
+    from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+
+    fixture = (
+        Path(__file__).parent
+        / "fixtures"
+        / "sfra-memory-facet-assignment.schema.json"
+    )
+    raw = fixture.read_bytes()
+    blob_header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
+    assert hashlib.sha1(blob_header + raw).hexdigest() == (
+        "ae87cc0b7518110aa56b10f95cb3d251ed24adfa"
+    )
+
+    schema = json.loads(raw.decode("utf-8", errors="strict"))
+    review_outcomes = schema["properties"]["review"]["properties"]["outcome"]["enum"]
+    assert review_outcomes == ["confirmed", "rejected", "disputed"]
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    reviewed_at = "2026-12-13T03:00:00Z"
+    superseded = make_candidate_assignment(
+        state="superseded",
+        origin="reviewer",
+        created_at=reviewed_at,
+        supersedes="sha256:" + "a" * 64,
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "rejected",
+        },
+    )
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+    validator.validate(superseded)
+
+    incompatible = dict(superseded)
+    incompatible["review"] = dict(superseded["review"], outcome="superseded")
+    with pytest.raises(ValidationError):
+        validator.validate(incompatible)
+
+
+
+def test_v3_cardinality_one_append_and_audit_object_reads_are_linear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import event_ledger as event_ledger_module
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    object_reads: list[str] = []
+    original_read_file = port.read_file
+
+    def counted_read_file(commit_sha: str, file_path: str):
+        if file_path.startswith("memory/v1/objects/sha256/"):
+            object_reads.append(file_path)
+        return original_read_file(commit_sha, file_path)
+
+    port.read_file = counted_read_file
+
+    previous = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        created_at="2026-12-13T04:40:00Z",
+    )
+    store.append_record_v3(
+        **_v3_assignment_args(
+            previous,
+            "linear-cardinality-chain-000",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    transition_count = 24
+    for sequence in range(1, transition_count + 1):
+        origin = "rule" if sequence % 2 else "model"
+        actor_type = "system" if origin == "rule" else "assistant"
+        successor = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin=origin,
+            created_at=f"2026-12-13T04:{40 + sequence // 60:02d}:{sequence % 60:02d}Z",
+            supersedes=previous["assignment_id"],
+        )
+        store.append_record_v3(
+            **_v3_assignment_args(
+                successor,
+                f"linear-cardinality-chain-{sequence:03d}",
+                actor_type=actor_type,
+                actor_id=f"synthetic-{origin}",
+            )
+        )
+        previous = successor
+
+    # Store append performs a constant number of predecessor object reads per
+    # transition. A regression that restarts from the first representative
+    # would grow quadratically across these 24 appends.
+    append_object_reads = len(object_reads)
+    assert append_object_reads <= 8 * transition_count + 12
+
+    object_reads.clear()
+    facet_index_versions: list[int] = []
+    original_facet_index_builder = event_ledger_module._build_taxonomy_facet_index
+
+    def counted_facet_index_builder(taxonomy):
+        facet_index_versions.append(taxonomy.get("version"))
+        return original_facet_index_builder(taxonomy)
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_build_taxonomy_facet_index",
+        counted_facet_index_builder,
+    )
+    audit = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == transition_count + 1
+
+    # The event-time taxonomy is immutable for this entire chain. Its facet ID
+    # lookup must therefore be built once, not rescanned for every assignment.
+    assert facet_index_versions == [1]
+
+    # Auditor carries the current lineage reference per cardinality group and
+    # must not re-read every historical assignment for every later event.
+    audit_object_reads = len(object_reads)
+    assert audit_object_reads <= 8 * (transition_count + 1) + 12
+
+
+
+
+def test_v3_streaming_auditor_reads_cardinality_assignment_objects_linearly_across_pages(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T02:59:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-linear-cardinality-first")
+    )
+    results = [first_result]
+    current = first
+
+    # Alternate owner supersession and model re-proposal so the same
+    # cardinality-one group develops a long immutable successor chain.
+    for cycle in range(1, 21):
+        supersession_time = f"2026-12-13T03:{cycle:02d}:00Z"
+        superseded = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="superseded",
+            origin="reviewer",
+            value=current["value"],
+            created_at=supersession_time,
+            supersedes=current["assignment_id"],
+            review={
+                "reviewer": "synthetic-owner",
+                "reviewed_at": supersession_time,
+                "outcome": "rejected",
+            },
+        )
+        superseded_result = store.append_record_v3(
+            **_v3_assignment_args(
+                superseded,
+                f"store-v3-linear-cardinality-superseded-{cycle}",
+                actor_type="user",
+                actor_id="synthetic-owner",
+            )
+        )
+        results.append(superseded_result)
+
+        reopen_time = f"2026-12-13T03:{cycle:02d}:30Z"
+        next_value = (
+            "artifact.kind.two"
+            if current["value"] == "artifact.kind.one"
+            else "artifact.kind.one"
+        )
+        reopened = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model",
+            value=next_value,
+            created_at=reopen_time,
+            supersedes=superseded["assignment_id"],
+        )
+        reopened_result = store.append_record_v3(
+            **_v3_assignment_args(
+                reopened,
+                f"store-v3-linear-cardinality-reopened-{cycle}",
+            )
+        )
+        results.append(reopened_result)
+        current = reopened
+
+    assignment_object_paths = {
+        event_payload_object_path(result.object_sha256)
+        for result in results
+    }
+    assignment_object_reads: list[str] = []
+    original_read_file = port.read_file
+
+    def counted_read_file(commit_sha: str, file_path: str):
+        if file_path in assignment_object_paths:
+            assignment_object_reads.append(file_path)
+        return original_read_file(commit_sha, file_path)
+
+    monkeypatch.setattr(port, "read_file", counted_read_file)
+
+    audit = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == len(results)
+    assert audit.facet_assignment_events_verified == len(results)
+    # Each event's payload is read once and its immediate predecessor is
+    # resolved a bounded number of times. Restarting the chain walk for every
+    # page would exceed this linear ceiling by a wide margin.
+    assert len(assignment_object_reads) <= 4 * len(results) + 8
+
+
+
+
+
+def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    initial_taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal_time = "2026-12-13T05:00:00Z"
+    taxonomy_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_taxonomy_sha,
+        },
+        "description": "Synthetic active taxonomy for Reader successor provenance.",
+        "review": None,
+    })
+    store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-reader-successor-provenance-taxonomy-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    activated_at = "2026-12-13T05:01:00Z"
+    activated = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activated_at,
+        event_id="store-v3-reader-successor-provenance-taxonomy-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activated_at,
+    )
+
+    source_commit = "a" * 40
+    artifact_created_at = "2026-12-13T05:02:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": source_commit,
+            "scope": "synthetic-reader-successor-provenance/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_result = store.append_artifact_payload_v3(
+        artifact,
+        b"synthetic artifact for Reader successor provenance",
+        event_id="store-v3-reader-successor-provenance-artifact",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.read_file(artifact_result.commit_sha, artifact_result.object_path)
+    )
+
+    proposal_time = "2026-12-13T05:03:00Z"
+    proposal = _v3_assignment_with_taxonomy(
+        activated.object_sha256,
+        state="proposed",
+        origin="model",
+        created_at=proposal_time,
+    )
+    proposal["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated.object_sha256,
+    })
+    proposal["target"].update({
+        "target_id": artifact_result.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(
+            proposal,
+            "store-v3-reader-successor-provenance-proposal",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    assignment_time = "2026-12-13T05:03:30Z"
+    assignment = _v3_assignment_with_taxonomy(
+        activated.object_sha256,
+        state="confirmed",
+        origin="reviewer",
+        created_at=assignment_time,
+        supersedes=proposal["assignment_id"],
+        review={
+            "reviewer": "synthetic-owner",
+            "reviewed_at": assignment_time,
+            "outcome": "confirmed",
+        },
+    )
+    assignment["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated.object_sha256,
+    })
+    assignment["target"].update({
+        "target_id": artifact_result.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": source_commit,
+    })
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assigned = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-reader-successor-provenance-confirmed-assignment",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    superseded_at = "2026-12-13T05:04:00Z"
+    superseded = dict(assignment)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": superseded_at,
+        "supersedes": assignment["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": superseded_at,
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+    appended_successor = store.append_record_v3(
+        **_v3_assignment_args(
+            superseded,
+            "store-v3-reader-successor-provenance-superseded",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+    assert appended_successor.sequence == assigned.sequence + 1
+
+    # A legitimate owner-authorized successor consumes the confirmed
+    # predecessor in facet queries.
+    valid_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("confirmed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_successor.commit_sha,
+    )
+    assert valid_result["results"] == []
+    assert valid_result["total_matches"] == 0
+
+    # A proposal may reopen the cardinality-one slot after the owner has
+    # explicitly superseded the previous assignment.
+    reopened_at = "2026-12-13T05:05:00Z"
+    reopened = dict(superseded)
+    reopened.update({
+        "state": "proposed",
+        "origin": "model",
+        "created_at": reopened_at,
+        "value": "artifact.kind.two",
+        "supersedes": superseded["assignment_id"],
+        "review": None,
+    })
+    reopened["assignment_id"] = logical_record_id(reopened, "assignment_id")
+    appended_reopen = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-reader-successor-provenance-reopen",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    reopened_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_reopen.commit_sha,
+    )
+    assert reopened_result["total_matches"] == 1
+
+    # A sidecar-v1 reader can authenticate legacy review decisions, but its
+    # old counter semantics cannot authorize proposal-continuation edges.
+    legacy_reader = MemoryReader(port)
+    original_load_context = legacy_reader._load_candidate_assignment_event_context
+
+    def load_legacy_lineage_context(head, expected_assignment_count):
+        context = original_load_context(head, expected_assignment_count)
+        return {**context, "supports_reopen": False}
+
+    monkeypatch.setattr(
+        legacy_reader,
+        "_load_candidate_assignment_event_context",
+        load_legacy_lineage_context,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
+    ):
+        legacy_reader.query_memory_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
+            states=("proposed",),
+            families=("artifacts",),
+            limit=10,
+            commit_sha=appended_reopen.commit_sha,
+        )
+
+    # Tamper only with the exact EventRecord actor delivered to the Reader.
+    # The assignment and lineage bytes remain intact, so the public query
+    # must reject unauthenticated provenance before predecessor suppression.
+    reader = MemoryReader(port)
+    original_read_event = reader._read_candidate_assignment_event
+
+    def tamper_successor_actor(head, provenance, candidate, candidate_sha256):
+        reference, event = original_read_event(
+            head,
+            provenance,
+            candidate,
+            candidate_sha256,
+        )
+        if candidate.get("assignment_id") == superseded["assignment_id"]:
+            event = dict(event)
+            event["actor"] = {
+                "actor_type": "assistant",
+                "actor_id": "synthetic-model",
+            }
+        return reference, event
+
+    monkeypatch.setattr(
+        reader,
+        "_read_candidate_assignment_event",
+        tamper_successor_actor,
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="candidate facet-assignment successor lacks valid provenance or transition semantics",
+    ):
+        reader.query_memory_records(
+            [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+            states=("confirmed",),
+            families=("artifacts",),
+            limit=10,
+            commit_sha=appended_successor.commit_sha,
+        )
+
+
+
+
+
+
+def test_v3_store_assignment_predecessor_reads_scale_linearly_with_long_successor_chain() -> None:
+    assignment_count = 48
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    assignment_object_paths: set[str] = set()
+    assignment_object_reads: list[str] = []
+    # The candidate port's exact-read capability is read_file_streaming;
+    # _read_exact_candidate_file prefers that method over read_file. Count at
+    # the capability actually used by Store, not only at the legacy fallback.
+    original_streaming_read = port.read_file_streaming
+
+    def count_assignment_object_reads(commit_sha: str, path: str):
+        if path in assignment_object_paths:
+            assignment_object_reads.append(path)
+        return original_streaming_read(commit_sha, path)
+
+    port.read_file_streaming = count_assignment_object_reads
+
+    def created_at(sequence: int) -> str:
+        return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
+
+    previous = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at=created_at(0),
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            previous,
+            "store-v3-store-linear-read-budget-000",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    results = [first_result]
+    assignment_object_paths.add(first_result.object_path)
+
+    for sequence in range(1, assignment_count):
+        current = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value="artifact.kind.one",
+            created_at=created_at(sequence),
+            supersedes=previous["assignment_id"],
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                current,
+                f"store-v3-store-linear-read-budget-{sequence:03d}",
+                actor_type="system",
+                actor_id="synthetic-rule-engine",
+            )
+        )
+        results.append(result)
+        assignment_object_paths.add(result.object_path)
+        previous = current
+
+    assert len(assignment_object_paths) == assignment_count
+    # Store append uses the latest cardinality leaf as its prior reference.
+    # Re-reading the whole predecessor chain on every append would grow
+    # quadratically; each historical assignment should be touched only a
+    # constant number of times over the entire 48-event write sequence.
+    assert 0 < len(assignment_object_reads) <= 8 * assignment_count + 8
+    assert max(
+        assignment_object_reads.count(path)
+        for path in assignment_object_paths
+    ) <= 8
+    assert results[-1].sequence == assignment_count
+    assert port.commits == assignment_count
+
+
+
+def test_v3_auditor_assignment_predecessor_reads_scale_linearly_with_long_successor_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    assignment_count = 64
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    def created_at(sequence: int) -> str:
+        return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
+
+    previous = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at=created_at(0),
+    )
+    appended = [
+        store.append_record_v3(
+            **_v3_assignment_args(
+                previous,
+                "store-v3-lineage-read-budget-000",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+    ]
+
+    for sequence in range(1, assignment_count):
+        current = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value="artifact.kind.one",
+            created_at=created_at(sequence),
+            supersedes=previous["assignment_id"],
+        )
+        appended.append(
+            store.append_record_v3(
+                **_v3_assignment_args(
+                    current,
+                    f"store-v3-lineage-read-budget-{sequence:03d}",
+                    actor_type="system",
+                    actor_id="synthetic-rule-engine",
+                )
+            )
+        )
+        previous = current
+
+    assignment_object_paths = {
+        event_payload_object_path(result.object_sha256)
+        for result in appended
+    }
+    assert len(assignment_object_paths) == assignment_count
+
+    # Count exact immutable assignment-object fetches during Auditor replay.
+    # B+ node, EventRecord and sidecar reads are deliberately excluded.
+    original_budgeted_read = port.read_file_streaming_with_budget
+    assignment_object_reads: list[str] = []
+
+    def track_budgeted_read(commit_sha, path, *, tree_get_budget):
+        if path in assignment_object_paths:
+            assignment_object_reads.append(path)
+        return original_budgeted_read(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+        )
+
+    port.read_file_streaming_with_budget = track_budgeted_read
+
+    audit = audit_event_ledger_stream(
+        port,
+        appended[-1].commit_sha,
+        page_size=16,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == assignment_count
+    assert audit.facet_assignment_events_verified == assignment_count
+    assert audit.facet_assignment_reviews_verified == 0
+    # Each event reads its own immutable assignment plus a constant number of
+    # immediate-predecessor references (cardinality validation and transition
+    # provenance). The fixed allowance covers final first/current-root checks.
+    # A full predecessor-chain rescan would exceed this bound by a wide margin.
+    assert 0 < len(assignment_object_reads) <= 4 * assignment_count + 8
+    assert max(
+        assignment_object_reads.count(path)
+        for path in assignment_object_paths
+    ) <= 4
+
+
+
+def test_v3_reader_rejects_event_head_tail_digest_mismatch_before_assignment_reads(
+    monkeypatch,
+) -> None:
+    from sfra_memory.event_ledger import EVENT_LEDGER_HEAD_PATH
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        created_at="2026-12-13T04:55:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-reader-event-head-tail-digest-mismatch",
+        )
+    )
+    original_read_file = port.read_file
+
+    def corrupt_event_head_tail(commit_sha: str, file_path: str):
+        raw = original_read_file(commit_sha, file_path)
+        if file_path != EVENT_LEDGER_HEAD_PATH:
+            return raw
+        assert raw is not None
+        head = json.loads(raw)
+        head["event_sha256"] = "sha256:" + "f" * 64
+        return canonical_json_bytes(head)
+
+    monkeypatch.setattr(port, "read_file", corrupt_event_head_tail)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="EventLedger HEAD tail digest disagrees with its ordered index",
+    ):
+        MemoryReader(port).list_facet_assignments(commit_sha=appended.commit_sha)
+
+
+
+
+
+
+def test_v3_reader_replays_assignment_successors_by_event_sequence_not_digest_order() -> None:
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            first,
+            "store-v3-reader-digest-order-first",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    # Find a valid successor whose immutable object digest sorts before its predecessor.
+    # The catalogue iterator has its own ordering contract, so the Reader is
+    # tested below with an explicitly reversed digest input instead.
+    successor = None
+    successor_sha = None
+    for attempt in range(256):
+        candidate = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value=first["value"],
+            created_at=f"2026-12-13T04:{1 + attempt // 60:02d}:{attempt % 60:02d}Z",
+            supersedes=first["assignment_id"],
+        )
+        candidate_sha = content_digest(canonical_json_bytes(candidate))
+        if candidate_sha < first_result.object_sha256:
+            successor = candidate
+            successor_sha = candidate_sha
+            break
+    assert successor is not None
+    assert successor_sha is not None
+    assert successor_sha < first_result.object_sha256
+
+    successor_result = store.append_record_v3(
+        **_v3_assignment_args(
+            successor,
+            "store-v3-reader-digest-order-successor",
+            actor_type="system",
+            actor_id="synthetic-rule-engine",
+        )
+    )
+    assert [first_result.sequence, successor_result.sequence] == [1, 2]
+
+    reader = MemoryReader(port)
+    head, catalogue = reader._snapshot(
+        successor_result.commit_sha,
+        allow_v2=True,
+    )
+    taxonomy = reader._load_current_taxonomy(head, catalogue)
+    catalogue_digests = reader._catalogue_family_digests(
+        head,
+        catalogue,
+        "facet_assignments",
+        maximum=100,
+    )
+    assert set(catalogue_digests) == {
+        successor_result.object_sha256,
+        first_result.object_sha256,
+    }
+    # Supply digest order opposite to the EventLedger append order and
+    # opposite to the catalogue's lexicographic order. Reader must replay by
+    # authenticated EventRecord sequence, not trust the supplied digest order.
+    reversed_digest_input = [
+        first_result.object_sha256,
+        successor_result.object_sha256,
+    ]
+    assert reversed_digest_input != sorted(reversed_digest_input)
+
+    assignments = reader._candidate_v2_facet_assignments(
+        head,
+        catalogue,
+        taxonomy,
+        digests=reversed_digest_input,
+    )
+    assert [record["assignment_id"] for _digest, record in assignments] == [
+        first["assignment_id"],
+        successor["assignment_id"],
+    ]
+    assert [digest for digest, _record in assignments] == [
+        first_result.object_sha256,
+        successor_result.object_sha256,
+    ]
+    assert reader._validated_assignment_successor_ids[head] == frozenset({
+        successor["assignment_id"],
+    })
+
+
+
+def test_v3_reader_and_auditor_reject_mixed_lineage_head_and_root_versions() -> None:
+    from sfra_memory.event_ledger import (
+        EventLedgerStreamAuditError,
+        audit_event_ledger_stream,
+    )
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        created_at="2026-12-13T05:10:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment,
+            "store-v3-mixed-lineage-head-root-version",
+        )
+    )
+
+    snapshot = port.snapshots[appended.commit_sha]
+    sidecar_head = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    assert sidecar_head["format"] == "sfra.memory.facet-assignment-lineage-head.v2"
+    sidecar_head["format"] = "sfra.memory.facet-assignment-lineage-head.v1"
+    sidecar_head["schema_version"] = 1
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = canonical_json_bytes(sidecar_head)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="HEAD/root schema versions do not match",
+    ):
+        MemoryReader(port).list_facet_assignments(commit_sha=appended.commit_sha)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="lineage HEAD/root validation failed",
+    ):
+        audit_event_ledger_stream(port, appended.commit_sha)
+
+
+
+
+
+
+def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
+    monkeypatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:10:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            first,
+            "store-v3-reader-bounded-context-first",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    previous = first
+    assignment_count = 17
+    for sequence in range(1, assignment_count):
+        current = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="rule",
+            value="artifact.kind.one",
+            created_at=f"2026-12-13T04:{10 + sequence:02d}:00Z",
+            supersedes=previous["assignment_id"],
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                current,
+                f"store-v3-reader-bounded-context-{sequence:03d}",
+                actor_type="system",
+                actor_id="synthetic-rule-engine",
+            )
+        )
+        previous = current
+    assert result.sequence == assignment_count
+
+    # Add independent cardinality-one groups. A Reader that passes every
+    # globally active assignment to validate_facet_assignment() will now
+    # accumulate an increasingly large context even though these targets are
+    # unrelated. The bounded implementation must look up only the exact
+    # (facet_id, target_type, target_id) group.
+    independent_count = 24
+    for independent_sequence in range(independent_count):
+        total_minutes = 40 + independent_sequence
+        independent = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model",
+            value="artifact.kind.one",
+            created_at=(
+                f"2026-12-13T{4 + total_minutes // 60:02d}:"
+                f"{total_minutes % 60:02d}:00Z"
+            ),
+        )
+        independent["target"]["target_id"] = (
+            f"artifact-reader-bounded-independent-{independent_sequence:03d}"
+        )
+        independent["assignment_id"] = logical_record_id(
+            independent,
+            "assignment_id",
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                independent,
+                f"store-v3-reader-bounded-context-independent-{independent_sequence:03d}",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+    assert result.sequence == assignment_count + independent_count
+
+    assignment_context_sizes: list[int] = []
+    transition_context_sizes: list[int] = []
+    original_validate_assignment = reader_module.validate_facet_assignment
+    original_validate_reopen = reader_module.validate_assignment_reopen_transition
+
+    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+        context = tuple(existing_assignments)
+        assignment_context_sizes.append(len(context))
+        assert len(context) <= 1
+        return original_validate_assignment(
+            assignment,
+            current_taxonomy,
+            existing_assignments=context,
+        )
+
+    def track_transition_context(
+        assignment,
+        existing_assignments,
+        *,
+        actor_type,
+        actor_id,
+        event_created_at,
+        taxonomy_continuity_validated=False,
+    ):
+        context = tuple(existing_assignments)
+        transition_context_sizes.append(len(context))
+        assert len(context) == 1
+        return original_validate_reopen(
+            assignment,
+            context,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_created_at=event_created_at,
+            taxonomy_continuity_validated=taxonomy_continuity_validated,
+        )
+
+    monkeypatch.setattr(
+        reader_module,
+        "validate_facet_assignment",
+        track_assignment_context,
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_reopen_transition",
+        track_transition_context,
+    )
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(result.commit_sha, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    assignment_items = reader._candidate_v2_facet_assignments(
+        head,
+        current_catalogue,
+        current_taxonomy,
+    )
+
+    assert len(assignment_items) == assignment_count + independent_count
+    assert assignment_context_sizes == (
+        [0] + [1] * (assignment_count - 1) + [0] * independent_count
+    )
+    assert transition_context_sizes == [1] * (assignment_count - 1)
+
+
+
+
+def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(3000):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+
+    # canonical_json_bytes deliberately normalizes Python's recursive
+    # json.dumps depth failure. Build the reference bytes iteratively so this
+    # regression exercises a 3,000-level value without asking the recursive
+    # serializer to encode the same structure.
+    expected = bytearray(b'[{"entry_type":"message","nested":')
+    for index in reversed(range(3000)):
+        expected.extend(b'{"level":')
+        expected.extend(str(index).encode("ascii"))
+        expected.extend(b',"nested":')
+    expected.extend(b'{"leaf":"canonical"}')
+    expected.extend(b"}" * 3000)
+    expected.extend(b"}]")
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == bytes(expected)
+
+
+@pytest.mark.parametrize("failure_point", ["evolve", "validate"])
+def test_v3_store_normalizes_recursive_chunked_entry_schema_validation_before_commit(
+    failure_point: str,
+    monkeypatch,
+) -> None:
+    record, additional = _chunked_interaction()
+    port = _candidate_port()
+    store = MemoryStore(port)
+    original_head = port.head
+    original_schema_validate = store._schema_validate
+
+    class RecursiveEntryValidator:
+        def validate(self, _item):
+            if failure_point == "validate":
+                raise RecursionError("synthetic jsonschema entry recursion overflow")
+
+    class RootSchemaValidator:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def evolve(self, *, schema):
+            assert schema is self.schema["properties"]["entries"]["items"]
+            if failure_point == "evolve":
+                raise RecursionError("synthetic jsonschema validator evolution overflow")
+            return RecursiveEntryValidator()
+
+    def schema_validate(head, schema_name, supplied, **kwargs):
+        validator = original_schema_validate(head, schema_name, supplied, **kwargs)
+        if schema_name == "interaction-record.schema.json":
+            return RootSchemaValidator(validator.schema)
+        return validator
+
+    monkeypatch.setattr(store, "_schema_validate", schema_validate)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry exceeds the schema recursion limit",
+    ):
+        store.append_record_v3(
+            **_append_args(
+                f"store-v3-recursive-entry-schema-validation-{failure_point}",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+
+def test_v3_streaming_encoder_uses_bounded_builtin_dict_storage() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileDict(dict):
+        keys_called = False
+        item_reads = 0
+
+        def keys(self):
+            self.keys_called = True
+            return ["fabricated"] * 10_000
+
+        def __getitem__(self, key):
+            self.item_reads += 1
+            raise AssertionError("streaming encoder must not dispatch to dict subclass overrides")
+
+    nested = HostileDict({"value": 7})
+    supplied = {"nested": nested}
+    expected = canonical_json_bytes({"nested": {"value": 7}})
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            supplied,
+            maximum_bytes=len(expected),
+        )
+    )
+
+    assert actual == expected
+    assert nested.keys_called is False
+    assert nested.item_reads == 0
+
+
+
+
+def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monkeypatch) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def recursive_on_second_pass(
+        value,
+        *,
+        maximum_bytes=None,
+        require_builtin_containers=False,
+    ):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RecursionError("synthetic second-pass recursion overflow")
+        yield from original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        recursive_on_second_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded second-pass regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-second-pass-recursion",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+@pytest.mark.parametrize(
+    "inline_threshold",
+    [1, 1024 * 1024],
+    ids=["chunked-path", "inline-path"],
+)
+@pytest.mark.parametrize(
+    "container_location",
+    [
+        "entries-list",
+        "entry-object",
+        "nested-attachments-list",
+        "nested-attachment-object",
+    ],
+)
+
+
+
+
+def test_v3_interaction_container_subclasses_are_rejected_consistently(
+    monkeypatch: pytest.MonkeyPatch,
+    inline_threshold: int,
+    container_location: str,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(
+        store_module,
+        "_MAX_INLINE_INTERACTION_BYTES",
+        inline_threshold,
+    )
+
+    class HostileList(list):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("container validation must not dispatch to list subclass iteration")
+
+        def __getitem__(self, index):
+            raise AssertionError("container validation must not dispatch to list subclass indexing")
+
+    class HostileDict(dict):
+        iteration_calls = 0
+
+        def __iter__(self):
+            type(self).iteration_calls += 1
+            raise AssertionError("container validation must not dispatch to dict subclass iteration")
+
+        def items(self):
+            raise AssertionError("container validation must not dispatch to dict subclass items")
+
+    interaction = sample_interaction(content="bounded subclass parity")
+    entry = dict(interaction["entries"][0])
+    if container_location == "entries-list":
+        interaction["entries"] = HostileList(interaction["entries"])
+    elif container_location == "entry-object":
+        interaction["entries"] = [HostileDict(entry)]
+    elif container_location == "nested-attachments-list":
+        entry["attachments"] = HostileList([
+            {"media_type": "image/png", "reference": "attachment:synthetic"}
+        ])
+        interaction["entries"] = [entry]
+    else:
+        entry["attachments"] = [HostileDict({
+            "media_type": "image/png",
+            "reference": "attachment:synthetic",
+        })]
+        interaction["entries"] = [entry]
+
+    port = _candidate_port()
+    original_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-container-subclass-{inline_threshold}-{container_location}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert HostileList.iteration_calls == 0
+    assert HostileDict.iteration_calls == 0
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+
+def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
+    from sfra_memory import store as store_module
+
+    class HostileStringKey(str):
+        comparison_calls = 0
+
+        def __lt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+        def __gt__(self, other):
+            type(self).comparison_calls += 1
+            raise AssertionError("canonical key ordering must not invoke subclass comparison")
+
+    entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        store_module._candidate_v3_interaction_entries_identity(entries)
+
+    assert HostileStringKey.comparison_calls == 0
+
+
+
+
+def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
+    from sfra_memory.canonical import (
+        CanonicalizationError,
+        _MAX_CANONICAL_JSON_NESTING_DEPTH,
+    )
+    from sfra_memory.store import _iter_canonical_json_bytes
+
+    value: list[object] = []
+    cursor = value
+    for _ in range(_MAX_CANONICAL_JSON_NESTING_DEPTH):
+        child: list[object] = []
+        cursor.append(child)
+        cursor = child
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="maximum JSON nesting depth",
+    ):
+        for _fragment in _iter_canonical_json_bytes(value):
+            pass
+
+
+@pytest.mark.parametrize(
+    "pass_number",
+    [1, 2],
+    ids=["size-and-digest-pass", "chunk-build-pass"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    [
+        "mapping-delete",
+        "sequence-shrink",
+        "mapping-add",
+        "sequence-append",
+        "mapping-replace",
+    ],
+    ids=[
+        "mapping-key-deletion",
+        "sequence-shrink",
+        "mapping-key-addition",
+        "sequence-append",
+        "same-size-mapping-key-replacement-after-read",
+    ],
+)
+
+
+
+
+def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before_commit(
+    pass_number: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    if pass_number == 2:
+        monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+        if calls != pass_number:
+            yield from iterator
+            return
+
+        # The first fragment is the entries array opener. For mappings, the
+        # second fragment arrives after the key snapshot; for lists, the
+        # opener is emitted after the initial item count has been captured.
+        yield next(iterator)
+        if mutation_kind == "mapping-replace":
+            # "attachments" is the first sorted key and is serialized before
+            # this mutation. Replacing it with a new key keeps dict.__len__
+            # unchanged, so the finalizer must compare the original key set,
+            # not only its count.
+            for fragment in iterator:
+                yield fragment
+                if fragment == b"]":
+                    value[0].pop("attachments")
+                    value[0]["zz_replacement"] = []
+                    break
+            else:
+                raise AssertionError("attachments value was not serialized")
+        elif mutation_kind.startswith("mapping-"):
+            yield next(iterator)
+            if mutation_kind == "mapping-delete":
+                value[0].pop("speaker_id")
+            else:
+                value[0]["late_field"] = "added after key snapshot"
+        elif mutation_kind == "sequence-shrink":
+            value.clear()
+        else:
+            value.append(dict(value[0]))
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded transcript mutation regression")
+    if mutation_kind == "mapping-replace":
+        interaction["entries"][0]["attachments"] = []
+
+    expected_error = (
+        "interaction transcript changed while bounded size and digest were being measured"
+        if pass_number == 1
+        else "interaction transcript changed while bounded chunks were being built"
+    )
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-transcript-mutation-{pass_number}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == pass_number
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("pass_number", [1, 2], ids=["size-and-digest-pass", "chunk-build-pass"])
+def test_v3_streaming_transcript_keeps_recursion_error_normalized(
+    pass_number: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    if pass_number == 2:
+        monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    def fail_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+        nonlocal calls
+        calls += 1
+        if calls == pass_number:
+            raise RecursionError("synthetic bounded transcript recursion overflow")
+        yield from original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            require_builtin_containers=require_builtin_containers,
+        )
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        fail_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="bounded transcript recursion regression")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-transcript-recursion-{pass_number}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == pass_number
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+
+def test_v3_streaming_encoder_preflights_aggregate_key_bytes_before_sorting(monkeypatch):
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_ARTIFACT_BYTES", 256)
+    # A single large plain-string key exceeds the transcript byte ceiling
+    # before its value is visited or the object key list is sorted.
+    entry = {"k" * 1024: 0}
+    port = _candidate_port()
+    original_head = port.head
+    interaction = sample_interaction(content="")
+    interaction["entries"] = [entry]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript exceeds the configured total size limit",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-object-key-byte-preflight",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    "mutation_pass",
+    [1, 2],
+    ids=["after-measurement-before-chunk-build", "during-chunk-build"],
+)
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["mapping-value", "sequence-item"],
+    ids=["same-size-mapping-value-update", "same-size-list-item-replacement"],
+)
+
+
+
+
+def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passes(
+    mutation_pass: int,
+    mutation_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
+
+    interaction = sample_interaction(content="same-cardinality mutation regression")
+    original_speaker = interaction["entries"][0]["speaker_id"]
+    replacement_speaker = "x" * len(original_speaker)
+    assert replacement_speaker != original_speaker
+
+    def mutate_same_cardinality(entries: list[dict[str, object]]) -> None:
+        if mutation_kind == "mapping-value":
+            entries[0]["speaker_id"] = replacement_speaker
+            return
+        replacement_entry = dict(entries[0])
+        replacement_entry["speaker_id"] = replacement_speaker
+        entries[0] = replacement_entry
+
+    def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        iterator = original_iter(
+            value,
+            maximum_bytes=maximum_bytes,
+            **kwargs,
+        )
+        if calls != mutation_pass:
+            yield from iterator
+            return
+
+        if mutation_pass == 1:
+            # Finish the measured serialization using the original value,
+            # then mutate the caller-owned input before chunk construction.
+            # Cardinality is unchanged, so only the second-pass aggregate
+            # digest comparison can reject this race.
+            yield from iterator
+            mutate_same_cardinality(value)
+            return
+
+        # The second pass has already captured the top-level list length.
+        yield next(iterator)
+        if mutation_kind == "mapping-value":
+            # The first transcript entry's mapping key snapshot has also
+            # been captured, but its values have not yet been emitted.
+            yield next(iterator)
+        mutate_same_cardinality(value)
+        yield from iterator
+
+    monkeypatch.setattr(
+        store_module,
+        "_iter_canonical_json_bytes",
+        mutate_during_selected_pass,
+    )
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="interaction transcript changed while bounded chunks were being built",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id=f"store-v3-same-cardinality-mutation-{mutation_pass}-{mutation_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert calls == 2
+    assert interaction["entries"][0]["speaker_id"] == replacement_speaker
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+
+def test_v3_streaming_encoder_matches_independent_canonical_bytes_for_deep_valid_values() -> None:
+    from sfra_memory import store as store_module
+
+    depth = 3000
+    nested: dict[str, object] = {"leaf": "canonical"}
+    for index in range(depth):
+        nested = {"level": index, "nested": nested}
+
+    value = [{"entry_type": "message", "nested": nested}]
+    # Build the expected canonical byte stream independently. CPython's
+    # json.dumps intentionally has a much smaller recursion bound, so using
+    # canonical_json_bytes here would test that unrelated limit instead of the
+    # iterative streaming encoder.
+    expected_parts = [b'[{"entry_type":"message","nested":']
+    for index in reversed(range(depth)):
+        expected_parts.extend((
+            b'{"level":',
+            str(index).encode("ascii"),
+            b',"nested":',
+        ))
+    expected_parts.append(b'{"leaf":"canonical"}')
+    expected_parts.extend([b"}"] * depth)
+    expected_parts.append(b"}]")
+    expected = b"".join(expected_parts)
+
+    actual = b"".join(
+        store_module._iter_canonical_json_bytes(
+            value,
+            maximum_bytes=len(expected),
+        )
+    )
+    assert actual == expected
+
+
+
+
+def test_v3_auditor_shared_api_get_budget_scales_linearly_with_assignment_chain() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    def audit_chain(assignment_count: int) -> tuple[int, int]:
+        port = _candidate_port()
+        taxonomy_sha = _seed_v3_assignment_environment(port)
+        store = MemoryStore(port)
+
+        def created_at(sequence: int) -> str:
+            return f"2026-12-13T04:{sequence // 60:02d}:{sequence % 60:02d}Z"
+
+        previous = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model",
+            value="artifact.kind.one",
+            created_at=created_at(0),
+        )
+        appended = [
+            store.append_record_v3(
+                **_v3_assignment_args(
+                    previous,
+                    "store-v3-shared-api-get-budget-000",
+                    actor_type="assistant",
+                    actor_id="synthetic-model",
+                )
+            )
+        ]
+        for sequence in range(1, assignment_count):
+            current = _v3_assignment_with_taxonomy(
+                taxonomy_sha,
+                state="proposed",
+                origin="rule",
+                value="artifact.kind.one",
+                created_at=created_at(sequence),
+                supersedes=previous["assignment_id"],
+            )
+            appended.append(
+                store.append_record_v3(
+                    **_v3_assignment_args(
+                        current,
+                        f"store-v3-shared-api-get-budget-{sequence:03d}",
+                        actor_type="system",
+                        actor_id="synthetic-rule-engine",
+                    )
+                )
+            )
+            previous = current
+
+        assignment_object_paths = {
+            event_payload_object_path(result.object_sha256)
+            for result in appended
+        }
+        assert len(assignment_object_paths) == assignment_count
+
+        # The synthetic adapter has no network. Model the real adapter's GET
+        # accounting explicitly: one cached commit GET, one blob GET per exact
+        # path, and one non-recursive Tree GET for each previously uncached
+        # directory. Tree GETs consume the same parent API budget through the
+        # GitTreeRequestBudget chain used by the production adapter.
+        port.network_backed = True
+        original_budgeted_read = port.read_file_streaming_with_budget
+        budgeted_api_gets = 0
+        exact_path_reads = 0
+        assignment_object_reads: list[str] = []
+        seen_commits: set[str] = set()
+        seen_tree_prefixes: set[tuple[str, ...]] = set()
+
+        def track_budgeted_read(
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            nonlocal budgeted_api_gets, exact_path_reads
+            if request_budget is None:
+                pytest.fail("network-backed exact reads must share the invocation API GET budget")
+
+            # GitHubGitDataPort caches the commit's root tree after its first
+            # direct commit GET within this pinned audit invocation.
+            if commit_sha not in seen_commits:
+                request_budget.consume()
+                seen_commits.add(commit_sha)
+                budgeted_api_gets += 1
+
+            # Model the uncached root/ancestor Tree GETs for this path.
+            # Repeated exact reads below an already visited directory reuse the
+            # same immutable tree-entry cache, just like the network adapter.
+            path_parts = tuple(path.split("/"))
+            for depth in range(len(path_parts)):
+                directory_prefix = path_parts[:depth]
+                if directory_prefix in seen_tree_prefixes:
+                    continue
+                tree_get_budget.consume()
+                seen_tree_prefixes.add(directory_prefix)
+                budgeted_api_gets += 1
+
+            # The terminal immutable blob fetch is a direct GitHub GET and
+            # therefore consumes the same invocation-wide API allowance.
+            request_budget.consume()
+            budgeted_api_gets += 1
+            exact_path_reads += 1
+            if path in assignment_object_paths:
+                assignment_object_reads.append(path)
+
+            return original_budgeted_read(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+            )
+
+        port.read_file_streaming_with_budget = track_budgeted_read
+        audit = audit_event_ledger_stream(
+            port,
+            appended[-1].commit_sha,
+            page_size=16,
+            max_api_gets=4096,
+        )
+
+        assert audit.complete is True
+        assert audit.event_count == audit.verified_event_count == assignment_count
+        assert audit.facet_assignment_events_verified == assignment_count
+        assert audit.facet_assignment_reviews_verified == 0
+        assert audit.api_get_attempts == budgeted_api_gets
+        assert audit.api_get_attempts == (
+            len(seen_commits)
+            + len(seen_tree_prefixes)
+            + exact_path_reads
+        )
+        assert audit.api_get_attempts <= 4096
+        assert 0 < len(assignment_object_reads) <= 4 * assignment_count + 8
+        assert max(
+            assignment_object_reads.count(object_path)
+            for object_path in assignment_object_paths
+        ) <= 4
+        return audit.api_get_attempts, len(assignment_object_reads)
+
+    small_budgeted_reads, small_assignment_reads = audit_chain(16)
+    large_budgeted_reads, large_assignment_reads = audit_chain(64)
+
+    # Quadrupling the chain length must not trigger predecessor-chain rescans.
+    # A quadratic implementation would grow by roughly 16x, not by at most 5x.
+    assert large_budgeted_reads <= 5 * small_budgeted_reads
+    assert large_assignment_reads <= 5 * small_assignment_reads
+
+
+
+
+def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import event_ledger_v3_store as v3_store_module
+
+    port = _candidate_port()
+    original_head = port.head
+    original_commits = port.commits
+    interaction = sample_interaction(content="identity-bound snapshot before mutation")
+    original_logical_record_id = v3_store_module.logical_record_id
+    mutation = {"applied": False}
+
+    def mutate_after_logical_id(record, id_field):
+        logical_id = original_logical_record_id(record, id_field)
+        if id_field == "interaction_id" and not mutation["applied"]:
+            mutation["applied"] = True
+            record["entries"][0]["content"] = (
+                "different content inserted after the logical ID was computed"
+            )
+        return logical_id
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "logical_record_id",
+        mutate_after_logical_id,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record changed while its logical ID and canonical object bytes were being prepared",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="store-v3-record-identity-mutation",
+            actor_type="user",
+            actor_id="synthetic-identity-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert mutation["applied"] is True
+    assert port.head == original_head
+    assert port.commits == original_commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+def test_v3_reader_rejects_unlinked_same_value_cardinality_assignment() -> None:
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:55:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(
+            first,
+            "store-v3-reader-cardinality-unlinked-first",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+
+    # Bypass only the candidate Store's semantic predecessor guard to create a
+    # schema-valid, indexed EventRecord that skips the active group's tail.
+    # Its value is deliberately identical, so cardinality conflict checks
+    # alone are not sufficient to detect the broken lineage.
+    store._validate_candidate_facet_assignment_append = (
+        lambda *_args, **_kwargs: True
+    )
+    unlinked = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        state="proposed",
+        origin="model",
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:56:00Z",
+    )
+    assert unlinked["supersedes"] is None
+    second_result = store.append_record_v3(
+        **_v3_assignment_args(
+            unlinked,
+            "store-v3-reader-cardinality-unlinked-second",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert second_result.sequence == first_result.sequence + 1
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(
+        second_result.commit_sha,
+        allow_v2=True,
+    )
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    with pytest.raises(
+        MemoryReadError,
+        match="candidate cardinality-one assignment must continue its exact predecessor",
+    ):
+        reader._candidate_v2_facet_assignments(
+            head,
+            current_catalogue,
+            current_taxonomy,
+        )
+
+
+
+
+
+def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
+    monkeypatch,
+) -> None:
+    from sfra_memory import reader as reader_module
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(port.read_file(port.head, taxonomy_path))
+    facet = next(
+        item for item in taxonomy["facets"]
+        if item.get("facet_id") == "artifact.kind"
+    )
+    facet["cardinality"] = "one"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.snapshots[port.head][taxonomy_path] = taxonomy_bytes
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.read_file(port.head, catalogue_path))
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    store = MemoryStore(port)
+    group_count = 4
+    chain_length = 8
+    previous_by_group: dict[int, dict[str, Any]] = {}
+    total_assignments = 0
+
+    def append_assignment(group: int, chain_step: int) -> dict[str, Any]:
+        nonlocal total_assignments
+        target_id = f"artifact-reader-cardinality-group-{group}"
+        predecessor = previous_by_group.get(group)
+        created_at = f"2026-12-13T04:30:{total_assignments:02d}Z"
+        assignment = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            state="proposed",
+            origin="model" if predecessor is None else "rule",
+            value="artifact.kind.one",
+            created_at=created_at,
+            supersedes=(
+                predecessor["assignment_id"]
+                if predecessor is not None
+                else None
+            ),
+        )
+        assignment["target"]["target_id"] = target_id
+        assignment["assignment_id"] = logical_record_id(
+            assignment,
+            "assignment_id",
+        )
+        result = store.append_record_v3(
+            **_v3_assignment_args(
+                assignment,
+                f"store-v3-reader-multi-group-{total_assignments:03d}",
+                actor_type="assistant" if predecessor is None else "system",
+                actor_id="synthetic-model" if predecessor is None else "synthetic-rule-engine",
+            )
+        )
+        previous_by_group[group] = assignment
+        total_assignments += 1
+        return assignment
+
+    # Interleave independent chains so their active cardinality representatives
+    # coexist throughout replay. Passing every active assignment as validation
+    # context would grow with the number of target groups; the Reader must pass
+    # only the representative for the current (facet, target type, target ID).
+    for group in range(group_count):
+        append_assignment(group, 0)
+    for chain_step in range(1, chain_length):
+        for group in range(group_count):
+            append_assignment(group, chain_step)
+
+    assert total_assignments == group_count * chain_length
+
+    assignment_context_sizes: list[int] = []
+    transition_context_sizes: list[int] = []
+    original_validate_assignment = reader_module.validate_facet_assignment
+    original_validate_reopen = reader_module.validate_assignment_reopen_transition
+
+    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+        context = tuple(existing_assignments)
+        assignment_context_sizes.append(len(context))
+        assert len(context) <= 1
+        return original_validate_assignment(
+            assignment,
+            current_taxonomy,
+            existing_assignments=context,
+        )
+
+    def track_transition_context(
+        assignment,
+        existing_assignments,
+        *,
+        actor_type,
+        actor_id,
+        event_created_at,
+        taxonomy_continuity_validated=False,
+    ):
+        context = tuple(existing_assignments)
+        transition_context_sizes.append(len(context))
+        assert len(context) == 1
+        return original_validate_reopen(
+            assignment,
+            context,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            event_created_at=event_created_at,
+            taxonomy_continuity_validated=taxonomy_continuity_validated,
+        )
+
+    monkeypatch.setattr(
+        reader_module,
+        "validate_facet_assignment",
+        track_assignment_context,
+    )
+    monkeypatch.setattr(
+        reader_module,
+        "validate_assignment_reopen_transition",
+        track_transition_context,
+    )
+
+    reader = MemoryReader(port)
+    head, current_catalogue = reader._snapshot(port.head, allow_v2=True)
+    current_taxonomy = reader._load_current_taxonomy(head, current_catalogue)
+    assignment_items = reader._candidate_v2_facet_assignments(
+        head,
+        current_catalogue,
+        current_taxonomy,
+    )
+
+    assert len(assignment_items) == total_assignments
+    assert assignment_context_sizes == (
+        [0] * group_count
+        + [1] * (total_assignments - group_count)
+    )
+    assert transition_context_sizes == [1] * (
+        group_count * (chain_length - 1)
+    )
+
+
+
+
+def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_snapshot() -> None:
+    from collections.abc import Mapping
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-snapshot-target/entity-a",
+        "Synthetic snapshot target Entity A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-snapshot-target/entity-b",
+        "Synthetic snapshot target Entity B",
+    )
+    for record, event_id in (
+        (entity_a, "v3-snapshot-target-entity-a"),
+        (entity_b, "v3-snapshot-target-entity-b"),
+    ):
+        store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "immutable-target-snapshot"},
+    )
+
+    class SwitchingRecordMapping(Mapping):
+        """Return an Entity kind for the early guard, then a Relation snapshot."""
+
+        def __init__(self, early_record, serialized_record):
+            self._current = early_record
+            self._serialized_record = serialized_record
+            self.switched = False
+
+        def __getitem__(self, key):
+            return self._current[key]
+
+        def __iter__(self):
+            if not self.switched:
+                self._current = self._serialized_record
+                self.switched = True
+            return iter(self._current)
+
+        def __len__(self):
+            return len(self._current)
+
+    switching_record = SwitchingRecordMapping(entity_a, relation)
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventRecord target type disagrees with immutable knowledge record snapshot",
+    ):
+        store.append_record_v3(
+            switching_record,
+            record_kind="knowledge_record",
+            event_id="v3-snapshot-target-type-race",
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=relation["created_at"],
+            target_type="entity",
+        )
+
+    assert switching_record.switched is True
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+
+
+def test_v3_writer_preserves_non_registry_knowledge_target_type() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+
+    schema_path = "memory/v1/schemas/knowledge-record.schema.json"
+    schema = json.loads(port.read_file(port.head, schema_path))
+    schema["properties"]["record_kind"]["enum"].append("document")
+    port.snapshots[port.head][schema_path] = canonical_json_bytes(schema)
+
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "document",
+        "created_at": "2026-12-13T03:00:00Z",
+        "source": None,
+        "body": {"label": "Synthetic document", "content": "Ordinary Knowledge target."},
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    record["record_id"] = logical_record_id(record, "record_id")
+    result = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="knowledge_record",
+        event_id="v3-ordinary-knowledge-document-target",
+        actor_type="system",
+        actor_id="synthetic-document-writer",
+        created_at=record["created_at"],
+        target_type="document",
+    )
+
+    event_bytes = port.read_file(
+        result.commit_sha,
+        event_record_path(result.event_sha256),
+    )
+    assert event_bytes is not None
+    event = json.loads(event_bytes)
+    assert event["target"] == {
+        "target_type": "document",
+        "target_id": record["record_id"],
+    }
+
+
+
+
+def test_v3_writer_rejects_unhashable_knowledge_record_kind_without_type_error() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    record = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/v3-unhashable-record-kind",
+        "Synthetic malformed Registry discriminator",
+    )
+    record["record_kind"] = []
+    record["record_id"] = logical_record_id(record, "record_id")
+    before_head = port.head
+    before_commits = port.commits
+
+    # Malformed JSON data must be rejected by the schema boundary, not by a
+    # raw Python set-membership TypeError in the early target discriminator.
+    with pytest.raises(MemorySchemaError):
+        store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id="v3-unhashable-knowledge-record-kind",
+            actor_type="system",
+            actor_id="synthetic-registry-test",
+            created_at=record["created_at"],
+            target_type="entity",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+
+
+
+def test_v3_reader_validates_historical_assignments_at_event_time_taxonomy_and_resets_cardinality() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.facet_assignment_lineage import (
+        cardinality_group_key_for_assignment,
+    )
+
+    port = _candidate_port()
+    taxonomy_v1_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    artifact_created_at = "2026-12-13T04:30:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic artifact spanning a taxonomy version boundary"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="store-v3-taxonomy-boundary-artifact",
+        actor_type="system",
+        actor_id="synthetic-taxonomy-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment_v1 = _v3_assignment_with_taxonomy(
+        taxonomy_v1_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T04:31:00Z",
+    )
+    assignment_v1["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "a" * 40,
+    })
+    assignment_v1["assignment_id"] = logical_record_id(assignment_v1, "assignment_id")
+    appended_v1_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v1,
+            "store-v3-taxonomy-boundary-assignment-v1",
+        )
+    )
+    assert appended_v1_assignment.sequence == 2
+
+    proposal_time = "2026-12-13T04:32:00Z"
+    taxonomy_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    taxonomy_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_v1_sha,
+        },
+        "description": "A new immutable taxonomy revision with an independent assignment chain.",
+        "review": None,
+    })
+    proposed_taxonomy = store.propose_taxonomy_v3(
+        taxonomy_proposal,
+        event_id="store-v3-taxonomy-boundary-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed_taxonomy.sequence == 3
+
+    activated_at = "2026-12-13T04:33:00Z"
+    activated_taxonomy = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activated_at,
+        event_id="store-v3-taxonomy-boundary-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activated_at,
+    )
+    assert activated_taxonomy.sequence == 4
+    active_catalogue = json.loads(
+        port.read_file(port.head, "memory/v1/catalogue/current.json")
+    )
+    taxonomy_v2_sha = active_catalogue["taxonomy"]["sha256"]
+    assert active_catalogue["taxonomy"]["version"] == 2
+    assert active_catalogue["taxonomy"]["status"] == "active"
+
+    # The v1 assignment remains in the append-only catalogue. Reader must
+    # validate it against the v1 snapshot at sequence 2, then retain it in the
+    # current projection only because the exact v1 -> v2 taxonomy edge preserves
+    # this facet's meaning and the assigned value.
+    after_activation = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=activated_taxonomy.commit_sha,
+    )
+    assert after_activation["memory_commit_sha"] == activated_taxonomy.commit_sha
+    assert after_activation["total_matches"] == 1
+    assert after_activation["family_match_counts"] == {"artifacts": 1}
+    historical_projection = after_activation["results"][0]
+    assert historical_projection["record"]["artifact_id"] == appended_artifact.logical_id
+    assert historical_projection["facet_assignments"] == [assignment_v1]
+
+    assignment_v2 = _v3_assignment_with_taxonomy(
+        taxonomy_v2_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-13T04:34:00Z",
+    )
+    assignment_v2["taxonomy"]["version"] = 2
+    assignment_v2["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "a" * 40,
+    })
+    assignment_v2["assignment_id"] = logical_record_id(assignment_v2, "assignment_id")
+    appended_v2_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v2,
+            "store-v3-taxonomy-boundary-assignment-v2",
+        )
+    )
+    assert appended_v2_assignment.sequence == 5
+
+    current_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_v2_assignment.commit_sha,
+    )
+    assert current_result["memory_commit_sha"] == appended_v2_assignment.commit_sha
+    assert current_result["total_matches"] == 1
+    assert current_result["family_match_counts"] == {"artifacts": 1}
+    selected = current_result["results"][0]
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment_v1, assignment_v2]
+
+    sidecar_head = json.loads(
+        port.read_file(
+            appended_v2_assignment.commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+    )
+    lineage_root = port.read_file(
+        appended_v2_assignment.commit_sha,
+        sidecar_head["lineage_root_path"],
+    )
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        appended_v2_assignment.commit_sha,
+        lineage_root,
+    )
+    group_key = cardinality_group_key_for_assignment(
+        assignment_v2,
+        cardinality_one=True,
+    )
+    assert group_key is not None
+    current_representative = lineage.get_cardinality_representative(group_key)
+    assert current_representative is not None
+    assert current_representative.sequence == appended_v2_assignment.sequence
+    assert current_representative.assignment_sha256 == appended_v2_assignment.object_sha256
+    assert lineage.assignment_event_count == 2
+    assert lineage.assignment_id_count == 2
+    assert lineage.cardinality_group_count == 1
+    assert lineage.successor_edge_count == 0
+
+    audit = audit_event_ledger_stream(
+        port,
+        appended_v2_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audit.complete is True
+    assert audit.event_count == audit.verified_event_count == 5
+    assert audit.facet_assignment_events_verified == 2
+    assert audit.facet_assignment_reviews_verified == 0
+    assert audit.orphan_facet_assignment_reference_count == 0
+
+
+
+def test_v3_reader_validates_compatible_cross_version_assignment_successor_at_event_time() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_v1_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    artifact_created_at = "2026-12-13T05:30:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "b" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic compatible cross-version assignment lineage"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="reader-cross-version-lineage-artifact",
+        actor_type="system",
+        actor_id="synthetic-taxonomy-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment_v1 = _v3_assignment_with_taxonomy(
+        taxonomy_v1_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:31:00Z",
+    )
+    assignment_v1["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "b" * 40,
+    })
+    assignment_v1["assignment_id"] = logical_record_id(
+        assignment_v1,
+        "assignment_id",
+    )
+    appended_v1_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v1,
+            "reader-cross-version-lineage-v1-assignment",
+        )
+    )
+    assert appended_v1_assignment.sequence == 2
+
+    proposal_time = "2026-12-13T05:32:00Z"
+    v2_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    v2_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_v1_sha,
+        },
+        "description": "Synthetic v2 taxonomy with unchanged artifact.kind semantics.",
+        "review": None,
+    })
+    proposed_taxonomy = store.propose_taxonomy_v3(
+        v2_proposal,
+        event_id="reader-cross-version-lineage-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed_taxonomy.sequence == 3
+
+    activation_time = "2026-12-13T05:33:00Z"
+    activated_taxonomy = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activation_time,
+        event_id="reader-cross-version-lineage-v2-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activation_time,
+    )
+    assert activated_taxonomy.sequence == 4
+    taxonomy_v2_sha = activated_taxonomy.object_sha256
+
+    # Same target, facet and value continue across an exact compatible
+    # taxonomy parent edge. The immutable taxonomy SHA changes, but the
+    # transition is authorized by the complete EventLedger-verified chain.
+    assignment_v2 = _v3_assignment_with_taxonomy(
+        taxonomy_v2_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:34:00Z",
+    )
+    assignment_v2["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": taxonomy_v2_sha,
+    })
+    assignment_v2["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "b" * 40,
+    })
+    assignment_v2["supersedes"] = assignment_v1["assignment_id"]
+    assignment_v2["assignment_id"] = logical_record_id(
+        assignment_v2,
+        "assignment_id",
+    )
+    appended_v2_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v2,
+            "reader-cross-version-lineage-v2-successor",
+        )
+    )
+    assert appended_v2_assignment.sequence == 5
+
+    current_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_v2_assignment.commit_sha,
+    )
+    assert current_result["memory_commit_sha"] == appended_v2_assignment.commit_sha
+    assert current_result["total_matches"] == 1
+    assert current_result["family_match_counts"] == {"artifacts": 1}
+    selected = current_result["results"][0]
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment_v2]
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended_v2_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 5
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_reviews_verified == 0
+    assert audited.facet_assignment_successor_edges_verified == 1
+    assert audited.taxonomy_snapshots_verified == 3
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+
+
+
+
+
+def test_v3_reader_validates_assignment_across_review_to_active_same_version() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    taxonomy_v1_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    artifact_created_at = "2026-12-13T05:40:00Z"
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": artifact_created_at,
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "c" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    artifact_payload = b"synthetic assignment across review-to-active taxonomy activation"
+    appended_artifact = store.append_artifact_payload_v3(
+        artifact,
+        artifact_payload,
+        event_id="reader-review-active-same-version-artifact",
+        actor_type="system",
+        actor_id="synthetic-taxonomy-test",
+        created_at=artifact_created_at,
+    )
+    persisted_artifact = json.loads(
+        port.snapshots[appended_artifact.commit_sha][appended_artifact.object_path]
+    )
+
+    assignment_v1 = _v3_assignment_with_taxonomy(
+        taxonomy_v1_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:41:00Z",
+    )
+    assignment_v1["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "c" * 40,
+    })
+    assignment_v1["assignment_id"] = logical_record_id(
+        assignment_v1,
+        "assignment_id",
+    )
+    appended_v1_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v1,
+            "reader-review-active-same-version-v1",
+        )
+    )
+    assert appended_v1_assignment.sequence == 2
+
+    proposal_time = "2026-12-13T05:42:00Z"
+    v2_proposal = json.loads(
+        port.read_file(port.head, "memory/v1/taxonomy/core-v1.json")
+    )
+    v2_proposal.update({
+        "version": 2,
+        "status": "review",
+        "created_at": proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": taxonomy_v1_sha,
+        },
+        "description": "Synthetic v2 taxonomy for same-version activation lineage.",
+        "review": None,
+    })
+    proposed_taxonomy = store.propose_taxonomy_v3(
+        v2_proposal,
+        event_id="reader-review-active-same-version-v2-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=proposal_time,
+    )
+    assert proposed_taxonomy.sequence == 3
+    assert proposed_taxonomy.object_sha256 is not None
+
+    # An assignment may be appended while the exact v2 snapshot is still in
+    # review. Its next successor must be allowed to cross only the approved
+    # review-to-active snapshot edge for the same taxonomy version.
+    assignment_v2_review = _v3_assignment_with_taxonomy(
+        proposed_taxonomy.object_sha256,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:43:00Z",
+        supersedes=assignment_v1["assignment_id"],
+    )
+    assignment_v2_review["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": proposed_taxonomy.object_sha256,
+    })
+    assignment_v2_review["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "c" * 40,
+    })
+    assignment_v2_review["assignment_id"] = logical_record_id(
+        assignment_v2_review,
+        "assignment_id",
+    )
+    appended_v2_review_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v2_review,
+            "reader-review-active-same-version-review-assignment",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert appended_v2_review_assignment.sequence == 4
+
+    activation_time = "2026-12-13T05:44:00Z"
+    activated_taxonomy = store.activate_taxonomy_v3(
+        taxonomy_id="sfra.core",
+        version=2,
+        reviewer="synthetic-owner",
+        reviewed_at=activation_time,
+        event_id="reader-review-active-same-version-v2-activation",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=activation_time,
+    )
+    assert activated_taxonomy.sequence == 5
+    assert activated_taxonomy.object_sha256 is not None
+
+    assignment_v2_active = _v3_assignment_with_taxonomy(
+        activated_taxonomy.object_sha256,
+        value="artifact.kind.one",
+        created_at="2026-12-13T05:45:00Z",
+        supersedes=assignment_v2_review["assignment_id"],
+    )
+    assignment_v2_active["taxonomy"].update({
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "taxonomy_sha256": activated_taxonomy.object_sha256,
+    })
+    assignment_v2_active["target"].update({
+        "target_id": appended_artifact.logical_id,
+        "content_hash": persisted_artifact["payload"]["sha256"],
+        "source_commit_sha": "c" * 40,
+    })
+    assignment_v2_active["assignment_id"] = logical_record_id(
+        assignment_v2_active,
+        "assignment_id",
+    )
+    appended_v2_active_assignment = store.append_record_v3(
+        **_v3_assignment_args(
+            assignment_v2_active,
+            "reader-review-active-same-version-active-assignment",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+        )
+    )
+    assert appended_v2_active_assignment.sequence == 6
+    assert appended_v2_active_assignment.commit_sha == port.head
+
+    current_result = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_v2_active_assignment.commit_sha,
+    )
+    assert current_result["memory_commit_sha"] == appended_v2_active_assignment.commit_sha
+    assert current_result["total_matches"] == 1
+    assert current_result["family_match_counts"] == {"artifacts": 1}
+    selected = current_result["results"][0]
+    assert selected["record"]["artifact_id"] == appended_artifact.logical_id
+    assert selected["facet_assignments"] == [assignment_v2_active]
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended_v2_active_assignment.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 6
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 0
+    assert audited.facet_assignment_successor_edges_verified == 2
+    assert audited.taxonomy_snapshots_verified == 3
+    assert audited.orphan_taxonomy_snapshot_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+
+    # A subsequent taxonomy proposal replays the complete assignment history
+    # through the V3 Store preflight. This must preserve both the v1→v2 parent
+    # hop and the v2 review→active same-version snapshot edge.
+    v3_proposal_time = "2026-12-13T05:46:00Z"
+    v2_active_snapshot = json.loads(
+        port.read_file(
+            port.head,
+            "memory/v1/taxonomy/core-v1.json",
+        )
+    )
+    v3_proposal = dict(v2_active_snapshot)
+    v3_proposal.update({
+        "version": 3,
+        "status": "review",
+        "created_at": v3_proposal_time,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "sha256": activated_taxonomy.object_sha256,
+        },
+        "description": "Synthetic v3 proposal after a review-to-active assignment chain.",
+        "review": None,
+    })
+    appended_v3_proposal = store.propose_taxonomy_v3(
+        v3_proposal,
+        event_id="reader-review-active-same-version-v3-proposal",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=v3_proposal_time,
+    )
+    assert appended_v3_proposal.sequence == 7
+    assert appended_v3_proposal.commit_sha == port.head
+
+    after_proposal = MemoryReader(port).query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_v3_proposal.commit_sha,
+    )
+    assert after_proposal["memory_commit_sha"] == appended_v3_proposal.commit_sha
+    assert after_proposal["total_matches"] == 1
+    assert after_proposal["family_match_counts"] == {"artifacts": 1}
+    assert after_proposal["results"][0]["facet_assignments"] == [assignment_v2_active]
+
+    preflight_replay_audit = audit_event_ledger_stream(
+        port,
+        appended_v3_proposal.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_taxonomy_snapshots=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert preflight_replay_audit.complete is True
+    assert preflight_replay_audit.event_count == preflight_replay_audit.verified_event_count == 7
+    assert preflight_replay_audit.facet_assignment_events_verified == 3
+    assert preflight_replay_audit.facet_assignment_reviews_verified == 0
+    assert preflight_replay_audit.facet_assignment_successor_edges_verified == 2
+    assert preflight_replay_audit.taxonomy_snapshots_verified == 4
+    assert preflight_replay_audit.orphan_taxonomy_snapshot_count == 0
+    assert preflight_replay_audit.orphan_facet_assignment_reference_count == 0
