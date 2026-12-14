@@ -272,7 +272,6 @@ def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
     [
         ("2026-12-10T00:00:00", None, "timezone-aware RFC3339"),
         ("2026-02-30T00:00:00Z", None, "valid timezone-aware RFC3339"),
-        ("2026-12-10T00:00:00-00:00", None, "known UTC offset"),
         ("2026-12-10T00:00:00.1234567Z", None, "timezone-aware RFC3339"),
         (
             "2026-12-10T03:00:00+03:00",
@@ -297,6 +296,26 @@ def test_assignment_validity_window_requires_ordered_timezone_aware_instants(
 
     with pytest.raises(FacetValidationError, match=message):
         validate_facet_assignment(candidate, taxonomy())
+
+
+def test_assignment_validity_and_as_of_accept_rfc3339_unknown_local_offset() -> None:
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["valid_from"] = "2026-12-10T00:00:00-00:00"
+    candidate_assignment["valid_until"] = "2026-12-11T00:00:00-00:00"
+
+    assert normalize_facet_as_of("2026-12-10T00:00:00-00:00") == "2026-12-10T00:00:00Z"
+    candidates = [
+        {
+            "id": "known-utc-window",
+            "facet_assignments": [candidate_assignment],
+        }
+    ]
+    assert filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject", "value": "person"}],
+        states=("confirmed",),
+        as_of="2026-12-10T12:00:00-00:00",
+    ) == candidates
 
 
 def test_assignment_validity_window_accepts_offsets_and_uses_half_open_bounds():
