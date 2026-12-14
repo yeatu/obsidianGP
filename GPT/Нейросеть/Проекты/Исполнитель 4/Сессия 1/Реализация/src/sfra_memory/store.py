@@ -172,7 +172,7 @@ def _bounded_json_string_bytes(
     ):
         # UTF-8 encoding and JSON escaping cannot make a string shorter than
         # its codepoint count plus the surrounding quotes.
-        raise ValueError(f"{label} exceeds the configured JSON byte limit")
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     is_ascii = str.isascii(value)
     if not is_ascii:
         # Reject values the canonical encoder will reject before a custom
@@ -187,7 +187,7 @@ def _bounded_json_string_bytes(
     if is_ascii:
         size = codepoints + 2
         if size > maximum_bytes:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         return size
     size = 2
     for character in str.__iter__(value):
@@ -199,7 +199,7 @@ def _bounded_json_string_bytes(
             else 4
         )
         if width > maximum_bytes - size:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         size += width
     return size
 
@@ -321,7 +321,7 @@ def _copy_bounded_json_value(
         if maximum_bytes is None:
             return
         if amount > maximum_bytes - lower_bound_bytes:
-            raise ValueError(f"{label} exceeds the configured JSON byte limit")
+            raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         lower_bound_bytes += amount
 
     def copy_item(item: Any, depth: int) -> Any:
@@ -1983,8 +1983,11 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
+        # The recursive JSON copier performs one aggregate item/byte budget
+        # over the caller Mapping itself. A preliminary mapping copy would
+        # traverse the untrusted object twice before the stricter JSON preflight.
         candidate = _copy_bounded_json_value(
-            _copy_bounded_write_mapping(taxonomy, label="taxonomy"),
+            taxonomy,
             label="taxonomy",
             maximum_bytes=MAX_BLOB_BYTES,
         )
