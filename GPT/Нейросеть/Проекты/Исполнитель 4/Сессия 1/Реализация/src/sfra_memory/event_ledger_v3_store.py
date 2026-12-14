@@ -1298,7 +1298,9 @@ def append_record_v3(
                         assignment_lineage_reference.event_sha256,
                         assignment_lineage_reference.assignment_sha256,
                     ),
-                    require_target_content_hash=True,
+                    # Historical V3 assignments may predate exact target hashes.
+                    # Verify a hash when present, but do not require one on exact replay.
+                    require_target_content_hash=False,
                 )
 
             return AppendResult(
