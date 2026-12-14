@@ -1218,6 +1218,7 @@ def test_bounded_json_copy_enforces_one_total_nested_item_budget(monkeypatch) ->
         ({"field": "🧪🧪"}, 10),
     ],
 )
+
 def test_bounded_json_copy_caps_aggregate_utf8_bytes_before_string_normalization(
     monkeypatch: pytest.MonkeyPatch,
     value,
@@ -1884,6 +1885,7 @@ def test_high_level_v1_v2_interaction_rejects_transcript_container_subclasses(
 
     assert port.head == original_head
     assert port.commits == 0
+
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
 def test_high_level_v1_v2_artifact_wrappers_bound_payload_metadata_mapping(
@@ -3551,7 +3553,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
     entity_b = _candidate_entity_record(
         "sfra", "person", "fixture/person/v2-facet-target-b", "V2 target B"
     )
-    _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
+    entity_a_result = _append_candidate_entity_record(store, entity_a, "v2-target-entity-a", "entity")
     _append_candidate_entity_record(store, entity_b, "v2-target-entity-b", "entity")
 
     relation = _candidate_relation_record(
@@ -3560,13 +3562,19 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         entity_b["body"]["entity"]["entity_id"],
         {"scope": "v2-facet-target"},
     )
-    _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
+    relation_result = _append_candidate_entity_record(store, relation, "v2-target-relation", "relation")
 
-    def assignment_for(target_type: str, target_id: str, created_at: str) -> dict:
+    def assignment_for(
+        target_type: str,
+        target_id: str,
+        created_at: str,
+        content_hash: str,
+    ) -> dict:
         value = make_candidate_assignment(created_at=created_at)
         value["target"] = {
             "target_type": target_type,
             "target_id": target_id,
+            "content_hash": content_hash,
         }
         value["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
         value["assignment_id"] = logical_record_id(value, "assignment_id")
@@ -3576,6 +3584,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         "entity",
         entity_a["body"]["entity"]["entity_id"],
         "2026-12-09T12:10:00Z",
+        entity_a_result.object_sha256,
     )
     entity_result = store.append_record_v2(
         entity_assignment,
@@ -3591,6 +3600,7 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         "relation",
         relation["body"]["relation"]["relation_id"],
         "2026-12-09T12:11:00Z",
+        relation_result.object_sha256,
     )
     relation_result = store.append_record_v2(
         relation_assignment,
@@ -3610,7 +3620,12 @@ def test_v2_store_validates_entity_and_relation_facet_targets_on_exact_knowledge
         ("entity", "ent:" + "f" * 64, "v2-missing-entity-facet-target", "2026-12-09T12:12:00Z"),
         ("relation", "rel:" + "f" * 64, "v2-missing-relation-facet-target", "2026-12-09T12:13:00Z"),
     ):
-        orphan = assignment_for(target_type, missing_target_id, timestamp)
+        orphan = assignment_for(
+            target_type,
+            missing_target_id,
+            timestamp,
+            "sha256:" + "f" * 64,
+        )
         with pytest.raises(MemoryStoreError, match="candidate facet assignment .* target is missing"):
             store.append_record_v2(
                 orphan,
@@ -4792,7 +4807,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
 
     with pytest.raises(
         MemoryStoreError,
-        match="record exceeds the configured JSON UTF-8 byte limit",
+        match="record exceeds the (single-object size limit|configured JSON UTF-8 byte limit)",
     ):
         getattr(MemoryStore(port), writer_name)(
             record,
@@ -4812,6 +4827,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
     "writer_name",
     ["append_interaction_record", "append_interaction_record_v2"],
 )
+
 def test_v1_v2_interaction_writers_bound_entry_shape_scan_before_copy(
     monkeypatch,
     writer_name: str,
@@ -4919,7 +4935,7 @@ def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatc
 
     with pytest.raises(
         MemoryStoreError,
-        match="taxonomy exceeds the configured JSON UTF-8 byte limit",
+        match="taxonomy snapshot exceeds the configured object size limit",
     ):
         MemoryStore(port).propose_taxonomy(
             taxonomy,
@@ -4932,6 +4948,7 @@ def test_propose_taxonomy_bounds_nested_json_before_schema_validation(monkeypatc
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
 
 
 def test_taxonomy_transition_bounds_snapshot_before_materialization(monkeypatch) -> None:
@@ -5019,6 +5036,7 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
     assert decoded_entries[0]["attachments"] == [attachment]
 
 
+
 def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalization() -> None:
     from sfra_memory.store import _copy_bounded_json_value
 
@@ -5064,7 +5082,10 @@ def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit(
         "body": {"content": "x" * (MAX_BLOB_BYTES + 1)},
     }
 
-    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+    with pytest.raises(
+        MemoryStoreError,
+        match="record exceeds the single-object size limit",
+    ):
         append(
             record,
             record_kind="knowledge_record",
@@ -5077,6 +5098,7 @@ def test_v1_v2_record_copy_rejects_oversized_value_before_schema_or_commit(
 
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
 
 
 def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalization(
@@ -5109,6 +5131,7 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
 
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
 
 
 def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
@@ -5232,3 +5255,118 @@ def test_additional_object_path_budget_counts_raw_utf8_bytes_without_json_quotes
             maximum_key_bytes_per_entry=102,
         )
 
+
+
+
+def test_bounded_json_copy_skips_unicode_normalization_for_ascii_mapping_keys(
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    def unexpected_normalization(*args, **kwargs):
+        raise AssertionError("ASCII keys must not invoke Unicode normalization")
+
+    monkeypatch.setattr(
+        store_module.unicodedata,
+        "is_normalized",
+        unexpected_normalization,
+    )
+
+    class SafeMapping(Mapping):
+        def __iter__(self):
+            yield "safe_key"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            assert key == "safe_key"
+            return "safe_value"
+
+    assert store_module._copy_bounded_json_value(
+        SafeMapping(),
+        label="record",
+    ) == {"safe_key": "safe_value"}
+
+
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [("e\u0301", "must use Unicode NFC normalization")],
+)
+def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
+    invalid_key: str,
+    message: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield invalid_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            raise AssertionError("non-canonical keys must fail before value lookup")
+
+    mapping = UntrustedMapping()
+    with pytest.raises(ValueError, match=message):
+        store_module._copy_bounded_json_value(mapping, label="record")
+
+    assert mapping.reads == []
+
+
+
+
+def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    def unexpected_normalization(*args, **kwargs):
+        raise AssertionError("oversized input must fail before Unicode normalization")
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", unexpected_normalization)
+
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+        store_module._bounded_json_string_bytes(
+            "é" * 100,
+            maximum_bytes=16,
+            label="record key",
+        )
+
+
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [("e\u0301", "must use Unicode NFC normalization")],
+)
+def test_bounded_write_mapping_rejects_noncanonical_key_before_value_lookup(
+    invalid_key: str,
+    message: str,
+) -> None:
+    from collections.abc import Mapping
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield invalid_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            raise AssertionError("non-canonical key must fail before value lookup")
+
+    mapping = UntrustedMapping()
+    with pytest.raises(ValueError, match=message):
+        _copy_bounded_write_mapping(mapping, label="record")
+
+    assert mapping.reads == []

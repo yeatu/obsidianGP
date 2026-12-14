@@ -167,10 +167,23 @@ def _bounded_json_string_bytes(
 ) -> int:
     """Return a safe UTF-8 lower bound for a quoted JSON string before copying."""
     codepoints = str.__len__(value)
+    if maximum_bytes is not None and (
+        maximum_bytes < 2 or codepoints > maximum_bytes - 2
+    ):
+        # UTF-8 and JSON escaping cannot make an input shorter than its codepoint
+        # count plus quotes. Reject oversized inputs before the full Unicode scan.
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+    is_ascii = str.isascii(value)
+    if not is_ascii:
+        # Reject values the canonical encoder will reject before a custom
+        # Mapping's __getitem__ can observe the value lookup.
+        for character in str.__iter__(value):
+            if unicodedata.category(character) == "Cs":
+                raise ValueError(f"{label} contains an unpaired surrogate")
+        if not unicodedata.is_normalized("NFC", value):
+            raise ValueError(f"{label} must use Unicode NFC normalization")
     if maximum_bytes is None:
         return codepoints + 2
-    if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
-        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
     if str.isascii(value):
         size = codepoints + 2
         if size > maximum_bytes:
@@ -437,6 +450,29 @@ def _copy_bounded_json_value(
         raise
     except Exception:
         raise ValueError(f"{label} could not be normalized safely") from None
+
+
+def _copy_bounded_store_json(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+    size_error_message: str,
+) -> Any:
+    """Normalize Store input and preserve the public single-object size contract."""
+    try:
+        return _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
+    except (MemoryStoreError, ValueError) as exc:
+        if (
+            "exceeds the configured JSON UTF-8 byte limit" in str(exc)
+            or "exceeds the configured JSON integer byte limit" in str(exc)
+        ):
+            raise _BoundedJsonPreflightError(size_error_message) from None
+        raise
 
 
 def _iter_canonical_json_bytes(
@@ -1514,6 +1550,7 @@ class MemoryStore:
         knowledge_index_pair: CatalogueIndexPair | None = None,
         knowledge_record_count: int | None = None,
         replay_reference: tuple[int, str, str] | None = None,
+        require_target_content_hash: bool = False,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
@@ -1551,6 +1588,7 @@ class MemoryStore:
                     None,
                     self._read_exact_candidate_file,
                     expected_target=target,
+                    require_target_content_hash=require_target_content_hash,
                 )
             facet_id = assignment.get("facet_id")
             facet = next(
@@ -1973,10 +2011,11 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_json_value(
+        candidate = _copy_bounded_store_json(
             _copy_bounded_write_mapping(taxonomy, label="taxonomy"),
             label="taxonomy",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="taxonomy snapshot exceeds the configured object size limit",
         )
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
@@ -2389,6 +2428,7 @@ class MemoryStore:
         read_exact,
         *,
         expected_target: Mapping[str, Any] | None = None,
+        require_target_content_hash: bool = False,
     ) -> None:
         """Validate one candidate Entity/Relation write using bounded exact-commit pages.
 
@@ -2420,6 +2460,13 @@ class MemoryStore:
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        expected_target_revision_digests: set[str] = set()
+        expected_target_type = (
+            expected_target.get("target_type") if expected_target is not None else None
+        )
+        expected_target_id = (
+            expected_target.get("target_id") if expected_target is not None else None
+        )
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -2488,6 +2535,20 @@ class MemoryStore:
                         "candidate knowledge catalogue contains duplicate record IDs"
                     )
                 record_positions[record_id] = sequence
+                if expected_target is not None and previous.get("record_kind") == expected_target_type:
+                    previous_body = previous.get("body")
+                    previous_typed = (
+                        previous_body.get(expected_target_type)
+                        if isinstance(previous_body, Mapping)
+                        else None
+                    )
+                    if (
+                        isinstance(previous_typed, Mapping)
+                        and previous_typed.get(f"{expected_target_type}_id") == expected_target_id
+                    ):
+                        # Accept any exact prior immutable revision of the stable ID,
+                        # not only the latest Registry projection.
+                        expected_target_revision_digests.add(digest)
                 existing.append(previous)
 
             # Bound cached tree material to one page even if this catalogue
@@ -2539,6 +2600,18 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
+            target_content_hash = expected_target.get("content_hash")
+            # New writes require a digest. Legacy exact replays may omit it or
+            # carry null; any non-null supplied digest is checked against history.
+            if target_content_hash is not None or require_target_content_hash:
+                if (
+                    not isinstance(target_content_hash, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+                    or target_content_hash not in expected_target_revision_digests
+                ):
+                    raise MemorySchemaError(
+                        f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
+                    )
 
         if incoming is None:
             return
@@ -2586,10 +2659,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
+        record = _copy_bounded_store_json(
             _copy_bounded_record_mapping(record),
             label="record",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="record exceeds the single-object size limit",
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -2849,10 +2923,11 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
+        record = _copy_bounded_store_json(
             _copy_bounded_record_mapping(record),
             label="record",
             maximum_bytes=MAX_BLOB_BYTES,
+            size_error_message="record exceeds the single-object size limit",
         )
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
@@ -3448,6 +3523,7 @@ class MemoryStore:
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    require_target_content_hash=True,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
