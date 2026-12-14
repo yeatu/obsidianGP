@@ -182,7 +182,7 @@ def load_node_identity_inventory(database_path):
             None,
         )
         index_columns = (
-            connection.execute('PRAGMA index_info("idx_nodes_node_id")').fetchall()
+            tuple(row[2] for row in connection.execute('PRAGMA index_info("idx_nodes_node_id")'))
             if index_metadata is not None
             else []
         )
