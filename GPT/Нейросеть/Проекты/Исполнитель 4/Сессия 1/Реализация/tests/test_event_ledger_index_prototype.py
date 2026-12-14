@@ -7153,7 +7153,7 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     # separate 65,537-event case still verifies the full 1,025-page replay.
     # A materialized ledger-sized list/set would exceed this fixed ceiling.
     if peak_traced_bytes is not None:
-        max_audit_working_set_bytes = 2 * 1024 * 1024
+        max_audit_working_set_bytes = 512 * 1024
         assert peak_traced_bytes <= max_audit_working_set_bytes, (
             "public Auditor working set grew with the complete EventLedger: "
             f"{event_count:,} events peaked at {peak_traced_bytes:,} bytes "
