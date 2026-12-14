@@ -590,11 +590,24 @@ def _iter_canonical_json_bytes(
             continue
 
         if task_kind == "sequence-next":
-            _kind, sequence, index, sequence_kind, item_count, depth = task
-            if sequence_kind == "list" and list.__len__(sequence) != item_count:
-                raise _CanonicalJSONContainerMutationError(
-                    "array changed size during canonical JSON serialization"
-                )
+            _kind, sequence, index, sequence_kind, item_count, depth, expected_items = task
+            if sequence_kind == "list":
+                if list.__len__(sequence) != item_count:
+                    raise _CanonicalJSONContainerMutationError(
+                        "array changed size during canonical JSON serialization"
+                    )
+                if expected_items is not None:
+                    if index < item_count and list.__getitem__(sequence, index) is not expected_items[index]:
+                        raise _CanonicalJSONContainerMutationError(
+                            "array items changed during canonical JSON serialization"
+                        )
+                    if index >= item_count and any(
+                        list.__getitem__(sequence, position) is not expected_items[position]
+                        for position in range(item_count)
+                    ):
+                        raise _CanonicalJSONContainerMutationError(
+                            "array items changed during canonical JSON serialization"
+                        )
             if index >= item_count:
                 active_containers.remove(id(sequence))
                 yield emit(b"]")
@@ -610,6 +623,7 @@ def _iter_canonical_json_bytes(
                 sequence_kind,
                 item_count,
                 depth,
+                expected_items,
             ))
             pending.append(("value", child, depth + 1))
             if index:
@@ -779,8 +793,24 @@ def _iter_canonical_json_bytes(
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
             item_count = list.__len__(item)
+            # Transcript arrays are caller-owned mutable objects. Keep an
+            # identity-only snapshot of their bounded elements so same-length
+            # replacement cannot evade the existing size guard mid-stream.
+            expected_items = (
+                tuple(list.__iter__(item))
+                if require_builtin_containers
+                else None
+            )
             yield emit(b"[")
-            pending.append(("sequence-next", item, 0, "list", item_count, depth))
+            pending.append((
+                "sequence-next",
+                item,
+                0,
+                "list",
+                item_count,
+                depth,
+                expected_items,
+            ))
         elif isinstance(item, tuple):
             if require_builtin_containers:
                 raise CanonicalizationError(
@@ -796,7 +826,7 @@ def _iter_canonical_json_bytes(
             active_containers.add(identity)
             item_count = tuple.__len__(item)
             yield emit(b"[")
-            pending.append(("sequence-next", item, 0, "tuple", item_count, depth))
+            pending.append(("sequence-next", item, 0, "tuple", item_count, depth, None))
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
@@ -1020,6 +1050,7 @@ def _iter_candidate_v3_interaction_entries_json(
         raise MemoryStoreError(maximum_bytes_error)
 
     item_count = list.__len__(entries)
+    expected_entries = tuple(list.__iter__(entries))
     emitted = 0
 
     def emit(fragment: bytes) -> bytes:
@@ -1032,8 +1063,8 @@ def _iter_candidate_v3_interaction_entries_json(
     def changed_array() -> None:
         if array_mutation_error is not None:
             raise MemoryStoreError(array_mutation_error)
-        raise CanonicalizationError(
-            "interaction entries changed size during bounded serialization"
+        raise _CanonicalJSONContainerMutationError(
+            "interaction entries changed size or item identity during bounded serialization"
         )
 
     yield emit(b"[")
@@ -1041,6 +1072,8 @@ def _iter_candidate_v3_interaction_entries_json(
         if list.__len__(entries) != item_count:
             changed_array()
         entry = list.__getitem__(entries, index)
+        if entry is not expected_entries[index]:
+            changed_array()
         if type(entry) is not dict:
             if invalid_entry_error is not None:
                 raise MemoryStoreError(invalid_entry_error)
@@ -1062,7 +1095,10 @@ def _iter_candidate_v3_interaction_entries_json(
             require_builtin_containers=True,
         ):
             yield emit(fragment)
-    if list.__len__(entries) != item_count:
+    if list.__len__(entries) != item_count or any(
+        list.__getitem__(entries, position) is not expected_entries[position]
+        for position in range(item_count)
+    ):
         changed_array()
     yield emit(b"]")
 
