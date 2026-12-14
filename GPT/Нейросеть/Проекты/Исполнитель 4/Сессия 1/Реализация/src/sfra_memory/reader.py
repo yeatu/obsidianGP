@@ -63,6 +63,7 @@ from .facet_assignment_lineage import (
 )
 from .facet_engine import (
     FacetValidationError,
+    effective_facet_assignments,
     filter_candidates_by_facets,
     normalize_facet_as_of,
     validate_assignment_reopen_transition,
@@ -1240,6 +1241,28 @@ class MemoryReader:
             "review_decision_count": review_decision_count,
             "supports_reopen": supports_reopen,
         }
+
+    def _effective_assignment_projection(
+        self,
+        head: str,
+        assignments: Sequence[Mapping[str, Any]],
+        *,
+        as_of: str,
+    ) -> list[Mapping[str, Any]]:
+        """Expose only valid-time effective assignments from the exact verified lineage."""
+        try:
+            return effective_facet_assignments(
+                assignments,
+                validated_successor_assignment_ids=self._validated_assignment_successor_ids.get(
+                    head,
+                    frozenset(),
+                ),
+                as_of=as_of,
+            )
+        except (FacetValidationError, TypeError, ValueError):
+            raise MemoryReadError(
+                "candidate facet assignment projection is invalid"
+            ) from None
 
     def _read_candidate_assignment_lineage_reference(
         self,
@@ -3391,6 +3414,12 @@ class MemoryReader:
             ),
             as_of=resolved_as_of,
         )
+        for candidate in selected:
+            candidate["facet_assignments"] = self._effective_assignment_projection(
+                head,
+                candidate.get("facet_assignments", []),
+                as_of=resolved_as_of,
+            )
         selected = _sort_candidates_newest(selected)
         return {
             "format": "sfra.knowledge-query-result.v1",
@@ -3613,6 +3642,12 @@ class MemoryReader:
             ),
             as_of=resolved_as_of,
         )
+        for candidate in selected:
+            candidate["facet_assignments"] = self._effective_assignment_projection(
+                head,
+                candidate.get("facet_assignments", []),
+                as_of=resolved_as_of,
+            )
         selected = _sort_candidates_newest(selected)
         return {
             "format": "sfra.interaction-query-result.v1",
@@ -4264,6 +4299,13 @@ class MemoryReader:
                 ))
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None
+
+        for candidate in candidates:
+            candidate["facet_assignments"] = self._effective_assignment_projection(
+                head,
+                candidate.get("facet_assignments", []),
+                as_of=resolved_as_of,
+            )
 
         return _sort_candidates_newest(candidates)[:limit]
     def query_memory_records(
