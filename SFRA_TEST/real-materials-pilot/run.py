@@ -657,7 +657,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             {
                 "query": spec["query"],
                 "task": "Read-only W1 quality pilot " + spec["label"],
-                "budget_tokens": 6000,
+                "budget_tokens": spec.get("search_budget_tokens", 6000),
             },
         )
         search_result = search_capture.last_result
@@ -721,7 +721,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 "node_id": candidate.node_id,
                 "expected_hash": candidate.content_hash,
                 "scope": "node",
-                "budget_tokens": 6000,
+                "budget_tokens": spec.get("read_budget_tokens", 6000),
             },
         )
         read_result = read_capture.last_result
@@ -768,6 +768,8 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "deferred": len(search_result.context_pack.get("Deferred", [])),
             "stable_node_id_on_fresh_build": stable,
             "relevance_tier": candidate.relevance_tier,
+            "search_budget_tokens": spec.get("search_budget_tokens", 6000),
+            "read_budget_tokens": spec.get("read_budget_tokens", 6000),
             "search_comment_bytes": len(search_comment.encode("utf-8")),
             "read_comment_bytes": len(read_comment.encode("utf-8")),
             "comments_written_to_github": False,
@@ -961,6 +963,13 @@ def main():
             "label": "harry-potter-character-profile",
             "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
             "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
+        },
+        {
+            "label": "open-project-task-status",
+            "query": "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+            "expected_path": "Хоггвартс/Испытание 1 курс 1 семестр/Состояние учеников.md",
+            "search_budget_tokens": 1200,
+            "read_budget_tokens": 1200,
         },
     )
 
