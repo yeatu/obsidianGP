@@ -3048,7 +3048,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
@@ -3220,6 +3223,22 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             "facet assignment relation target is missing from prior Entity Registry events"
                         )
+                    if assignment_target_type in {"entity", "relation"}:
+                        target_content_hash = assignment_target.get("content_hash")
+                        # Legacy assignments may omit the target hash. New V3
+                        # writes enforce it at the Store boundary; every supplied
+                        # hash is still checked against prior immutable Registry objects.
+                        if (
+                            target_content_hash is not None
+                            and not entity_registry_audit.contains_target_revision(
+                                assignment_target_type,
+                                assignment_target_id,
+                                target_content_hash,
+                            )
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
+                            )
 
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
