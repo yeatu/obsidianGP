@@ -315,6 +315,95 @@ def test_node_identity_inventory_python_heap_is_bounded_for_large_row_counts(
     assert peak < 2 * 1024 * 1024
 
 
+def test_node_id_collision_preflight_bounds_python_heap_across_many_documents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import sys
+    import tracemalloc
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    document_count = 400
+    nodes_per_document = 64
+    markdown_files = [
+        source_root / f"document-{index:04d}.md"
+        for index in range(document_count)
+    ]
+
+    class ParsedDocument:
+        def __init__(self, relative_path: str) -> None:
+            self.nodes = [
+                SimpleNamespace(
+                    local_key=f"{relative_path}#node-{index:03d}",
+                    parent_key=None,
+                    node_type="paragraph",
+                    heading_path=(),
+                    line_start=index + 1,
+                    line_end=index + 1,
+                    byte_start=index,
+                    byte_end=index + 1,
+                    raw_text=f"synthetic node {relative_path} {index}",
+                )
+                for index in range(nodes_per_document)
+            ]
+
+        def iter_nodes(self):
+            return iter(self.nodes)
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, relative: relative
+    indexer.parse_markdown = lambda _raw, relative: ParsedDocument(relative)
+
+    def deterministic_node_id(_namespace, node):
+        # The first two nodes deliberately collide within each document. The
+        # source-address resolver disambiguates them using their source path.
+        if node.local_key.endswith("#node-000") or node.local_key.endswith("#node-001"):
+            return "sha256:" + "a" * 64
+        return "sha256:" + hashlib.sha256(node.local_key.encode("utf-8")).hexdigest()
+
+    def source_address_node_ids(namespace, parsed):
+        return {
+            node.local_key: "sha256:" + hashlib.sha256(
+                (namespace + "/" + node.local_key).encode("utf-8")
+            ).hexdigest()
+            for node in parsed.nodes
+        }
+
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = deterministic_node_id
+    indexer.source_address_node_ids = source_address_node_ids
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    tracemalloc.start()
+    try:
+        result = _RUNNER_NAMESPACE["scan_node_id_collisions"](
+            source_root,
+            markdown_files,
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result["documents"] == document_count
+    assert result["nodes"] == document_count * nodes_per_document
+    assert result["base_address_duplicate_count"] == document_count * 2
+    assert result["disambiguated_node_count"] == document_count * 2
+    assert result["colliding_documents"] == [
+        path.name for path in markdown_files
+    ]
+    assert "final_unique_node_ids" not in result
+    assert "collisions" not in result
+    # A global set of 25,600 final IDs or a per-node collision report would
+    # exceed this Python-heap budget. Per-document parse maps are released
+    # before the next source document is inspected.
+    assert peak < 1 * 1024 * 1024
+
+
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
     valid = "0123456789abcdef0123456789abcdef01234567"
     assert validate_full_commit_sha(valid, "source SHA") == valid
