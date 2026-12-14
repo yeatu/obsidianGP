@@ -57,6 +57,23 @@ def _created_at(value: str | None) -> str:
     return value
 
 
+
+
+
+def _read_e2_snapshot_bytes(snapshot_path: str | Path, snapshot_root: str | Path) -> bytes:
+    """Read a producer-created E2 database snapshot before allocating its bytes."""
+    try:
+        return _read_regular_file(
+            Path(snapshot_path),
+            Path(snapshot_root),
+            max_bytes=MAX_PAYLOAD_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError(
+            "E2 snapshot is unsafe or exceeds the configured payload limit"
+        ) from None
+
+
 def build_capture_from_producers(
     *,
     e1_state_dir: str | Path,
@@ -128,13 +145,18 @@ def build_capture_from_producers(
             entity_config=entity_config,
             snapshot_output=e2_snapshot_path,
         )
+        if not isinstance(e2_report, Mapping):
+            raise CaptureError("E2 one-shot search report must be a mapping")
+        e2_report, e2_result_payload = _bounded_capture_json(
+            e2_report,
+            label="E2 retrieval report",
+            maximum_bytes=MAX_PAYLOAD_BYTES,
+        )
         if not isinstance(e2_report.get("integrity"), Mapping) or e2_report["integrity"].get("ok") is not True:
             raise CaptureError("E2 one-shot search did not pass its integrity check")
         if not e2_snapshot_path.is_file():
             raise CaptureError("E2 did not produce its requested temporary index snapshot")
-        e2_snapshot_bytes = e2_snapshot_path.read_bytes()
-        if not e2_snapshot_bytes or len(e2_snapshot_bytes) > MAX_PAYLOAD_BYTES:
-            raise CaptureError("E2 snapshot size is outside the configured payload limit")
+        e2_snapshot_bytes = _read_e2_snapshot_bytes(e2_snapshot_path, Path(temporary))
 
         e2_version = package_version("sfra-search")
         b1_version = package_version("sfra-context-builder")
@@ -201,7 +223,11 @@ def build_capture_from_producers(
                 "candidates": candidates,
             },
         )
-        validate_context_pack(context_pack)
+        context_pack, b1_payload = _bounded_capture_json(
+            context_pack,
+            label="B1 Context Pack",
+            maximum_bytes=MAX_PAYLOAD_BYTES,
+        )
         b1_request = build_b1_context_pack_request(
             request_id=f"{request_prefix}-b1",
             context_pack=context_pack,
@@ -210,12 +236,11 @@ def build_capture_from_producers(
             validate_context_pack=validate_context_pack,
             created_at=timestamp,
         )
-        b1_payload = canonical_json_bytes(context_pack)
 
     artifacts = [
         (e1_request, e1_payload),
         (e2_index_request, e2_snapshot_bytes),
-        (e2_result_request, canonical_json_bytes(e2_report)),
+        (e2_result_request, e2_result_payload),
         (b1_request, b1_payload),
     ]
     preview = preview_computation_artifact_batch(artifacts)
