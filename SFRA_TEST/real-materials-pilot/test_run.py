@@ -259,6 +259,45 @@ def test_node_identity_inventory_rejects_incomplete_partial_unique_index(
         _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
 
 
+def test_node_identity_inventory_rejects_named_unique_index_on_wrong_column(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    database = tmp_path / "identity-wrong-index-column.sqlite"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_nodes_node_id
+            ON structural_nodes(content_hash) WHERE content_hash IS NOT NULL;
+        INSERT INTO documents(document_pk, source_path)
+            VALUES (1, 'first.md'), (2, 'second.md');
+        INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
+            VALUES
+                (1, 1, 'node-one', 'sha256:' || printf('%064d', 1)),
+                (2, 2, 'node-two', 'sha256:' || printf('%064d', 2));
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(
+        PilotFailure,
+        match="index does not cover exactly the Node ID column",
+    ):
+        _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+
+
 def test_validate_full_commit_sha_accepts_only_full_lowercase_sha() -> None:
     valid = "0123456789abcdef0123456789abcdef01234567"
     assert validate_full_commit_sha(valid, "source SHA") == valid
