@@ -3238,6 +3238,97 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
     assert len(port.snapshots) == 3
 
 
+def test_v3_rejected_cardinality_assignment_releases_slot_for_new_proposal() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.facet_assignment_lineage import cardinality_group_key_for_assignment
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        created_at="2026-12-14T01:00:00Z",
+    )
+    proposed = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-terminal-release-first-proposal")
+    )
+
+    rejected_at = "2026-12-14T01:01:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": rejected_at,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": rejected_at,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-terminal-release-rejection",
+            actor_type="user",
+            actor_id="synthetic-owner",
+        )
+    )
+
+    reopened = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-14T01:02:00Z",
+    )
+    assert reopened["state"] == "proposed"
+    assert reopened["supersedes"] is None
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            reopened,
+            "store-v3-terminal-release-new-proposal",
+        )
+    )
+
+    assert [proposed.sequence, reviewed.sequence, appended.sequence] == [1, 2, 3]
+    assert appended.commit_sha == port.head
+    snapshot = port.snapshots[appended.commit_sha]
+    sidecar = json.loads(snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH])
+    lineage_root = snapshot[sidecar["lineage_root_path"]]
+    lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        appended.commit_sha,
+        lineage_root,
+    )
+    group_key = cardinality_group_key_for_assignment(
+        reopened,
+        cardinality_one=True,
+    )
+    assert group_key is not None
+    current = lineage.get_cardinality_representative(group_key)
+    assert current is not None
+    assert current.sequence == appended.sequence
+    assert current.assignment_sha256 == appended.object_sha256
+    assert lineage.cardinality_group_count == 1
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert audited.catalogue_object_files_verified == 3
+
+
+
 def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
