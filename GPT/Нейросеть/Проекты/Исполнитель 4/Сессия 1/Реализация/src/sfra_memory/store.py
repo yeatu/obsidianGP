@@ -864,8 +864,9 @@ def _candidate_v3_interaction_entries_identity(
                 "interaction transcript exceeds the configured total size limit"
             ) from None
         raise MemoryStoreError(
-            "interaction transcript cannot be canonically serialized within the configured bounds"
-        ) from None
+            "interaction transcript cannot be canonically serialized within the configured bounds "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
     return total_bytes, "sha256:" + digest.hexdigest()
 
 
