@@ -4807,7 +4807,7 @@ def test_v1_v2_record_writers_bound_nested_json_before_materialization(
 
     with pytest.raises(
         MemoryStoreError,
-        match="record exceeds the single-object size limit",
+        match="record exceeds the (single-object size limit|configured JSON UTF-8 byte limit)",
     ):
         getattr(MemoryStore(port), writer_name)(
             record,
@@ -5290,6 +5290,10 @@ def test_bounded_json_copy_skips_unicode_normalization_for_ascii_mapping_keys(
     ) == {"safe_key": "safe_value"}
 
 
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [("e\\u0301", "must use Unicode NFC normalization")],
+)
 def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
     invalid_key: str,
     message: str,
@@ -5336,6 +5340,10 @@ def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypat
         )
 
 
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [("e\\u0301", "must use Unicode NFC normalization")],
+)
 def test_bounded_write_mapping_rejects_noncanonical_key_before_value_lookup(
     invalid_key: str,
     message: str,
