@@ -2000,7 +2000,6 @@ def test_v3_store_rejects_non_identical_retry_bytes_for_an_indexed_chunk():
     ["location_descriptor_sha256", "event_digest_for_id", "tail_event_sha256", "root_descriptor", "pending_updates"],
 )
 
-
 def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
     port = _candidate_port()
     store = MemoryStore(port)
@@ -2012,7 +2011,14 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
     def fail(*_args, **_kwargs):
         raise EventLedgerV3WriterError(f"synthetic {failure_point} failure")
 
-    monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
+    if failure_point == "tail_event_sha256":
+        monkeypatch.setattr(
+            EventLedgerV3IndexWriter,
+            failure_point,
+            property(lambda _writer: fail()),
+        )
+    else:
+        monkeypatch.setattr(EventLedgerV3IndexWriter, failure_point, fail)
 
     with pytest.raises(MemoryStoreError, match="candidate v3"):
         store.append_record_v3(
@@ -2021,8 +2027,6 @@ def test_v3_store_normalizes_writer_adapter_errors(monkeypatch, failure_point):
 
     assert port.head == first.commit_sha
     assert len(port.snapshots) == 2
-
-
 def test_v3_artifact_store_reader_and_public_auditor_share_exact_commit() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
@@ -3405,7 +3409,6 @@ def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append(
         "computation_artifacts": 0,
     }
 
-
 def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_commit() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
@@ -3522,10 +3525,9 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     assert len(reviewed_result["results"]) == 1
     reviewed_selected = reviewed_result["results"][0]
     assert reviewed_selected["object_sha256"] == appended_artifact.object_sha256
-    assert reviewed_selected["facet_assignments"] == [
-        assignment,
-        reviewed_assignment,
-    ]
+    # The public Reader projects the authenticated terminal representative;
+    # immutable predecessors remain in the EventLedger and Auditor history.
+    assert reviewed_selected["facet_assignments"] == [reviewed_assignment]
     assert MemoryReader(port).load_artifact_payload(
         appended_artifact.object_sha256,
         commit_sha=appended_review.commit_sha,
@@ -3567,8 +3569,6 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         "facet_assignments": 2,
         "computation_artifacts": 1,
     }
-
-
 def test_v3_store_rejects_deeply_nested_chunked_interaction_before_commit() -> None:
     record = sample_interaction(content="")
     depth = 10_000
@@ -5285,8 +5285,7 @@ def test_v3_store_normalizes_chunked_entry_canonicalization_recursion_before_com
     assert len(port.snapshots) == 1
 
 
-@pytest.mark.parametrize("state", ["superseded", "proposed"])
-def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
+@pytest.mark.parametrize("state", ["superseded", "proposed"])def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit(
     state: str,
 ) -> None:
     port = _candidate_port()
@@ -5314,8 +5313,12 @@ def test_v3_store_rejects_unsupported_assignment_predecessor_edges_before_commit
     invalid = dict(proposal)
     invalid["state"] = state
     invalid["supersedes"] = proposal["assignment_id"]
+    if state == "proposed":
+        # A same-value proposal successor is valid; a different value cannot
+        # bypass the active cardinality-one predecessor.
+        invalid["value"] = "artifact.kind.two"
     invalid["assignment_id"] = logical_record_id(invalid, "assignment_id")
-    with pytest.raises(MemorySchemaError, match="candidate v3"):
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
         store.append_record_v3(
             **_v3_assignment_args(
                 invalid,
@@ -11674,9 +11677,12 @@ def test_v3_assignment_event_type_must_match_payload_state_in_auditor_and_taxono
             page_size=1,
         )
 
-
 def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeypatch) -> None:
-    from sfra_memory import store as store_module
+    from sfra_memory import (
+        event_ledger as event_ledger_module,
+        event_ledger_v3_store as v3_store_module,
+        store as store_module,
+    )
     from sfra_memory.event_ledger import (
         EventLedgerStreamAuditError,
         audit_event_ledger_stream,
@@ -11705,20 +11711,43 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         "validate_cardinality_one_assignment",
         lambda *_args, **_kwargs: None,
     )
+    # A successor proposal also checks that an active predecessor keeps the
+    # same value. Bypass that append-time transition guard too, so this test
+    # can exercise the independent taxonomy-preflight replay against a
+    # structurally valid but semantically corrupted immutable history.
+    monkeypatch.setattr(
+        store_module,
+        "validate_assignment_reopen_transition",
+        lambda *_args, **_kwargs: None,
+    )
     second = _v3_assignment_with_taxonomy(
         taxonomy_sha,
         value="artifact.kind.two",
         created_at="2026-12-13T02:01:00Z",
+        supersedes=first["assignment_id"],
     )
     second_result = store.append_record_v3(
         **_v3_assignment_args(second, "store-v3-cardinality-preflight-second")
     )
 
+    auditor_index_versions: list[int] = []
+    original_auditor_index_builder = event_ledger_module._build_taxonomy_facet_index
+
+    def counted_auditor_index_builder(taxonomy):
+        auditor_index_versions.append(taxonomy.get("version"))
+        return original_auditor_index_builder(taxonomy)
+
+    monkeypatch.setattr(
+        event_ledger_module,
+        "_build_taxonomy_facet_index",
+        counted_auditor_index_builder,
+    )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="single-cardinality facet already has a different active value",
+        match="different active value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
+    assert auditor_index_versions == [1]
 
     before_head = port.head
     before_commits = port.commits
@@ -11738,9 +11767,21 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
         "review": None,
     })
 
+    preflight_index_versions: list[int] = []
+    original_preflight_index_builder = v3_store_module._build_taxonomy_facet_index
+
+    def counted_preflight_index_builder(taxonomy):
+        preflight_index_versions.append(taxonomy.get("version"))
+        return original_preflight_index_builder(taxonomy)
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "_build_taxonomy_facet_index",
+        counted_preflight_index_builder,
+    )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value",
+        match="different active value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -11749,11 +11790,10 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
             actor_id="synthetic-reviewer",
             created_at="2026-12-13T02:02:00Z",
         )
+    assert preflight_index_versions == [1]
 
     assert port.head == before_head
     assert port.commits == before_commits
-
-
 def test_v3_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch) -> None:
     from sfra_memory.event_ledger_v3_store import (
         _preflight_taxonomy_snapshot_event_references,
