@@ -1112,3 +1112,32 @@ def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_c
     )
     with pytest.raises(CaptureError, match="payload_bytes must be non-empty bytes"):
         preview_computation_artifact(request, oversized)
+
+
+
+def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_next_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
+    visited: list[int] = []
+
+    def fake_preview(request, payload):
+        visited.append(bytes.__len__(payload))
+        return {
+            "request_id": request["request_id"],
+            "artifact_kind": "other",
+            "payload": {"byte_size": bytes.__len__(payload)},
+        }
+
+    monkeypatch.setattr(capture_module, "preview_computation_artifact", fake_preview)
+    artifacts = [
+        ({"request_id": "aggregate-one"}, b"123456"),
+        ({"request_id": "aggregate-two"}, b"abcdef"),
+    ]
+
+    with pytest.raises(CaptureError, match="aggregate payload size limit"):
+        capture_module.preview_computation_artifact_batch(artifacts)
+
+    assert visited == [6]
