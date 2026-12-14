@@ -2557,8 +2557,11 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
-            if require_target_content_hash:
-                target_content_hash = expected_target.get("content_hash")
+            target_content_hash = expected_target.get("content_hash")
+            # Fresh V3 writes require an exact prior revision digest. Exact replay
+            # may omit it for a legacy immutable event, but a supplied digest is
+            # always checked against the matching stable ID's prior revisions.
+            if target_content_hash is not None or require_target_content_hash:
                 if (
                     not isinstance(target_content_hash, str)
                     or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
