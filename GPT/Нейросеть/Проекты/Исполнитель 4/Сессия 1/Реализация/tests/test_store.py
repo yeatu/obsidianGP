@@ -486,7 +486,7 @@ def test_record_writers_reject_bytes_subclasses_in_additional_objects(writer_ver
     store = MemoryStore(port)
     original_head = port.head
     arguments = {
-        "record": sample_interaction(),
+        "record": {"entries": []},
         "record_kind": "interaction_record",
         "event_id": f"{writer_version}-additional-bytes-subclass-rejected",
         "actor_type": "user",
@@ -4948,7 +4948,11 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
 ) -> None:
     from collections import UserDict
 
-    port = FakeGitDataPort()
+    port = (
+        FakeGitDataPort()
+        if writer_name == "append_interaction_record"
+        else make_v2_fake_port()
+    )
     record = sample_interaction()
     attachment = {
         "media_type": "image/png",

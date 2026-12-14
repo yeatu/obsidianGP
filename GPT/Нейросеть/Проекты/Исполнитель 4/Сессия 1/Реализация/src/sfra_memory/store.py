@@ -110,7 +110,6 @@ class _BoundedJsonPreflightError(MemoryStoreError, ValueError):
 
 _MAX_WRITE_MAPPING_ITEMS = 50_000
 _MAX_WRITE_RECORD_FIELDS = 256
-_MAX_WRITE_JSON_ITEMS = 50_000
 
 
 def _copy_bounded_write_mapping(
@@ -233,13 +232,25 @@ def _bounded_integer_decimal_size(value: int, maximum_bytes: int, label: str) ->
     return size
 
 
-def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
+def _copy_bounded_json_value(
+    value: Any,
+    *,
+    label: str,
+    maximum_content_bytes: int | None = None,
+) -> Any:
     """Normalize caller-owned JSON data without trusting builtin subclasses.
 
     Mapping members and sequence elements share one hard item budget. Builtin
     container methods are used directly for subclasses so overridden
     __iter__, __getitem__, __len__, items(), and get() hooks are not invoked.
     """
+    content_limit = (
+        _MAX_WRITE_JSON_CONTENT_BYTES
+        if maximum_content_bytes is None
+        else maximum_content_bytes
+    )
+    if type(content_limit) is not int or content_limit < 0:
+        raise ValueError("maximum_content_bytes must be a non-negative integer or None")
     item_count = 0
     content_bytes = 0
     active: set[int] = set()
@@ -252,13 +263,13 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
         if item is None or type(item) is bool:
             return item
         if isinstance(item, str):
-            remaining = _MAX_WRITE_JSON_CONTENT_BYTES - content_bytes
+            remaining = content_limit - content_bytes
             content_bytes += _bounded_utf8_string_size(item, remaining, label)
             # Only materialize an exact builtin string after the aggregate UTF-8
             # budget has been checked, including for hostile str subclasses.
             return str.__str__(item)
         if isinstance(item, int):
-            remaining = _MAX_WRITE_JSON_CONTENT_BYTES - content_bytes
+            remaining = content_limit - content_bytes
             content_bytes += _bounded_integer_decimal_size(item, remaining, label)
             # Prove that the aggregate decimal representation is within the
             # object budget before materializing an exact int from a subclass.
@@ -281,9 +292,9 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                     is_builtin_dict = False
                 for entry in iterator:
                     item_count += 1
-                    if item_count > _MAX_WRITE_JSON_ITEMS:
+                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
                         raise ValueError(
-                            f"{label} exceeds the configured JSON item-count limit"
+                            f"{label} exceeds the configured object member-count limit"
                         )
                     if is_builtin_dict:
                         key, child = entry
@@ -294,7 +305,7 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                         raise ValueError(
                             f"{label} contains a non-string or duplicate key"
                         )
-                    remaining = _MAX_WRITE_JSON_CONTENT_BYTES - content_bytes
+                    remaining = content_limit - content_bytes
                     content_bytes += _bounded_utf8_string_size(key, remaining, label)
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
@@ -318,9 +329,9 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                 result = []
                 for index in range(size):
                     item_count += 1
-                    if item_count > _MAX_WRITE_JSON_ITEMS:
+                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
                         raise ValueError(
-                            f"{label} exceeds the configured JSON item-count limit"
+                            f"{label} exceeds the configured object member-count limit"
                         )
                     result.append(copy_item(list.__getitem__(item, index), depth + 1))
                 return result
@@ -337,9 +348,9 @@ def _copy_bounded_json_value(value: Any, *, label: str) -> Any:
                 result = []
                 for index in range(size):
                     item_count += 1
-                    if item_count > _MAX_WRITE_JSON_ITEMS:
+                    if item_count > _MAX_WRITE_MAPPING_ITEMS:
                         raise ValueError(
-                            f"{label} exceeds the configured JSON item-count limit"
+                            f"{label} exceeds the configured object member-count limit"
                         )
                     result.append(copy_item(tuple.__getitem__(item, index), depth + 1))
                 return tuple(result)
@@ -970,7 +981,7 @@ def _candidate_v3_interaction_entries_identity(
             total_bytes += len(fragment)
             digest.update(fragment)
     except _InvalidInteractionEntry:
-        raise ValueError("interaction entries must contain objects") from None
+        raise ValueError("interaction entries must be exact built-in objects") from None
     except MemoryStoreError:
         raise
     except (CanonicalizationError, RecursionError, TypeError, ValueError, UnicodeError):
@@ -1884,7 +1895,21 @@ class MemoryStore:
         if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
-        candidate = _copy_bounded_json_value(taxonomy, label="taxonomy")
+        candidate_mapping = _copy_bounded_write_mapping(
+            taxonomy,
+            label="taxonomy",
+        )
+        try:
+            candidate = _copy_bounded_json_value(
+                candidate_mapping,
+                label="taxonomy",
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "taxonomy snapshot exceeds the configured object size limit"
+                ) from None
+            raise
         if candidate.get("status") != "review" or candidate.get("review") is not None:
             raise MemoryStoreError("a proposed taxonomy must be in review state without a review decision")
         if candidate.get("created_at") != created_at:
@@ -2069,7 +2094,18 @@ class MemoryStore:
             raise ValueError("interaction entries must be a list")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        interaction = _copy_bounded_json_value(raw_interaction, label="record")
+        try:
+            interaction = _copy_bounded_json_value(
+                raw_interaction,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
+            raise
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
         entries = interaction["entries"]
@@ -2476,10 +2512,17 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
-            _copy_bounded_record_mapping(record),
-            label="record",
-        )
+        try:
+            record = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="record",
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         timestamp = self._parse_time(created_at)
@@ -2733,10 +2776,17 @@ class MemoryStore:
             raise ValueError("actor identity is invalid")
         if not isinstance(record, Mapping):
             raise ValueError("record must be a mapping")
-        record = _copy_bounded_json_value(
-            _copy_bounded_record_mapping(record),
-            label="record",
-        )
+        try:
+            record = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="record",
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
@@ -3461,7 +3511,11 @@ class MemoryStore:
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
         try:
-            interaction = _copy_bounded_json_value(raw_interaction, label="record")
+            interaction = _copy_bounded_json_value(
+                raw_interaction,
+                label="record",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
+            )
             # Serialize the normalized copy, not caller-owned nested values.
             # Nested Mapping inputs become ordinary JSON objects at this boundary.
             entries = interaction["entries"]
@@ -3470,7 +3524,11 @@ class MemoryStore:
                 maximum_bytes=_MAX_ARTIFACT_BYTES,
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
