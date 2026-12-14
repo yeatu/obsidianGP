@@ -2557,10 +2557,11 @@ class MemoryStore:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
                 )
+            has_target_content_hash = "content_hash" in expected_target
             target_content_hash = expected_target.get("content_hash")
-            # New writes require a digest. Legacy exact replays may omit it;
-            # any digest that is present must always bind to an exact revision.
-            if target_content_hash is not None or require_target_content_hash:
+            # New writes require a digest. Legacy exact replays may omit the key;
+            # an explicitly supplied null or mismatched value is still rejected.
+            if has_target_content_hash or require_target_content_hash:
                 if (
                     not isinstance(target_content_hash, str)
                     or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
