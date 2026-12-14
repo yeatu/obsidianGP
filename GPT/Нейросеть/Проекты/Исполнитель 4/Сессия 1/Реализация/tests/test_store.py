@@ -5154,6 +5154,58 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
     assert len(port.snapshots) == 1
 
 
+
+@pytest.mark.parametrize(
+    ("invalid_key", "message"),
+    [
+        ("e\u0301", "Unicode NFC normalization"),
+        ("\ud800", "unpaired surrogate"),
+    ],
+)
+def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
+    invalid_key: str,
+    message: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class UntrustedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield invalid_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            raise AssertionError("non-canonical keys must fail before value lookup")
+
+    mapping = UntrustedMapping()
+    with pytest.raises(ValueError, match=message):
+        store_module._copy_bounded_json_value(mapping, label="record")
+
+    assert mapping.reads == []
+
+
+def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    def unexpected_normalization(*args, **kwargs):
+        raise AssertionError("oversized input must fail before Unicode normalization")
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", unexpected_normalization)
+
+    with pytest.raises(ValueError, match="configured JSON byte limit"):
+        store_module._bounded_json_string_bytes(
+            "é" * 100,
+            maximum_bytes=16,
+            label="record key",
+        )
+
+
 def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
     from collections.abc import Mapping
     from sfra_memory.store import _copy_bounded_write_mapping
