@@ -191,7 +191,7 @@ def load_node_identity_inventory(database_path):
             ("idx_nodes_node_id",),
         ).fetchone()
         index_sql = (
-            re.sub(r"\\s+", " ", index_sql_row[0]).strip().casefold()
+            " ".join(index_sql_row[0].casefold().split())
             if index_sql_row is not None and isinstance(index_sql_row[0], str)
             else None
         )
