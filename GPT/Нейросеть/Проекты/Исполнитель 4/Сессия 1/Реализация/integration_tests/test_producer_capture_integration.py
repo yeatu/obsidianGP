@@ -260,6 +260,7 @@ def test_local_capture_producers_cli_previews_then_stages_and_submits_separately
     assert staged["stage_files_written"] is True
     assert staged["github_push_performed"] is False
     assert (bundle / "capture-manifest.json").is_file()
+    assert (bundle / "preview.json").is_file()
 
     # Submit only appends to a local inbox. It still performs no GitHub call.
     inbox = tmp_path / "repo-checkout" / "inbox" / "v1"
