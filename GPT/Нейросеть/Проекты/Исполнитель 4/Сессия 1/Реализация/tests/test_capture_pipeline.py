@@ -152,3 +152,43 @@ def test_stage_bundle_rejects_preview_for_a_different_artifact_batch(tmp_path):
         stage_capture_bundle(output, [staged], preview)
 
     assert not output.exists()
+
+
+
+def test_submit_replay_uses_bounded_no_follow_reader_for_existing_files(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as pipeline_module
+
+    artifacts = [
+        _artifact("bounded-replay-request", "E2", "other", b"bounded-payload"),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    inbox = tmp_path / "inbox"
+
+    first = submit_capture_bundle(bundle, inbox)
+    assert first["requests_added"] == 1
+
+    original_reader = pipeline_module._read_regular_file
+    observed = []
+
+    def recording_reader(path, root, *, max_bytes):
+        observed.append((Path(path).name, max_bytes))
+        return original_reader(path, root, max_bytes=max_bytes)
+
+    def forbidden_path_read(_path):
+        raise AssertionError("submit preflight must not use unbounded Path.read_bytes")
+
+    monkeypatch.setattr(pipeline_module, "_read_regular_file", recording_reader)
+    monkeypatch.setattr(Path, "read_bytes", forbidden_path_read)
+
+    replay = submit_capture_bundle(bundle, inbox)
+
+    assert replay["idempotent_replays"] == 1
+    assert replay["requests_added"] == 0
+    assert any(name == "bounded-replay-request.json" and limit == pipeline_module.MAX_REQUEST_BYTES
+               for name, limit in observed)
+    assert any(name.endswith(".bin") and limit == len(b"bounded-payload")
+               for name, limit in observed)
