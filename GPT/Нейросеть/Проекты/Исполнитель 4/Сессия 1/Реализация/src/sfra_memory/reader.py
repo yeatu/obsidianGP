@@ -1637,17 +1637,6 @@ class MemoryReader:
                         if len(matches) > 1:
                             raise MemoryReadError("v2 facet assignment target matches multiple registry records")
                         if matches:
-                            selected_record = matches[0]
-
-                    else:
-                        matches = [
-                            record
-                            for record in latest_records
-                            if self._assignment_targets_record(assignment, record)
-                        ]
-                        if len(matches) > 1:
-                            raise MemoryReadError("v2 facet assignment target matches multiple registry records")
-                        if matches:
                             selected_item = item_by_record_id.get(matches[0].get("record_id"))
                             if selected_item is None:
                                 raise MemoryReadError("v2 facet assignment resolved to a missing immutable record")
