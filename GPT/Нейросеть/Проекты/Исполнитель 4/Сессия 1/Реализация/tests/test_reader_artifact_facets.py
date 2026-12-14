@@ -372,5 +372,8 @@ def test_artifact_facet_query_applies_half_open_validity_at_as_of():
     assert before_start == []
     assert len(at_start) == 1
     assert at_start[0]["record"]["artifact_kind"] == "b1_context_pack"
+    assert len(at_start[0]["facet_assignments"]) == 1
+    assert at_start[0]["facet_assignments"][0]["valid_from"] == "2026-12-10T00:00:00Z"
+    assert at_start[0]["facet_assignments"][0]["valid_until"] == "2026-12-11T00:00:00Z"
     assert at_start[0]["facet_assignments"][0]["valid_from"] == "2026-12-10T00:00:00Z"
     assert at_end == []
