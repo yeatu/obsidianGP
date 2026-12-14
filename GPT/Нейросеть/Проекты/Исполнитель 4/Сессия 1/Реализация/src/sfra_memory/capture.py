@@ -166,13 +166,32 @@ def _bounded_capture_json(
             active.add(identity)
             try:
                 is_builtin_dict = isinstance(item, dict)
-                iterator = iter(dict.items(item)) if is_builtin_dict else iter(item)
+                try:
+                    iterator = iter(dict.items(item)) if is_builtin_dict else iter(item)
+                except CaptureError:
+                    raise
+                except Exception:
+                    raise CaptureError(
+                        f"{label} mapping could not be enumerated safely"
+                    ) from None
+
                 pairs: list[tuple[str, int, Any, Any]] = []
                 seen: set[str] = set()
                 key_total = 2
                 if key_total > remaining_bytes:
                     raise CaptureError(f"{label} exceeds the configured JSON byte limit")
-                for entry in iterator:
+                while True:
+                    try:
+                        entry = next(iterator)
+                    except StopIteration:
+                        break
+                    except CaptureError:
+                        raise
+                    except Exception:
+                        raise CaptureError(
+                            f"{label} mapping could not be enumerated safely"
+                        ) from None
+
                     item_count += 1
                     if item_count > _MAX_CAPTURE_JSON_ITEMS:
                         raise CaptureError(
@@ -214,7 +233,14 @@ def _bounded_capture_json(
                 copied: dict[str, Any] = {}
                 for normalized_key, _key_size, child, original_key in pairs:
                     if original_key is not None:
-                        child = item[original_key]
+                        try:
+                            child = item[original_key]
+                        except CaptureError:
+                            raise
+                        except Exception:
+                            raise CaptureError(
+                                f"{label} mapping value could not be retrieved safely"
+                            ) from None
                     normalized_child, child_size = copy_value(
                         child,
                         depth + 1,
