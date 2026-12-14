@@ -740,7 +740,10 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
     import sfra_memory.event_ledger_v3_store as writer_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    # The outer record has eight members and shares this hard ceiling with
+    # additional_objects. Let the envelope pass, then test the payload map.
+    limit = 16
+    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", limit)
 
     payload = b"synthetic artifact payload"
     payload_digest = content_digest(payload)
@@ -821,8 +824,8 @@ def test_v3_store_bounds_caller_payload_mapping_before_copying(monkeypatch):
             additional_objects=additional,
         )
 
-    assert additional.iterated == 4
-    assert len(additional.read) == 3
+    assert additional.iterated == limit + 1
+    assert len(additional.read) == limit
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
@@ -6207,9 +6210,9 @@ def test_v3_high_level_interaction_rejects_custom_entry_iterator_before_traversa
 
 def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6253,9 +6256,9 @@ def test_v3_high_level_interaction_bounds_record_mapping_before_copying(monkeypa
 
 def test_v3_high_level_artifact_bounds_record_mapping_before_copying(monkeypatch):
     from collections.abc import Mapping
-    import sfra_memory.event_ledger_v3_store as writer_module
+    import sfra_memory.store as store_module
 
-    monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
+    monkeypatch.setattr(store_module, "_MAX_V3_HIGH_LEVEL_INPUT_MAPPING_ITEMS", 3)
 
     class OversizedRecord(Mapping):
         def __init__(self):
@@ -6624,16 +6627,17 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
 
     monkeypatch.setattr(writer_module, "_MAX_V3_INPUT_MAPPING_ITEMS", 3)
 
+    repeated_path = payload_chunk_path(
+        "interactions",
+        content_digest(b"synthetic-chunk"),
+        SHA256_PREFIX_2_V1,
+    )
+
     class DuplicatePathMapping(Mapping):
         def __init__(self) -> None:
             self.read_paths: list[str] = []
 
         def __iter__(self):
-            repeated_path = payload_chunk_path(
-                "interactions",
-                content_digest(b"synthetic-chunk"),
-                SHA256_PREFIX_2_V1,
-            )
             yield repeated_path
             yield repeated_path
 
@@ -6658,9 +6662,7 @@ def test_v3_payload_preparation_rejects_duplicate_paths_before_second_value_look
             additional_objects=additional_objects,
         )
 
-    assert additional_objects.read_paths == [
-        "memory/v1/objects/synthetic/repeated.bin",
-    ]
+    assert additional_objects.read_paths == [repeated_path]
 
 
 
