@@ -5019,6 +5019,72 @@ def test_v1_v2_interaction_writers_chunk_the_bounded_normalized_entry_tree(
     assert decoded_entries[0]["attachments"] == [attachment]
 
 
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_interaction_writers_chunk_transcripts_larger_than_one_blob(
+    writer_name: str,
+) -> None:
+    from sfra_memory.store import _MAX_ARTIFACT_BYTES
+
+    port = (
+        FakeGitDataPort()
+        if writer_name == "append_interaction_record"
+        else make_v2_fake_port()
+    )
+    record = sample_interaction(content="")
+    expected_content = "x" * (MAX_BLOB_BYTES + 4096)
+    record["entries"][0]["content"] = expected_content
+
+    result = getattr(MemoryStore(port), writer_name)(
+        record,
+        event_id=f"large-transcript-{writer_name}",
+        actor_type="user",
+        actor_id="synthetic-owner",
+        created_at=record["created_at"],
+    )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"] == []
+    manifest = stored["transcript_payload"]
+    assert MAX_BLOB_BYTES < manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
+    transcript_chunks = [
+        port.snapshots[result.commit_sha][part["path"]]
+        for part in manifest["parts"]
+    ]
+    transcript_bytes = b"".join(transcript_chunks)
+    assert len(transcript_bytes) == manifest["byte_size"]
+    assert content_digest(transcript_bytes) == manifest["sha256"]
+    decoded_entries = json.loads(transcript_bytes)
+    assert decoded_entries[0]["content"] == expected_content
+    assert result.commit_sha == port.head
+
+
+def test_bounded_json_copy_counts_float_decimal_bytes_before_normalization() -> None:
+    from sfra_memory.store import _copy_bounded_json_value
+
+    class HostileFloat(float):
+        def __repr__(self) -> str:
+            raise AssertionError("caller-defined float repr must not run")
+
+    value = [HostileFloat(12345.678)]
+
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+        _copy_bounded_json_value(
+            value,
+            label="interaction transcript",
+            maximum_content_bytes=8,
+        )
+
+    copied = _copy_bounded_json_value(
+        value,
+        label="interaction transcript",
+        maximum_content_bytes=9,
+    )
+    assert copied == [12345.678]
+    assert type(copied[0]) is float
+
 def test_bounded_json_copy_preflights_aggregate_string_bytes_before_normalization() -> None:
     from sfra_memory.store import _copy_bounded_json_value
 
@@ -5098,7 +5164,7 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
         store_module._MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES + 1
     )
 
-    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+    with pytest.raises(MemoryStoreError, match="interaction transcript exceeds the configured total size limit"):
         MemoryStore(port).append_interaction_record(
             record,
             event_id="bounded-copy-preflight-oversized-transcript",
