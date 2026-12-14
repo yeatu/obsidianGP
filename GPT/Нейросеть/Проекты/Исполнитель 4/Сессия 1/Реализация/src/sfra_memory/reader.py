@@ -63,8 +63,8 @@ from .facet_assignment_lineage import (
 )
 from .facet_engine import (
     FacetValidationError,
-    effective_facet_assignments,
     filter_candidates_by_facets,
+    normalize_facet_as_of,
     validate_assignment_reopen_transition,
     validate_assignment_review_transition,
     validate_assignment_supersession_transition,
@@ -2066,10 +2066,9 @@ class MemoryReader:
             compatible = True
             for next_index in range(start_index + 1, len(taxonomy_timeline)):
                 next_entry = taxonomy_timeline[next_index]
-                # A new taxonomy version is a new classification namespace.
-                # Historical assignments are validated at their exact
-                # EventLedger sequence, but require a fresh proposal in the
-                # newer version even when facet/value semantics are unchanged.
+                # A taxonomy version is a classification namespace. Historical
+                # assignments are not carried into a later version even when
+                # the new snapshot happens to preserve the same facet/value.
                 # Same-version review -> active snapshots remain compatible.
                 if next_entry[4] != previous_entry[4]:
                     compatible = False
@@ -3331,8 +3330,10 @@ class MemoryReader:
         include_descendants: bool = False,
         limit: int = 100,
         commit_sha: str | None = None,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         """Query hydrated knowledge records using the current, versioned facet taxonomy."""
+        resolved_as_of = normalize_facet_as_of(as_of)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_knowledge_records_from_snapshot(
             head,
@@ -3343,6 +3344,7 @@ class MemoryReader:
             states=states,
             include_descendants=include_descendants,
             limit=limit,
+            as_of=resolved_as_of,
         )
 
     def _query_knowledge_records_from_snapshot(
@@ -3358,8 +3360,10 @@ class MemoryReader:
         limit: int = 100,
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
         _taxonomy: Mapping[str, Any] | None = None,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         """Query one exact snapshot, optionally reusing its private validated assignment stream."""
+        resolved_as_of = normalize_facet_as_of(as_of)
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
@@ -3385,6 +3389,7 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
+            as_of=resolved_as_of,
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -3393,6 +3398,7 @@ class MemoryReader:
             "memory_commit_sha": head,
             "taxonomy_id": taxonomy["taxonomy_id"],
             "taxonomy_version": taxonomy["version"],
+            "as_of": resolved_as_of,
             "match_mode": mode,
             "assignment_states": list(states),
             "results": selected[:limit],
@@ -3546,8 +3552,10 @@ class MemoryReader:
         include_descendants: bool = False,
         limit: int = 100,
         commit_sha: str | None = None,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         """Query interaction records using taxonomy assignments from one exact memory snapshot."""
+        resolved_as_of = normalize_facet_as_of(as_of)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_interactions_from_snapshot(
             head,
@@ -3558,6 +3566,7 @@ class MemoryReader:
             states=states,
             include_descendants=include_descendants,
             limit=limit,
+            as_of=resolved_as_of,
         )
 
     def _query_interactions_from_snapshot(
@@ -3573,8 +3582,10 @@ class MemoryReader:
         limit: int = 100,
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
         _taxonomy: Mapping[str, Any] | None = None,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         """Query one exact snapshot, optionally reusing its private validated assignment stream."""
+        resolved_as_of = normalize_facet_as_of(as_of)
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         taxonomy = _taxonomy if _taxonomy is not None else self._load_current_taxonomy(head, catalogue)
@@ -3600,6 +3611,7 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
+            as_of=resolved_as_of,
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -3608,6 +3620,7 @@ class MemoryReader:
             "memory_commit_sha": head,
             "taxonomy_id": taxonomy["taxonomy_id"],
             "taxonomy_version": taxonomy["version"],
+            "as_of": resolved_as_of,
             "match_mode": mode,
             "assignment_states": list(states),
             "results": selected[:limit],
@@ -3914,8 +3927,10 @@ class MemoryReader:
         include_descendants: bool = False,
         limit: int = 100,
         commit_sha: str | None = None,
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
         """Find computation artifacts at one exact snapshot."""
+        resolved_as_of = normalize_facet_as_of(as_of)
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         return self._query_artifacts_from_snapshot(
             head,
@@ -3938,6 +3953,7 @@ class MemoryReader:
             states=states,
             include_descendants=include_descendants,
             limit=limit,
+            as_of=resolved_as_of,
         )
 
     def _query_artifacts_from_snapshot(
@@ -3965,6 +3981,7 @@ class MemoryReader:
         limit: int = 100,
         candidate_v2_assignment_items: Sequence[tuple[str, dict[str, Any]]] | None = None,
         _taxonomy: Mapping[str, Any] | None = None,
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
         """Find computation artifacts using combined provenance, links and taxonomy facets.
 
@@ -3974,6 +3991,7 @@ class MemoryReader:
         explicit states=("proposed",) opt-in. The memory commit pins the
         complete query view, and payload bytes remain separately loadable.
         """
+        resolved_as_of = normalize_facet_as_of(as_of)
         if artifact_kind is not None and (
             not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
         ):
@@ -4211,19 +4229,6 @@ class MemoryReader:
                     continue
                 assignments_by_artifact.setdefault(target_id, []).append(assignment)
 
-        if has_facet_filter and candidate_v2:
-            validated_successors = self._validated_assignment_successor_ids.get(
-                head,
-                frozenset(),
-            )
-            for target_id, assignments in tuple(assignments_by_artifact.items()):
-                assignments_by_artifact[target_id] = list(
-                    effective_facet_assignments(
-                        assignments,
-                        validated_successor_assignment_ids=validated_successors,
-                    )
-                )
-
         for artifact in ordered:
             record = artifact["record"]
             if not matches_base_filters(
@@ -4255,6 +4260,7 @@ class MemoryReader:
                         head,
                         frozenset(),
                     ),
+                    as_of=resolved_as_of,
                 ))
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None
@@ -4271,6 +4277,7 @@ class MemoryReader:
         include_descendants: bool = False,
         limit: int = 100,
         commit_sha: str | None = None,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         """Search knowledge, interactions and computation artifacts in one pinned facet view.
 
@@ -4280,6 +4287,7 @@ class MemoryReader:
         fills its candidate window; this is reported rather than silently
         claiming an exact total.
         """
+        resolved_as_of = normalize_facet_as_of(as_of)
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
@@ -4335,6 +4343,7 @@ class MemoryReader:
                 limit=limit,
                 candidate_v2_assignment_items=candidate_v2_assignment_items,
                 _taxonomy=taxonomy,
+                as_of=resolved_as_of,
             )
             grouped["knowledge"] = [
                 {"family": "knowledge", **item}
@@ -4355,6 +4364,7 @@ class MemoryReader:
                 limit=limit,
                 candidate_v2_assignment_items=candidate_v2_assignment_items,
                 _taxonomy=taxonomy,
+                as_of=resolved_as_of,
             )
             grouped["interactions"] = [
                 {"family": "interactions", **item}
@@ -4375,6 +4385,7 @@ class MemoryReader:
                 limit=limit,
                 candidate_v2_assignment_items=candidate_v2_assignment_items,
                 _taxonomy=taxonomy,
+                as_of=resolved_as_of,
             )
             grouped["artifacts"] = [
                 {"family": "artifacts", **item}
@@ -4422,6 +4433,7 @@ class MemoryReader:
             "memory_commit_sha": head,
             "taxonomy_id": taxonomy["taxonomy_id"],
             "taxonomy_version": taxonomy["version"],
+            "as_of": resolved_as_of,
             "match_mode": mode,
             "assignment_states": list(states),
             "families": list(families),
