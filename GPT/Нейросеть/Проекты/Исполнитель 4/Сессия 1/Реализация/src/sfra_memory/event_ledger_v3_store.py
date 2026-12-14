@@ -1110,10 +1110,29 @@ def append_record_v3(
             )
 
         if record_kind in {"knowledge_record", "facet_assignment"}:
-            if additional_objects:
-                raise MemoryStoreError(
-                    f"{record_kind} records cannot add payload chunk objects"
-                )
+            if additional_objects is not None:
+                if not isinstance(additional_objects, Mapping):
+                    raise MemoryStoreError(
+                        "additional_objects must be a path-to-bytes mapping"
+                    )
+                try:
+                    if isinstance(additional_objects, dict):
+                        # Bypass a dict subclass's caller-controlled __len__.
+                        has_additional_objects = dict.__len__(additional_objects) > 0
+                    else:
+                        # Mapping.__len__ is caller-controlled. Inspect at most
+                        # one yielded key because any extra object is forbidden.
+                        iterator = iter(additional_objects)
+                        sentinel = object()
+                        has_additional_objects = next(iterator, sentinel) is not sentinel
+                except Exception:
+                    raise MemoryStoreError(
+                        "additional payload object mapping could not be enumerated safely"
+                    ) from None
+                if has_additional_objects:
+                    raise MemoryStoreError(
+                        f"{record_kind} records cannot add payload chunk objects"
+                    )
             payload = _PreparedPayload(
                 namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
                 manifest=None,
