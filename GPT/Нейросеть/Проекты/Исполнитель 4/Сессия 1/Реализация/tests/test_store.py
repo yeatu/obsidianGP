@@ -5142,6 +5142,22 @@ def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
     assert mapping.reads == []
 
 
+def test_bounded_json_string_rejects_oversized_unicode_before_nfc_scan(monkeypatch) -> None:
+    import sfra_memory.store as store_module
+
+    def unexpected_normalization(*args, **kwargs):
+        raise AssertionError("oversized input must fail before Unicode normalization")
+
+    monkeypatch.setattr(store_module.unicodedata, "is_normalized", unexpected_normalization)
+
+    with pytest.raises(ValueError, match="configured JSON byte limit"):
+        store_module._bounded_json_string_bytes(
+            "é" * 100,
+            maximum_bytes=16,
+            label="record key",
+        )
+
+
 def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
     from collections.abc import Mapping
     from sfra_memory.store import _copy_bounded_write_mapping
