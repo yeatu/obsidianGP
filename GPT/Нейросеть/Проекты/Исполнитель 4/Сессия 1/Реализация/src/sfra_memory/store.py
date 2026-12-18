@@ -276,6 +276,35 @@ def _copy_bounded_write_mapping(
     return copied
 
 
+def _copy_bounded_additional_objects(
+    value: Mapping[str, Any] | None,
+    *,
+    oversized_chunk_message: str = "additional payload chunk exceeds the single-blob size limit",
+) -> dict[str, Any]:
+    """Bound and snapshot content-addressed chunk mappings without trusting bytes subclasses."""
+    if value is None:
+        return {}
+    copied = _copy_bounded_write_mapping(
+        value,
+        label="additional objects",
+        maximum_key_bytes=MAX_BLOB_BYTES,
+    )
+    total_bytes = 0
+    for path, chunk in copied.items():
+        if not isinstance(chunk, bytes):
+            continue
+        chunk_size = bytes.__len__(chunk)
+        if chunk_size > MAX_BLOB_BYTES:
+            raise ValueError(oversized_chunk_message)
+        if chunk_size > _MAX_ARTIFACT_BYTES - total_bytes:
+            raise ValueError("additional objects exceed the configured total payload size limit")
+        total_bytes += chunk_size
+        # The builtin descriptor bypasses caller-defined __bytes__, __len__,
+        # __bool__, __iter__ and __getitem__ implementations.
+        copied[path] = bytes.__bytes__(chunk)
+    return copied
+
+
 def _copy_bounded_record_mapping(
     value: Mapping[str, Any],
     *,
@@ -1845,10 +1874,14 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an artifact manifest and immutable payload chunks atomically."""
-        if not isinstance(payload, bytes) or not payload:
+        if not isinstance(payload, bytes):
             raise ValueError("artifact payload must be non-empty bytes")
-        if len(payload) > _MAX_ARTIFACT_BYTES:
+        payload_size = bytes.__len__(payload)
+        if payload_size == 0:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if payload_size > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+        payload = bytes.__bytes__(payload)
 
         try:
             artifact = _copy_bounded_json_value(
@@ -2206,14 +2239,9 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
-        extra_objects = (
-            _copy_bounded_write_mapping(
-                additional_objects,
-                label="additional objects",
-                maximum_key_bytes=MAX_BLOB_BYTES,
-            )
-            if additional_objects is not None
-            else {}
+        extra_objects = _copy_bounded_additional_objects(
+            additional_objects,
+            oversized_chunk_message="artifact chunks must be non-empty bounded byte strings",
         )
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
@@ -2470,14 +2498,9 @@ class MemoryStore:
 
         if additional_objects is not None and not isinstance(additional_objects, Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
-        extra_objects = (
-            _copy_bounded_write_mapping(
-                additional_objects,
-                label="additional objects",
-                maximum_key_bytes=MAX_BLOB_BYTES,
-            )
-            if additional_objects is not None
-            else {}
+        extra_objects = _copy_bounded_additional_objects(
+            additional_objects,
+            oversized_chunk_message="artifact chunks must be non-empty bounded byte strings",
         )
         for extra_path, extra_payload in extra_objects.items():
             if not isinstance(extra_path, str) or not re.fullmatch(
@@ -3164,10 +3187,14 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a computation artifact and its chunks atomically in v2."""
-        if not isinstance(payload, bytes) or not payload:
+        if not isinstance(payload, bytes):
             raise ValueError("artifact payload must be non-empty bytes")
-        if len(payload) > _MAX_ARTIFACT_BYTES:
+        payload_size = bytes.__len__(payload)
+        if payload_size == 0:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if payload_size > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+        payload = bytes.__bytes__(payload)
         try:
             artifact = _copy_bounded_json_value(
                 _copy_bounded_record_mapping(record),
@@ -3330,10 +3357,14 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 computation artifact and its payload chunks."""
-        if not isinstance(payload, bytes) or not payload:
+        if not isinstance(payload, bytes):
             raise ValueError("artifact payload must be non-empty bytes")
-        if len(payload) > _MAX_ARTIFACT_BYTES:
+        payload_size = bytes.__len__(payload)
+        if payload_size == 0:
+            raise ValueError("artifact payload must be non-empty bytes")
+        if payload_size > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
+        payload = bytes.__bytes__(payload)
 
         try:
             artifact = _copy_bounded_json_value(
