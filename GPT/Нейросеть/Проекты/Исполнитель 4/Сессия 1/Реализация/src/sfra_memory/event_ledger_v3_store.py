@@ -1899,6 +1899,7 @@ def _validate_non_taxonomy_event_payload_reference(
                 payload_record,
                 timeline_taxonomy,
                 existing_assignments=(),
+                allow_proposal_continuation=True,
             )
         except FacetValidationError:
             raise MemoryStoreError(
