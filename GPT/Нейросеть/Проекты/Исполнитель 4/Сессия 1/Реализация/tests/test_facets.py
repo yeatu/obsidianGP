@@ -313,7 +313,7 @@ def test_facet_filter_normalizes_control_strings_before_set_membership() -> None
         [candidate],
         [{"facet_id": "subject", "value": "person"}],
         mode=HostileControlString("all"),
-        states=(HostileControlString("confirmed"),),
+        states=(HostileControlString("confirmed") for _ in range(1)),
         validated_successor_assignment_ids=(
             HostileControlString("sha256:" + "f" * 64),
         ),
