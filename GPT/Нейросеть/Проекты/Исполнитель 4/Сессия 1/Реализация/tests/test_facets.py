@@ -361,6 +361,30 @@ def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch
         )
 
 
+@pytest.mark.parametrize("failure_phase", ["iter", "next"])
+def test_effective_facet_assignments_normalizes_successor_iterator_failures(
+    failure_phase: str,
+) -> None:
+    class BrokenIdentifiers:
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller iterator setup failed")
+
+            def values():
+                yield "sha256:" + "a" * 64
+                raise RuntimeError("caller iterator failed during traversal")
+
+            return values()
+
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs could not be enumerated safely",
+    ):
+        effective_facet_assignments(
+            [assignment()],
+            validated_successor_assignment_ids=BrokenIdentifiers(),
+        )
+
 def test_effective_facet_assignments_snapshots_custom_sequence_once_without_len() -> None:
     from collections.abc import Sequence
 
