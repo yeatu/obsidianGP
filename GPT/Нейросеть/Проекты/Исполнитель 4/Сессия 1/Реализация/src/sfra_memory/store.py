@@ -167,11 +167,24 @@ def _bounded_json_string_bytes(
 ) -> int:
     """Return a safe UTF-8 lower bound for a quoted JSON string before copying."""
     codepoints = str.__len__(value)
+    if maximum_bytes is not None and (
+        maximum_bytes < 2 or codepoints > maximum_bytes - 2
+    ):
+        # UTF-8 and JSON escaping cannot make an input shorter than its codepoint
+        # count plus quotes. Reject oversized input before the Unicode scan.
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+    is_ascii = str.isascii(value)
+    if not is_ascii:
+        # Validate canonical text before a custom Mapping's __getitem__ can
+        # observe a value lookup for a key the canonical encoder will reject.
+        for character in str.__iter__(value):
+            if unicodedata.category(character) == "Cs":
+                raise ValueError(f"{label} contains an unpaired surrogate")
+        if not unicodedata.is_normalized("NFC", value):
+            raise ValueError(f"{label} must use Unicode NFC normalization")
     if maximum_bytes is None:
         return codepoints + 2
-    if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
-        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
-    if str.isascii(value):
+    if is_ascii:
         size = codepoints + 2
         if size > maximum_bytes:
             raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
