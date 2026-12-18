@@ -3417,7 +3417,7 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
     source_commit = "a" * 40
-    artifact_created_at = "2026-12-12T12:05:00Z"
+    artifact_created_at = "2026-12-12T12:05:00+03:00"
     artifact = {
         "format": "sfra.computation-artifact.v1",
         "schema_version": 1,
@@ -3447,12 +3447,18 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
 
     assignment = _v3_assignment_with_taxonomy(
         taxonomy_sha,
-        created_at="2026-12-12T12:06:00Z",
+        created_at="2026-12-12T12:06:00+03:00",
     )
     assignment["target"].update({
         "target_id": appended_artifact.logical_id,
         "content_hash": persisted_artifact["payload"]["sha256"],
         "source_commit_sha": source_commit,
+    })
+    # Preserve the non-UTC RFC3339 spelling in the immutable V3 object while
+    # the Reader evaluates the half-open interval using normalized UTC instants.
+    assignment.update({
+        "valid_from": "2026-12-12T12:06:00+03:00",
+        "valid_until": "2026-12-12T12:08:00+03:00",
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
     appended_assignment = store.append_record_v3(
@@ -3469,8 +3475,10 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         families=("artifacts",),
         limit=10,
         commit_sha=appended_assignment.commit_sha,
+        as_of="2026-12-12T09:06:00Z",
     )
     assert result["memory_commit_sha"] == appended_assignment.commit_sha
+    assert result["as_of"] == "2026-12-12T09:06:00Z"
     assert result["family_match_counts"] == {"artifacts": 1}
     assert result["total_matches"] == 1
     assert result["candidate_window_full"] is False
@@ -3480,13 +3488,38 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     assert selected["object_sha256"] == appended_artifact.object_sha256
     assert selected["record"]["artifact_id"] == appended_artifact.logical_id
     assert selected["facet_assignments"] == [assignment]
+    assert selected["facet_assignments"][0]["valid_from"] == "2026-12-12T12:06:00+03:00"
+    assert selected["facet_assignments"][0]["valid_until"] == "2026-12-12T12:08:00+03:00"
     assert reader.load_artifact_payload(
         appended_artifact.object_sha256,
         commit_sha=appended_assignment.commit_sha,
     ) == artifact_payload
 
+    # Start is inclusive: the exact valid_from instant above matched. A query
+    # one microsecond before it and one exactly at valid_until must not match.
+    before_window = reader.query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_assignment.commit_sha,
+        as_of="2026-12-12T09:05:59.999999Z",
+    )
+    assert before_window["as_of"] == "2026-12-12T09:05:59.999999Z"
+    assert before_window["results"] == []
 
-    review_time = "2026-12-12T12:07:00Z"
+    at_exclusive_end = reader.query_memory_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        families=("artifacts",),
+        limit=10,
+        commit_sha=appended_assignment.commit_sha,
+        as_of="2026-12-12T12:08:00+03:00",
+    )
+    assert at_exclusive_end["as_of"] == "2026-12-12T09:08:00Z"
+    assert at_exclusive_end["results"] == []
+
+    review_time = "2026-12-12T12:07:00+03:00"
     reviewed_assignment = dict(assignment)
     reviewed_assignment.update({
         "state": "rejected",
@@ -3518,8 +3551,10 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         families=("artifacts",),
         limit=10,
         commit_sha=appended_review.commit_sha,
+        as_of="2026-12-12T09:07:30Z",
     )
     assert reviewed_result["memory_commit_sha"] == appended_review.commit_sha
+    assert reviewed_result["as_of"] == "2026-12-12T09:07:30Z"
     assert reviewed_result["family_match_counts"] == {"artifacts": 1}
     assert reviewed_result["total_matches"] == 1
     assert len(reviewed_result["results"]) == 1
@@ -3528,6 +3563,8 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
     # The public Reader projects the authenticated terminal representative;
     # immutable predecessors remain in the EventLedger and Auditor history.
     assert reviewed_selected["facet_assignments"] == [reviewed_assignment]
+    assert reviewed_selected["facet_assignments"][0]["valid_from"] == "2026-12-12T12:06:00+03:00"
+    assert reviewed_selected["facet_assignments"][0]["valid_until"] == "2026-12-12T12:08:00+03:00"
     assert MemoryReader(port).load_artifact_payload(
         appended_artifact.object_sha256,
         commit_sha=appended_review.commit_sha,
@@ -3539,8 +3576,10 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         families=("artifacts",),
         limit=10,
         commit_sha=appended_review.commit_sha,
+        as_of="2026-12-12T09:07:30Z",
     )
     assert confirmed_result["memory_commit_sha"] == appended_review.commit_sha
+    assert confirmed_result["as_of"] == "2026-12-12T09:07:30Z"
     assert confirmed_result["results"] == []
 
     audited = audit_event_ledger_stream(
