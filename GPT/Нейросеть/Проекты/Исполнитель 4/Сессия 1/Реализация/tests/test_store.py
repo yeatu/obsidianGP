@@ -1683,7 +1683,8 @@ def test_record_writers_reject_duplicate_serialized_additional_object_keys(
         else:
             store.append_record_v2(**arguments)
 
-    assert additional.read_keys == [first]
+    assert additional.read_keys == [path_text]
+    assert type(additional.read_keys[0]) is str
     assert port.head == original_head
     assert port.commits == 0
 
