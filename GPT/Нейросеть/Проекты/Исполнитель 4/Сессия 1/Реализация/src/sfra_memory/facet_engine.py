@@ -25,18 +25,24 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
 
 
 _RFC3339_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:\d{2})$"
 )
 
 
 def _parse_facet_datetime(value: Any, label: str) -> datetime:
     """Parse one RFC3339 instant and normalize it to UTC."""
-    if not isinstance(value, str) or not _RFC3339_DATETIME_RE.fullmatch(value):
+    if not isinstance(value, str):
+        raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    # Treat a caller-owned str subclass as untrusted. All parsing, slicing and
+    # suffix handling below must operate on an exact builtin string, never on
+    # an override of __getitem__, endswith, replace or __str__.
+    value = str.__str__(value)
+    if not _RFC3339_DATETIME_RE.fullmatch(value):
         raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
     # RFC 3339's -00:00 carries a known UTC time with an unknown local
     # offset. Valid-time queries compare instants, so its zero offset is
     # deterministic and can be normalized to UTC like +00:00.
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    normalized = value[:-1] + "+00:00" if value[-1:] in {"Z", "z"} else value
     try:
         parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
@@ -861,13 +867,15 @@ def effective_facet_assignments(
     if any(not isinstance(item, Mapping) for item in assignments):
         raise ValueError("facet assignments must contain mapping objects")
     if (
-        isinstance(validated_successor_assignment_ids, (str, bytes))
+        isinstance(validated_successor_assignment_ids, (str, bytes, bytearray))
         or not isinstance(validated_successor_assignment_ids, Iterable)
     ):
         raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = _normalize_facet_filter_string_set(
+        validated_successor_assignment_ids,
+        label="validated successor assignment IDs",
+        max_items=_MAX_FACET_QUERY_SET_ITEMS,
+    )
 
     assignment_by_id = {
         item.get("assignment_id"): item
@@ -930,6 +938,179 @@ def effective_facet_assignments(
     ]
 
 
+_MAX_FACET_QUERY_FILTERS = 128
+
+
+def _copy_facet_filter_mapping(
+    value: Any,
+    *,
+    label: str,
+    allowed_keys: frozenset[str],
+    required_keys: frozenset[str],
+) -> dict[str, Any]:
+    """Copy a tiny query Mapping using normalized builtin keys only."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+
+    is_builtin_dict = isinstance(value, dict)
+    try:
+        iterator = iter(dict.items(value) if is_builtin_dict else value)
+    except Exception:
+        raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+    copied: dict[str, Any] = {}
+    while True:
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+        if is_builtin_dict:
+            key, item_value = entry
+        else:
+            key, item_value = entry, None
+        if not isinstance(key, str):
+            raise ValueError(f"{label} contains a non-string key")
+        canonical_key = str.__str__(key)
+        if canonical_key not in allowed_keys or canonical_key in copied:
+            raise ValueError(f"{label} contains an unknown or duplicate key")
+        if not is_builtin_dict:
+            try:
+                # The public Mapping contract is keyed by the normalized field
+                # name. Never use a caller-owned str subclass for value lookup.
+                item_value = value[canonical_key]
+            except Exception:
+                raise ValueError(f"{label} mapping lookup failed safely") from None
+        copied[canonical_key] = item_value
+        if len(copied) > len(allowed_keys):
+            raise ValueError(f"{label} exceeds the supported field count")
+
+    if not required_keys.issubset(copied):
+        raise ValueError(f"{label} is missing a required field")
+    return copied
+
+
+def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
+    """Convert supported query scalars to builtin immutable JSON values."""
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    raise ValueError(f"{label} must be a scalar facet value")
+
+
+def _normalize_facet_filter_value(value: Any, label: str) -> Any:
+    if isinstance(value, Mapping):
+        interval = _copy_facet_filter_mapping(
+            value,
+            label=label,
+            allowed_keys=frozenset({"start", "end"}),
+            required_keys=frozenset({"start", "end"}),
+        )
+        return {
+            key: _normalize_facet_filter_scalar(item, f"{label}.{key}")
+            for key, item in interval.items()
+        }
+    return _normalize_facet_filter_scalar(value, label)
+
+
+def _normalize_facet_filter_query(query: Any, label: str) -> dict[str, Any]:
+    copied = _copy_facet_filter_mapping(
+        query,
+        label=label,
+        allowed_keys=frozenset({"facet_id", "value"}),
+        required_keys=frozenset({"facet_id"}),
+    )
+    facet_id = copied["facet_id"]
+    if not isinstance(facet_id, str):
+        raise ValueError(f"{label}.facet_id must be a non-empty string")
+    facet_id = str.__str__(facet_id)
+    if not facet_id:
+        raise ValueError(f"{label}.facet_id must be a non-empty string")
+    copied["facet_id"] = facet_id
+    if "value" in copied:
+        copied["value"] = _normalize_facet_filter_value(
+            copied["value"],
+            f"{label}.value",
+        )
+    return copied
+
+
+def _normalize_facet_filter_queries(values: Any, label: str) -> list[dict[str, Any]]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"{label} must be a sequence")
+    try:
+        iterator = iter(values)
+    except Exception:
+        raise ValueError(f"{label} sequence could not be enumerated safely") from None
+
+    normalized: list[dict[str, Any]] = []
+    while True:
+        try:
+            query = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} sequence could not be enumerated safely") from None
+        if len(normalized) >= _MAX_FACET_QUERY_FILTERS:
+            raise ValueError(f"{label} exceeds the configured filter-count limit")
+        normalized.append(
+            _normalize_facet_filter_query(query, f"{label}[{len(normalized)}]")
+        )
+    return normalized
+
+
+_MAX_FACET_QUERY_SET_ITEMS = 5_000
+_ALLOWED_FACET_ASSIGNMENT_STATES = frozenset({
+    "proposed", "confirmed", "rejected", "disputed", "superseded",
+})
+
+
+def _normalize_facet_filter_string_set(
+    values: Any,
+    label: str,
+    *,
+    max_items: int,
+) -> frozenset[str]:
+    """Normalize a bounded iterable before any set hashing of caller strings."""
+    if (
+        isinstance(values, (str, bytes, bytearray))
+        or not isinstance(values, Iterable)
+    ):
+        raise ValueError(f"{label} must be an iterable of strings")
+    try:
+        iterator = iter(values)
+    except Exception:
+        raise ValueError(f"{label} could not be enumerated safely") from None
+
+    normalized: set[str] = set()
+    item_count = 0
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} could not be enumerated safely") from None
+
+        item_count += 1
+        if item_count > max_items:
+            raise ValueError(f"{label} exceeds the configured item-count limit")
+        if not isinstance(item, str):
+            raise ValueError(f"{label} contains a non-string value")
+        canonical = str.__str__(item)
+        if not canonical:
+            raise ValueError(f"{label} contains an empty string")
+        normalized.add(canonical)
+    return frozenset(normalized)
+
+
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
@@ -946,32 +1127,35 @@ def filter_candidates_by_facets(
     """Filter materialized facet assignments at one half-open valid-time instant."""
     resolved_as_of = normalize_facet_as_of(as_of)
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
-    if mode not in {"all", "any"}:
+    if not isinstance(mode, str):
+        raise ValueError("mode must be a string")
+    mode = str.__str__(mode)
+    if mode not in ("all", "any"):
         raise ValueError("mode must be 'all' or 'any'")
-    allowed_states = set(states)
-    if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
+    required = _normalize_facet_filter_queries(required, "required facet filters")
+    exclude = _normalize_facet_filter_queries(exclude, "excluded facet filters")
+    allowed_states = _normalize_facet_filter_string_set(
+        states,
+        "states",
+        max_items=_MAX_FACET_QUERY_FILTERS,
+    )
+    if not allowed_states.issubset(_ALLOWED_FACET_ASSIGNMENT_STATES):
         raise ValueError("states contains an unsupported assignment status")
-    if (
-        isinstance(validated_successor_assignment_ids, (str, bytes))
-        or not isinstance(validated_successor_assignment_ids, Iterable)
-    ):
-        raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = _normalize_facet_filter_string_set(
+        validated_successor_assignment_ids,
+        "validated successor assignment IDs",
+        max_items=_MAX_FACET_QUERY_SET_ITEMS,
+    )
     if taxonomy_compatible_assignment_ids is None:
         # None means a legacy Reader path has no EventLedger compatibility
         # inventory, so preserve exact taxonomy ID/version matching.
         taxonomy_compatible = None
     else:
-        if (
-            isinstance(taxonomy_compatible_assignment_ids, (str, bytes))
-            or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
-        ):
-            raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
-        taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
-        if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
-            raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
+        taxonomy_compatible = _normalize_facet_filter_string_set(
+            taxonomy_compatible_assignment_ids,
+            "taxonomy-compatible assignment IDs",
+            max_items=_MAX_FACET_QUERY_SET_ITEMS,
+        )
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")

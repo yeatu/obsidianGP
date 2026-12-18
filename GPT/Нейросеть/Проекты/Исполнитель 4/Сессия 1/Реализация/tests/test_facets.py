@@ -206,6 +206,161 @@ def test_filter_uses_confirmed_assignments_and_supports_hierarchy_and_exclusion(
 
 
 
+def test_facet_filter_normalizes_inconsistent_custom_query_mappings() -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined query-key hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined query-key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined query-key inequality must not run")
+
+    class InconsistentQuery(Mapping):
+        def __iter__(self):
+            yield HostileKey("facet_id")
+            yield HostileKey("value")
+
+        def __len__(self):
+            raise AssertionError("caller-defined query length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return {"facet_id": "subject", "value": "organization"}[key]
+
+        def get(self, key, default=None):
+            # The old filter used .get() and could observe a different value
+            # from the one returned by the Mapping's canonical-key lookup.
+            return {"facet_id": "subject", "value": "person"}.get(key, default)
+
+        def __contains__(self, key):
+            return True
+
+    candidate = {
+        "id": "canonical-query-value",
+        "facet_assignments": [assignment()],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [InconsistentQuery()],
+    ) == []
+
+
+def test_facet_filter_normalizes_hostile_query_values_to_builtin_scalars() -> None:
+    from collections.abc import Mapping
+
+    class HostileValue(str):
+        def __eq__(self, other):
+            raise AssertionError("caller-defined facet-value equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined facet-value inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined facet-value stringification must not run")
+
+    class HostileQuery(Mapping):
+        def __iter__(self):
+            yield "facet_id"
+            yield "value"
+
+        def __len__(self):
+            raise AssertionError("caller-defined query length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return {
+                "facet_id": "subject",
+                "value": HostileValue("person"),
+            }[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined query .get() must not run")
+
+        def __contains__(self, *_args):
+            raise AssertionError("caller-defined query membership must not run")
+
+    candidate = {
+        "id": "builtin-query-value",
+        "facet_assignments": [assignment()],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [HostileQuery()],
+    ) == [candidate]
+
+
+def test_facet_filter_normalizes_control_strings_before_set_membership() -> None:
+    class HostileControlString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined control-string hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined control-string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined control-string inequality must not run")
+
+    candidate_assignment = assignment(state="confirmed")
+    candidate = {
+        "id": "normalized-control-inputs",
+        "facet_assignments": [candidate_assignment],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        mode=HostileControlString("all"),
+        states=(HostileControlString("confirmed"),),
+        validated_successor_assignment_ids=(
+            HostileControlString("sha256:" + "f" * 64),
+        ),
+        taxonomy_compatible_assignment_ids=(
+            HostileControlString(candidate_assignment["assignment_id"]),
+        ),
+    ) == [candidate]
+
+
+def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    candidate = {
+        "id": "bounded-control-inputs",
+        "facet_assignments": [assignment(state="confirmed")],
+    }
+    query = [{"facet_id": "subject"}]
+
+    with pytest.raises(ValueError, match="mode must be a string"):
+        filter_candidates_by_facets([candidate], query, mode=1)
+
+    with pytest.raises(ValueError, match="states contains a non-string value"):
+        filter_candidates_by_facets([candidate], query, states=(1,))
+
+    with pytest.raises(ValueError, match="validated successor assignment IDs contains a non-string value"):
+        filter_candidates_by_facets(
+            [candidate],
+            query,
+            validated_successor_assignment_ids=(1,),
+        )
+
+    with pytest.raises(ValueError, match="taxonomy-compatible assignment IDs contains a non-string value"):
+        filter_candidates_by_facets(
+            [candidate],
+            query,
+            taxonomy_compatible_assignment_ids=(1,),
+        )
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_SET_ITEMS", 2)
+    with pytest.raises(ValueError, match="validated successor assignment IDs exceeds the configured item-count limit"):
+        filter_candidates_by_facets(
+            [candidate],
+            query,
+            validated_successor_assignment_ids=("id-1", "id-2", "id-3"),
+        )
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()
@@ -349,6 +504,41 @@ def test_assignment_validity_window_requires_ordered_timezone_aware_instants(
 
     with pytest.raises(FacetValidationError, match=message):
         validate_facet_assignment(candidate, taxonomy())
+
+
+def test_normalize_facet_as_of_accepts_rfc3339_lowercase_separators() -> None:
+    assert normalize_facet_as_of("2026-12-10t00:00:00z") == "2026-12-10T00:00:00Z"
+    assert normalize_facet_as_of("2026-12-10t01:00:00+01:00") == "2026-12-10T00:00:00Z"
+
+    left = assignment()
+    left["valid_from"] = "2026-12-10t00:00:00z"
+    left["valid_until"] = "2026-12-11T00:00:00Z"
+    right = assignment()
+    right["valid_from"] = "2026-12-10T12:00:00Z"
+    assert assignment_validity_intervals_overlap(left, right) is True
+
+
+def test_facet_datetime_normalizes_hostile_string_subclass_before_parsing() -> None:
+    class HostileDateTime(str):
+        def __getitem__(self, key):
+            raise AssertionError("caller-defined date-time slicing must not run")
+
+        def endswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined date-time endswith must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined date-time replace must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined date-time __str__ must not run")
+
+    value = HostileDateTime("2026-12-10t00:00:00z")
+    assert normalize_facet_as_of(value) == "2026-12-10T00:00:00Z"
+
+    candidate = assignment(state="confirmed")
+    candidate["valid_from"] = value
+    candidate["valid_until"] = "2026-12-11T00:00:00Z"
+    validate_facet_assignment(candidate, taxonomy())
 
 
 def test_assignment_validity_and_as_of_accept_rfc3339_unknown_local_offset() -> None:
@@ -1177,6 +1367,86 @@ def test_effective_assignment_projection_respects_half_open_as_of_successor_wind
     assert before_successor == [prior]
     assert at_successor_start == [successor]
     assert at_successor_end == []
+
+
+def test_effective_facet_assignments_normalizes_and_bounds_successor_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined successor ID hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined successor ID equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined successor ID inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined successor ID stringification must not run")
+
+    predecessor = assignment(state="confirmed")
+    predecessor_id = "sha256:" + "a" * 64
+    predecessor["assignment_id"] = predecessor_id
+    successor = assignment(state="superseded")
+    successor_id = "sha256:" + "b" * 64
+    successor["assignment_id"] = successor_id
+    successor["supersedes"] = predecessor_id
+
+    # Normalize caller-owned string subclasses before set hashing/membership.
+    assert effective_facet_assignments(
+        [predecessor, successor],
+        validated_successor_assignment_ids=(HostileString(successor_id),),
+    ) == [successor]
+
+    class BrokenIdentifiers:
+        def __iter__(self):
+            raise RuntimeError("caller iterator setup failed")
+
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs could not be enumerated safely",
+    ):
+        effective_facet_assignments(
+            [predecessor, successor],
+            validated_successor_assignment_ids=BrokenIdentifiers(),
+        )
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_SET_ITEMS", 2)
+
+    class UnderreportedIdentifiers:
+        def __init__(self) -> None:
+            self.read = 0
+
+        def __len__(self):
+            raise AssertionError("caller-defined identifier __len__ must not run")
+
+        def __iter__(self):
+            while True:
+                self.read += 1
+                yield "sha256:" + f"{self.read:064x}"
+
+    supplied = UnderreportedIdentifiers()
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs exceeds the configured item-count limit",
+    ):
+        effective_facet_assignments(
+            [predecessor, successor],
+            validated_successor_assignment_ids=supplied,
+        )
+    assert supplied.read == 3
+
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs must be an iterable",
+    ):
+        effective_facet_assignments(
+            [predecessor, successor],
+            validated_successor_assignment_ids=bytearray(b"not-an-id-set"),
+        )
 
 
 def test_proposed_assignment_continuation_requires_explicit_capability() -> None:

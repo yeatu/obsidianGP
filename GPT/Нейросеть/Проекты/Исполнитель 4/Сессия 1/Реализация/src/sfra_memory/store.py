@@ -260,7 +260,7 @@ def _copy_bounded_write_mapping(
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             if not is_builtin_dict:
-                item_value = value[key]
+                item_value = value[canonical_key]
             copied[canonical_key] = item_value
     except ValueError:
         raise
@@ -383,7 +383,7 @@ def _copy_bounded_json_value(
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     charge(1)
                     if not is_builtin_dict:
-                        child = item[key]
+                        child = item[canonical_key]
                     copied[canonical_key] = copy_item(child, depth + 1)
                     member_index += 1
             finally:
