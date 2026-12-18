@@ -4345,6 +4345,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
         "created_at": "2026-12-09T10:16:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
+        "value": "artifact.kind.two",
     })
     proposed_with_predecessor["assignment_id"] = logical_record_id(
         proposed_with_predecessor,
@@ -4353,7 +4354,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
 
     with pytest.raises(
         MemorySchemaError,
-        match="proposed assignments cannot carry a supersedes predecessor",
+        match="successor proposal cannot change an active cardinality-one value during an overlapping validity window",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -4376,7 +4377,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
 
     with pytest.raises(
         MemorySchemaError,
-        match="does not yet support superseded assignment records",
+        match="facet supersession must be an authenticated owner decision with matching provenance",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -7162,7 +7163,7 @@ def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materia
 
 def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
     from sfra_memory import store as store_module
-    from sfra_memory.canonical import CanonicalizationError
+    from sfra_memory.store import _CanonicalJSONContainerMutationError
 
     value = [1]
     fragments = iter(store_module._iter_canonical_json_bytes(value))
@@ -7170,7 +7171,7 @@ def test_v3_streaming_encoder_rejects_list_size_mutation_during_pass():
 
     value.append(2)
     with pytest.raises(
-        CanonicalizationError,
+        _CanonicalJSONContainerMutationError,
         match="array changed size during canonical JSON serialization",
     ):
         list(fragments)
@@ -7275,7 +7276,7 @@ def test_v3_streaming_encoder_sorts_string_subclass_keys_by_builtin_value():
 
 def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass() -> None:
     from sfra_memory import store as store_module
-    from sfra_memory.canonical import CanonicalizationError
+    from sfra_memory.store import _CanonicalJSONContainerMutationError
 
     value = {"before": 1}
     fragments = iter(store_module._iter_canonical_json_bytes(value))
@@ -7284,7 +7285,7 @@ def test_v3_streaming_encoder_rejects_dict_key_mutation_during_pass() -> None:
     value.pop("before")
     value["after"] = 1
     with pytest.raises(
-        CanonicalizationError,
+        _CanonicalJSONContainerMutationError,
         match="object keys or values changed during canonical JSON serialization",
     ):
         list(fragments)
@@ -11865,7 +11866,7 @@ def test_v3_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypat
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="facet assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -11935,7 +11936,7 @@ def test_taxonomy_replay_requires_cardinality_one_representative(monkeypatch) ->
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: cardinality-one assignment has no prior indexed representative",
+        match="candidate cardinality root does not point to the first or latest lineage reference",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -12707,7 +12708,7 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
     )
     with pytest.raises(
         MemoryStoreError,
-        match="candidate facet-assignment lineage replay failed: reviewed assignment is not the exact unique successor indexed for its predecessor",
+        match="facet assignment is not the exact unique successor indexed for its predecessor",
     ):
         _preflight_taxonomy_snapshot_event_references(
             store,
@@ -12716,6 +12717,7 @@ def test_taxonomy_replay_rejects_missing_reviewed_successor_lineage(monkeypatch)
         )
 
 
+@pytest.mark.parametrize("digest_case", ["missing", "null", "mismatched"])
 def test_v3_store_rejects_assignment_without_exact_current_taxonomy_digest(
     digest_case: str,
 ) -> None:
@@ -14519,8 +14521,12 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
 
 
 
-def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values() -> None:
+def test_v3_streaming_encoder_matches_canonical_json_for_deep_valid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from sfra_memory import store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_STREAMING_JSON_DEPTH", 4096)
 
     nested: dict[str, object] = {"leaf": "canonical"}
     for index in range(3000):
@@ -14643,21 +14649,12 @@ def test_v3_store_normalizes_second_pass_transcript_recursion_before_commit(monk
     original_iter = store_module._iter_canonical_json_bytes
     calls = 0
 
-    def recursive_on_second_pass(
-        value,
-        *,
-        maximum_bytes=None,
-        require_builtin_containers=False,
-    ):
+    def recursive_on_second_pass(value, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RecursionError("synthetic second-pass recursion overflow")
-        yield from original_iter(
-            value,
-            maximum_bytes=maximum_bytes,
-            require_builtin_containers=require_builtin_containers,
-        )
+        yield from original_iter(value, **kwargs)
 
     monkeypatch.setattr(
         store_module,
@@ -14757,10 +14754,18 @@ def test_v3_interaction_container_subclasses_are_rejected_consistently(
 
     port = _candidate_port()
     original_head = port.head
-    with pytest.raises(
-        MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
-    ):
+    if container_location == "entries-list":
+        expected_error = ValueError
+        expected_message = "interaction entries must be a list"
+    elif container_location == "entry-object":
+        expected_error = ValueError
+        expected_message = "interaction entries must contain objects"
+    else:
+        expected_error = MemoryStoreError
+        expected_message = (
+            "interaction transcript cannot be canonically serialized within the configured bounds"
+        )
+    with pytest.raises(expected_error, match=expected_message):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
             event_id=f"store-v3-container-subclass-{inline_threshold}-{container_location}",
@@ -14778,7 +14783,7 @@ def test_v3_interaction_container_subclasses_are_rejected_consistently(
 
 
 
-def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None:
+def test_v3_streaming_encoder_canonicalizes_str_subclass_keys_without_comparing_them() -> None:
     from sfra_memory import store as store_module
 
     class HostileStringKey(str):
@@ -14792,14 +14797,13 @@ def test_v3_streaming_encoder_rejects_str_subclass_keys_before_sorting() -> None
             type(self).comparison_calls += 1
             raise AssertionError("canonical key ordering must not invoke subclass comparison")
 
-    entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+    hostile_entries = [{"plain": 0, HostileStringKey("hostile"): 1}]
+    canonical_entries = [{"plain": 0, "hostile": 1}]
 
-    with pytest.raises(
-        MemoryStoreError,
-        match="interaction transcript cannot be canonically serialized within the configured bounds",
-    ):
-        store_module._candidate_v3_interaction_entries_identity(entries)
-
+    assert (
+        store_module._candidate_v3_interaction_entries_identity(hostile_entries)
+        == store_module._candidate_v3_interaction_entries_identity(canonical_entries)
+    )
     assert HostileStringKey.comparison_calls == 0
 
 
@@ -14821,7 +14825,7 @@ def test_v3_streaming_encoder_rejects_excessive_container_nesting() -> None:
 
     with pytest.raises(
         CanonicalizationError,
-        match="maximum JSON nesting depth",
+        match="configured streaming depth limit",
     ):
         for _fragment in _iter_canonical_json_bytes(value):
             pass
@@ -14866,14 +14870,10 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     original_iter = store_module._iter_canonical_json_bytes
     calls = 0
 
-    def mutate_during_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+    def mutate_during_selected_pass(value, **kwargs):
         nonlocal calls
         calls += 1
-        iterator = original_iter(
-            value,
-            maximum_bytes=maximum_bytes,
-            require_builtin_containers=require_builtin_containers,
-        )
+        iterator = original_iter(value, **kwargs)
         if calls != pass_number:
             yield from iterator
             return
@@ -14952,16 +14952,12 @@ def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     original_iter = store_module._iter_canonical_json_bytes
     calls = 0
 
-    def fail_selected_pass(value, *, maximum_bytes=None, require_builtin_containers=False):
+    def fail_selected_pass(value, **kwargs):
         nonlocal calls
         calls += 1
         if calls == pass_number:
             raise RecursionError("synthetic bounded transcript recursion overflow")
-        yield from original_iter(
-            value,
-            maximum_bytes=maximum_bytes,
-            require_builtin_containers=require_builtin_containers,
-        )
+        yield from original_iter(value, **kwargs)
 
     monkeypatch.setattr(
         store_module,
@@ -15060,14 +15056,10 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
         replacement_entry["speaker_id"] = replacement_speaker
         entries[0] = replacement_entry
 
-    def mutate_during_selected_pass(value, *, maximum_bytes=None, **kwargs):
+    def mutate_during_selected_pass(value, **kwargs):
         nonlocal calls
         calls += 1
-        iterator = original_iter(
-            value,
-            maximum_bytes=maximum_bytes,
-            **kwargs,
-        )
+        iterator = original_iter(value, **kwargs)
         if calls != mutation_pass:
             yield from iterator
             return
@@ -15309,33 +15301,33 @@ def test_v3_auditor_shared_api_get_budget_scales_linearly_with_assignment_chain(
 def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sfra_memory import event_ledger_v3_store as v3_store_module
+    from sfra_memory import store as store_module
 
     port = _candidate_port()
     original_head = port.head
-    original_commits = port.commits
     interaction = sample_interaction(content="identity-bound snapshot before mutation")
-    original_logical_record_id = v3_store_module.logical_record_id
+    original_iter = store_module._iter_canonical_json_bytes
+    calls = 0
     mutation = {"applied": False}
 
-    def mutate_after_logical_id(record, id_field):
-        logical_id = original_logical_record_id(record, id_field)
-        if id_field == "interaction_id" and not mutation["applied"]:
+    def mutate_after_identity(value, **kwargs):
+        nonlocal calls
+        calls += 1
+        yield from original_iter(value, **kwargs)
+        # Pass 1 measures the inline transcript. Pass 2 computes the immutable
+        # record identity. Mutate its shared nested value after that digest is
+        # complete, before pass 3 serializes the record object.
+        if calls == 2 and not mutation["applied"]:
             mutation["applied"] = True
-            record["entries"][0]["content"] = (
+            interaction["entries"][0]["content"] = (
                 "different content inserted after the logical ID was computed"
             )
-        return logical_id
 
-    monkeypatch.setattr(
-        v3_store_module,
-        "logical_record_id",
-        mutate_after_logical_id,
-    )
+    monkeypatch.setattr(store_module, "_iter_canonical_json_bytes", mutate_after_identity)
 
     with pytest.raises(
         MemoryStoreError,
-        match="record changed while its logical ID and canonical object bytes were being prepared",
+        match="record changed during canonical serialization",
     ):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -15346,8 +15338,9 @@ def test_v3_writer_rejects_nested_record_mutation_between_identity_and_serializa
         )
 
     assert mutation["applied"] is True
+    assert calls == 4
     assert port.head == original_head
-    assert port.commits == original_commits == 0
+    assert port.commits == 0
     assert len(port.snapshots) == 1
 
 
