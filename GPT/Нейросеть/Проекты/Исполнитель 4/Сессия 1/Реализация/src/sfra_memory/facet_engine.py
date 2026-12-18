@@ -867,13 +867,15 @@ def effective_facet_assignments(
     if any(not isinstance(item, Mapping) for item in assignments):
         raise ValueError("facet assignments must contain mapping objects")
     if (
-        isinstance(validated_successor_assignment_ids, (str, bytes))
+        isinstance(validated_successor_assignment_ids, (str, bytes, bytearray))
         or not isinstance(validated_successor_assignment_ids, Iterable)
     ):
         raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = _normalize_facet_filter_string_set(
+        validated_successor_assignment_ids,
+        label="validated successor assignment IDs",
+        max_items=_MAX_FACET_QUERY_SET_ITEMS,
+    )
 
     assignment_by_id = {
         item.get("assignment_id"): item
@@ -1078,7 +1080,7 @@ def _normalize_facet_filter_string_set(
 ) -> frozenset[str]:
     """Normalize a bounded iterable before any set hashing of caller strings."""
     if (
-        isinstance(values, (str, bytes))
+        isinstance(values, (str, bytes, bytearray))
         or not isinstance(values, Iterable)
     ):
         raise ValueError(f"{label} must be an iterable of strings")
