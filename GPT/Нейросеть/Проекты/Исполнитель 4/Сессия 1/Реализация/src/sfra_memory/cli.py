@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,7 @@ from .capture import (
 from .canonical import logical_record_id
 from .facet_engine import (
     FacetValidationError,
+    normalize_facet_as_of,
     validate_assignment_review_transition,
     validate_facet_assignment,
 )
@@ -196,6 +198,7 @@ def _parser() -> argparse.ArgumentParser:
         help="facet state to include; repeatable; defaults to confirmed",
     )
     query.add_argument("--include-descendants", action="store_true")
+    query.add_argument("--as-of", help="optional timezone-aware RFC3339 valid-time instant; defaults to current UTC")
     query.add_argument("--limit", type=int, default=100)
 
     knowledge_query = commands.add_parser(
@@ -219,6 +222,7 @@ def _parser() -> argparse.ArgumentParser:
         help="facet state to include; repeatable; defaults to confirmed",
     )
     knowledge_query.add_argument("--include-descendants", action="store_true")
+    knowledge_query.add_argument("--as-of", help="optional timezone-aware RFC3339 valid-time instant; defaults to current UTC")
     knowledge_query.add_argument("--limit", type=int, default=100)
 
     list_entities = commands.add_parser(
@@ -279,6 +283,7 @@ def _parser() -> argparse.ArgumentParser:
         help="record family to include; repeatable; defaults to all three",
     )
     memory_query.add_argument("--include-descendants", action="store_true")
+    memory_query.add_argument("--as-of", help="optional timezone-aware RFC3339 valid-time instant; defaults to current UTC")
     memory_query.add_argument("--limit", type=int, default=100)
 
     review_queue = commands.add_parser(
@@ -453,6 +458,25 @@ def _parse_query_facets(values: list[str]) -> list[dict[str, str]]:
     return parsed
 
 
+def _project_assignment_validity(assignment: dict, projected: dict) -> None:
+    """Validate and expose the immutable half-open assignment validity window."""
+    bounds = {}
+    for field in ("valid_from", "valid_until"):
+        value = assignment.get(field)
+        if value is not None:
+            if not isinstance(value, str) or not value:
+                raise ValueError("facet assignment validity metadata is malformed")
+            bounds[field] = datetime.fromisoformat(
+                normalize_facet_as_of(value).replace("Z", "+00:00")
+            )
+        else:
+            bounds[field] = None
+        projected[field] = value
+    start, end = bounds["valid_from"], bounds["valid_until"]
+    if start is not None and end is not None and start >= end:
+        raise ValueError("facet assignment validity window is inverted")
+
+
 def _artifact_query_metadata(item: dict) -> dict:
     record = item.get("record")
     if not isinstance(record, dict):
@@ -489,6 +513,7 @@ def _artifact_query_metadata(item: dict) -> dict:
         )
         if len(projected) != 4:
             raise ValueError("artifact facet assignment is incomplete")
+        _project_assignment_validity(assignment, projected)
         confidence = assignment.get("confidence")
         if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
             projected["confidence"] = confidence
@@ -536,6 +561,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
         excluded_facets = _parse_query_facets(args.exclude_facets)
+        resolved_as_of = normalize_facet_as_of(args.as_of)
     except (MemoryWriteRequestError, ValueError, UnicodeError):
         print("SFRA_MEMORY_ARTIFACT_QUERY_FAILED", file=sys.stderr)
         return 1
@@ -580,6 +606,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
             include_descendants=args.include_descendants,
             limit=args.limit,
             commit_sha=memory_commit_sha,
+            as_of=resolved_as_of,
         )
         artifacts = [_artifact_query_metadata(item) for item in matches]
     except Exception:
@@ -588,6 +615,7 @@ def _query_artifacts(args: argparse.Namespace) -> int:
 
     report = {
         "memory_commit_sha": memory_commit_sha,
+        "as_of": resolved_as_of,
         "match_count": len(artifacts),
         "payload_contents_included": False,
         "source_paths_included": False,
@@ -632,6 +660,7 @@ def _knowledge_query_metadata(item: dict) -> dict:
         )
         if len(projected) != 4:
             raise ValueError("knowledge facet assignment is incomplete")
+        _project_assignment_validity(assignment, projected)
         value = assignment.get("value")
         if isinstance(value, (str, int, float, bool)) or value is None:
             projected["value"] = value
@@ -680,6 +709,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
         excluded_facets = _parse_query_facets(args.exclude_facets)
+        resolved_as_of = normalize_facet_as_of(args.as_of)
     except (MemoryWriteRequestError, ValueError, UnicodeError):
         print("SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED", file=sys.stderr)
         return 1
@@ -712,6 +742,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
             include_descendants=args.include_descendants,
             limit=args.limit,
             commit_sha=memory_commit_sha,
+            as_of=resolved_as_of,
         )
         if not isinstance(result, dict) or result.get("memory_commit_sha") != memory_commit_sha:
             raise MemoryReadError("knowledge query did not retain the pinned memory commit")
@@ -720,6 +751,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
             or type(result.get("total_matches")) is not int
             or not isinstance(result.get("taxonomy_id"), str)
             or type(result.get("taxonomy_version")) is not int
+            or result.get("as_of") != resolved_as_of
         ):
             raise MemoryReadError("knowledge query result metadata is malformed")
         records = [_knowledge_query_metadata(item) for item in result["results"]]
@@ -733,6 +765,7 @@ def _query_knowledge(args: argparse.Namespace) -> int:
             "taxonomy_id": result["taxonomy_id"],
             "version": result["taxonomy_version"],
         },
+        "as_of": resolved_as_of,
         "match_mode": args.mode,
         "assignment_states": list(states),
         "match_count": len(records),
@@ -776,6 +809,7 @@ def _interaction_query_metadata(item: dict) -> dict:
         }
         if len(projected) != 4:
             raise ValueError("interaction facet assignment is incomplete")
+        _project_assignment_validity(assignment, projected)
         value = assignment.get("value")
         if isinstance(value, (str, int, float, bool)) or value is None:
             projected["value"] = value
@@ -807,6 +841,7 @@ def _query_memory(args: argparse.Namespace) -> int:
     try:
         required_facets = _parse_query_facets(args.facets)
         excluded_facets = _parse_query_facets(args.exclude_facets)
+        resolved_as_of = normalize_facet_as_of(args.as_of)
     except (MemoryWriteRequestError, ValueError, UnicodeError):
         print("SFRA_MEMORY_COMBINED_QUERY_FAILED", file=sys.stderr)
         return 1
@@ -836,6 +871,7 @@ def _query_memory(args: argparse.Namespace) -> int:
             include_descendants=args.include_descendants,
             limit=args.limit,
             commit_sha=memory_commit_sha,
+            as_of=resolved_as_of,
         )
         if (
             not isinstance(result, dict)
@@ -845,6 +881,7 @@ def _query_memory(args: argparse.Namespace) -> int:
             or not isinstance(result.get("taxonomy_id"), str)
             or type(result.get("taxonomy_version")) is not int
             or not isinstance(result.get("family_match_counts"), dict)
+            or result.get("as_of") != resolved_as_of
             or type(result.get("candidate_window_full")) is not bool
             or result.get("total_matches") is not None and type(result.get("total_matches")) is not int
             or result.get("total_matches_lower_bound") is not None and type(result.get("total_matches_lower_bound")) is not int
@@ -874,6 +911,7 @@ def _query_memory(args: argparse.Namespace) -> int:
             "taxonomy_id": result["taxonomy_id"],
             "version": result["taxonomy_version"],
         },
+        "as_of": resolved_as_of,
         "match_mode": args.mode,
         "assignment_states": list(states),
         "families": list(families),
@@ -1136,6 +1174,8 @@ def _facet_assignment_review_metadata(
     }
     if not isinstance(taxonomy_result["taxonomy_id"], str) or type(taxonomy_result["version"]) is not int:
         raise ValueError("facet assignment taxonomy reference is malformed")
+    validity = {}
+    _project_assignment_validity(assignment, validity)
 
     return {
         "assignment_id": assignment_id,
@@ -1148,6 +1188,8 @@ def _facet_assignment_review_metadata(
         "origin": origin,
         "confidence": confidence,
         "created_at": created_at,
+        "valid_from": validity["valid_from"],
+        "valid_until": validity["valid_until"],
         "taxonomy": taxonomy_result,
         "target": target_metadata,
         "evidence_count": len(evidence),
@@ -1385,7 +1427,8 @@ def _facet_review_preview(args: argparse.Namespace) -> int:
                 "state", "origin", "created_at", "supersedes", "review", "assignment_id"
             ],
             "preserved_fields": [
-                "target", "taxonomy", "facet_id", "value", "confidence"
+                "target", "taxonomy", "facet_id", "value", "confidence",
+                "valid_from", "valid_until",
             ],
             "supersedes": args.assignment_id,
             "reviewer_binding": "authenticated_owner_at_submission_time",
