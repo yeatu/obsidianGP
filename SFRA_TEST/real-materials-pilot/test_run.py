@@ -1161,6 +1161,97 @@ def test_w1_pilot_rejects_student_memory_projection_without_selected_node_conten
         )
 
 
+def test_build_search_vault_payload_preserves_structured_exclusions_and_markers() -> None:
+    build_payload = _RUNNER_NAMESPACE["build_search_vault_payload"]
+    excluded_paths = [
+        "Хоггвартс/Устройство Хогвартса.md",
+        "разобрать/Не использовать.md",
+    ]
+    markers = ["- [ ] ", "- [x] ", "TODO:", "FIXME:"]
+    spec = {
+        "label": "structured-marker-test",
+        "query": "Search prose does not encode structured filters",
+        "search_budget_tokens": 4500,
+        "excluded_paths": excluded_paths,
+        "literal_line_markers": markers,
+    }
+
+    payload = build_payload(spec)
+
+    assert payload["query"] == spec["query"]
+    assert payload["excluded_paths"] == excluded_paths
+    assert payload["literal_line_markers"] == markers
+    assert payload["budget_tokens"] == 4500
+
+
+def test_structured_search_filter_projection_accepts_only_allowed_marker_nodes() -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    excluded = ("Хоггвартс/Устройство Хогвартса.md",)
+    markers = ("- [ ] ", "- [x] ", "TODO:")
+    items = [
+        SimpleNamespace(
+            source_path="Проекты/Задачи.md",
+            raw_text="## План\n- [ ] Первая задача\n",
+        ),
+        {
+            "source_path": "Работа/Очередь.md",
+            "raw_text": "TODO: проверить интеграцию\n",
+        },
+    ]
+
+    assert verify(
+        "synthetic",
+        items,
+        excluded_paths=excluded,
+        literal_line_markers=markers,
+    ) == 2
+    assert verify(
+        "empty",
+        [],
+        excluded_paths=excluded,
+        literal_line_markers=markers,
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("items", "excluded_paths", "markers", "expected"),
+    [
+        (
+            [{"source_path": "Хоггвартс/Устройство Хогвартса.md", "raw_text": "- [ ] task"}],
+            ("Хоггвартс/Устройство Хогвартса.md",),
+            ("- [ ] ",),
+            "explicitly excluded path",
+        ),
+        (
+            [{"source_path": "Проекты/Задачи.md", "raw_text": "- обычный пункт"}],
+            (),
+            ("- [ ] ", "TODO:"),
+            "does not contain any requested literal task marker",
+        ),
+        (
+            [{"source_path": "", "raw_text": "- [ ] task"}],
+            (),
+            ("- [ ] ",),
+            "no canonical source path",
+        ),
+    ],
+)
+def test_structured_search_filter_projection_rejects_false_positives(
+    items,
+    excluded_paths,
+    markers,
+    expected,
+) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match=expected):
+        verify(
+            "synthetic",
+            items,
+            excluded_paths=excluded_paths,
+            literal_line_markers=markers,
+        )
+
+
 def test_find_candidate_selects_expected_heading_within_expected_source_path() -> None:
     find_candidate = _RUNNER_NAMESPACE["find_candidate"]
     expected = SimpleNamespace(
