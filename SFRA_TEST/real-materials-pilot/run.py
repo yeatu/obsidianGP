@@ -1461,6 +1461,14 @@ def main():
             "|---|---|---:|---:|---|---:|",
         ]
         for item in results:
+            if item.get("read_outcome") != "COMPLETED":
+                rows.append(
+                    "| " + item["case"] + " | structured-filter search only | "
+                    + "Not run | Not run | " + item.get("search_projection_content_status", "not read")
+                    + " (" + str(item.get("b1_included_count", 0)) + " / "
+                    + str(item.get("w1_projected_item_count", 0)) + ") | Not measured |"
+                )
+                continue
             rows.append(
                 "| " + item["case"] + " | " + item["matched_path"] + " | "
                 + item["node_read_status"] + " | " + item["document_read_status"] + " | "
