@@ -5069,6 +5069,40 @@ def test_v1_v2_interaction_writers_chunk_transcripts_larger_than_one_blob(
     assert restored_entries == decoded_entries
 
 
+def test_bounded_json_copy_keeps_total_and_content_byte_budgets_independent() -> None:
+    from sfra_memory.store import _copy_bounded_json_value
+
+    value = {"a": "x"}
+
+    # Canonical JSON is 9 bytes: braces, two quoted one-byte strings and
+    # a colon. The aggregate key/value content itself is only 2 UTF-8 bytes.
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+        _copy_bounded_json_value(
+            value,
+            label="record",
+            maximum_bytes=8,
+            maximum_content_bytes=2,
+        )
+
+    # The envelope fits, but the independent content-only ceiling does not.
+    with pytest.raises(ValueError, match="configured JSON UTF-8 byte limit"):
+        _copy_bounded_json_value(
+            value,
+            label="record",
+            maximum_bytes=9,
+            maximum_content_bytes=1,
+        )
+
+    copied = _copy_bounded_json_value(
+        value,
+        label="record",
+        maximum_bytes=9,
+        maximum_content_bytes=2,
+    )
+    assert copied == value
+    assert type(copied) is dict
+
+
 def test_bounded_json_copy_counts_float_decimal_bytes_before_normalization() -> None:
     from sfra_memory.store import _copy_bounded_json_value
 
