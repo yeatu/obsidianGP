@@ -5163,7 +5163,7 @@ def test_bounded_json_copy_skips_unicode_normalization_for_ascii_mapping_keys(
     ("invalid_key", "message"),
     [
         ("e\u0301", "Unicode NFC normalization"),
-        ("\ud800", "not valid UTF-8"),
+        ("\ud800", "unpaired surrogate"),
     ],
 )
 def test_bounded_json_copy_rejects_noncanonical_mapping_key_before_value_lookup(
