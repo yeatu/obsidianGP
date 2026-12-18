@@ -1293,6 +1293,7 @@ def append_record_v3(
                     next_sequence=assignment_lineage_reference.sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
+                    require_target_content_hash=True,
                     replay_reference=(
                         assignment_lineage_reference.sequence,
                         assignment_lineage_reference.event_sha256,
@@ -1359,6 +1360,7 @@ def append_record_v3(
                 next_sequence=sequence,
                 knowledge_index_pair=knowledge_index_pair,
                 knowledge_record_count=knowledge_record_count,
+                require_target_content_hash=True,
             )
         try:
             previous_event_sha = writer.tail_event_sha256
