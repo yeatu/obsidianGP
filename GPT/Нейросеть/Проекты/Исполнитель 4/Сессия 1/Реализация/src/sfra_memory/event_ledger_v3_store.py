@@ -1169,10 +1169,43 @@ def append_record_v3(
             )
 
         if record_kind in {"knowledge_record", "facet_assignment"}:
-            if additional_objects:
-                raise MemoryStoreError(
-                    f"{record_kind} records cannot add payload chunk objects"
-                )
+            if additional_objects is not None:
+                if not isinstance(additional_objects, Mapping):
+                    raise MemoryStoreError(
+                        "additional_objects must be a path-to-bytes mapping"
+                    )
+                try:
+                    if isinstance(additional_objects, dict):
+                        # Read builtin storage directly, never a dict
+                        # subclass's caller-controlled __len__. If builtin
+                        # storage is empty, inspect one iterator key because a
+                        # subclass may expose virtual entries.
+                        has_additional_objects = dict.__len__(additional_objects) > 0
+                        if (
+                            not has_additional_objects
+                            and type(additional_objects) is not dict
+                        ):
+                            iterator = iter(additional_objects)
+                            sentinel = object()
+                            has_additional_objects = (
+                                next(iterator, sentinel) is not sentinel
+                            )
+                    else:
+                        # Mapping.__len__ is caller code and is not needed to
+                        # reject a forbidden payload. Inspect at most one key.
+                        iterator = iter(additional_objects)
+                        sentinel = object()
+                        has_additional_objects = (
+                            next(iterator, sentinel) is not sentinel
+                        )
+                except Exception:
+                    raise MemoryStoreError(
+                        "additional payload object mapping could not be enumerated safely"
+                    ) from None
+                if has_additional_objects:
+                    raise MemoryStoreError(
+                        f"{record_kind} records cannot add payload chunk objects"
+                    )
             payload = _PreparedPayload(
                 namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
                 manifest=None,
