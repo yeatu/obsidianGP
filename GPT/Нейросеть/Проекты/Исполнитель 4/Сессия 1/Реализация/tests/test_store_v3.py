@@ -14867,49 +14867,39 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     if pass_number == 2:
         monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
 
-    original_iter = store_module._iter_canonical_json_bytes
+    original_iter = store_module._iter_candidate_v3_interaction_entries_json
     calls = 0
 
-    def mutate_during_selected_pass(value, **kwargs):
+    def mutate_during_selected_pass(entries, **kwargs):
         nonlocal calls
         calls += 1
-        iterator = original_iter(value, **kwargs)
+        iterator = original_iter(entries, **kwargs)
         if calls != pass_number:
             yield from iterator
             return
 
-        # The first fragment is the entries array opener. For mappings, the
-        # second fragment arrives after the key snapshot; for lists, the
-        # opener is emitted after the initial item count has been captured.
+        # The first fragment is the entries-array opener. For mapping cases,
+        # the second fragment is the entry-object opener, after its immutable
+        # key/value snapshot has been captured by the nested canonical encoder.
         yield next(iterator)
-        if mutation_kind == "mapping-replace":
-            # "attachments" is the first sorted key and is serialized before
-            # this mutation. Replacing it with a new key keeps dict.__len__
-            # unchanged, so the finalizer must compare the original key set,
-            # not only its count.
-            for fragment in iterator:
-                yield fragment
-                if fragment == b"]":
-                    value[0].pop("attachments")
-                    value[0]["zz_replacement"] = []
-                    break
-            else:
-                raise AssertionError("attachments value was not serialized")
-        elif mutation_kind.startswith("mapping-"):
+        if mutation_kind.startswith("mapping-"):
             yield next(iterator)
-            if mutation_kind == "mapping-delete":
-                value[0].pop("speaker_id")
+            if mutation_kind == "mapping-replace":
+                entries[0].pop("attachments")
+                entries[0]["zz_replacement"] = []
+            elif mutation_kind == "mapping-delete":
+                entries[0].pop("speaker_id")
             else:
-                value[0]["late_field"] = "added after key snapshot"
+                entries[0]["late_field"] = "added after key snapshot"
         elif mutation_kind == "sequence-shrink":
-            value.clear()
+            entries.clear()
         else:
-            value.append(dict(value[0]))
+            entries.append(dict(entries[0]))
         yield from iterator
 
     monkeypatch.setattr(
         store_module,
-        "_iter_canonical_json_bytes",
+        "_iter_candidate_v3_interaction_entries_json",
         mutate_during_selected_pass,
     )
 
@@ -15040,7 +15030,7 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
     from sfra_memory import store as store_module
 
     monkeypatch.setattr(store_module, "_MAX_INLINE_INTERACTION_BYTES", 1)
-    original_iter = store_module._iter_canonical_json_bytes
+    original_iter = store_module._iter_candidate_v3_interaction_entries_json
     calls = 0
 
     interaction = sample_interaction(content="same-cardinality mutation regression")
@@ -15056,35 +15046,33 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
         replacement_entry["speaker_id"] = replacement_speaker
         entries[0] = replacement_entry
 
-    def mutate_during_selected_pass(value, **kwargs):
+    def mutate_during_selected_pass(entries, **kwargs):
         nonlocal calls
         calls += 1
-        iterator = original_iter(value, **kwargs)
+        iterator = original_iter(entries, **kwargs)
         if calls != mutation_pass:
             yield from iterator
             return
 
         if mutation_pass == 1:
-            # Finish the measured serialization using the original value,
-            # then mutate the caller-owned input before chunk construction.
-            # Cardinality is unchanged, so only the second-pass aggregate
-            # digest comparison can reject this race.
+            # Finish measuring the original transcript, then mutate caller
+            # input before chunk construction. The aggregate digest comparison
+            # must reject the changed second-pass bytes.
             yield from iterator
-            mutate_same_cardinality(value)
+            mutate_same_cardinality(entries)
             return
 
-        # The second pass has already captured the top-level list length.
+        # The outer generator has captured the first entry after yielding the
+        # array opener. The next fragment opens that entry object and captures
+        # its mapping snapshot before either mutation is applied.
         yield next(iterator)
-        if mutation_kind == "mapping-value":
-            # The first transcript entry's mapping key snapshot has also
-            # been captured, but its values have not yet been emitted.
-            yield next(iterator)
-        mutate_same_cardinality(value)
+        yield next(iterator)
+        mutate_same_cardinality(entries)
         yield from iterator
 
     monkeypatch.setattr(
         store_module,
-        "_iter_canonical_json_bytes",
+        "_iter_candidate_v3_interaction_entries_json",
         mutate_during_selected_pass,
     )
 

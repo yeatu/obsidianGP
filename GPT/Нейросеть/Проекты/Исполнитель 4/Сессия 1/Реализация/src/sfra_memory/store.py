@@ -1033,8 +1033,8 @@ def _iter_candidate_v3_interaction_entries_json(
     def changed_array() -> None:
         if array_mutation_error is not None:
             raise MemoryStoreError(array_mutation_error)
-        raise CanonicalizationError(
-            "interaction entries changed size during bounded serialization"
+        raise _CanonicalJSONContainerMutationError(
+            "interaction entries changed during bounded serialization"
         )
 
     yield emit(b"[")
@@ -1063,6 +1063,12 @@ def _iter_candidate_v3_interaction_entries_json(
             require_builtin_containers=True,
         ):
             yield emit(fragment)
+        # Replacing an entry at the same list index preserves the list length.
+        # The nested serializer pins the captured dict, so re-check the parent
+        # slot before moving on or the manifest could silently serialize a stale
+        # entry while the caller-owned transcript has changed.
+        if list.__getitem__(entries, index) is not entry:
+            changed_array()
     if list.__len__(entries) != item_count:
         changed_array()
     yield emit(b"]")
