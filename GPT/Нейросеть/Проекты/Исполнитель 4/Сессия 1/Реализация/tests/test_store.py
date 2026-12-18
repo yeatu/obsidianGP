@@ -2061,6 +2061,61 @@ def test_v1_v2_high_level_interaction_bounds_nested_mapping_before_value_lookup(
     assert len(port.snapshots) == 1
 
 
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_interaction_snapshots_list_and_dict_subclasses_without_overrides(
+    writer_name: str,
+) -> None:
+    class HostileEntry(dict):
+        def __iter__(self):
+            raise AssertionError("dict subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("dict subclass length override must not be invoked")
+
+        def items(self):
+            raise AssertionError("dict subclass items override must not be invoked")
+
+    class HostileEntries(list):
+        def __iter__(self):
+            raise AssertionError("list subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("list subclass length override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("list subclass item override must not be invoked")
+
+    interaction = sample_interaction(content="bounded subclass snapshot")
+    expected = dict(interaction["entries"][0])
+    interaction["entries"] = HostileEntries([HostileEntry(expected)])
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
+
+    if writer_name == "append_interaction_record":
+        result = MemoryStore(port).append_interaction_record(
+            interaction,
+            event_id="interaction-container-subclass-v1",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+    else:
+        result = MemoryStore(port).append_interaction_record_v2(
+            interaction,
+            event_id="interaction-container-subclass-v2",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"] == [expected]
+    assert port.commits == 1
+
+
 def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
     port = make_v2_fake_port()
     payload = b"artifact-payload-" * 35_000
