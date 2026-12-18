@@ -294,6 +294,18 @@ def _copy_bounded_record_mapping(
     )
 
 
+def _validate_high_level_interaction_entries(entries: Any) -> None:
+    """Validate bounded interaction entries without invoking container subclass overrides."""
+    if not isinstance(entries, list):
+        raise ValueError("interaction entries must be a list")
+    entry_count = list.__len__(entries)
+    if entry_count > _MAX_WRITE_JSON_ITEMS:
+        raise ValueError("interaction entries exceed the configured JSON item-count limit")
+    for index in range(entry_count):
+        if not isinstance(list.__getitem__(entries, index), dict):
+            raise ValueError("interaction entries must contain objects")
+
+
 def _copy_bounded_json_value(
     value: Any,
     *,
@@ -1721,12 +1733,7 @@ class MemoryStore:
         """Persist an interaction, externalizing large full transcripts into immutable chunks."""
         raw_interaction = _copy_bounded_record_mapping(record)
         entries = raw_interaction.get("entries")
-        if type(entries) is not list:
-            raise ValueError("interaction entries must be a list")
-        if len(entries) > _MAX_WRITE_JSON_ITEMS:
-            raise ValueError("interaction entries exceed the configured JSON item-count limit")
-        if any(type(entry) is not dict for entry in entries):
-            raise ValueError("interaction entries must contain objects")
+        _validate_high_level_interaction_entries(entries)
         try:
             interaction = _copy_bounded_json_value(
                 raw_interaction,
@@ -3001,12 +3008,7 @@ class MemoryStore:
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
         entries = raw_interaction.get("entries")
-        if type(entries) is not list:
-            raise ValueError("interaction entries must be a list")
-        if len(entries) > _MAX_WRITE_JSON_ITEMS:
-            raise ValueError("interaction entries exceed the configured JSON item-count limit")
-        if any(type(entry) is not dict for entry in entries):
-            raise ValueError("interaction entries must contain objects")
+        _validate_high_level_interaction_entries(entries)
         try:
             interaction = _copy_bounded_json_value(
                 raw_interaction,
@@ -3165,12 +3167,7 @@ class MemoryStore:
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
         entries = raw_interaction.get("entries")
-        if type(entries) is not list:
-            raise ValueError("interaction entries must be a list")
-        if len(entries) > _MAX_WRITE_JSON_ITEMS:
-            raise ValueError("interaction entries exceed the configured JSON item-count limit")
-        if any(type(entry) is not dict for entry in entries):
-            raise ValueError("interaction entries must contain objects")
+        _validate_high_level_interaction_entries(entries)
         if "transcript_payload" in raw_interaction:
             raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
