@@ -3385,10 +3385,7 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
-            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
-                head,
-                frozenset(),
-            ),
+            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(head),
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -3600,10 +3597,7 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
-            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
-                head,
-                frozenset(),
-            ),
+            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(head),
         )
         selected = _sort_candidates_newest(selected)
         return {
@@ -4255,10 +4249,7 @@ class MemoryReader:
                         head,
                         frozenset(),
                     ),
-                    taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
-                        head,
-                        frozenset(),
-                    ),
+                    taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(head),
                 ))
             except (FacetValidationError, ValueError):
                 raise MemoryReadError("computation artifact facet query is invalid") from None
