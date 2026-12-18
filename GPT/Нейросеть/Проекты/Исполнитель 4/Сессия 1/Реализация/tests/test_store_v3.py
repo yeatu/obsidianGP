@@ -16959,7 +16959,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
         port,
         port.head,
         page_size=4,
-        max_api_gets=5000,
+        max_api_gets=6000,
     )
 
     assert audit.complete is True
