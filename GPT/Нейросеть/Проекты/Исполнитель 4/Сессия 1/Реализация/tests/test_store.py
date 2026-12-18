@@ -2286,6 +2286,99 @@ def test_v1_v2_artifact_helpers_bound_nested_metadata_before_value_lookup(
     assert len(port.snapshots) == 1
 
 
+def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
+    import sfra_memory.store as store_module
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("bytes subclass indexing override must not be invoked")
+
+        def __iter__(self):
+            raise AssertionError("bytes subclass iterator must not be invoked")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not be invoked")
+
+    class FalseNonEmptyBytes(bytes):
+        def __len__(self):
+            return 1
+
+        def __bool__(self):
+            return True
+
+    payload = b"bounded immutable chunk"
+    normalized = store_module._copy_bounded_additional_objects(
+        {"memory/v1/interactions/chunks/synthetic.bin": HostileBytes(payload)}
+    )
+    assert type(normalized["memory/v1/interactions/chunks/synthetic.bin"]) is bytes
+    assert normalized["memory/v1/interactions/chunks/synthetic.bin"] == payload
+
+    empty = store_module._copy_bounded_additional_objects(
+        {"memory/v1/interactions/chunks/empty.bin": FalseNonEmptyBytes(b"")}
+    )["memory/v1/interactions/chunks/empty.bin"]
+    assert type(empty) is bytes
+    assert bytes.__len__(empty) == 0
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_artifact_payload", "append_artifact_payload_v2"],
+)
+def test_v1_v2_artifact_helpers_snapshot_hostile_bytes_before_chunking(writer_name: str):
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("bytes subclass indexing override must not be invoked")
+
+        def __iter__(self):
+            raise AssertionError("bytes subclass iterator must not be invoked")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not be invoked")
+
+    expected = b"synthetic immutable artifact payload for subclass snapshot"
+    payload = HostileBytes(expected)
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    port = FakeGitDataPort() if writer_name == "append_artifact_payload" else make_v2_fake_port()
+    result = getattr(MemoryStore(port), writer_name)(
+        artifact,
+        payload,
+        event_id=f"hostile-bytes-{writer_name}",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    restored = b"".join(snapshot[part["path"]] for part in stored["payload"]["parts"])
+    assert restored == expected
+    assert all(type(snapshot[part["path"]]) is bytes for part in stored["payload"]["parts"])
+
+
 def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
     port = make_v2_fake_port()
     payload = b"artifact-payload-" * 35_000
