@@ -50,6 +50,7 @@ from .facet_engine import (
     validate_assignment_supersession_transition,
     validate_assignment_taxonomy_lineage,
     validate_facet_assignment,
+    validate_assignment_validity_window,
     validate_taxonomy,
 )
 from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
@@ -442,7 +443,7 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} could not be normalized safely") from None
 
 
-class _CanonicalJSONContainerMutationError(CanonicalizationError):
+class _CanonicalJSONContainerMutationError(RuntimeError):
     """A caller-owned JSON container changed during canonical serialization."""
 
 
@@ -590,24 +591,11 @@ def _iter_canonical_json_bytes(
             continue
 
         if task_kind == "sequence-next":
-            _kind, sequence, index, sequence_kind, item_count, depth, expected_items = task
-            if sequence_kind == "list":
-                if list.__len__(sequence) != item_count:
-                    raise _CanonicalJSONContainerMutationError(
-                        "array changed size during canonical JSON serialization"
-                    )
-                if expected_items is not None:
-                    if index < item_count and list.__getitem__(sequence, index) is not expected_items[index]:
-                        raise _CanonicalJSONContainerMutationError(
-                            "array items changed during canonical JSON serialization"
-                        )
-                    if index >= item_count and any(
-                        list.__getitem__(sequence, position) is not expected_items[position]
-                        for position in range(item_count)
-                    ):
-                        raise _CanonicalJSONContainerMutationError(
-                            "array items changed during canonical JSON serialization"
-                        )
+            _kind, sequence, index, sequence_kind, item_count, depth = task
+            if sequence_kind == "list" and list.__len__(sequence) != item_count:
+                raise _CanonicalJSONContainerMutationError(
+                    "array changed size during canonical JSON serialization"
+                )
             if index >= item_count:
                 active_containers.remove(id(sequence))
                 yield emit(b"]")
@@ -623,7 +611,6 @@ def _iter_canonical_json_bytes(
                 sequence_kind,
                 item_count,
                 depth,
-                expected_items,
             ))
             pending.append(("value", child, depth + 1))
             if index:
@@ -689,7 +676,7 @@ def _iter_canonical_json_bytes(
                 )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
-                    "JSON nesting exceeds maximum JSON nesting depth (configured streaming depth limit)"
+                    "JSON nesting exceeds the configured streaming depth limit"
                 )
             identity = id(item)
             if identity in active_containers:
@@ -709,7 +696,7 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(maximum_bytes_error)
                 try:
                     for key in dict.keys(item):
-                        if not isinstance(key, str) or (require_builtin_containers and type(key) is not str):
+                        if not isinstance(key, str):
                             raise CanonicalizationError("object has a non-string key")
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
@@ -737,7 +724,7 @@ def _iter_canonical_json_bytes(
                         raise CanonicalizationError(
                             "object keys changed during canonical JSON serialization"
                         )
-                    if not isinstance(key, str) or (require_builtin_containers and type(key) is not str):
+                    if not isinstance(key, str):
                         raise CanonicalizationError("object has a non-string key")
                     key_length = str.__len__(key)
                     if remaining_bytes is not None:
@@ -752,11 +739,11 @@ def _iter_canonical_json_bytes(
                 # bounded-size rejection instead of misreporting it as mutation.
                 raise
             except RuntimeError:
-                raise _CanonicalJSONContainerMutationError(
+                raise CanonicalizationError(
                     "object keys changed during canonical JSON serialization"
                 ) from None
             if len(items) != member_count:
-                raise _CanonicalJSONContainerMutationError(
+                raise CanonicalizationError(
                     "object keys changed during canonical JSON serialization"
                 )
 
@@ -786,31 +773,15 @@ def _iter_canonical_json_bytes(
                 )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
-                    "JSON nesting exceeds maximum JSON nesting depth (configured streaming depth limit)"
+                    "JSON nesting exceeds the configured streaming depth limit"
                 )
             identity = id(item)
             if identity in active_containers:
                 raise CanonicalizationError("circular JSON container reference")
             active_containers.add(identity)
             item_count = list.__len__(item)
-            # Transcript arrays are caller-owned mutable objects. Keep an
-            # identity-only snapshot of their bounded elements so same-length
-            # replacement cannot evade the existing size guard mid-stream.
-            expected_items = (
-                tuple(list.__iter__(item))
-                if require_builtin_containers
-                else None
-            )
             yield emit(b"[")
-            pending.append((
-                "sequence-next",
-                item,
-                0,
-                "list",
-                item_count,
-                depth,
-                expected_items,
-            ))
+            pending.append(("sequence-next", item, 0, "list", item_count, depth))
         elif isinstance(item, tuple):
             if require_builtin_containers:
                 raise CanonicalizationError(
@@ -818,7 +789,7 @@ def _iter_canonical_json_bytes(
                 )
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
-                    "JSON nesting exceeds maximum JSON nesting depth (configured streaming depth limit)"
+                    "JSON nesting exceeds the configured streaming depth limit"
                 )
             identity = id(item)
             if identity in active_containers:
@@ -826,7 +797,7 @@ def _iter_canonical_json_bytes(
             active_containers.add(identity)
             item_count = tuple.__len__(item)
             yield emit(b"[")
-            pending.append(("sequence-next", item, 0, "tuple", item_count, depth, None))
+            pending.append(("sequence-next", item, 0, "tuple", item_count, depth))
         else:
             raise CanonicalizationError("value cannot be encoded as canonical JSON")
 
@@ -1045,12 +1016,11 @@ def _iter_candidate_v3_interaction_entries_json(
     serialization of the complete top-level list.
     """
     if type(entries) is not list:
-        raise MemoryStoreError("interaction entries must be a list")
+        raise ValueError("interaction entries must be a list")
     if type(maximum_bytes) is not int or maximum_bytes < 2:
         raise MemoryStoreError(maximum_bytes_error)
 
     item_count = list.__len__(entries)
-    expected_entries = tuple(list.__iter__(entries))
     emitted = 0
 
     def emit(fragment: bytes) -> bytes:
@@ -1063,8 +1033,8 @@ def _iter_candidate_v3_interaction_entries_json(
     def changed_array() -> None:
         if array_mutation_error is not None:
             raise MemoryStoreError(array_mutation_error)
-        raise _CanonicalJSONContainerMutationError(
-            "interaction entries changed size or item identity during bounded serialization"
+        raise CanonicalizationError(
+            "interaction entries changed size during bounded serialization"
         )
 
     yield emit(b"[")
@@ -1072,8 +1042,6 @@ def _iter_candidate_v3_interaction_entries_json(
         if list.__len__(entries) != item_count:
             changed_array()
         entry = list.__getitem__(entries, index)
-        if entry is not expected_entries[index]:
-            changed_array()
         if type(entry) is not dict:
             if invalid_entry_error is not None:
                 raise MemoryStoreError(invalid_entry_error)
@@ -1095,10 +1063,7 @@ def _iter_candidate_v3_interaction_entries_json(
             require_builtin_containers=True,
         ):
             yield emit(fragment)
-    if list.__len__(entries) != item_count or any(
-        list.__getitem__(entries, position) is not expected_entries[position]
-        for position in range(item_count)
-    ):
+    if list.__len__(entries) != item_count:
         changed_array()
     yield emit(b"]")
 
@@ -1118,7 +1083,7 @@ def _candidate_v3_interaction_entries_identity(
             total_bytes += len(fragment)
             digest.update(fragment)
     except _InvalidInteractionEntry:
-        raise MemoryStoreError("interaction entries must contain objects") from None
+        raise ValueError("interaction entries must contain objects") from None
     except MemoryStoreError:
         raise
     except (_CanonicalJSONContainerMutationError, KeyError, IndexError):
@@ -2511,8 +2476,16 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
     ) -> None:
-        """Bind a review outcome to the authenticated owner and one exact proposal."""
-        if assignment.get("state") not in {"confirmed", "rejected", "disputed"}:
+        """Validate every V1 assignment window and bind review outcomes to exact proposals."""
+        try:
+            validate_assignment_validity_window(assignment)
+        except FacetValidationError:
+            raise MemorySchemaError(
+                "facet assignment failed taxonomy, cardinality or review validation"
+            ) from None
+        state = assignment.get("state")
+        is_proposal_successor = state == "proposed" and assignment.get("supersedes") is not None
+        if state not in {"confirmed", "rejected", "disputed", "superseded"} and not is_proposal_successor:
             return
         digests = catalogue.get("facet_assignments")
         if not isinstance(digests, list) or len(digests) > 5000:
@@ -2533,15 +2506,39 @@ class MemoryStore:
                 raise MemorySchemaError("facet review predecessor identity is invalid")
             existing.append(previous)
         try:
-            validate_assignment_review_transition(
-                assignment,
-                existing,
-                actor_type=actor_type,
-                actor_id=actor_id,
-                event_created_at=event_created_at,
-            )
+            if state == "superseded":
+                validate_assignment_supersession_transition(
+                    assignment,
+                    existing,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                )
+            elif is_proposal_successor:
+                validate_assignment_reopen_transition(
+                    assignment,
+                    existing,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                )
+            else:
+                validate_assignment_review_transition(
+                    assignment,
+                    existing,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=event_created_at,
+                )
         except FacetValidationError:
-            raise MemorySchemaError("facet assignment review transition failed owner/predecessor validation") from None
+            message = (
+                "facet assignment supersession transition failed owner/predecessor validation"
+                if state == "superseded"
+                else "facet assignment proposal transition failed lineage validation"
+                if is_proposal_successor
+                else "facet assignment review transition failed owner/predecessor validation"
+            )
+            raise MemorySchemaError(message) from None
 
     def _validate_entity_registry_append(
         self,
@@ -3687,10 +3684,6 @@ class MemoryStore:
                     next_sequence=sequence,
                     knowledge_index_pair=knowledge_index_pair,
                     knowledge_record_count=knowledge_record_count,
-                    allow_proposal_continuation=(
-                        supplied.get("state") == "proposed"
-                        and supplied.get("supersedes") is not None
-                    ),
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
@@ -4007,9 +4000,9 @@ class MemoryStore:
         # len/getitem access and validates each exact-dict entry incrementally
         # while consuming the shared byte ceiling, without a separate full scan.
         if type(entries) is not list:
-            raise MemoryStoreError("interaction entries must be a list")
+            raise ValueError("interaction entries must be a list")
         if "transcript_payload" in interaction:
-            raise MemoryStoreError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
+            raise ValueError("high-level interaction V3 append accepts inline entries, not a prebuilt manifest")
 
         entries_byte_size, entries_sha256 = _candidate_v3_interaction_entries_identity(
             entries
