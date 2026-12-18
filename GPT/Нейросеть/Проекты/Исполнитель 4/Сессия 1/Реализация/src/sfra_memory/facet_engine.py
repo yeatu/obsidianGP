@@ -25,7 +25,7 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
 
 
 _RFC3339_DATETIME_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:\d{2})$"
 )
 
 
@@ -36,7 +36,7 @@ def _parse_facet_datetime(value: Any, label: str) -> datetime:
     # RFC 3339's -00:00 carries a known UTC time with an unknown local
     # offset. Valid-time queries compare instants, so its zero offset is
     # deterministic and can be normalized to UTC like +00:00.
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    normalized = value[:-1] + "+00:00" if value[-1:] in {"Z", "z"} else value
     try:
         parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
