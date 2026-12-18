@@ -3596,6 +3596,31 @@ def test_v3_store_assignment_is_visible_to_public_reader_facet_query_at_exact_co
         "valid_until": "2026-12-12T12:08:00+03:00",
     })
     assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    invalid_assignment = dict(assignment)
+    invalid_assignment["valid_from"] = "2026-12-12T12:09:00+03:00"
+    invalid_assignment["valid_until"] = "2026-12-12T12:08:00+03:00"
+    invalid_assignment["assignment_id"] = logical_record_id(
+        invalid_assignment,
+        "assignment_id",
+    )
+    before_invalid_head = port.head
+    before_invalid_commits = port.commits
+    before_invalid_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="assignment valid_from must be earlier than valid_until",
+    ):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                invalid_assignment,
+                "store-v3-reader-facet-query-invalid-window",
+            )
+        )
+    assert port.head == before_invalid_head
+    assert port.commits == before_invalid_commits
+    assert len(port.snapshots) == before_invalid_snapshots
+
     appended_assignment = store.append_record_v3(
         **_v3_assignment_args(
             assignment,
