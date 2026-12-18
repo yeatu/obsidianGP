@@ -1068,6 +1068,7 @@ def test_w1_pilot_reports_heading_for_cases_without_extra_content_assertions() -
         "heading_path": ["ordinary heading"],
         "task_bullet_count": None,
         "subheadings": [],
+        "content_terms": [],
     }
 
 
