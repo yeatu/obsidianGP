@@ -2262,6 +2262,14 @@ class MemoryReader:
                         raise MemoryReadError(
                             "candidate cardinality-one assignment has a malformed group identity"
                         ) from None
+            if (
+                assignment.get("state") == "proposed"
+                and assignment.get("supersedes") is not None
+                and provenance.get("supports_reopen") is not True
+            ):
+                raise MemoryReadError(
+                    "legacy facet-assignment lineage v1 cannot authorise proposal continuation edges"
+                )
             try:
                 validate_facet_assignment(
                     assignment,
