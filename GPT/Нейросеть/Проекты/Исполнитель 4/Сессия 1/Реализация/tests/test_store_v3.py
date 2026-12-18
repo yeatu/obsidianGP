@@ -1369,7 +1369,7 @@ def test_v3_direct_record_looks_up_custom_values_with_builtin_keys() -> None:
 
     assert result.commit_sha == port.head
     stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
-    assert stored["record_kind"] == "interaction_record"
+    assert stored["format"] == "sfra.interaction-record.v1"
 
 
 def test_v3_high_level_interaction_looks_up_custom_values_with_builtin_keys() -> None:
@@ -1410,11 +1410,12 @@ def test_v3_high_level_interaction_looks_up_custom_values_with_builtin_keys() ->
 
     assert result.commit_sha == port.head
     stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
-    assert stored["record_kind"] == "interaction_record"
+    assert stored["format"] == "sfra.interaction-record.v1"
 
 
 def test_v3_payload_preparation_looks_up_custom_chunks_with_builtin_paths() -> None:
     from collections.abc import Mapping
+    from sfra_memory.reader import MemoryReader
 
     record, additional = _chunked_interaction()
     original_paths = tuple(additional)
