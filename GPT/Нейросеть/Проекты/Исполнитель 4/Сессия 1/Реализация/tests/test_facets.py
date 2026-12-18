@@ -690,6 +690,48 @@ def test_unverified_successor_cannot_consume_a_confirmed_predecessor():
 
 
 
+def test_facet_filter_distinguishes_missing_and_empty_taxonomy_compatibility_inventory() -> None:
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["assignment_id"] = "sha256:" + "d" * 64
+    candidate_assignment["taxonomy"] = {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "taxonomy_sha256": "sha256:" + "e" * 64,
+    }
+    candidate = {
+        "id": "historical-review-snapshot",
+        "facet_assignments": [candidate_assignment],
+    }
+    query = [{"facet_id": "subject", "value": "person"}]
+    current_taxonomy = taxonomy()
+
+    # Legacy V1 snapshots have no EventLedger compatibility inventory. Keep
+    # their established exact taxonomy identity/version fallback.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy=current_taxonomy,
+        taxonomy_compatible_assignment_ids=None,
+    ) == [candidate]
+
+    # A present-but-empty V3 inventory is authoritative and must not fall
+    # through to the same taxonomy ID/version after an incompatible review edge.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy=current_taxonomy,
+        taxonomy_compatible_assignment_ids=frozenset(),
+    ) == []
+
+    # An explicitly verified compatible assignment remains searchable.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy=current_taxonomy,
+        taxonomy_compatible_assignment_ids=frozenset({candidate_assignment["assignment_id"]}),
+    ) == [candidate]
+
+
 def test_facet_filter_does_not_trust_unverified_supersedes_edges() -> None:
     confirmed = assignment(state="confirmed")
     confirmed["assignment_id"] = "sha256:" + "a" * 64
