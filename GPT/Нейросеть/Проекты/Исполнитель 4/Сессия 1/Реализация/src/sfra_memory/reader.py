@@ -1865,10 +1865,12 @@ class MemoryReader:
         if not digests:
             self._validated_assignment_successor_ids[head] = frozenset()
             self._taxonomy_compatible_assignment_ids[head] = frozenset()
-            while len(self._validated_assignment_successor_ids) > 8:
-                self._validated_assignment_successor_ids.pop(
-                    next(iter(self._validated_assignment_successor_ids))
-                )
+            for cache in (
+                self._validated_assignment_successor_ids,
+                self._taxonomy_compatible_assignment_ids,
+            ):
+                while len(cache) > 8:
+                    cache.pop(next(iter(cache)))
             return []
 
         event_head_probe = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
