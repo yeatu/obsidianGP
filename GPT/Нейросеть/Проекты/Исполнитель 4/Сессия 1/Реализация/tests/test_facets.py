@@ -313,7 +313,7 @@ def test_facet_filter_normalizes_control_strings_before_set_membership() -> None
         [candidate],
         [{"facet_id": "subject", "value": "person"}],
         mode=HostileControlString("all"),
-        states=(HostileControlString("confirmed"),),
+        states=(HostileControlString("confirmed") for _ in range(1)),
         validated_successor_assignment_ids=(
             HostileControlString("sha256:" + "f" * 64),
         ),
@@ -360,6 +360,109 @@ def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch
             validated_successor_assignment_ids=("id-1", "id-2", "id-3"),
         )
 
+
+def test_effective_facet_assignments_snapshots_custom_sequence_once_without_len() -> None:
+    from collections.abc import Sequence
+
+    predecessor = assignment(state="confirmed")
+    predecessor_id = "sha256:" + "a" * 64
+    predecessor["assignment_id"] = predecessor_id
+    successor = assignment(state="superseded")
+    successor_id = "sha256:" + "b" * 64
+    successor["assignment_id"] = successor_id
+    successor["supersedes"] = predecessor_id
+
+    class SinglePassSequence(Sequence):
+        def __init__(self) -> None:
+            self.iterations = 0
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment __len__ must not run")
+
+        def __getitem__(self, index):
+            if index >= 2:
+                raise IndexError
+            return (predecessor, successor)[index]
+
+        def __iter__(self):
+            self.iterations += 1
+            if self.iterations > 1:
+                raise AssertionError("caller sequence must be consumed only once")
+            return iter((predecessor, successor))
+
+    supplied = SinglePassSequence()
+    assert effective_facet_assignments(
+        supplied,
+        validated_successor_assignment_ids=(successor_id,),
+    ) == [successor]
+    assert supplied.iterations == 1
+
+def test_effective_facet_assignments_bounds_custom_sequences_without_len(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_EFFECTIVE_FACET_ASSIGNMENTS", 2)
+
+    class UnderreportedSequence(Sequence):
+        def __init__(self) -> None:
+            self.read = 0
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment __len__ must not run")
+
+        def __getitem__(self, index):
+            self.read += 1
+            return assignment(state="confirmed")
+
+    supplied = UnderreportedSequence()
+    with pytest.raises(
+        ValueError,
+        match="facet assignments exceed the configured item-count limit",
+    ):
+        effective_facet_assignments(supplied)
+    assert supplied.read == 3
+
+@pytest.mark.parametrize("failure_phase", ["iter", "next"])
+def test_effective_facet_assignments_normalizes_sequence_iteration_failures(
+    failure_phase: str,
+) -> None:
+    from collections.abc import Sequence
+
+    class BrokenSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("caller-defined assignment __len__ must not run")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return assignment(state="confirmed")
+            raise IndexError
+
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller sequence iterator setup failed")
+
+            def values():
+                yield assignment(state="confirmed")
+                raise RuntimeError("caller sequence iteration failed")
+
+            return values()
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments could not be enumerated safely",
+    ):
+        effective_facet_assignments(BrokenSequence())
+
+def test_effective_facet_assignments_rejects_non_mapping_sequence_items() -> None:
+    from collections.abc import Sequence
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments must contain mapping objects",
+    ):
+        effective_facet_assignments([assignment(state="confirmed"), "not-an-assignment"])
 
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
