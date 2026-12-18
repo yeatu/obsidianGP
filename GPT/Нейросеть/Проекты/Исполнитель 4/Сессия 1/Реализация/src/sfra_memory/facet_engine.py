@@ -501,6 +501,8 @@ def validate_facet_assignment(
 ) -> None:
     """Validate an assignment against one exact taxonomy version."""
     assignment = _mapping(assignment, "assignment")
+    if type(allow_proposal_continuation) is not bool:
+        raise FacetValidationError("proposal continuation opt-in marker must be boolean")
     validate_taxonomy(taxonomy)
     if taxonomy.get("status") == "retired":
         raise FacetValidationError("retired taxonomies cannot receive new assignments")
