@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -457,6 +458,25 @@ def _parse_query_facets(values: list[str]) -> list[dict[str, str]]:
     return parsed
 
 
+def _project_assignment_validity(assignment: dict, projected: dict) -> None:
+    """Validate and expose the immutable half-open assignment validity window."""
+    bounds = {}
+    for field in ("valid_from", "valid_until"):
+        value = assignment.get(field)
+        if value is not None:
+            if not isinstance(value, str) or not value:
+                raise ValueError("facet assignment validity metadata is malformed")
+            bounds[field] = datetime.fromisoformat(
+                normalize_facet_as_of(value).replace("Z", "+00:00")
+            )
+        else:
+            bounds[field] = None
+        projected[field] = value
+    start, end = bounds["valid_from"], bounds["valid_until"]
+    if start is not None and end is not None and start >= end:
+        raise ValueError("facet assignment validity window is inverted")
+
+
 def _artifact_query_metadata(item: dict) -> dict:
     record = item.get("record")
     if not isinstance(record, dict):
@@ -493,6 +513,7 @@ def _artifact_query_metadata(item: dict) -> dict:
         )
         if len(projected) != 4:
             raise ValueError("artifact facet assignment is incomplete")
+        _project_assignment_validity(assignment, projected)
         confidence = assignment.get("confidence")
         if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
             projected["confidence"] = confidence
@@ -639,6 +660,7 @@ def _knowledge_query_metadata(item: dict) -> dict:
         )
         if len(projected) != 4:
             raise ValueError("knowledge facet assignment is incomplete")
+        _project_assignment_validity(assignment, projected)
         value = assignment.get("value")
         if isinstance(value, (str, int, float, bool)) or value is None:
             projected["value"] = value
@@ -787,6 +809,7 @@ def _interaction_query_metadata(item: dict) -> dict:
         }
         if len(projected) != 4:
             raise ValueError("interaction facet assignment is incomplete")
+        _project_assignment_validity(assignment, projected)
         value = assignment.get("value")
         if isinstance(value, (str, int, float, bool)) or value is None:
             projected["value"] = value
@@ -1151,6 +1174,8 @@ def _facet_assignment_review_metadata(
     }
     if not isinstance(taxonomy_result["taxonomy_id"], str) or type(taxonomy_result["version"]) is not int:
         raise ValueError("facet assignment taxonomy reference is malformed")
+    validity = {}
+    _project_assignment_validity(assignment, validity)
 
     return {
         "assignment_id": assignment_id,
@@ -1163,6 +1188,8 @@ def _facet_assignment_review_metadata(
         "origin": origin,
         "confidence": confidence,
         "created_at": created_at,
+        "valid_from": validity["valid_from"],
+        "valid_until": validity["valid_until"],
         "taxonomy": taxonomy_result,
         "target": target_metadata,
         "evidence_count": len(evidence),
@@ -1400,7 +1427,8 @@ def _facet_review_preview(args: argparse.Namespace) -> int:
                 "state", "origin", "created_at", "supersedes", "review", "assignment_id"
             ],
             "preserved_fields": [
-                "target", "taxonomy", "facet_id", "value", "confidence"
+                "target", "taxonomy", "facet_id", "value", "confidence",
+                "valid_from", "valid_until",
             ],
             "supersedes": args.assignment_id,
             "reviewer_binding": "authenticated_owner_at_submission_time",
