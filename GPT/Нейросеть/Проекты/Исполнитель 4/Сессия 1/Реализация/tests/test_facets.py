@@ -208,6 +208,43 @@ def test_model_cannot_confirm_without_review():
         validate_facet_assignment(candidate, value)
 
 
+def test_taxonomy_compatibility_inventory_distinguishes_absent_empty_and_populated():
+    candidate_assignment = assignment(state="confirmed")
+    candidate = {
+        "id": "taxonomy-compatibility-contract",
+        "facet_assignments": [candidate_assignment],
+    }
+    query = [{"facet_id": "subject", "value": "person"}]
+    current_taxonomy = taxonomy()
+
+    # Legacy Reader path: no EventLedger compatibility inventory exists.
+    # Preserve the older exact taxonomy ID/version check.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy=current_taxonomy,
+    ) == [candidate]
+
+    # V3 Reader path: an explicitly present but empty inventory means every
+    # historical assignment is known to be incompatible.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy=current_taxonomy,
+        taxonomy_compatible_assignment_ids=frozenset(),
+    ) == []
+
+    # A populated inventory admits only the exact, verified assignment ID.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy=current_taxonomy,
+        taxonomy_compatible_assignment_ids=frozenset({
+            candidate_assignment["assignment_id"],
+        }),
+    ) == [candidate]
+
+
 def test_filter_rejects_assignment_from_another_taxonomy_version():
     candidates = [{
         "id": "stale",
