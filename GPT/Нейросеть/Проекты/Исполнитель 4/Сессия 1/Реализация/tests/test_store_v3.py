@@ -520,6 +520,22 @@ def test_v3_store_rejects_a_populated_v2_event_ledger_without_migration():
     assert len(port.snapshots) == 2
 
 def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("bytes subclass indexing override must not be invoked")
+
+        def __iter__(self):
+            raise AssertionError("bytes subclass iterator must not be invoked")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not be invoked")
+
     port = _candidate_port()
     payload_bytes = b"candidate-only artifact payload for v3 exact-location storage"
     split = 24
@@ -537,7 +553,7 @@ def test_v3_store_appends_artifact_payload_with_sharded_location_descriptors():
                 path_scheme=SHA256_PREFIX_2_V1,
             )
         )
-        additional[path] = chunk
+        additional[path] = HostileBytes(chunk)
     manifest = build_payload_chunk_manifest_v2(
         namespace="artifacts",
         media_type="application/octet-stream",
@@ -1663,9 +1679,26 @@ def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomica
         "payload": {"media_type": "application/octet-stream"},
     }
 
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("bytes subclass indexing override must not be invoked")
+
+        def __iter__(self):
+            raise AssertionError("bytes subclass iterator must not be invoked")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not be invoked")
+
     # Repeated-byte payloads prove that the high-level builder creates unique
     # digest/length parts without relying on random or compressible fixture data.
-    artifact_payload = b"x" * 1_000_000
+    expected_artifact_payload = b"x" * 1_000_000
+    artifact_payload = HostileBytes(expected_artifact_payload)
     appended_artifact = store.append_artifact_payload_v3(
         artifact,
         artifact_payload,
@@ -1722,7 +1755,7 @@ def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomica
     assert reader.load_artifact_payload(
         appended_artifact.object_sha256,
         commit_sha=final_commit,
-    ) == artifact_payload
+    ) == expected_artifact_payload
     assert reader.load_interaction_transcript(
         appended_interaction.object_sha256,
         commit_sha=final_commit,
