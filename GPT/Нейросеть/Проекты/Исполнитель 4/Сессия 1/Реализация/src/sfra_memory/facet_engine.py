@@ -497,6 +497,7 @@ def validate_facet_assignment(
     taxonomy: Mapping[str, Any],
     *,
     existing_assignments: Iterable[Mapping[str, Any]] = (),
+    allow_proposal_continuation: bool = False,
 ) -> None:
     """Validate an assignment against one exact taxonomy version."""
     assignment = _mapping(assignment, "assignment")
@@ -540,6 +541,15 @@ def validate_facet_assignment(
             raise FacetValidationError("review outcome must match the assignment state")
     elif state == "proposed" and review is not None:
         raise FacetValidationError("proposed assignments must not carry a review decision")
+    elif (
+        state == "proposed"
+        and assignment.get("supersedes") is not None
+        and not allow_proposal_continuation
+    ):
+        # V1/V2 must not silently adopt the V3 append-only successor protocol.
+        # Candidate V3 opts in explicitly, then validates the exact predecessor
+        # and unique lineage edge before committing the new EventRecord.
+        raise FacetValidationError("proposed assignments cannot carry a supersedes predecessor")
     elif state == "superseded" and not assignment.get("supersedes"):
         raise FacetValidationError("superseded assignments must reference the prior assignment")
 
