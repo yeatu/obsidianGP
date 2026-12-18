@@ -945,7 +945,7 @@ def filter_candidates_by_facets(
     taxonomy: Mapping[str, Any] | None = None,
     include_descendants: bool = False,
     validated_successor_assignment_ids: Iterable[str] = (),
-    taxonomy_compatible_assignment_ids: Iterable[str] = (),
+    taxonomy_compatible_assignment_ids: Iterable[str] | None = None,
     as_of: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Filter materialized facet assignments at one half-open valid-time instant."""
@@ -964,14 +964,19 @@ def filter_candidates_by_facets(
     validated_successors = frozenset(validated_successor_assignment_ids)
     if any(not isinstance(item, str) or not item for item in validated_successors):
         raise ValueError("validated successor assignment IDs contain an invalid value")
-    if (
-        isinstance(taxonomy_compatible_assignment_ids, (str, bytes))
-        or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
-    ):
-        raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
-    taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
-        raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
+    if taxonomy_compatible_assignment_ids is None:
+        # None means a legacy Reader path has no EventLedger compatibility
+        # inventory, so preserve exact taxonomy ID/version matching.
+        taxonomy_compatible = None
+    else:
+        if (
+            isinstance(taxonomy_compatible_assignment_ids, (str, bytes))
+            or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
+        ):
+            raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
+        taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
+        if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
+            raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
@@ -1060,11 +1065,14 @@ def filter_candidates_by_facets(
             and _assignment_is_valid_at(item, as_of_instant)
             and (
                 taxonomy is None
-                or item.get("assignment_id") in taxonomy_compatible
                 or (
-                    isinstance(item.get("taxonomy"), Mapping)
-                    and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
-                    and item["taxonomy"].get("version") == taxonomy.get("version")
+                    item.get("assignment_id") in taxonomy_compatible
+                    if taxonomy_compatible is not None
+                    else (
+                        isinstance(item.get("taxonomy"), Mapping)
+                        and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
+                        and item["taxonomy"].get("version") == taxonomy.get("version")
+                    )
                 )
             )
             and ("value" not in query or item.get("value") == wanted_value)
