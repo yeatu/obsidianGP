@@ -1395,7 +1395,7 @@ def test_v3_high_level_interaction_bounds_nested_mapping_before_value_lookup(mon
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 23)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 22)
 
     class GuardedMapping(Mapping):
         def __init__(self) -> None:
