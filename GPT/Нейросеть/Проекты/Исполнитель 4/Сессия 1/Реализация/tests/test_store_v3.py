@@ -17071,6 +17071,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
     original_read_file = raw_read_file
     assignment_object_reads: list[str] = []
     all_exact_reads: list[str] = []
+    invocation_budgets = []
 
     def budgeted_exact_read(
         commit_sha,
@@ -17084,6 +17085,8 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
             assignment_object_reads.append(path)
         tree_get_budget.consume()
         if request_budget is not None:
+            if not invocation_budgets or invocation_budgets[0] is not request_budget:
+                invocation_budgets.append(request_budget)
             request_budget.consume()
         return original_read_file(commit_sha, path)
 
