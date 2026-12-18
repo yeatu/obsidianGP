@@ -1033,8 +1033,8 @@ def _iter_candidate_v3_interaction_entries_json(
     def changed_array() -> None:
         if array_mutation_error is not None:
             raise MemoryStoreError(array_mutation_error)
-        raise CanonicalizationError(
-            "interaction entries changed size during bounded serialization"
+        raise _CanonicalJSONContainerMutationError(
+            "interaction entries changed during bounded serialization"
         )
 
     yield emit(b"[")
