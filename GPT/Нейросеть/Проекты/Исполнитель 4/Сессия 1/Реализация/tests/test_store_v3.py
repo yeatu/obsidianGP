@@ -7188,7 +7188,9 @@ def test_v3_payload_preparation_normalizes_string_subclass_paths_before_duplicat
             supplied={},
             additional_objects=additional,
         )
-    assert additional.lookups == [additional.first]
+    assert len(additional.lookups) == 1
+    assert type(additional.lookups[0]) is str
+    assert additional.lookups[0] == path_text
 
 
 def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):
@@ -16959,7 +16961,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
         port,
         port.head,
         page_size=4,
-        max_api_gets=6000,
+        max_api_gets=4096,
     )
 
     assert audit.complete is True
