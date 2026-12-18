@@ -4,6 +4,7 @@ from sfra_memory.facet_engine import (
     FacetValidationError,
     facet_descendants,
     filter_candidates_by_facets,
+    validate_assignment_reopen_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -737,6 +738,52 @@ def test_proposed_assignment_continuation_requires_explicit_capability() -> None
         taxonomy(),
         allow_proposal_continuation=True,
     )
+
+    cardinality_one = taxonomy()
+    cardinality_one["facets"][0]["cardinality"] = "one"
+    cardinality_one["facets"][0]["values"].append(
+        {"value_id": "organisation", "label": "Organisation"}
+    )
+    predecessor = assignment(state="proposed", value="person")
+    predecessor_id = "sha256:" + "c" * 64
+    predecessor["assignment_id"] = predecessor_id
+    successor = assignment(state="proposed", value="organisation")
+    successor["assignment_id"] = "sha256:" + "d" * 64
+    successor["supersedes"] = predecessor_id
+
+    # The structural validator exempts only the exact predecessor named by
+    # the explicit capability. The specialised reopen validator still owns
+    # the decision about whether that predecessor can be changed.
+    validate_facet_assignment(
+        successor,
+        cardinality_one,
+        existing_assignments=[predecessor],
+        allow_proposal_continuation=True,
+    )
+    with pytest.raises(
+        FacetValidationError,
+        match="successor proposal cannot change an active cardinality-one value",
+    ):
+        validate_assignment_reopen_transition(
+            successor,
+            [predecessor],
+            actor_type="assistant",
+            actor_id="synthetic-model",
+            event_created_at=successor["created_at"],
+        )
+
+    unrelated_active = assignment(state="proposed", value="person")
+    unrelated_active["assignment_id"] = "sha256:" + "e" * 64
+    with pytest.raises(
+        FacetValidationError,
+        match="single-cardinality facet already has a different active value",
+    ):
+        validate_facet_assignment(
+            successor,
+            cardinality_one,
+            existing_assignments=[unrelated_active],
+            allow_proposal_continuation=True,
+        )
 
     with pytest.raises(FacetValidationError, match="proposal-continuation marker must be boolean"):
         validate_facet_assignment(
