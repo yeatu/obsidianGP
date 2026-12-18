@@ -1117,31 +1117,28 @@ def append_record_v3(
                     )
                 try:
                     if isinstance(additional_objects, dict):
-                        # Bypass a dict subclass's caller-controlled __len__.
+                        # Read builtin storage directly, never a dict
+                        # subclass's caller-controlled __len__. If builtin
+                        # storage is empty, inspect one iterator key because a
+                        # subclass may expose virtual entries.
                         has_additional_objects = dict.__len__(additional_objects) > 0
                         if (
                             not has_additional_objects
                             and type(additional_objects) is not dict
                         ):
-                            # A subclass can expose virtual keys or report a
-                            # positive length despite empty builtin storage.
-                            has_additional_objects = len(additional_objects) > 0
-                            if not has_additional_objects:
-                                iterator = iter(additional_objects)
-                                sentinel = object()
-                                has_additional_objects = (
-                                    next(iterator, sentinel) is not sentinel
-                                )
-                    else:
-                        # A positive reported length is enough to reject. If a
-                        # Mapping reports zero, inspect one key as it may lie.
-                        has_additional_objects = len(additional_objects) > 0
-                        if not has_additional_objects:
                             iterator = iter(additional_objects)
                             sentinel = object()
                             has_additional_objects = (
                                 next(iterator, sentinel) is not sentinel
                             )
+                    else:
+                        # Mapping.__len__ is caller code and is not needed to
+                        # reject a forbidden payload. Inspect at most one key.
+                        iterator = iter(additional_objects)
+                        sentinel = object()
+                        has_additional_objects = (
+                            next(iterator, sentinel) is not sentinel
+                        )
                 except Exception:
                     raise MemoryStoreError(
                         "additional payload object mapping could not be enumerated safely"

@@ -7823,7 +7823,7 @@ def test_v3_streaming_encoder_preserves_custom_size_limit_error() -> None:
         "custom_mapping",
         "dict_subclass",
         "dict_subclass_virtual_iterator",
-        "custom_mapping_overreported_length",
+        "custom_mapping_hostile_len",
     ],
 )
 def test_v3_non_payload_append_rejects_underreported_additional_objects(
@@ -7859,7 +7859,7 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
             self.looked_up: list[str] = []
 
         def __len__(self) -> int:
-            return 0
+            raise AssertionError("dict subclass __len__ must not be called")
 
         def __iter__(self):
             self.iterated += 1
@@ -7875,11 +7875,11 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
             self.looked_up: list[str] = []
 
         def __len__(self) -> int:
-            return 1
+            raise AssertionError("non-dict Mapping __len__ must not be called")
 
         def __iter__(self):
             self.iterated += 1
-            return iter(())
+            yield "memory/v1/artifacts/chunks/ignored.bin"
 
         def __getitem__(self, key: str) -> bytes:
             self.looked_up.append(key)
@@ -7928,11 +7928,12 @@ def test_v3_non_payload_append_rejects_underreported_additional_objects(
             additional_objects=additional,
         )
 
-    if mapping_kind in {"custom_mapping", "dict_subclass_virtual_iterator"}:
+    if mapping_kind in {
+        "custom_mapping",
+        "dict_subclass_virtual_iterator",
+        "custom_mapping_hostile_len",
+    }:
         assert additional.iterated == 1
-        assert additional.looked_up == []
-    elif mapping_kind == "custom_mapping_overreported_length":
-        assert additional.iterated == 0
         assert additional.looked_up == []
     assert port.head == original_head
     assert port.commits == original_commits
