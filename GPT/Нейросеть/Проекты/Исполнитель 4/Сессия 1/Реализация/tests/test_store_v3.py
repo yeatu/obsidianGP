@@ -11789,7 +11789,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="successor proposal cannot change an active cardinality-one value during an overlapping validity window",
+        match="candidate facet-assignment lineage replay failed: single-cardinality facet already has a different active value during an overlapping validity window",
     ):
         store.propose_taxonomy_v3(
             proposal,
