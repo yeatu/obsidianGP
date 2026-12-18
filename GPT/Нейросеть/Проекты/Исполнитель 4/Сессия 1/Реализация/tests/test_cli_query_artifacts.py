@@ -81,11 +81,13 @@ def test_query_artifacts_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "--facet", '{"facet_id":"artifact.kind","value":"artifact.kind.b1_context_pack"}',
         "--state", "proposed",
         "--include-descendants",
+        "--as-of", "2026-12-10T00:00:00+00:00",
     ]) == 0
 
     output = capsys.readouterr()
     report = json.loads(output.out)
     assert report["memory_commit_sha"] == "b" * 40
+    assert report["as_of"] == "2026-12-10T00:00:00Z"
     assert report["match_count"] == 1
     assert report["artifacts"][0]["artifact_kind"] == "b1_context_pack"
     assert report["artifacts"][0]["facet_assignments"][0]["state"] == "proposed"
@@ -94,6 +96,7 @@ def test_query_artifacts_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
     assert report["node_ids_included"] is False
     assert observed["branch"] == "sfra-memory"
     assert observed["query"]["commit_sha"] == "b" * 40
+    assert observed["query"]["as_of"] == "2026-12-10T00:00:00Z"
     assert observed["query"]["states"] == ("proposed",)
     assert observed["query"]["include_descendants"] is True
     assert observed["query"]["required_facets"] == [{
