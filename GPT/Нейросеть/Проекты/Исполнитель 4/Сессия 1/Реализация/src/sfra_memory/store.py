@@ -409,7 +409,10 @@ def _copy_bounded_json_value(
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     charge(1)
                     if not is_builtin_dict:
-                        child = item[key]
+                        # Use the same normalized builtin key that is emitted
+                        # into the copied JSON mapping. Do not re-enter a
+                        # caller-owned str subclass during value lookup.
+                        child = item[canonical_key]
                     copied[canonical_key] = copy_item(child, depth + 1)
                     member_index += 1
             finally:
