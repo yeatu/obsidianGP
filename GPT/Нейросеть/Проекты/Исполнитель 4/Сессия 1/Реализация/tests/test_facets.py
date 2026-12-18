@@ -570,6 +570,34 @@ def test_taxonomy_version_continuity_rejects_boolean_parent_version():
         )
 
 
+def test_taxonomy_identity_change_is_not_version_continuity_at_same_version():
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_facet_taxonomy_continuity,
+    )
+
+    previous = taxonomy(status="active")
+    current = {
+        **previous,
+        "taxonomy_id": "other",
+        "status": "review",
+    }
+    assert current["version"] == previous["version"]
+
+    with pytest.raises(
+        FacetValidationError,
+        match="assignment taxonomy continuity identity is invalid",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
 def test_assignment_lineage_rejects_boolean_current_taxonomy_version():
     from sfra_memory.facet_engine import (
         FacetValidationError,
