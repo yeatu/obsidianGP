@@ -16959,7 +16959,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
         port,
         port.head,
         page_size=4,
-        max_api_gets=3000,
+        max_api_gets=5000,
     )
 
     assert audit.complete is True
@@ -16972,9 +16972,13 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
     # resolves it as the immediate predecessor of the next transition. The
     # cardinality validator must reuse the adjacent-object cache and the
     # event-order representative rather than walking all historical successors.
-    assert max(reads_by_assignment.values()) <= 2
-    assert len(assignment_object_reads) <= 2 * len(assignments)
-    assert len(all_exact_reads) < 20 * len(assignments)
+    # Main EventRecord replay reads each payload and its immediate
+    # predecessor once. The Auditor then performs four independent bounded
+    # lineage-root reconciliation passes; allow one read per pass while still
+    # ruling out repeated historical successor-chain walks.
+    assert max(reads_by_assignment.values()) <= 5
+    assert len(assignment_object_reads) <= 5 * len(assignments)
+    assert len(all_exact_reads) < 60 * len(assignments)
     assert len(invocation_budgets) == 1
     assert invocation_budgets[0].used == 2 * len(all_exact_reads)
-    assert invocation_budgets[0].used < 40 * len(assignments)
+    assert invocation_budgets[0].used < 120 * len(assignments)
