@@ -1332,6 +1332,141 @@ def test_v3_high_level_record_rejects_duplicate_canonical_str_subclass_keys() ->
     assert len(port.snapshots) == 1
 
 
+def test_v3_direct_record_looks_up_custom_values_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined key hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined key inequality must not run")
+
+    base_record = sample_interaction(content="synthetic V3 direct mapping lookup")
+
+    class HostileRecord(Mapping):
+        def __iter__(self):
+            for key in base_record:
+                yield HostileKey(key)
+
+        def __len__(self) -> int:
+            return len(base_record)
+
+        def __getitem__(self, key):
+            assert type(key) is str, "V3 record lookup must receive a builtin key"
+            return base_record[key]
+
+    port = _candidate_port()
+    result = MemoryStore(port).append_record_v3(
+        HostileRecord(),
+        record_kind="interaction_record",
+        event_id="store-v3-canonical-record-key-lookup",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=base_record["created_at"],
+        target_type="interaction",
+    )
+
+    assert result.commit_sha == port.head
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["record_kind"] == "interaction_record"
+
+
+def test_v3_high_level_interaction_looks_up_custom_values_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined key hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined key inequality must not run")
+
+    base_record = sample_interaction(content="synthetic V3 high-level mapping lookup")
+
+    class HostileRecord(Mapping):
+        def __iter__(self):
+            for key in base_record:
+                yield HostileKey(key)
+
+        def __len__(self) -> int:
+            return len(base_record)
+
+        def __getitem__(self, key):
+            assert type(key) is str, "V3 high-level lookup must receive a builtin key"
+            return base_record[key]
+
+    port = _candidate_port()
+    result = MemoryStore(port).append_interaction_record_v3(
+        HostileRecord(),
+        event_id="store-v3-high-level-canonical-key-lookup",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=base_record["created_at"],
+    )
+
+    assert result.commit_sha == port.head
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["record_kind"] == "interaction_record"
+
+
+def test_v3_payload_preparation_looks_up_custom_chunks_with_builtin_paths() -> None:
+    from collections.abc import Mapping
+
+    record, additional = _chunked_interaction()
+    original_paths = tuple(additional)
+    assert original_paths
+
+    class HostilePath(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined path hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined path equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined path inequality must not run")
+
+    class HostilePathMapping(Mapping):
+        def __iter__(self):
+            for path in original_paths:
+                yield HostilePath(path)
+
+        def __len__(self) -> int:
+            return len(original_paths)
+
+        def __getitem__(self, key):
+            assert type(key) is str, "payload lookup must receive a builtin canonical path"
+            return additional[key]
+
+    port = _candidate_port()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-canonical-additional-path-lookup",
+            record,
+            HostilePathMapping(),
+        )
+    )
+
+    assert result.commit_sha == port.head
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    restored = MemoryReader(port).load_interaction_transcript(
+        result.object_sha256,
+        commit_sha=result.commit_sha,
+    )
+    reconstructed = b"".join(
+        port.snapshots[result.commit_sha][part["path"]]
+        for part in stored["transcript_payload"]["parts"]
+    )
+    assert restored == json.loads(reconstructed)
+
+
 def test_v3_direct_record_rejects_duplicate_canonical_str_subclass_keys() -> None:
     class UntrustedKey(str):
         def __hash__(self):
@@ -7163,7 +7298,9 @@ def test_v3_payload_preparation_normalizes_string_subclass_paths_before_duplicat
             supplied={},
             additional_objects=additional,
         )
-    assert additional.lookups == [additional.first]
+    assert len(additional.lookups) == 1
+    assert type(additional.lookups[0]) is str
+    assert additional.lookups[0] == path_text
 
 
 def test_v3_streaming_encoder_preflights_object_member_count_before_keys_materialization(monkeypatch):

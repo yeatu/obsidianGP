@@ -986,7 +986,7 @@ def _copy_v3_high_level_record_mapping(
             if minimum_object_bytes > MAX_BLOB_BYTES:
                 raise MemoryStoreError("record exceeds the single-object size limit")
             if not is_builtin_dict:
-                item_value = record[key]
+                item_value = record[canonical_key]
             copied[canonical_key] = item_value
     except MemoryStoreError:
         raise
