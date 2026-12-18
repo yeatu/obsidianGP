@@ -293,6 +293,37 @@ def test_facet_filter_normalizes_hostile_query_values_to_builtin_scalars() -> No
     ) == [candidate]
 
 
+def test_facet_filter_normalizes_mode_states_and_lineage_id_strings() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined option hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined option equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined option inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined option stringification must not run")
+
+    candidate_assignment = assignment()
+    candidate_id = candidate_assignment["assignment_id"]
+    candidate = {
+        "id": "builtin-option-normalization",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        mode=HostileString("all"),
+        states=[HostileString("confirmed")],
+        validated_successor_assignment_ids=[HostileString(candidate_id)],
+        taxonomy_compatible_assignment_ids=[HostileString(candidate_id)],
+    ) == [candidate]
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()

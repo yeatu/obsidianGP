@@ -1064,6 +1064,36 @@ def _normalize_facet_filter_queries(values: Any, label: str) -> list[dict[str, A
     return normalized
 
 
+def _normalize_facet_filter_string_values(
+    values: Any,
+    *,
+    label: str,
+    invalid_values_message: str,
+    maximum_items: int,
+) -> list[str]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+        raise ValueError(f"{label} must be an iterable")
+    try:
+        iterator = iter(values)
+    except Exception:
+        raise ValueError(f"{label} could not be enumerated safely") from None
+
+    normalized: list[str] = []
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} could not be enumerated safely") from None
+        if len(normalized) >= maximum_items:
+            raise ValueError(f"{label} exceeds the configured item-count limit")
+        if not isinstance(item, str) or not item:
+            raise ValueError(invalid_values_message)
+        normalized.append(str.__str__(item))
+    return normalized
+
+
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
@@ -1080,34 +1110,46 @@ def filter_candidates_by_facets(
     """Filter materialized facet assignments at one half-open valid-time instant."""
     resolved_as_of = normalize_facet_as_of(as_of)
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
+    if not isinstance(mode, str):
+        raise ValueError("mode must be 'all' or 'any'")
+    mode = str.__str__(mode)
     if mode not in {"all", "any"}:
         raise ValueError("mode must be 'all' or 'any'")
     required = _normalize_facet_filter_queries(required, "required facet filters")
     exclude = _normalize_facet_filter_queries(exclude, "excluded facet filters")
-    allowed_states = set(states)
+    if isinstance(states, (str, bytes)) or not isinstance(states, Sequence):
+        raise ValueError("states contains an unsupported assignment status")
+    allowed_states = set(
+        _normalize_facet_filter_string_values(
+            states,
+            label="states",
+            invalid_values_message="states contains an unsupported assignment status",
+            maximum_items=128,
+        )
+    )
     if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
         raise ValueError("states contains an unsupported assignment status")
-    if (
-        isinstance(validated_successor_assignment_ids, (str, bytes))
-        or not isinstance(validated_successor_assignment_ids, Iterable)
-    ):
-        raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = frozenset(
+        _normalize_facet_filter_string_values(
+            validated_successor_assignment_ids,
+            label="validated successor assignment IDs",
+            invalid_values_message="validated successor assignment IDs contain an invalid value",
+            maximum_items=5_000,
+        )
+    )
     if taxonomy_compatible_assignment_ids is None:
         # None means a legacy Reader path has no EventLedger compatibility
         # inventory, so preserve exact taxonomy ID/version matching.
         taxonomy_compatible = None
     else:
-        if (
-            isinstance(taxonomy_compatible_assignment_ids, (str, bytes))
-            or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
-        ):
-            raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
-        taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
-        if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
-            raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
+        taxonomy_compatible = frozenset(
+            _normalize_facet_filter_string_values(
+                taxonomy_compatible_assignment_ids,
+                label="taxonomy-compatible assignment IDs",
+                invalid_values_message="taxonomy-compatible assignment IDs contain an invalid value",
+                maximum_items=5_000,
+            )
+        )
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
