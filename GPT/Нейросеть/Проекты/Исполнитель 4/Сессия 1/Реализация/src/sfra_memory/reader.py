@@ -2309,6 +2309,7 @@ class MemoryReader:
                     assignment,
                     event_time_taxonomy,
                     existing_assignments=cardinality_context,
+                    allow_proposal_continuation=provenance["supports_reopen"] is True,
                 )
             except (FacetValidationError, FacetAssignmentLineageError):
                 raise MemoryReadError(
