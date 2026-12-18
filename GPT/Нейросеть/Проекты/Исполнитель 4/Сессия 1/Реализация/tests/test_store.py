@@ -1977,6 +1977,170 @@ def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
 
 
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_bound_caller_controlled_record_mappings(monkeypatch, writer_version: str) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    base_record = sample_interaction()
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated_keys = []
+            self.read_keys = []
+
+        def __iter__(self):
+            for key in (*base_record.keys(), "overflow"):
+                self.iterated_keys.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return base_record[key] if key in base_record else "ignored"
+
+    record = OversizedRecord()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": record,
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-bounded-record-mapping",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+    }
+
+    with pytest.raises(ValueError, match="record exceeds the configured object member-count limit"):
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert record.iterated_keys == list(base_record)[:4]
+    assert record.read_keys == list(base_record)[:3]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_bound_caller_controlled_additional_object_mappings(monkeypatch, writer_version: str) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    payload = b"synthetic bounded mapping payload"
+    payload_digest = content_digest(payload).split(":", 1)[1]
+    paths = [
+        f"memory/v1/interactions/chunks/{payload_digest}.bin",
+        f"memory/v1/interactions/chunks/{'1' * 64}.bin",
+        f"memory/v1/interactions/chunks/{'2' * 64}.bin",
+        f"memory/v1/interactions/chunks/{'3' * 64}.bin",
+    ]
+
+    class OversizedAdditionalObjects(Mapping):
+        def __init__(self):
+            self.iterated_paths = []
+            self.read_paths = []
+
+        def __iter__(self):
+            for path in paths:
+                self.iterated_paths.append(path)
+                yield path
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, path):
+            self.read_paths.append(path)
+            return payload
+
+    additional = OversizedAdditionalObjects()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-bounded-additional-object-mapping",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional,
+    }
+
+    with pytest.raises(ValueError, match="additional objects exceeds the configured object member-count limit"):
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert additional.iterated_paths == paths[:4]
+    assert additional.read_paths == paths[:3]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_reject_duplicate_serialized_additional_object_keys(writer_version: str) -> None:
+    from collections.abc import Mapping
+
+    class AdversarialPath(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    payload = b"synthetic duplicate-path payload"
+    digest = content_digest(payload).split(":", 1)[1]
+    path_text = f"memory/v1/interactions/chunks/{digest}.bin"
+    first = AdversarialPath(path_text)
+    second = AdversarialPath(path_text)
+
+    class DuplicatePathMapping(Mapping):
+        def __init__(self):
+            self.read_keys = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    additional = DuplicatePathMapping()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-duplicate-serialized-additional-paths",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional,
+    }
+
+    with pytest.raises(ValueError, match="additional objects contains a non-string or duplicate key"):
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert additional.read_keys == [first]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v2_writer_chunks_and_verifies_large_interaction_transcripts():
     port = make_v2_fake_port()
     record = sample_interaction("transcript-" + ("x" * 600_000))
