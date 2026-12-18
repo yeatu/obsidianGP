@@ -51,6 +51,8 @@ def _query_result(memory_sha="b" * 40, as_of="2026-12-10T00:00:00Z"):
                     "state": "proposed",
                     "origin": "rule",
                     "confidence": 0.99,
+                    "valid_from": "2026-12-09T12:00:00+03:00",
+                    "valid_until": None,
                     "evidence": [{"note": "private evidence"}],
                 }],
             },
@@ -64,6 +66,8 @@ def _query_result(memory_sha="b" * 40, as_of="2026-12-10T00:00:00Z"):
                     "state": "proposed",
                     "origin": "rule",
                     "confidence": 0.8,
+                    "valid_from": "2026-12-09T12:00:00Z",
+                    "valid_until": "2026-12-11T12:00:00Z",
                     "evidence": [{"note": "private interaction evidence"}],
                 }],
                 "record": {
@@ -108,6 +112,8 @@ def _query_result(memory_sha="b" * 40, as_of="2026-12-10T00:00:00Z"):
                     "value": "artifact.kind.b1_context_pack",
                     "state": "proposed",
                     "origin": "rule",
+                    "valid_from": None,
+                    "valid_until": None,
                     "evidence": [{"note": "private artifact evidence"}],
                 }],
             },
@@ -173,9 +179,15 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
         "knowledge", "interactions", "artifacts"
     ]
     assert report["results"][0]["body_metadata"]["label"] == "Synthetic knowledge label"
+    assert report["results"][0]["facet_assignments"][0]["valid_from"] == "2026-12-09T12:00:00+03:00"
+    assert report["results"][0]["facet_assignments"][0]["valid_until"] is None
     assert report["results"][1]["capture_mode"] == "full_transcript"
     assert report["results"][1]["facet_assignments"][0]["value"] == "interaction.kind.retrieval"
+    assert report["results"][1]["facet_assignments"][0]["valid_from"] == "2026-12-09T12:00:00Z"
+    assert report["results"][1]["facet_assignments"][0]["valid_until"] == "2026-12-11T12:00:00Z"
     assert report["results"][2]["artifact_kind"] == "b1_context_pack"
+    assert report["results"][2]["facet_assignments"][0]["valid_from"] is None
+    assert report["results"][2]["facet_assignments"][0]["valid_until"] is None
     assert observed["branch"] == "sfra-memory"
     assert observed["query"]["commit_sha"] == "b" * 40
     assert observed["query"]["as_of"] == "2026-12-10T00:00:00Z"
