@@ -1581,6 +1581,7 @@ class MemoryStore:
                 assignment,
                 taxonomy,
                 existing_assignments=(),
+                allow_proposal_continuation=allow_proposal_continuation,
             )
             target = assignment.get("target")
             if (
