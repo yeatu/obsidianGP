@@ -184,9 +184,12 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.source_sha }}
           path: source-checkout
           persist-credentials: false
+          # Cone mode also checks out files at the repository root and in
+          # ancestor directories. The authorization is limited to ГП/,
+          # so use an anchored non-cone pattern for this source checkout.
           sparse-checkout: |
-            ГП/
-          sparse-checkout-cone-mode: true
+            /ГП/
+          sparse-checkout-cone-mode: false
 
       - name: Verify pinned code and source checkouts
         shell: bash
@@ -224,11 +227,13 @@ jobs:
           test -d "source-checkout/ГП"
           test ! -L "source-checkout/ГП"
           test ! -e "source-checkout/sfra-state"
-          test ! -e "source-checkout/GPT"
-          test ! -e "source-checkout/.github"
-          test ! -e "source-checkout/SFRA_TEST"
+          source_sparse_paths="$(git -C source-checkout sparse-checkout list)"
+          test "$source_sparse_paths" = "/ГП/"
+          unexpected_source_entries="$(find source-checkout -mindepth 1 -maxdepth 1 ! -name .git ! -name ГП -print -quit)"
+          test -z "$unexpected_source_entries"
           echo "SOURCE_SCOPE_AND_STATE_EXCLUSION=PASSED"
           echo "SOURCE_SPARSE_ALLOWLIST=PASSED"
+          echo "SOURCE_ROOT_ISOLATION=PASSED"
           test -z "$(git -C source-checkout status --porcelain --untracked-files=all)"
           echo "SOURCE_CLEAN_TREE=PASSED"
           echo "PINNED_READ_ONLY_CHECKOUTS=PASSED"
