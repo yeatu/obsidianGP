@@ -206,6 +206,93 @@ def test_filter_uses_confirmed_assignments_and_supports_hierarchy_and_exclusion(
 
 
 
+def test_facet_filter_normalizes_inconsistent_custom_query_mappings() -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined query-key hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined query-key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined query-key inequality must not run")
+
+    class InconsistentQuery(Mapping):
+        def __iter__(self):
+            yield HostileKey("facet_id")
+            yield HostileKey("value")
+
+        def __len__(self):
+            raise AssertionError("caller-defined query length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return {"facet_id": "subject", "value": "organization"}[key]
+
+        def get(self, key, default=None):
+            # The old filter used .get() and could observe a different value
+            # from the one returned by the Mapping's canonical-key lookup.
+            return {"facet_id": "subject", "value": "person"}.get(key, default)
+
+        def __contains__(self, key):
+            return True
+
+    candidate = {
+        "id": "canonical-query-value",
+        "facet_assignments": [assignment()],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [InconsistentQuery()],
+    ) == []
+
+
+def test_facet_filter_normalizes_hostile_query_values_to_builtin_scalars() -> None:
+    from collections.abc import Mapping
+
+    class HostileValue(str):
+        def __eq__(self, other):
+            raise AssertionError("caller-defined facet-value equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined facet-value inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined facet-value stringification must not run")
+
+    class HostileQuery(Mapping):
+        def __iter__(self):
+            yield "facet_id"
+            yield "value"
+
+        def __len__(self):
+            raise AssertionError("caller-defined query length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return {
+                "facet_id": "subject",
+                "value": HostileValue("person"),
+            }[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined query .get() must not run")
+
+        def __contains__(self, *_args):
+            raise AssertionError("caller-defined query membership must not run")
+
+    candidate = {
+        "id": "builtin-query-value",
+        "facet_assignments": [assignment()],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [HostileQuery()],
+    ) == [candidate]
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()

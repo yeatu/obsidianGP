@@ -936,6 +936,134 @@ def effective_facet_assignments(
     ]
 
 
+_MAX_FACET_QUERY_FILTERS = 128
+
+
+def _copy_facet_filter_mapping(
+    value: Any,
+    *,
+    label: str,
+    allowed_keys: frozenset[str],
+    required_keys: frozenset[str],
+) -> dict[str, Any]:
+    """Copy a tiny query Mapping using normalized builtin keys only."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+
+    is_builtin_dict = isinstance(value, dict)
+    try:
+        iterator = iter(dict.items(value) if is_builtin_dict else value)
+    except Exception:
+        raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+    copied: dict[str, Any] = {}
+    while True:
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+        if is_builtin_dict:
+            key, item_value = entry
+        else:
+            key, item_value = entry, None
+        if not isinstance(key, str):
+            raise ValueError(f"{label} contains a non-string key")
+        canonical_key = str.__str__(key)
+        if canonical_key not in allowed_keys or canonical_key in copied:
+            raise ValueError(f"{label} contains an unknown or duplicate key")
+        if not is_builtin_dict:
+            try:
+                # The public Mapping contract is keyed by the normalized field
+                # name. Never use a caller-owned str subclass for value lookup.
+                item_value = value[canonical_key]
+            except Exception:
+                raise ValueError(f"{label} mapping lookup failed safely") from None
+        copied[canonical_key] = item_value
+        if len(copied) > len(allowed_keys):
+            raise ValueError(f"{label} exceeds the supported field count")
+
+    if not required_keys.issubset(copied):
+        raise ValueError(f"{label} is missing a required field")
+    return copied
+
+
+def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
+    """Convert supported query scalars to builtin immutable JSON values."""
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    raise ValueError(f"{label} must be a scalar facet value")
+
+
+def _normalize_facet_filter_value(value: Any, label: str) -> Any:
+    if isinstance(value, Mapping):
+        interval = _copy_facet_filter_mapping(
+            value,
+            label=label,
+            allowed_keys=frozenset({"start", "end"}),
+            required_keys=frozenset({"start", "end"}),
+        )
+        return {
+            key: _normalize_facet_filter_scalar(item, f"{label}.{key}")
+            for key, item in interval.items()
+        }
+    return _normalize_facet_filter_scalar(value, label)
+
+
+def _normalize_facet_filter_query(query: Any, label: str) -> dict[str, Any]:
+    copied = _copy_facet_filter_mapping(
+        query,
+        label=label,
+        allowed_keys=frozenset({"facet_id", "value"}),
+        required_keys=frozenset({"facet_id"}),
+    )
+    facet_id = copied["facet_id"]
+    if not isinstance(facet_id, str):
+        raise ValueError(f"{label}.facet_id must be a non-empty string")
+    facet_id = str.__str__(facet_id)
+    if not facet_id:
+        raise ValueError(f"{label}.facet_id must be a non-empty string")
+    copied["facet_id"] = facet_id
+    if "value" in copied:
+        copied["value"] = _normalize_facet_filter_value(
+            copied["value"],
+            f"{label}.value",
+        )
+    return copied
+
+
+def _normalize_facet_filter_queries(values: Any, label: str) -> list[dict[str, Any]]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError(f"{label} must be a sequence")
+    try:
+        iterator = iter(values)
+    except Exception:
+        raise ValueError(f"{label} sequence could not be enumerated safely") from None
+
+    normalized: list[dict[str, Any]] = []
+    while True:
+        try:
+            query = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} sequence could not be enumerated safely") from None
+        if len(normalized) >= _MAX_FACET_QUERY_FILTERS:
+            raise ValueError(f"{label} exceeds the configured filter-count limit")
+        normalized.append(
+            _normalize_facet_filter_query(query, f"{label}[{len(normalized)}]")
+        )
+    return normalized
+
+
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
@@ -954,6 +1082,8 @@ def filter_candidates_by_facets(
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if mode not in {"all", "any"}:
         raise ValueError("mode must be 'all' or 'any'")
+    required = _normalize_facet_filter_queries(required, "required facet filters")
+    exclude = _normalize_facet_filter_queries(exclude, "excluded facet filters")
     allowed_states = set(states)
     if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
         raise ValueError("states contains an unsupported assignment status")
