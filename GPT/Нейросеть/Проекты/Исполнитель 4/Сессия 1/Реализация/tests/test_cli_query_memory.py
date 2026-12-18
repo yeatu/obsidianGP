@@ -310,3 +310,30 @@ def test_query_memory_cli_rejects_result_from_different_memory_commit(monkeypatc
     output = capsys.readouterr()
     assert "SFRA_MEMORY_COMBINED_QUERY_FAILED" in output.err
     assert output.out == ""
+
+
+def test_cli_assignment_validity_projection_preserves_offsets_and_rejects_bad_windows():
+    import pytest
+
+    projected = {}
+    assignment = {
+        "valid_from": "2026-12-09T12:00:00.000001+03:00",
+        "valid_until": None,
+    }
+    cli._project_assignment_validity(assignment, projected)
+    assert projected == assignment
+
+    with pytest.raises(ValueError):
+        cli._project_assignment_validity(
+            {"valid_from": "2026-12-09T12:00:00", "valid_until": None},
+            {},
+        )
+
+    with pytest.raises(ValueError, match="inverted"):
+        cli._project_assignment_validity(
+            {
+                "valid_from": "2026-12-09T12:00:00.000001+03:00",
+                "valid_until": "2026-12-09T09:00:00.000000Z",
+            },
+            {},
+        )
