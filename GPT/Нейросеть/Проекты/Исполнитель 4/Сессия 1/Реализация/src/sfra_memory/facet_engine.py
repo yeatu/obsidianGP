@@ -1059,11 +1059,11 @@ def filter_candidates_by_facets(
             and item.get("state") in allowed_states
             and _assignment_is_valid_at(item, as_of_instant)
             and (
-                taxonomy is None
-                or (
-                    item.get("assignment_id") in taxonomy_compatible
-                    if taxonomy_compatible is not None
-                    else (
+                item.get("assignment_id") in taxonomy_compatible
+                if taxonomy_compatible is not None
+                else (
+                    taxonomy is None
+                    or (
                         isinstance(item.get("taxonomy"), Mapping)
                         and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
                         and item["taxonomy"].get("version") == taxonomy.get("version")
