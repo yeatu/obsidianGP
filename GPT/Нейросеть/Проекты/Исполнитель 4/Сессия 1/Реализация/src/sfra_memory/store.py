@@ -3902,3 +3902,31 @@ class MemoryStore:
             actor_id=actor_id,
             created_at=created_at,
         )
+
+
+    def activate_taxonomy_v3(
+        self,
+        *,
+        taxonomy_id: str,
+        version: int,
+        reviewer: str,
+        reviewed_at: str,
+        event_id: str,
+        actor_type: str = "user",
+        actor_id: str | None = None,
+        created_at: str,
+    ) -> AppendResult:
+        """Activate the exact current V3 review snapshot on a synthetic candidate store."""
+        from .event_ledger_v3_store import activate_taxonomy_v3
+
+        return activate_taxonomy_v3(
+            self,
+            taxonomy_id=taxonomy_id,
+            version=version,
+            reviewer=reviewer,
+            reviewed_at=reviewed_at,
+            event_id=event_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            created_at=created_at,
+        )
