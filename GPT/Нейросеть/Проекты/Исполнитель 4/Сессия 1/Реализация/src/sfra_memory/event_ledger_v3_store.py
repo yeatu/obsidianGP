@@ -1899,6 +1899,10 @@ def _validate_non_taxonomy_event_payload_reference(
                 payload_record,
                 timeline_taxonomy,
                 existing_assignments=(),
+                allow_proposal_continuation=(
+                    payload_record.get("state") == "proposed"
+                    and payload_record.get("supersedes") is not None
+                ),
             )
         except FacetValidationError:
             raise MemoryStoreError(
