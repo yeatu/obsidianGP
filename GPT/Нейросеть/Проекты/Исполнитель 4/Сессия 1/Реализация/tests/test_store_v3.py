@@ -4325,7 +4325,7 @@ def test_v3_reader_attaches_relation_facet_assignment_and_rejects_missing_relati
     assert appended_relation.sequence == 3
 
 
-def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> None:
+def test_v3_store_rejects_reopen_proposal_with_changed_active_cardinality_value_before_commit() -> None:
     port = _candidate_port()
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
@@ -4354,7 +4354,7 @@ def test_v3_store_rejects_unsupported_superseded_assignment_before_commit() -> N
 
     with pytest.raises(
         MemorySchemaError,
-        match="proposed assignments cannot carry a supersedes predecessor",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -14945,6 +14945,11 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize(
+    "pass_number",
+    [1, 2],
+    ids=["size-and-digest-pass", "chunk-build-pass"],
+)
 def test_v3_streaming_transcript_keeps_recursion_error_normalized(
     pass_number: int,
     monkeypatch: pytest.MonkeyPatch,
