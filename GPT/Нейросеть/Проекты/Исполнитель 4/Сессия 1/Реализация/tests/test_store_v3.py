@@ -1391,6 +1391,50 @@ def test_v3_high_level_interaction_rejects_non_object_entry_before_commit() -> N
     assert len(port.snapshots) == 1
 
 
+def test_v3_high_level_interaction_bounds_nested_mapping_before_value_lookup(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 23)
+
+    class GuardedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield from ("k0", "k1", "k2", "k3", "k4")
+
+        def __len__(self) -> int:
+            return 5
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            return "synthetic"
+
+    nested = GuardedMapping()
+    interaction = sample_interaction(content="")
+    interaction["entries"][0]["metadata"] = nested
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="cannot be canonically serialized within the configured bounds",
+    ):
+        MemoryStore(port).append_interaction_record_v3(
+            interaction,
+            event_id="bounded-nested-mapping-v3",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    assert nested.reads == ["k0", "k1", "k2"]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_high_level_chunked_decision_interaction_preserves_event_classification() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
