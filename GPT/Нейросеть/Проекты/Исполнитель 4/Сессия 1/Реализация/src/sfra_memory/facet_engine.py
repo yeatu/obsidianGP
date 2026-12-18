@@ -587,6 +587,7 @@ def validate_facet_assignment(
                 and previous.get("state") in {"proposed", "confirmed", "disputed"}
                 and previous.get("assignment_id") != assignment.get("assignment_id")
                 and previous.get("value") != value
+                and assignment_validity_intervals_overlap(previous, assignment)
                 and not (
                     allow_proposal_continuation
                     and assignment.get("supersedes") == previous.get("assignment_id")
