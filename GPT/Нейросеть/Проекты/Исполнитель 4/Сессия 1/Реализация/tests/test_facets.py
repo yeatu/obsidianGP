@@ -240,6 +240,21 @@ def test_taxonomy_compatibility_inventory_distinguishes_absent_empty_and_populat
         taxonomy_compatible_assignment_ids=frozenset(),
     ) == []
 
+    # A present inventory remains authoritative even when the caller
+    # does not need to materialize the taxonomy object for an exact facet query.
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy_compatible_assignment_ids=frozenset(),
+    ) == []
+    assert filter_candidates_by_facets(
+        [candidate],
+        query,
+        taxonomy_compatible_assignment_ids=frozenset({
+            candidate_assignment["assignment_id"],
+        }),
+    ) == [candidate]
+
     # A populated inventory admits only the exact, verified assignment ID.
     assert filter_candidates_by_facets(
         [candidate],
