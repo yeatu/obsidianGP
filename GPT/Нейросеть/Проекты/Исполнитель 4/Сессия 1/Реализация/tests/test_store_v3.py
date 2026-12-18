@@ -16839,6 +16839,17 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
     taxonomy_sha = _seed_v3_assignment_environment(port)
     store = MemoryStore(port)
 
+    raw_read_file = port.read_file
+    store_assignment_paths: set[str] = set()
+    store_assignment_reads: Counter[str] = Counter()
+
+    def counted_store_read(commit_sha, path):
+        if path in store_assignment_paths:
+            store_assignment_reads[path] += 1
+        return raw_read_file(commit_sha, path)
+
+    port.read_file = counted_store_read
+
     assignments = []
     first = _v3_assignment_with_taxonomy(
         taxonomy_sha,
@@ -16849,6 +16860,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
         **_v3_assignment_args(first, "auditor-linear-cardinality-proposal-00")
     )
     assignments.append((first, first_result))
+    store_assignment_paths.add(event_payload_object_path(first_result.object_sha256))
 
     current = first
     proposal_count = 24
@@ -16876,6 +16888,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
             )
         )
         assignments.append((rejected, rejected_result))
+        store_assignment_paths.add(event_payload_object_path(rejected_result.object_sha256))
 
         next_value = (
             "artifact.kind.two"
@@ -16898,7 +16911,14 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
             )
         )
         assignments.append((successor, successor_result))
+        store_assignment_paths.add(event_payload_object_path(successor_result.object_sha256))
         current = successor
+
+    # Store append should resolve the current B+ cardinality leaf, not replay
+    # every historical predecessor from the first assignment on each write.
+    assert set(store_assignment_reads) <= store_assignment_paths
+    assert max(store_assignment_reads.values()) <= 4
+    assert len(store_assignment_reads) <= 4 * len(assignments)
 
     assignment_paths = {
         event_payload_object_path(result.object_sha256)
@@ -16910,7 +16930,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
     # path resolution consumes the shared invocation GET budget. Count only
     # immutable assignment-object reads so B+ tree/page fan-out cannot hide a
     # quadratic predecessor replay.
-    original_read_file = port.read_file
+    original_read_file = raw_read_file
     assignment_object_reads: list[str] = []
     all_exact_reads: list[str] = []
 
