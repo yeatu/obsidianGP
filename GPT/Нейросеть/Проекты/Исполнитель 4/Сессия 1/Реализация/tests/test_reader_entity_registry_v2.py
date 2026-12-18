@@ -13,7 +13,7 @@ from sfra_memory.reader import MemoryReadError, MemoryReader
 BRANCH = "sfra-memory"
 COMMIT = "c" * 40
 CATALOGUE_PATH = "memory/v1/catalogue/current.json"
-TAXONOMY_PATH = "memory/v1/taxonomy/core-v2-review.json"
+TAXONOMY_PATH = "memory/v1/taxonomy/core-v1.json"
 FAMILIES = (
     "knowledge_records",
     "interaction_records",
@@ -107,8 +107,16 @@ def _taxonomy():
         "format": "sfra.facet-taxonomy.v1",
         "schema_version": 1,
         "taxonomy_id": "sfra.core",
-        "version": 2,
-        "status": "review",
+        "version": 1,
+        "status": "active",
+        "created_at": "2026-12-11T00:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic genesis taxonomy for candidate V2 Entity Registry fixtures.",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-11T00:00:00Z",
+            "outcome": "approved",
+        },
         "facets": [{
             "facet_id": "entity.kind",
             "parent_id": None,
@@ -145,7 +153,7 @@ def _assignment(entity_id: str, *, target_type: str = "entity", facet_id: str = 
         },
         "taxonomy": {
             "taxonomy_id": "sfra.core",
-            "version": 2,
+            "version": 1,
             "taxonomy_sha256": None,
         },
         "facet_id": facet_id,
@@ -164,8 +172,19 @@ def _assignment(entity_id: str, *, target_type: str = "entity", facet_id: str = 
     return value
 
 
-def _registry_port(records, assignments=(), *, bad_object_digest=False):
+def _registry_port(
+    records,
+    assignments=(),
+    *,
+    bad_object_digest=False,
+    recompute_assignment_ids=True,
+    install_event_ledger=True,
+):
     port = ExactCommitRegistryPort()
+    taxonomy = _taxonomy()
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_bytes)
+    port.files[TAXONOMY_PATH] = taxonomy_bytes
     record_digests: list[str] = []
     for record in records:
         raw = canonical_json_bytes(record)
@@ -176,6 +195,9 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
 
     assignment_digests: list[str] = []
     for assignment in assignments:
+        assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+        if recompute_assignment_ids:
+            assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
         raw = canonical_json_bytes(assignment)
         digest = content_digest(raw)
         assignment_digests.append(digest)
@@ -209,10 +231,6 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
                     INDEX_NODE_PATH_PREFIX + node_digest.split(":", 1)[1] + ".json"
                 ] = node_bytes
 
-    taxonomy = _taxonomy()
-    taxonomy_bytes = canonical_json_bytes(taxonomy)
-    taxonomy_sha = content_digest(taxonomy_bytes)
-    port.files[TAXONOMY_PATH] = taxonomy_bytes
     port.files[CATALOGUE_PATH] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
@@ -220,18 +238,50 @@ def _registry_port(records, assignments=(), *, bad_object_digest=False):
         "branch": BRANCH,
         "root": "memory/v1",
         "taxonomy": {
-            "taxonomy_id": "sfra.core",
-            "version": 2,
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "version": taxonomy["version"],
             "path": TAXONOMY_PATH,
             "sha256": taxonomy_sha,
-            "status": "review",
+            "status": taxonomy["status"],
         },
         "source_snapshots": [],
         "catalogue_indexes": catalogue_indexes,
         "event_head": None,
         "updated_at": None,
     })
+    from _reader_event_ledger_fixture import install_reader_event_ledger
+
+    event_entries = [
+        (record, "knowledge_record", "knowledge_record_added", record["record_kind"], record["record_id"])
+        for record in records
+    ]
+    event_entries.extend(
+        (
+            assignment,
+            "facet_assignment",
+            "facet_assignment_proposed",
+            "facet_assignment",
+            assignment["assignment_id"],
+        )
+        for assignment in assignments
+    )
+    if install_event_ledger:
+        install_reader_event_ledger(port, taxonomy, event_entries)
     return port
+
+
+def _strip_event_ledger(port: ExactCommitRegistryPort) -> None:
+    """Turn a v2 fixture into a genuine pre-lineage catalogue snapshot."""
+    for path in tuple(port.files):
+        if (
+            path.startswith("memory/v1/ledger/v2/")
+            or path.startswith("memory/v1/ledger/facet-assignment-lineage/v1/")
+            or path == "memory/v1/schemas/facet-taxonomy.schema.json"
+        ):
+            del port.files[path]
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    catalogue["event_head"] = None
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
 
 
 def test_v2_entity_registry_lists_revisions_resolves_aliases_and_reads_relations_at_exact_commit():
@@ -424,7 +474,12 @@ def test_v2_entity_registry_rejects_assignment_with_wrong_logical_identity():
     entity = _entity_record("fixture/person/bad-assignment", "Synthetic Person")
     assignment = _assignment(entity["body"]["entity"]["entity_id"])
     assignment["assignment_id"] = "sha256:" + "f" * 64
-    port = _registry_port([entity], [assignment])
+    port = _registry_port(
+        [entity],
+        [assignment],
+        recompute_assignment_ids=False,
+        install_event_ledger=False,
+    )
 
     with pytest.raises(MemoryReadError, match="canonical form or logical identity"):
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
@@ -686,8 +741,10 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
         )
 
     port = _registry_port(records, [assignment])
+    _strip_event_ledger(port)
+    reader = MemoryReader(port)
     catalogue = json.loads(port.files[CATALOGUE_PATH])
-    selected = MemoryReader(port)._list_knowledge_records_from_snapshot(
+    selected = reader._list_knowledge_records_from_snapshot(
         COMMIT,
         catalogue,
     )
@@ -695,6 +752,119 @@ def test_v2_query_knowledge_records_keeps_legacy_typed_assignment_on_latest_revi
     by_record_id = {item["record"]["record_id"]: item for item in selected}
     assert by_record_id[original["record_id"]]["facet_assignments"] == []
     assert by_record_id[latest["record_id"]]["facet_assignments"] == [assignment]
+
+    # Exercise the public query path against the same genuinely pre-lineage
+    # V2 snapshot. Legacy assignments remain queryable, but only on the
+    # matching latest typed Registry revision.
+    facet_filter = (
+        {"facet_id": "entity.kind", "value": "person"}
+        if target_type == "entity"
+        else {"facet_id": "relation.kind", "value": "membership"}
+    )
+    result = reader.query_knowledge_records(
+        [facet_filter],
+        states=("proposed",),
+        limit=10,
+        commit_sha=COMMIT,
+    )
+    assert result["total_matches"] == 1
+    assert len(result["results"]) == 1
+    assert result["results"][0]["record"]["record_id"] == latest["record_id"]
+    assert result["results"][0]["facet_assignments"] == [assignment]
+
+def test_legacy_v2_reader_rejects_unindexed_assignment_successor_transition() -> None:
+    entity = _entity_record(
+        "fixture/legacy-v2/unindexed-successor",
+        "Synthetic legacy-v2 assignment target",
+    )
+    target_id = entity["body"]["entity"]["entity_id"]
+    predecessor = _assignment(target_id)
+    successor = _assignment(target_id)
+    successor["created_at"] = "2026-12-11T00:00:02Z"
+    successor["supersedes"] = predecessor["assignment_id"]
+    successor["assignment_id"] = logical_record_id(successor, "assignment_id")
+
+    port = _registry_port(
+        [entity],
+        [predecessor, successor],
+        install_event_ledger=False,
+    )
+    _strip_event_ledger(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy candidate-v2 assignment transitions require exact EventLedger and lineage anchors",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            [{"facet_id": "entity.kind", "value": "person"}],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
+def test_legacy_v2_reader_rejects_unindexed_superseded_state() -> None:
+    entity = _entity_record(
+        "fixture/legacy-v2/unindexed-superseded-state",
+        "Synthetic legacy-v2 superseded target",
+    )
+    target_id = entity["body"]["entity"]["entity_id"]
+    predecessor = _assignment(target_id)
+    superseded = _assignment(target_id)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-11T00:00:02Z",
+        "supersedes": predecessor["assignment_id"],
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": "2026-12-11T00:00:02Z",
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+
+    port = _registry_port(
+        [entity],
+        [predecessor, superseded],
+        install_event_ledger=False,
+    )
+    _strip_event_ledger(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="legacy candidate-v2 assignment transitions require exact EventLedger and lineage anchors",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            [{"facet_id": "entity.kind", "value": "person"}],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
+def test_legacy_v2_reader_rejects_missing_event_ledger_head_when_catalogue_declares_it() -> None:
+    entity = _entity_record(
+        "fixture/legacy-v2/missing-event-ledger-head",
+        "Synthetic ledger-backed catalogue",
+    )
+    target_id = entity["body"]["entity"]["entity_id"]
+    assignment = _assignment(target_id)
+    port = _registry_port([entity], [assignment])
+
+    # Remove both authenticated sidecar entry points but retain the catalogue
+    # declaration. This is a damaged ledger-backed snapshot, not a legacy V2
+    # snapshot that genuinely predates EventLedger.
+    del port.files["memory/v1/ledger/v2/HEAD.json"]
+    del port.files["memory/v1/ledger/facet-assignment-lineage/v1/HEAD.json"]
+
+    with pytest.raises(
+        MemoryReadError,
+        match="catalogue declares an EventLedger HEAD but the exact HEAD file is missing",
+    ):
+        MemoryReader(port).query_knowledge_records(
+            [{"facet_id": "entity.kind", "value": "person"}],
+            states=("proposed",),
+            limit=10,
+            commit_sha=COMMIT,
+        )
+
 
 
 
