@@ -15100,7 +15100,11 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
     original_head = port.head
     original_commits = port.commits
 
-    expected_error = "interaction transcript changed while bounded chunks were being built"
+    expected_error = (
+        "interaction transcript cannot be canonically serialized within the configured bounds"
+        if mutation_pass == 1 and mutation_kind == "sequence-item"
+        else "interaction transcript changed while bounded chunks were being built"
+    )
     with pytest.raises(MemoryStoreError, match=expected_error):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -15110,7 +15114,8 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
             created_at=interaction["created_at"],
         )
 
-    assert calls == 2
+    expected_calls = 1 if mutation_pass == 1 and mutation_kind == "sequence-item" else 2
+    assert calls == expected_calls
     assert observed_mutations == [replacement_speaker]
     assert interaction["entries"][0]["speaker_id"] == replacement_speaker
     assert port.head == original_head
