@@ -293,6 +293,74 @@ def test_facet_filter_normalizes_hostile_query_values_to_builtin_scalars() -> No
     ) == [candidate]
 
 
+def test_facet_filter_normalizes_control_strings_before_set_membership() -> None:
+    class HostileControlString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined control-string hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined control-string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined control-string inequality must not run")
+
+    candidate_assignment = assignment(state="confirmed")
+    candidate = {
+        "id": "normalized-control-inputs",
+        "facet_assignments": [candidate_assignment],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        mode=HostileControlString("all"),
+        states=(HostileControlString("confirmed"),),
+        validated_successor_assignment_ids=(
+            HostileControlString("sha256:" + "f" * 64),
+        ),
+        taxonomy_compatible_assignment_ids=(
+            HostileControlString(candidate_assignment["assignment_id"]),
+        ),
+    ) == [candidate]
+
+
+def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    candidate = {
+        "id": "bounded-control-inputs",
+        "facet_assignments": [assignment(state="confirmed")],
+    }
+    query = [{"facet_id": "subject"}]
+
+    with pytest.raises(ValueError, match="mode must be a string"):
+        filter_candidates_by_facets([candidate], query, mode=1)
+
+    with pytest.raises(ValueError, match="states contains a non-string value"):
+        filter_candidates_by_facets([candidate], query, states=(1,))
+
+    with pytest.raises(ValueError, match="validated successor assignment IDs contains a non-string value"):
+        filter_candidates_by_facets(
+            [candidate],
+            query,
+            validated_successor_assignment_ids=(1,),
+        )
+
+    with pytest.raises(ValueError, match="taxonomy-compatible assignment IDs contains a non-string value"):
+        filter_candidates_by_facets(
+            [candidate],
+            query,
+            taxonomy_compatible_assignment_ids=(1,),
+        )
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_SET_ITEMS", 2)
+    with pytest.raises(ValueError, match="validated successor assignment IDs exceeds the configured item-count limit"):
+        filter_candidates_by_facets(
+            [candidate],
+            query,
+            validated_successor_assignment_ids=("id-1", "id-2", "id-3"),
+        )
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()
