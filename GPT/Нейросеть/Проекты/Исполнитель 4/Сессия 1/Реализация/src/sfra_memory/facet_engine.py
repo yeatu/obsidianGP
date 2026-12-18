@@ -853,6 +853,40 @@ def facet_descendants(
     return frozenset(result)
 
 
+_MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
+
+
+def _snapshot_effective_facet_assignments(
+    assignments: Any,
+) -> list[Mapping[str, Any]]:
+    """Take one bounded snapshot of caller-owned assignment sequences."""
+    if (
+        isinstance(assignments, (str, bytes, bytearray))
+        or not isinstance(assignments, Sequence)
+    ):
+        raise ValueError("facet assignments must be a finite sequence")
+    try:
+        iterator = iter(assignments)
+    except Exception:
+        raise ValueError("facet assignments could not be enumerated safely") from None
+
+    snapshot: list[Mapping[str, Any]] = []
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError("facet assignments could not be enumerated safely") from None
+
+        if len(snapshot) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+            raise ValueError("facet assignments exceed the configured item-count limit")
+        if not isinstance(item, Mapping):
+            raise ValueError("facet assignments must contain mapping objects")
+        snapshot.append(item)
+    return snapshot
+
+
 def effective_facet_assignments(
     assignments: Sequence[Mapping[str, Any]],
     *,
@@ -860,12 +894,9 @@ def effective_facet_assignments(
     as_of: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Return assignments effective at one valid-time instant for a validated lineage."""
-    if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence):
-        raise ValueError("facet assignments must be a finite sequence")
+    assignments = _snapshot_effective_facet_assignments(assignments)
     resolved_as_of = normalize_facet_as_of(as_of)
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
-    if any(not isinstance(item, Mapping) for item in assignments):
-        raise ValueError("facet assignments must contain mapping objects")
     if (
         isinstance(validated_successor_assignment_ids, (str, bytes, bytearray))
         or not isinstance(validated_successor_assignment_ids, Iterable)
