@@ -4,30 +4,8 @@
   "operation": "search_vault",
   "payload": {
     "query": "Найди явные записи управления работой и чекбоксы Markdown в каталоге ГП.",
-    "entities": [
-      "Генрих Фауст"
-    ],
-    "facets": [
-      "VOICE"
-    ],
-    "budget_tokens": 3000,
+    "budget_tokens": 4500,
     "known": [],
-    "focus": [
-      {
-        "id": "voice_style",
-        "label": "Общий стиль речи",
-        "entities": [
-          "Генрих Фауст"
-        ],
-        "facets": [
-          "VOICE"
-        ],
-        "terms": [
-          "общий стиль речи"
-        ],
-        "match_mode": "any"
-      }
-    ],
     "task": "Проверить фильтрацию точных источников и маркеров задач.",
     "excluded_paths": [
       "Хоггвартс/Устройство Хогвартса.md",
