@@ -269,7 +269,10 @@ def _copy_bounded_write_mapping(
             if canonical_key in copied:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             if not is_builtin_dict:
-                item_value = value[key]
+                # The canonical builtin key is the only object that crosses
+                # the lookup boundary. Reusing the caller's str subclass here
+                # would invoke its custom hash/equality after normalization.
+                item_value = value[canonical_key]
             copied[canonical_key] = item_value
     except ValueError:
         raise

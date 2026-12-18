@@ -5302,6 +5302,43 @@ def test_v1_interaction_copy_preflights_transcript_envelope_before_canonicalizat
     assert len(port.snapshots) == 1
 
 
+def test_bounded_write_mapping_looks_up_custom_values_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.store import _copy_bounded_write_mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined key hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined key inequality must not run")
+
+    hostile_key = HostileKey("safe_key")
+
+    class HostileKeyMapping(Mapping):
+        def __iter__(self):
+            yield hostile_key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str, "lookup must receive the normalized builtin key"
+            assert key == "safe_key"
+            return "safe_value"
+
+    copied = _copy_bounded_write_mapping(
+        HostileKeyMapping(),
+        label="record",
+    )
+
+    assert copied == {"safe_key": "safe_value"}
+    assert type(next(iter(copied))) is str
+
+
 def test_bounded_mapping_copy_preflights_key_bytes_before_string_copy() -> None:
     from collections.abc import Mapping
     from sfra_memory.store import _copy_bounded_write_mapping
