@@ -125,7 +125,7 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
         codepoint = ord(character)
         if 0xD800 <= codepoint <= 0xDFFF:
             raise _BoundedJsonPreflightError(
-                f"{label} contains a string that is not valid UTF-8"
+                f"{label} contains an unpaired surrogate"
             )
         if codepoint <= 0x7F:
             size += 1
@@ -167,11 +167,24 @@ def _bounded_json_string_bytes(
 ) -> int:
     """Return a safe UTF-8 lower bound for a quoted JSON string before copying."""
     codepoints = str.__len__(value)
+    if maximum_bytes is not None and (
+        maximum_bytes < 2 or codepoints > maximum_bytes - 2
+    ):
+        # UTF-8 and JSON escaping cannot make an input shorter than its codepoint
+        # count plus quotes. Reject oversized input before the Unicode scan.
+        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+    is_ascii = str.isascii(value)
+    if not is_ascii:
+        # Validate canonical text before a custom Mapping's __getitem__ can
+        # observe a value lookup for a key the canonical encoder will reject.
+        for character in str.__iter__(value):
+            if unicodedata.category(character) == "Cs":
+                raise ValueError(f"{label} contains an unpaired surrogate")
+        if not unicodedata.is_normalized("NFC", value):
+            raise ValueError(f"{label} must use Unicode NFC normalization")
     if maximum_bytes is None:
         return codepoints + 2
-    if maximum_bytes < 2 or codepoints > maximum_bytes - 2:
-        raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
-    if str.isascii(value):
+    if is_ascii:
         size = codepoints + 2
         if size > maximum_bytes:
             raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
@@ -289,16 +302,21 @@ def _copy_bounded_json_value(
     *,
     label: str,
     maximum_bytes: int | None = None,
+    maximum_content_bytes: int | None = None,
 ) -> Any:
     """Normalize caller-owned JSON under shared item, depth and pre-copy byte limits."""
     if maximum_bytes is not None and (
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
+    if maximum_content_bytes is not None and (
+        type(maximum_content_bytes) is not int or maximum_content_bytes < 0
+    ):
+        raise ValueError("maximum_content_bytes must be a non-negative integer or None")
     item_count = 0
     content_limit = (
         _MAX_WRITE_JSON_CONTENT_BYTES if maximum_bytes is None else maximum_bytes
-    )
+    ) if maximum_content_bytes is None else maximum_content_bytes
     content_bytes = 0
     lower_bound_bytes = 0
     active: set[int] = set()
@@ -337,8 +355,17 @@ def _copy_bounded_json_value(
             charge(integer_bytes)
             return int.__int__(item)
         if isinstance(item, float):
-            charge(1)
-            return float.__float__(item)
+            # Use the builtin representation of the exact normalized float:
+            # json.dumps uses the same shortest-roundtrip decimal form. Count
+            # every decimal byte in the shared content and total-byte budgets
+            # before retaining the normalized scalar.
+            normalized_float = float.__float__(item)
+            float_bytes = len(float.__repr__(normalized_float))
+            if float_bytes > content_limit - content_bytes:
+                raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
+            content_bytes += float_bytes
+            charge(float_bytes)
+            return normalized_float
 
         if isinstance(item, Mapping):
             identity = id(item)
@@ -2167,11 +2194,18 @@ class MemoryStore:
             raise ValueError("record exceeds the configured JSON item-count limit")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        interaction = _copy_bounded_json_value(
+        try:
+            interaction = _copy_bounded_json_value(
                 raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
             )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
+            raise
         entries = interaction["entries"]
         # Serialize the normalized copy, not caller-owned nested values.
         # Nested Mapping inputs become ordinary JSON objects at this boundary.
@@ -3589,10 +3623,14 @@ class MemoryStore:
         try:
             interaction = _copy_bounded_json_value(
                 raw_interaction,
-                label="record",
-                maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
+                label="interaction transcript",
+                maximum_content_bytes=_MAX_ARTIFACT_BYTES,
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
