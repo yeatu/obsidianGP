@@ -5060,6 +5060,14 @@ def test_v1_v2_interaction_writers_chunk_transcripts_larger_than_one_blob(
     assert decoded_entries[0]["content"] == expected_content
     assert result.commit_sha == port.head
 
+    # Verify the committed large transcript through the exact-commit public
+    # Reader API for both the legacy v1 catalogue and candidate v2 catalogue.
+    restored_entries = MemoryReader(port).load_interaction_transcript(
+        result.object_sha256,
+        commit_sha=result.commit_sha,
+    )
+    assert restored_entries == decoded_entries
+
 
 def test_bounded_json_copy_counts_float_decimal_bytes_before_normalization() -> None:
     from sfra_memory.store import _copy_bounded_json_value
