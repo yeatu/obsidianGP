@@ -3203,6 +3203,10 @@ def audit_event_ledger_stream(
                             payload_record,
                             timeline_taxonomy,
                             existing_assignments=(),
+                            allow_proposal_continuation=(
+                                payload_record.get("state") == "proposed"
+                                and payload_record.get("supersedes") is not None
+                            ),
                         )
                     except EventLedgerStreamAuditError:
                         raise
