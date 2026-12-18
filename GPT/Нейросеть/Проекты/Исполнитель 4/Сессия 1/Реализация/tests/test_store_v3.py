@@ -16828,3 +16828,127 @@ def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditabl
         taxonomy=taxonomy,
         validated_successor_assignment_ids=successors,
     ) == [candidate]
+
+
+def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
+    from collections import Counter
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    assignments = []
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-17T00:00:00Z",
+    )
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "auditor-linear-cardinality-proposal-00")
+    )
+    assignments.append((first, first_result))
+
+    current = first
+    proposal_count = 24
+    for index in range(proposal_count - 1):
+        rejected_at = f"2026-12-17T00:{index * 2 + 1:02d}:00Z"
+        rejected = dict(current)
+        rejected.update({
+            "state": "rejected",
+            "origin": "reviewer",
+            "created_at": rejected_at,
+            "supersedes": current["assignment_id"],
+            "review": {
+                "reviewer": "synthetic-owner",
+                "reviewed_at": rejected_at,
+                "outcome": "rejected",
+            },
+        })
+        rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+        rejected_result = store.append_record_v3(
+            **_v3_assignment_args(
+                rejected,
+                f"auditor-linear-cardinality-rejected-{index:02d}",
+                actor_type="user",
+                actor_id="synthetic-owner",
+            )
+        )
+        assignments.append((rejected, rejected_result))
+
+        next_value = (
+            "artifact.kind.two"
+            if current["value"] == "artifact.kind.one"
+            else "artifact.kind.one"
+        )
+        proposed_at = f"2026-12-17T00:{index * 2 + 2:02d}:00Z"
+        successor = _v3_assignment_with_taxonomy(
+            taxonomy_sha,
+            value=next_value,
+            created_at=proposed_at,
+            supersedes=rejected["assignment_id"],
+        )
+        successor_result = store.append_record_v3(
+            **_v3_assignment_args(
+                successor,
+                f"auditor-linear-cardinality-proposal-{index + 1:02d}",
+                actor_type="assistant",
+                actor_id="synthetic-model",
+            )
+        )
+        assignments.append((successor, successor_result))
+        current = successor
+
+    assignment_paths = {
+        event_payload_object_path(result.object_sha256)
+        for _assignment, result in assignments
+    }
+    assert len(assignment_paths) == len(assignments)
+
+    # Model a network-backed GitHub exact-commit reader. Each budgeted exact
+    # path resolution consumes the shared invocation GET budget. Count only
+    # immutable assignment-object reads so B+ tree/page fan-out cannot hide a
+    # quadratic predecessor replay.
+    original_read_file = port.read_file
+    assignment_object_reads: list[str] = []
+    all_exact_reads: list[str] = []
+
+    def budgeted_exact_read(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        all_exact_reads.append(path)
+        if path in assignment_paths:
+            assignment_object_reads.append(path)
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return original_read_file(commit_sha, path)
+
+    port.network_backed = True
+    port.read_file_streaming_with_budget = budgeted_exact_read
+
+    audit = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=4,
+        max_api_gets=3000,
+    )
+
+    assert audit.complete is True
+    assert audit.event_count == len(assignments) == audit.verified_event_count
+    assert audit.facet_assignment_events_verified == len(assignments)
+
+    reads_by_assignment = Counter(assignment_object_reads)
+    assert set(reads_by_assignment) == assignment_paths
+    # One read hydrates each event's own payload; at most one additional read
+    # resolves it as the immediate predecessor of the next transition. The
+    # cardinality validator must reuse the adjacent-object cache and the
+    # event-order representative rather than walking all historical successors.
+    assert max(reads_by_assignment.values()) <= 2
+    assert len(assignment_object_reads) <= 2 * len(assignments)
+    assert len(all_exact_reads) < 20 * len(assignments)
