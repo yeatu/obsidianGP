@@ -2009,9 +2009,9 @@ def test_v1_v2_high_level_interaction_bounds_nested_mapping_before_value_lookup(
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    # The sample record, participant, and entry consume 20 traversal items;
-    # the fourth nested key must be rejected before its value is requested.
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 23)
+    # Tune the shared budget so only three nested keys are read;
+    # the fourth must be rejected before its value is requested.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 22)
 
     class GuardedMapping(Mapping):
         def __init__(self) -> None:
