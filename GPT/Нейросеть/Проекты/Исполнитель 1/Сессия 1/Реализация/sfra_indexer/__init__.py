@@ -21,7 +21,7 @@ from .identity import (
     deterministic_node_id,
     source_address_node_ids,
 )
-from .indexer import IndexResult, get_database_summary, index_vault, read_markdown_file
+from .indexer import IndexResult, get_database_summary, index_vault, read_markdown_file, read_vault_markdown_file
 from .lookup import (
     CurrentNodeAddress,
     DocumentLookupResult,
@@ -100,6 +100,7 @@ __all__ = [
     "index_vault",
     "parse_markdown",
     "read_markdown_file",
+    "read_vault_markdown_file",
     "save_parsed_document",
     "validate_parsed_document",
     "StateError",

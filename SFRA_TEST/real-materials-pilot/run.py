@@ -19,6 +19,27 @@ class PilotFailure(RuntimeError):
 
 
 _FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_MAX_SOURCE_TREE_ENTRIES = 500_000
+_MAX_MARKDOWN_DOCUMENTS = 100_000
+_MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def resolve_path_without_symlinks(path: Path, label: str) -> Path:
+    """Reject symlinks in the supplied path before resolving it canonically."""
+    try:
+        supplied = Path(path).expanduser()
+        if ".." in supplied.parts:
+            raise PilotFailure(f"{label} path contains a parent traversal component")
+        candidate = supplied.absolute()
+        for component in (candidate, *candidate.parents):
+            if component.is_symlink():
+                raise PilotFailure(f"{label} path contains a symbolic link")
+        return candidate.resolve(strict=True)
+    except PilotFailure:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise PilotFailure(f"{label} path cannot be resolved safely") from None
 
 
 def validate_full_commit_sha(value: str, label: str) -> str:
@@ -39,6 +60,91 @@ def git(root: Path, *args: str) -> str:
 
 def sha256_text(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def list_markdown_files(vault_root: Path) -> list[Path]:
+    """Enumerate Markdown files without following symlinks or special files."""
+    if ".." in vault_root.parts:
+        raise PilotFailure("source root path contains a parent traversal component")
+    try:
+        root_candidate = vault_root.absolute()
+    except (OSError, RuntimeError, ValueError):
+        raise PilotFailure("source root cannot be resolved safely") from None
+    for component in (root_candidate, *root_candidate.parents):
+        try:
+            if component.is_symlink():
+                raise PilotFailure("source root path contains a symbolic link")
+        except OSError:
+            raise PilotFailure("source root path cannot be safely inspected") from None
+    try:
+        root = root_candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise PilotFailure("source root cannot be resolved safely") from None
+    if not root.is_dir():
+        raise PilotFailure("source root is not a directory")
+
+    pending = [root]
+    markdown_files: list[Path] = []
+    entry_count = 0
+    total_markdown_bytes = 0
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = []
+            with os.scandir(directory) as scan:
+                for entry in scan:
+                    entry_count += 1
+                    if entry_count > _MAX_SOURCE_TREE_ENTRIES:
+                        raise PilotFailure("source tree exceeds the configured entry limit")
+                    entries.append(entry)
+            entries.sort(key=lambda entry: (entry.name.casefold(), entry.name))
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(root).as_posix()
+                try:
+                    if entry.is_symlink():
+                        raise PilotFailure(
+                            "source tree contains a symbolic link: " + relative
+                        )
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False):
+                        if path.suffix.lower() == ".md":
+                            info = entry.stat(follow_symlinks=False)
+                            if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
+                                raise PilotFailure(
+                                    "Markdown document exceeds the configured byte limit: "
+                                    + relative
+                                )
+                            markdown_files.append(path)
+                            if len(markdown_files) > _MAX_MARKDOWN_DOCUMENTS:
+                                raise PilotFailure(
+                                    "source tree exceeds the Markdown document limit"
+                                )
+                            total_markdown_bytes += info.st_size
+                            if total_markdown_bytes > _MAX_TOTAL_MARKDOWN_BYTES:
+                                raise PilotFailure(
+                                    "source tree exceeds the configured Markdown byte limit"
+                                )
+                    else:
+                        raise PilotFailure(
+                            "source tree contains a non-regular filesystem entry: "
+                            + relative
+                        )
+                except OSError:
+                    raise PilotFailure(
+                        "source tree changed during safe enumeration: " + relative
+                    ) from None
+        except OSError:
+            raise PilotFailure("source tree cannot be safely enumerated") from None
+
+    return sorted(
+        markdown_files,
+        key=lambda item: (
+            item.relative_to(root).as_posix().casefold(),
+            item.relative_to(root).as_posix(),
+        ),
+    )
 
 
 def load_node_identity_inventory(database_path):
@@ -556,23 +662,74 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
     return results
 
 
-def scan_node_id_collisions(vault_root):
+def validate_pinned_markdown_inventory(
+    vault_git_root,
+    vault_root,
+    markdown_files,
+    tracked_markdown_paths,
+    expected_commit_sha,
+):
+    """Verify both HEAD and the enumerated paths before reading source text."""
+    try:
+        initial_head = git(
+            vault_git_root,
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        )
+        if initial_head != expected_commit_sha:
+            raise PilotFailure(
+                "source checkout HEAD differs from the pinned commit before collision scan"
+            )
+        actual_paths = frozenset(
+            Path(item).relative_to(vault_root).as_posix()
+            for item in markdown_files
+        )
+        expected_paths = frozenset(tracked_markdown_paths)
+        if (
+            len(actual_paths) != len(markdown_files)
+            or actual_paths != expected_paths
+        ):
+            raise PilotFailure(
+                "Markdown inventory differs from the pinned source Git tree"
+            )
+        final_head = git(
+            vault_git_root,
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        )
+        if final_head != expected_commit_sha:
+            raise PilotFailure(
+                "source checkout HEAD changed during Markdown inventory preflight"
+            )
+    except PilotFailure:
+        raise
+    except (OSError, ValueError, TypeError):
+        raise PilotFailure(
+            "Markdown inventory cannot be matched to the pinned source Git tree"
+        ) from None
+
+
+
+def scan_node_id_collisions(vault_root, markdown_files=None):
     from collections import Counter
-    from sfra_indexer import parse_markdown, read_markdown_file, source_address_node_ids
+    from sfra_indexer import parse_markdown, read_vault_markdown_file, source_address_node_ids
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
     collisions = []
+    if markdown_files is None:
+        markdown_files = list_markdown_files(vault_root)
     total_nodes = 0
     disambiguated_nodes = 0
     final_ids = set()
-    markdown_files = sorted(
-        (item for item in vault_root.rglob("*") if item.is_file() and item.suffix.lower() == ".md"),
-        key=lambda item: item.as_posix().casefold(),
-    )
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
-        parsed = parse_markdown(read_markdown_file(source_file), relative_path)
+        parsed = parse_markdown(
+            read_vault_markdown_file(vault_root, relative_path),
+            relative_path,
+        )
         nodes = list(parsed.iter_nodes())
         base_ids = {
             node.local_key: deterministic_node_id(namespace, node)
@@ -624,8 +781,16 @@ def main():
     parser.add_argument("--source-root", type=Path, required=True)
     args = parser.parse_args()
 
-    source_git = args.source_git_root.resolve(strict=True)
-    source_root = args.source_root.resolve(strict=True)
+    # Preserve the user-supplied path until every ancestor is checked.
+    # Resolving first would erase evidence that an input traversed a symlink.
+    source_git = resolve_path_without_symlinks(
+        args.source_git_root,
+        "source Git checkout",
+    )
+    source_root = resolve_path_without_symlinks(
+        args.source_root,
+        "source root",
+    )
     source_sha = validate_full_commit_sha(os.environ["SFRA_SOURCE_SHA"], "source SHA")
     code_sha = validate_full_commit_sha(os.environ["SFRA_CODE_SHA"], "code SHA")
     run_id = os.environ["SFRA_RUN_ID"]
@@ -650,7 +815,10 @@ def main():
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout is not clean before the pilot")
 
-    from sfra_web_adapter.ephemeral_snapshot import build_ephemeral_pinned_snapshot
+    from sfra_web_adapter.ephemeral_snapshot import (
+        build_ephemeral_pinned_snapshot,
+        _tracked_markdown_inventory,
+    )
     from sfra_indexer import get_database_summary
 
     specs = (
@@ -678,11 +846,19 @@ def main():
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
-    collision_scan = scan_node_id_collisions(source_root)
+    markdown_files = list_markdown_files(source_root)
+    tracked_markdown = _tracked_markdown_inventory(source_git)
+    validate_pinned_markdown_inventory(
+        source_git,
+        source_root,
+        markdown_files,
+        tracked_markdown,
+        source_sha,
+    )
+    collision_scan = scan_node_id_collisions(source_root, markdown_files)
     visible_paths = {
         item.relative_to(source_root).as_posix()
-        for item in source_root.rglob("*")
-        if item.is_file() and item.suffix.lower() == ".md"
+        for item in markdown_files
     }
     if len(visible_paths) != collision_scan["documents"]:
         raise PilotFailure("full ГП Markdown source count changed during preflight")
@@ -700,11 +876,13 @@ def main():
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-a", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-a",
+            markdown_files=markdown_files,
         )
         second = build_ephemeral_pinned_snapshot(
             vault_git_root=source_git, vault_root=source_root,
             workspace_root=root / "build-b", source_commit_sha=source_sha,
             workflow_run_id=run_id + "-b",
+            markdown_files=markdown_files,
         )
         snapshot, snapshot2 = first.snapshot, second.snapshot
         snapshot.verify_current()
