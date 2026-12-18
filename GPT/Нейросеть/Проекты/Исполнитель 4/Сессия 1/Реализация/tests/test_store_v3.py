@@ -11752,7 +11752,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         EventLedgerStreamAuditError,
-        match="single-cardinality facet already has a different active value",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         audit_event_ledger_stream(port, second_result.commit_sha)
     assert auditor_index_versions == [1]
@@ -11789,7 +11789,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="single-cardinality facet already has a different active value",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -13946,7 +13946,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
     )
     with pytest.raises(
         MemoryReadError,
-        match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
+        match="legacy v2 facet assignment does not validate against its exact taxonomy or lineage",
     ):
         legacy_reader.query_memory_records(
             [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
@@ -14464,7 +14464,13 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
     original_validate_assignment = reader_module.validate_facet_assignment
     original_validate_reopen = reader_module.validate_assignment_reopen_transition
 
-    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+    def track_assignment_context(
+        assignment,
+        current_taxonomy,
+        *,
+        existing_assignments=(),
+        allow_proposal_continuation=False,
+    ):
         context = tuple(existing_assignments)
         assignment_context_sizes.append(len(context))
         assert len(context) <= 1
@@ -14472,6 +14478,7 @@ def test_v3_reader_uses_bounded_predecessor_and_cardinality_validation_contexts(
             assignment,
             current_taxonomy,
             existing_assignments=context,
+            allow_proposal_continuation=allow_proposal_continuation,
         )
 
     def track_transition_context(
@@ -15526,7 +15533,13 @@ def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
     original_validate_assignment = reader_module.validate_facet_assignment
     original_validate_reopen = reader_module.validate_assignment_reopen_transition
 
-    def track_assignment_context(assignment, current_taxonomy, *, existing_assignments=()):
+    def track_assignment_context(
+        assignment,
+        current_taxonomy,
+        *,
+        existing_assignments=(),
+        allow_proposal_continuation=False,
+    ):
         context = tuple(existing_assignments)
         assignment_context_sizes.append(len(context))
         assert len(context) <= 1
@@ -15534,6 +15547,7 @@ def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
             assignment,
             current_taxonomy,
             existing_assignments=context,
+            allow_proposal_continuation=allow_proposal_continuation,
         )
 
     def track_transition_context(
