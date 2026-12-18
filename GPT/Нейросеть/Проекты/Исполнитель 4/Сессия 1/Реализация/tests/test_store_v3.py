@@ -4368,10 +4368,14 @@ def test_v3_store_rejects_reopen_proposal_with_changed_active_cardinality_value_
     superseded = dict(proposal)
     superseded.update({
         "state": "superseded",
-        "origin": "model",
+        "origin": "reviewer",
         "created_at": "2026-12-09T10:17:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "synthetic-owner",
+            "reviewed_at": "2026-12-09T10:17:00Z",
+            "outcome": "rejected",
+        },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
 
@@ -15597,7 +15601,7 @@ def test_v3_reader_uses_bounded_context_across_multiple_cardinality_groups(
 
 
 
-def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_snapshot() -> None:
+def test_v3_writer_revalidates_event_target_type_after_serializing_knowledge_record() -> None:
     from collections.abc import Mapping
 
     port = _candidate_port()
@@ -15664,7 +15668,7 @@ def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_sna
 
     with pytest.raises(
         MemoryStoreError,
-        match="EventRecord target type disagrees with immutable knowledge record snapshot",
+        match="entity/relation knowledge events require a matching target_type",
     ):
         store.append_record_v3(
             switching_record,
