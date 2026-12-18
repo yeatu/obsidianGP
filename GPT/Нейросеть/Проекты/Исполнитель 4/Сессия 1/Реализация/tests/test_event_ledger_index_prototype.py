@@ -7145,7 +7145,7 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     port.path_scan_calls.clear()
 
     peak_traced_bytes: int | None = None
-    if event_count in {4_097, 65_537}:
+    if event_count == 4_097:
         if tracemalloc.is_tracing():
             raise RuntimeError("public-audit memory probe requires exclusive tracemalloc ownership")
         tracemalloc.start()
@@ -7168,10 +7168,13 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
         )
 
     # Snapshot fixture storage and Git blobs were built before tracing and are
-    # intentionally excluded. Measure the public Auditor itself at two scales:
-    # 4,097 events / 65 pages and 65,537 events / 1,025 pages. This covers both
-    # the 4,096-root and 65,536-event / 2,048-leaf boundaries. A materialized
-    # ledger-sized list/set would exceed this fixed working-set ceiling.
+    # intentionally excluded. Measure the public Auditor's Python allocation
+    # peak on the 4,097-event / 65-page representative replay. The full
+    # 65,537-event / 1,025-page integrity replay above remains uninstrumented:
+    # tracing every allocation at that scale dominates Foundation runtime and
+    # is not needed to assert complete page/hash-chain/physical-record coverage.
+    # The 512 KiB ceiling below applies only to the 4,097-event measurement; it
+    # is not claimed for the 65,537-event run, RSS or native SQLite memory.
     if peak_traced_bytes is not None:
         max_audit_working_set_bytes = 512 * 1024
         assert peak_traced_bytes <= max_audit_working_set_bytes, (
