@@ -587,18 +587,12 @@ def validate_facet_assignment(
                 and previous.get("state") in {"proposed", "confirmed", "disputed"}
                 and previous.get("assignment_id") != assignment.get("assignment_id")
                 and previous.get("value") != value
-                and assignment_validity_intervals_overlap(previous, assignment)
-            ):
-                if (
-                    assignment.get("state") == "proposed"
+                and not (
+                    allow_proposal_continuation
                     and assignment.get("supersedes") == previous.get("assignment_id")
-                ):
-                    raise FacetValidationError(
-                        "successor proposal cannot change an active cardinality-one value during an overlapping validity window"
-                    )
-                raise FacetValidationError(
-                    "single-cardinality facet already has a different active value during an overlapping validity window"
                 )
+            ):
+                raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
 def validate_assignment_review_transition(
