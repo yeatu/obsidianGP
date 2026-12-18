@@ -1796,7 +1796,18 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = dict(record)
+        try:
+            artifact = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="computation artifact metadata",
+                maximum_bytes=MAX_BLOB_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
@@ -3077,7 +3088,18 @@ class MemoryStore:
             raise ValueError("artifact payload must be non-empty bytes")
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
-        artifact = dict(record)
+        try:
+            artifact = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="computation artifact metadata",
+                maximum_bytes=MAX_BLOB_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         payload_meta = artifact.get("payload")
         if not isinstance(payload_meta, Mapping):
             raise ValueError("artifact payload metadata must be an object")
@@ -3233,7 +3255,18 @@ class MemoryStore:
         if len(payload) > _MAX_ARTIFACT_BYTES:
             raise MemoryStoreError("artifact payload exceeds the configured total size limit")
 
-        artifact = dict(record)
+        try:
+            artifact = _copy_bounded_json_value(
+                _copy_bounded_record_mapping(record),
+                label="computation artifact metadata",
+                maximum_bytes=MAX_BLOB_BYTES,
+            )
+        except ValueError as exc:
+            if "configured JSON UTF-8 byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "record exceeds the single-object size limit"
+                ) from None
+            raise
         payload_metadata = artifact.get("payload")
         if not isinstance(payload_metadata, Mapping):
             raise ValueError("artifact payload metadata must be an object")
