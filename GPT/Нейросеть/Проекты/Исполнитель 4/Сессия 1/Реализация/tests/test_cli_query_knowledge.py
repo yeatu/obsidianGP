@@ -46,17 +46,20 @@ def _sample_item():
             "state": "proposed",
             "origin": "rule",
             "confidence": 0.99,
+            "valid_from": "2026-12-09T12:00:00+03:00",
+            "valid_until": None,
             "evidence": [{"reference": "__private__/evidence.md", "note": "private evidence"}],
             "review": {"reviewer": "private reviewer"},
         }],
     }
 
 
-def _query_result(memory_sha="b" * 40):
+def _query_result(memory_sha="b" * 40, as_of="2026-12-10T00:00:00Z"):
     return {
         "format": "sfra.knowledge-query-result.v1",
         "memory_branch": "sfra-memory",
         "memory_commit_sha": memory_sha,
+        "as_of": as_of,
         "taxonomy_id": "sfra.core",
         "taxonomy_version": 2,
         "match_mode": "any",
@@ -85,7 +88,7 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
 
         def query_knowledge_records(self, **kwargs):
             observed["query"] = kwargs
-            return _query_result()
+            return _query_result(as_of=kwargs["as_of"])
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "MemoryReader", FakeReader)
@@ -98,11 +101,13 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "--state", "proposed",
         "--include-descendants",
         "--limit", "25",
+        "--as-of", "2026-12-10T00:00:00Z",
     ]) == 0
 
     output = capsys.readouterr()
     report = json.loads(output.out)
     assert report["memory_commit_sha"] == "b" * 40
+    assert report["as_of"] == "2026-12-10T00:00:00Z"
     assert report["taxonomy"] == {"taxonomy_id": "sfra.core", "version": 2}
     assert report["match_count"] == 1
     assert report["total_matches"] == 3
@@ -125,10 +130,13 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "origin": "rule",
         "value": "knowledge.observation",
         "confidence": 0.99,
+        "valid_from": "2026-12-09T12:00:00+03:00",
+        "valid_until": None,
         "taxonomy": {"taxonomy_id": "sfra.core", "version": 2},
     }]
     assert observed["branch"] == "sfra-memory"
     assert observed["query"]["commit_sha"] == "b" * 40
+    assert observed["query"]["as_of"] == "2026-12-10T00:00:00Z"
     assert observed["query"]["states"] == ("proposed",)
     assert observed["query"]["mode"] == "any"
     assert observed["query"]["include_descendants"] is True
@@ -201,7 +209,7 @@ def test_query_knowledge_cli_rejects_result_from_different_memory_commit(monkeyp
             pass
 
         def query_knowledge_records(self, **_kwargs):
-            return _query_result(memory_sha="c" * 40)
+            return _query_result(memory_sha="c" * 40, as_of=_kwargs["as_of"])
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "MemoryReader", FakeReader)
