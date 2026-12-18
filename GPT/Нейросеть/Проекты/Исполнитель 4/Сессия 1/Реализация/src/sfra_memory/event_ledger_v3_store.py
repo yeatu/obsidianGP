@@ -500,28 +500,21 @@ def _prepare_payload(
     supplied: Mapping[str, Any],
     additional_objects: Mapping[str, bytes] | None,
 ) -> _PreparedPayload:
-    from .store import MemoryStoreError, _copy_bounded_write_mapping
+    from .store import MemoryStoreError, _copy_bounded_additional_objects
 
     namespace = _KIND_METADATA[record_kind][5]
     if additional_objects is not None and not isinstance(additional_objects, Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
     try:
-        extras = (
-            _copy_bounded_write_mapping(
-                additional_objects,
-                label="additional objects",
-                maximum_key_bytes=MAX_BLOB_BYTES,
-            )
-            if additional_objects is not None
-            else {}
+        extras = _copy_bounded_additional_objects(
+            additional_objects,
+            oversized_chunk_message="additional payload chunk exceeds the single-blob size limit",
         )
     except ValueError as exc:
         raise MemoryStoreError(str(exc)) from None
     for path, chunk in extras.items():
         if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
             raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
-        if len(chunk) > MAX_BLOB_BYTES:
-            raise MemoryStoreError("additional payload chunk exceeds the single-blob size limit")
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
     manifest_value = supplied.get(manifest_key)
