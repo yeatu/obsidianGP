@@ -1865,12 +1865,10 @@ class MemoryReader:
         if not digests:
             self._validated_assignment_successor_ids[head] = frozenset()
             self._taxonomy_compatible_assignment_ids[head] = frozenset()
-            for cache in (
-                self._validated_assignment_successor_ids,
-                self._taxonomy_compatible_assignment_ids,
-            ):
-                while len(cache) > 8:
-                    cache.pop(next(iter(cache)))
+            while len(self._validated_assignment_successor_ids) > 8:
+                self._validated_assignment_successor_ids.pop(
+                    next(iter(self._validated_assignment_successor_ids))
+                )
             return []
 
         event_head_probe = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
@@ -2306,14 +2304,6 @@ class MemoryReader:
                         raise MemoryReadError(
                             "candidate cardinality-one assignment has a malformed group identity"
                         ) from None
-            if (
-                assignment.get("state") == "proposed"
-                and assignment.get("supersedes") is not None
-                and provenance.get("supports_reopen") is not True
-            ):
-                raise MemoryReadError(
-                    "legacy facet-assignment lineage v1 cannot authorise proposal continuation edges"
-                )
             try:
                 validate_facet_assignment(
                     assignment,

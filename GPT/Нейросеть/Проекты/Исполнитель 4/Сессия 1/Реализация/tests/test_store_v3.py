@@ -13943,7 +13943,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
     )
     with pytest.raises(
         MemoryReadError,
-        match="legacy v2 facet assignment does not validate against its exact taxonomy or lineage",
+        match="v2 facet assignment does not validate against its exact taxonomy or lineage",
     ):
         legacy_reader.query_memory_records(
             [{"facet_id": "artifact.kind", "value": "artifact.kind.two"}],
