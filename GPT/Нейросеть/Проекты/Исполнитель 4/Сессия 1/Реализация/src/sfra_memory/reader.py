@@ -3421,10 +3421,7 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
-            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
-                head,
-                frozenset(),
-            ),
+            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(head),
             as_of=resolved_as_of,
         )
         for candidate in selected:
@@ -3649,10 +3646,7 @@ class MemoryReader:
                 head,
                 frozenset(),
             ),
-            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
-                head,
-                frozenset(),
-            ),
+            taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(head),
             as_of=resolved_as_of,
         )
         for candidate in selected:
@@ -4304,10 +4298,7 @@ class MemoryReader:
                         head,
                         frozenset(),
                     ),
-                    taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(
-                        head,
-                        frozenset(),
-                    ),
+                    taxonomy_compatible_assignment_ids=self._taxonomy_compatible_assignment_ids.get(head),
                     as_of=resolved_as_of,
                 ))
             except (FacetValidationError, ValueError):
