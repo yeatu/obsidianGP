@@ -492,6 +492,70 @@ def test_family_queries_select_newest_created_records_before_applying_limit(monk
     assert [item["object_sha256"][-1] for item in interactions["results"]] == ["e", "f"]
 
 
+def test_reader_preserves_absent_and_empty_taxonomy_compatibility_inventories(monkeypatch):
+    reader = MemoryReader(InteractionFacetPort())
+    taxonomy = _taxonomy()
+    catalogue = {
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "knowledge_records": [],
+        "interaction_records": [],
+        "computation_artifacts": [],
+        "facet_assignments": [],
+    }
+    monkeypatch.setattr(
+        reader,
+        "_snapshot",
+        lambda commit_sha=None, **kwargs: (HEAD, catalogue),
+    )
+    monkeypatch.setattr(
+        reader,
+        "_load_current_taxonomy",
+        lambda head, current_catalogue: taxonomy,
+    )
+    monkeypatch.setattr(
+        reader,
+        "_list_knowledge_records_from_snapshot",
+        lambda head, current_catalogue, **kwargs: [_knowledge_item(CREATED_AT, "a")],
+    )
+    monkeypatch.setattr(
+        reader,
+        "_list_interactions_from_snapshot",
+        lambda head, current_catalogue, **kwargs: [_interaction_item(CREATED_AT, "b")],
+    )
+    monkeypatch.setattr(
+        reader,
+        "_catalogue_family_digests",
+        lambda head, current_catalogue, family, maximum: [],
+    )
+
+    observed = []
+
+    def capture_compatibility_inventory(candidates, *args, **kwargs):
+        observed.append(kwargs["taxonomy_compatible_assignment_ids"])
+        return list(candidates)
+
+    monkeypatch.setattr(
+        reader_module,
+        "filter_candidates_by_facets",
+        capture_compatibility_inventory,
+    )
+
+    # The legacy V1 path has no EventLedger compatibility inventory.
+    reader.query_knowledge_records([INTERACTION_FACET])
+    reader.query_interactions([INTERACTION_FACET])
+    reader.query_artifacts(required_facets=[INTERACTION_FACET])
+    assert observed == [None, None, None]
+
+    # Once the V3 replay has established an empty inventory, it is authoritative.
+    reader._taxonomy_compatible_assignment_ids[HEAD] = frozenset()
+    observed.clear()
+    reader.query_knowledge_records([INTERACTION_FACET])
+    reader.query_interactions([INTERACTION_FACET])
+    reader.query_artifacts(required_facets=[INTERACTION_FACET])
+    assert observed == [frozenset(), frozenset(), frozenset()]
+
+
 def test_artifact_query_scans_bounded_family_before_selecting_newest_window(monkeypatch):
     reader = MemoryReader(InteractionFacetPort())
     artifacts = []
