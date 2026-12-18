@@ -1435,6 +1435,46 @@ def test_v3_high_level_interaction_bounds_nested_mapping_before_value_lookup(mon
     assert len(port.snapshots) == 1
 
 
+
+def test_v3_interaction_snapshots_list_and_dict_subclasses_without_overrides() -> None:
+    class HostileEntry(dict):
+        def __iter__(self):
+            raise AssertionError("dict subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("dict subclass length override must not be invoked")
+
+        def items(self):
+            raise AssertionError("dict subclass items override must not be invoked")
+
+    class HostileEntries(list):
+        def __iter__(self):
+            raise AssertionError("list subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("list subclass length override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("list subclass item override must not be invoked")
+
+    interaction = sample_interaction(content="bounded subclass snapshot")
+    expected = dict(interaction["entries"][0])
+    interaction["entries"] = HostileEntries([HostileEntry(expected)])
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_interaction_record_v3(
+        interaction,
+        event_id="interaction-container-subclass-v3",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=interaction["created_at"],
+    )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"] == [expected]
+    assert port.commits == 1
+
+
 def test_v3_high_level_chunked_decision_interaction_preserves_event_classification() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
