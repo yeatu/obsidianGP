@@ -266,15 +266,23 @@ def test_published_v1_and_v2_task_marker_schemas_match_exact_allowlist():
 def test_published_search_vault_schema_exposes_structured_path_and_task_filters() -> None:
     from pathlib import Path
 
-    source_root = Path(__file__).resolve().parents[2]
-    search_schema = json.loads(
-        (
-            source_root
-            / "Этап А"
-            / "Контракты"
-            / "search_vault.request.schema.json"
-        ).read_text(encoding="utf-8")
+    schema_relative_path = (
+        Path("Этап А")
+        / "Контракты"
+        / "search_vault.request.schema.json"
     )
+    schema_path = next(
+        (
+            parent / schema_relative_path
+            for parent in Path(__file__).resolve().parents
+            if (parent / schema_relative_path).is_file()
+        ),
+        None,
+    )
+    assert schema_path is not None, (
+        "published SearchVault schema must be present in the test checkout"
+    )
+    search_schema = json.loads(schema_path.read_text(encoding="utf-8"))
     issue_schema = json.loads(
         (
             Path(__file__).resolve().parents[1]
