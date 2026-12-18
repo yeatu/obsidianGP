@@ -32,7 +32,7 @@ def _taxonomy(status="review"):
     }
 
 
-def _proposal():
+def _proposal(*, valid_from=None, valid_until=None):
     record = {
         "format": "sfra.facet-assignment.v1",
         "schema_version": 1,
@@ -53,8 +53,8 @@ def _proposal():
         "origin": "rule",
         "confidence": 0.91,
         "created_at": "2026-12-09T12:00:00Z",
-        "valid_from": None,
-        "valid_until": None,
+        "valid_from": valid_from,
+        "valid_until": valid_until,
         "supersedes": None,
         "evidence": [{
             "evidence_type": "rule",
@@ -116,7 +116,10 @@ def _run_preview(proposal, outcome, *, commit_sha=None):
 def test_preview_validates_one_rejection_without_creating_a_decision(
     monkeypatch, capsys
 ):
-    proposal = _proposal()
+    proposal = _proposal(
+        valid_from="2026-12-09T12:00:00+03:00",
+        valid_until="2026-12-10T12:00:00+03:00",
+    )
     observed = _install(monkeypatch, items=[proposal])
 
     assert cli.main(_run_preview(proposal, "rejected", commit_sha=MEMORY_SHA)) == 0
@@ -128,9 +131,14 @@ def test_preview_validates_one_rejection_without_creating_a_decision(
     assert report["taxonomy"]["status"] == "review"
     assert report["proposal"]["assignment_id"] == proposal["record"]["assignment_id"]
     assert report["proposal"]["state"] == "proposed"
+    assert report["proposal"]["valid_from"] == "2026-12-09T12:00:00+03:00"
+    assert report["proposal"]["valid_until"] == "2026-12-10T12:00:00+03:00"
     assert report["diff"]["from_state"] == "proposed"
     assert report["diff"]["to_state"] == "rejected"
     assert report["diff"]["supersedes"] == proposal["record"]["assignment_id"]
+    assert {"valid_from", "valid_until"}.issubset(
+        set(report["diff"]["preserved_fields"])
+    )
     assert report["validation"]["ready_for_explicit_owner_submission"] is True
     assert report["validation"]["writer_revalidation_required"] is True
     assert report["validation"]["exact_snapshot_must_still_be_current"] is True

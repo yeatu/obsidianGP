@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .canonical import canonical_json_bytes
@@ -19,6 +19,105 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise FacetValidationError(f"{label} must be an object")
     return value
+
+
+
+
+
+_RFC3339_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _parse_facet_datetime(value: Any, label: str) -> datetime:
+    """Parse one RFC3339 instant and normalize it to UTC."""
+    if not isinstance(value, str) or not _RFC3339_DATETIME_RE.fullmatch(value):
+        raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    # RFC 3339's -00:00 carries a known UTC time with an unknown local
+    # offset. Valid-time queries compare instants, so its zero offset is
+    # deterministic and can be normalized to UTC like +00:00.
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise FacetValidationError(
+            f"{label} must be a valid timezone-aware RFC3339 date-time"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise FacetValidationError(f"{label} must include a UTC offset")
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, ValueError) as exc:
+        raise FacetValidationError(f"{label} is outside the supported UTC range") from exc
+
+
+def normalize_facet_as_of(as_of: str | None = None) -> str:
+    """Resolve a facet query instant to one canonical UTC RFC3339 string."""
+    instant = (
+        datetime.now(timezone.utc)
+        if as_of is None
+        else _parse_facet_datetime(as_of, "as_of")
+    )
+    timespec = "microseconds" if instant.microsecond else "seconds"
+    return instant.astimezone(timezone.utc).isoformat(timespec=timespec).replace(
+        "+00:00",
+        "Z",
+    )
+
+
+def _assignment_validity_window(
+    assignment: Mapping[str, Any],
+) -> tuple[datetime | None, datetime | None]:
+    """Return the optional half-open [valid_from, valid_until) window in UTC."""
+    valid_from_raw = assignment.get("valid_from")
+    valid_until_raw = assignment.get("valid_until")
+    valid_from = (
+        None
+        if valid_from_raw is None
+        else _parse_facet_datetime(valid_from_raw, "assignment valid_from")
+    )
+    valid_until = (
+        None
+        if valid_until_raw is None
+        else _parse_facet_datetime(valid_until_raw, "assignment valid_until")
+    )
+    if valid_from is not None and valid_until is not None and valid_from >= valid_until:
+        raise FacetValidationError(
+            "assignment valid_from must be earlier than valid_until"
+        )
+    return valid_from, valid_until
+
+
+def validate_assignment_validity_window(
+    assignment: Mapping[str, Any],
+) -> None:
+    """Validate one optional half-open assignment valid-time interval."""
+    _assignment_validity_window(assignment)
+
+
+def assignment_validity_intervals_overlap(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+) -> bool:
+    """Return whether two half-open assignment validity windows overlap."""
+    left_from, left_until = _assignment_validity_window(left)
+    right_from, right_until = _assignment_validity_window(right)
+    if left_until is not None and right_from is not None and left_until <= right_from:
+        return False
+    if right_until is not None and left_from is not None and right_until <= left_from:
+        return False
+    return True
+
+
+def _assignment_is_valid_at(
+    assignment: Mapping[str, Any],
+    instant: datetime,
+) -> bool:
+    valid_from, valid_until = _assignment_validity_window(assignment)
+    return (
+        (valid_from is None or valid_from <= instant)
+        and (valid_until is None or instant < valid_until)
+    )
 
 
 def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
@@ -411,6 +510,9 @@ def validate_facet_assignment(
     if taxonomy.get("status") == "retired":
         raise FacetValidationError("retired taxonomies cannot receive new assignments")
 
+    # Optional valid_from/valid_until bounds define a half-open interval.
+    _assignment_validity_window(assignment)
+
     ref = _mapping(assignment.get("taxonomy"), "assignment taxonomy")
     if ref.get("taxonomy_id") != taxonomy.get("taxonomy_id") or ref.get("version") != taxonomy.get("version"):
         raise FacetValidationError("assignment taxonomy identity/version mismatch")
@@ -557,8 +659,11 @@ def validate_assignment_review_transition(
         or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
+        or _assignment_validity_window(parent) != _assignment_validity_window(assignment)
     ):
-        raise FacetValidationError("facet review must preserve the exact proposed target, taxonomy, facet and value")
+        raise FacetValidationError(
+            "facet review must preserve the exact proposed target, taxonomy, facet, value and validity window"
+        )
 
     if any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError("a proposed assignment can have only one reviewed successor")
@@ -635,9 +740,10 @@ def validate_assignment_supersession_transition(
         or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
         or parent.get("facet_id") != assignment.get("facet_id")
         or parent.get("value") != assignment.get("value")
+        or _assignment_validity_window(parent) != _assignment_validity_window(assignment)
     ):
         raise FacetValidationError(
-            "facet supersession must preserve the exact active target, taxonomy, facet and value"
+            "facet supersession must preserve the exact active target, taxonomy, facet, value and validity window"
         )
 
     if any(item.get("supersedes") == predecessor_id for item in prior):
@@ -711,9 +817,10 @@ def validate_assignment_reopen_transition(
     if (
         parent.get("state") in {"proposed", "confirmed", "disputed"}
         and parent.get("value") != assignment.get("value")
+        and assignment_validity_intervals_overlap(parent, assignment)
     ):
         raise FacetValidationError(
-            "successor proposal cannot change an active cardinality-one value"
+            "successor proposal cannot change an active cardinality-one value during an overlapping validity window"
         )
     if any(item.get("supersedes") == predecessor_id for item in prior):
         raise FacetValidationError(
@@ -743,16 +850,13 @@ def effective_facet_assignments(
     assignments: Sequence[Mapping[str, Any]],
     *,
     validated_successor_assignment_ids: Iterable[str] = (),
+    as_of: str | None = None,
 ) -> list[Mapping[str, Any]]:
-    """Return the exact current assignment projection for a validated lineage.
-
-    Historical assignment objects remain in the immutable catalogue and audit
-    stream. Consumer-facing record payloads, however, should expose only the
-    effective representatives. Pending proposals do not retire an already
-    confirmed or disputed assertion until an owner review decision exists.
-    """
+    """Return assignments effective at one valid-time instant for a validated lineage."""
     if isinstance(assignments, (str, bytes)) or not isinstance(assignments, Sequence):
         raise ValueError("facet assignments must be a finite sequence")
+    resolved_as_of = normalize_facet_as_of(as_of)
+    as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if any(not isinstance(item, Mapping) for item in assignments):
         raise ValueError("facet assignments must contain mapping objects")
     if (
@@ -771,6 +875,8 @@ def effective_facet_assignments(
     }
     consumed_assignment_ids: set[str] = set()
     for successor in assignments:
+        if not _assignment_is_valid_at(successor, as_of_instant):
+            continue
         successor_id = successor.get("assignment_id")
         predecessor_id = successor.get("supersedes")
         if (
@@ -819,6 +925,7 @@ def effective_facet_assignments(
         item
         for item in assignments
         if item.get("assignment_id") not in consumed_assignment_ids
+        and _assignment_is_valid_at(item, as_of_instant)
     ]
 
 
@@ -832,14 +939,12 @@ def filter_candidates_by_facets(
     taxonomy: Mapping[str, Any] | None = None,
     include_descendants: bool = False,
     validated_successor_assignment_ids: Iterable[str] = (),
-    taxonomy_compatible_assignment_ids: Iterable[str] = (),
+    taxonomy_compatible_assignment_ids: Iterable[str] | None = None,
+    as_of: str | None = None,
 ) -> list[Mapping[str, Any]]:
-    """Filter candidates carrying materialized facet_assignments.
-
-    Each candidate has a `facet_assignments` list of assignment objects. By
-    default only confirmed assignments participate, so proposed model output
-    cannot silently change retrieval results.
-    """
+    """Filter materialized facet assignments at one half-open valid-time instant."""
+    resolved_as_of = normalize_facet_as_of(as_of)
+    as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if mode not in {"all", "any"}:
         raise ValueError("mode must be 'all' or 'any'")
     allowed_states = set(states)
@@ -853,14 +958,19 @@ def filter_candidates_by_facets(
     validated_successors = frozenset(validated_successor_assignment_ids)
     if any(not isinstance(item, str) or not item for item in validated_successors):
         raise ValueError("validated successor assignment IDs contain an invalid value")
-    if (
-        isinstance(taxonomy_compatible_assignment_ids, (str, bytes))
-        or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
-    ):
-        raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
-    taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
-        raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
+    if taxonomy_compatible_assignment_ids is None:
+        # None means a legacy Reader path has no EventLedger compatibility
+        # inventory, so preserve exact taxonomy ID/version matching.
+        taxonomy_compatible = None
+    else:
+        if (
+            isinstance(taxonomy_compatible_assignment_ids, (str, bytes))
+            or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
+        ):
+            raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
+        taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
+        if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
+            raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
@@ -881,6 +991,8 @@ def filter_candidates_by_facets(
         }
         consumed_assignment_ids: set[str] = set()
         for successor in assignments:
+            if not _assignment_is_valid_at(successor, as_of_instant):
+                continue
             successor_id = successor.get("assignment_id")
             predecessor_id = successor.get("supersedes")
             if (
@@ -944,13 +1056,17 @@ def filter_candidates_by_facets(
             and item.get("assignment_id") not in consumed_assignment_ids
             and item.get("facet_id") in accepted_facets
             and item.get("state") in allowed_states
+            and _assignment_is_valid_at(item, as_of_instant)
             and (
                 taxonomy is None
-                or item.get("assignment_id") in taxonomy_compatible
                 or (
-                    isinstance(item.get("taxonomy"), Mapping)
-                    and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
-                    and item["taxonomy"].get("version") == taxonomy.get("version")
+                    item.get("assignment_id") in taxonomy_compatible
+                    if taxonomy_compatible is not None
+                    else (
+                        isinstance(item.get("taxonomy"), Mapping)
+                        and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
+                        and item["taxonomy"].get("version") == taxonomy.get("version")
+                    )
                 )
             )
             and ("value" not in query or item.get("value") == wanted_value)

@@ -5,11 +5,12 @@ import json
 from sfra_memory import cli
 
 
-def _query_result(memory_sha="b" * 40):
+def _query_result(memory_sha="b" * 40, as_of="2026-12-10T00:00:00Z"):
     return {
         "format": "sfra.memory.query-result.v1",
         "memory_branch": "sfra-memory",
         "memory_commit_sha": memory_sha,
+        "as_of": as_of,
         "taxonomy_id": "sfra.core",
         "taxonomy_version": 2,
         "match_mode": "all",
@@ -50,6 +51,8 @@ def _query_result(memory_sha="b" * 40):
                     "state": "proposed",
                     "origin": "rule",
                     "confidence": 0.99,
+                    "valid_from": "2026-12-09T12:00:00+03:00",
+                    "valid_until": None,
                     "evidence": [{"note": "private evidence"}],
                 }],
             },
@@ -63,6 +66,8 @@ def _query_result(memory_sha="b" * 40):
                     "state": "proposed",
                     "origin": "rule",
                     "confidence": 0.8,
+                    "valid_from": "2026-12-09T12:00:00Z",
+                    "valid_until": "2026-12-11T12:00:00Z",
                     "evidence": [{"note": "private interaction evidence"}],
                 }],
                 "record": {
@@ -107,6 +112,8 @@ def _query_result(memory_sha="b" * 40):
                     "value": "artifact.kind.b1_context_pack",
                     "state": "proposed",
                     "origin": "rule",
+                    "valid_from": None,
+                    "valid_until": None,
                     "evidence": [{"note": "private artifact evidence"}],
                 }],
             },
@@ -133,7 +140,7 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
 
         def query_memory_records(self, **kwargs):
             observed["query"] = kwargs
-            return _query_result()
+            return _query_result(as_of=kwargs["as_of"])
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "MemoryReader", FakeReader)
@@ -148,11 +155,13 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
         "--family", "interactions",
         "--family", "artifacts",
         "--limit", "20",
+        "--as-of", "2026-12-10T00:00:00Z",
     ]) == 0
 
     output = capsys.readouterr()
     report = json.loads(output.out)
     assert report["memory_commit_sha"] == "b" * 40
+    assert report["as_of"] == "2026-12-10T00:00:00Z"
     assert report["taxonomy"] == {"taxonomy_id": "sfra.core", "version": 2}
     assert report["families"] == ["knowledge", "interactions", "artifacts"]
     assert report["match_count"] == 3
@@ -170,11 +179,18 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
         "knowledge", "interactions", "artifacts"
     ]
     assert report["results"][0]["body_metadata"]["label"] == "Synthetic knowledge label"
+    assert report["results"][0]["facet_assignments"][0]["valid_from"] == "2026-12-09T12:00:00+03:00"
+    assert report["results"][0]["facet_assignments"][0]["valid_until"] is None
     assert report["results"][1]["capture_mode"] == "full_transcript"
     assert report["results"][1]["facet_assignments"][0]["value"] == "interaction.kind.retrieval"
+    assert report["results"][1]["facet_assignments"][0]["valid_from"] == "2026-12-09T12:00:00Z"
+    assert report["results"][1]["facet_assignments"][0]["valid_until"] == "2026-12-11T12:00:00Z"
     assert report["results"][2]["artifact_kind"] == "b1_context_pack"
+    assert report["results"][2]["facet_assignments"][0]["valid_from"] is None
+    assert report["results"][2]["facet_assignments"][0]["valid_until"] is None
     assert observed["branch"] == "sfra-memory"
     assert observed["query"]["commit_sha"] == "b" * 40
+    assert observed["query"]["as_of"] == "2026-12-10T00:00:00Z"
     assert observed["query"]["families"] == ("knowledge", "interactions", "artifacts")
     assert observed["query"]["states"] == ("proposed",)
     assert observed["query"]["limit"] == 20
@@ -210,6 +226,25 @@ def test_query_memory_cli_pins_commit_and_emits_safe_cross_family_projection(mon
     ):
         assert forbidden not in output.out
     assert output.err == ""
+
+
+def test_facet_query_clis_reject_timezone_naive_as_of_before_github(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "read-token")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("invalid as_of must fail before GitHub access")
+
+    monkeypatch.setattr(cli, "GitHubGitDataPort", forbidden)
+    cases = [
+        ("query-artifacts", "SFRA_MEMORY_ARTIFACT_QUERY_FAILED"),
+        ("query-knowledge", "SFRA_MEMORY_KNOWLEDGE_QUERY_FAILED"),
+        ("query-memory", "SFRA_MEMORY_COMBINED_QUERY_FAILED"),
+    ]
+    for command, expected_error in cases:
+        assert cli.main([command, "--as-of", "2026-12-10T00:00:00"]) == 1
+        output = capsys.readouterr()
+        assert expected_error in output.err
+        assert output.out == ""
 
 
 def test_query_memory_cli_requires_explicit_facet_filter(monkeypatch, capsys):
@@ -264,7 +299,7 @@ def test_query_memory_cli_rejects_result_from_different_memory_commit(monkeypatc
             pass
 
         def query_memory_records(self, **_kwargs):
-            return _query_result(memory_sha="c" * 40)
+            return _query_result(memory_sha="c" * 40, as_of=_kwargs["as_of"])
 
     monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
     monkeypatch.setattr(cli, "MemoryReader", FakeReader)
@@ -275,3 +310,30 @@ def test_query_memory_cli_rejects_result_from_different_memory_commit(monkeypatc
     output = capsys.readouterr()
     assert "SFRA_MEMORY_COMBINED_QUERY_FAILED" in output.err
     assert output.out == ""
+
+
+def test_cli_assignment_validity_projection_preserves_offsets_and_rejects_bad_windows():
+    import pytest
+
+    projected = {}
+    assignment = {
+        "valid_from": "2026-12-09T12:00:00.000001+03:00",
+        "valid_until": None,
+    }
+    cli._project_assignment_validity(assignment, projected)
+    assert projected == assignment
+
+    with pytest.raises(ValueError):
+        cli._project_assignment_validity(
+            {"valid_from": "2026-12-09T12:00:00", "valid_until": None},
+            {},
+        )
+
+    with pytest.raises(ValueError, match="inverted"):
+        cli._project_assignment_validity(
+            {
+                "valid_from": "2026-12-09T12:00:00.000001+03:00",
+                "valid_until": "2026-12-09T09:00:00.000000Z",
+            },
+            {},
+        )
