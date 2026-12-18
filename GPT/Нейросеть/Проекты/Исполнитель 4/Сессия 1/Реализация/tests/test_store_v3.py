@@ -16917,7 +16917,7 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
     # Store append should resolve the current B+ cardinality leaf, not replay
     # every historical predecessor from the first assignment on each write.
     assert set(store_assignment_reads) <= store_assignment_paths
-    assert max(store_assignment_reads.values()) <= 4
+    assert max(store_assignment_reads.values(), default=0) <= 4
     assert len(store_assignment_reads) <= 4 * len(assignments)
 
     assignment_paths = {
