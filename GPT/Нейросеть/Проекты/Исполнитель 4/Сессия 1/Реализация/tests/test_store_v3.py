@@ -4345,8 +4345,8 @@ def test_v3_store_rejects_reopen_proposal_with_changed_active_cardinality_value_
         "created_at": "2026-12-09T10:16:00Z",
         "supersedes": proposal["assignment_id"],
         "review": None,
+        "value": "artifact.kind.two",
     })
-    proposed_with_predecessor["value"] = "artifact.kind.two"
     proposed_with_predecessor["assignment_id"] = logical_record_id(
         proposed_with_predecessor,
         "assignment_id",
@@ -4354,7 +4354,7 @@ def test_v3_store_rejects_reopen_proposal_with_changed_active_cardinality_value_
 
     with pytest.raises(
         MemorySchemaError,
-        match="successor proposal cannot change an active cardinality-one value",
+        match="successor proposal cannot change an active cardinality-one value during an overlapping validity window",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -14918,9 +14918,13 @@ def test_v3_streaming_transcript_normalizes_concurrent_container_mutation_before
         interaction["entries"][0]["attachments"] = []
 
     expected_error = (
-        "interaction transcript changed while bounded size and digest were being measured"
-        if pass_number == 1
-        else "interaction transcript changed while bounded chunks were being built"
+        "interaction transcript cannot be canonically serialized within the configured bounds"
+        if pass_number == 1 and mutation_kind in {"sequence-shrink", "sequence-append"}
+        else (
+            "interaction transcript changed while bounded size and digest were being measured"
+            if pass_number == 1
+            else "interaction transcript changed while bounded chunks were being built"
+        )
     )
     with pytest.raises(MemoryStoreError, match=expected_error):
         MemoryStore(port).append_interaction_record_v3(
@@ -15096,11 +15100,7 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
     original_head = port.head
     original_commits = port.commits
 
-    expected_error = (
-        "interaction transcript changed while bounded size and digest were being measured"
-        if mutation_pass == 1 and mutation_kind == "sequence-item"
-        else "interaction transcript changed while bounded chunks were being built"
-    )
+    expected_error = "interaction transcript changed while bounded chunks were being built"
     with pytest.raises(MemoryStoreError, match=expected_error):
         MemoryStore(port).append_interaction_record_v3(
             interaction,
@@ -15110,8 +15110,7 @@ def test_v3_streaming_transcript_rejects_same_cardinality_mutation_between_passe
             created_at=interaction["created_at"],
         )
 
-    expected_calls = 1 if mutation_pass == 1 and mutation_kind == "sequence-item" else 2
-    assert calls == expected_calls
+    assert calls == 2
     assert observed_mutations == [replacement_speaker]
     assert interaction["entries"][0]["speaker_id"] == replacement_speaker
     assert port.head == original_head
