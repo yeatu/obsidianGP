@@ -11789,7 +11789,7 @@ def test_v3_taxonomy_proposal_replays_cardinality_one_assignment_lineage(monkeyp
     )
     with pytest.raises(
         MemoryStoreError,
-        match="single-cardinality facet already has a different active value",
+        match="successor proposal cannot change an active cardinality-one value",
     ):
         store.propose_taxonomy_v3(
             proposal,
@@ -13946,7 +13946,7 @@ def test_v3_reader_rejects_unproven_supersession_before_consuming_confirmed_assi
     )
     with pytest.raises(
         MemoryReadError,
-        match="legacy facet-assignment lineage v1 cannot authorise proposal continuation edges",
+        match="v2 facet assignment does not validate against its exact taxonomy or lineage",
     ):
         legacy_reader.query_memory_records(
             [{"facet_id": "artifact.kind", "value": "artifact.kind.reopened"}],
