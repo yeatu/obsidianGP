@@ -2167,19 +2167,31 @@ class MemoryStore:
             raise ValueError("record exceeds the configured JSON item-count limit")
         if any(type(entry) is not dict for entry in entries):
             raise ValueError("interaction entries must contain objects")
-        interaction = _copy_bounded_json_value(
+        try:
+            interaction = _copy_bounded_json_value(
                 raw_interaction,
                 label="record",
                 maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
             )
-        entries = interaction["entries"]
-        # Serialize the normalized copy, not caller-owned nested values.
-        # Nested Mapping inputs become ordinary JSON objects at this boundary.
-        entries_bytes = _bounded_canonical_json_bytes(
-            entries,
-            maximum_bytes=_MAX_ARTIFACT_BYTES,
-            maximum_bytes_error="interaction transcript exceeds the configured total size limit",
-        )
+            entries = interaction["entries"]
+            # Serialize the normalized copy, not caller-owned nested values.
+            # Nested Mapping inputs become ordinary JSON objects at this boundary.
+            entries_bytes = _bounded_canonical_json_bytes(
+                entries,
+                maximum_bytes=_MAX_ARTIFACT_BYTES,
+                maximum_bytes_error="interaction transcript exceeds the configured total size limit",
+            )
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and (
+                "interaction transcript exceeds the configured total size limit" in str(exc)
+                or "configured JSON byte limit" in str(exc)
+            ):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
+            raise MemoryStoreError(
+                "interaction transcript cannot be canonically serialized within the configured bounds"
+            ) from None
 
         extra_objects: dict[str, bytes] = {}
         if len(entries_bytes) > _MAX_INLINE_INTERACTION_BYTES:
@@ -3592,7 +3604,11 @@ class MemoryStore:
                 label="record",
                 maximum_bytes=_MAX_ARTIFACT_BYTES + MAX_BLOB_BYTES,
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and "configured JSON byte limit" in str(exc):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
@@ -3605,7 +3621,13 @@ class MemoryStore:
                 maximum_bytes=_MAX_ARTIFACT_BYTES,
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
-        except (RecursionError, ValueError):
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, ValueError) and (
+                "interaction transcript exceeds the configured total size limit" in str(exc)
+            ):
+                raise MemoryStoreError(
+                    "interaction transcript exceeds the configured total size limit"
+                ) from None
             raise MemoryStoreError(
                 "interaction transcript cannot be canonically serialized within the configured bounds"
             ) from None
