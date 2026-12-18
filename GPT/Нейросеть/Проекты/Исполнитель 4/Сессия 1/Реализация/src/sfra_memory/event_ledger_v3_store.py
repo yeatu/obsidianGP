@@ -667,7 +667,7 @@ def _prepare_payload(
                         "additional payload chunks must use canonical paths in their record namespace"
                     ) from None
                 if not is_builtin_dict:
-                    chunk = additional_objects[path]
+                    chunk = additional_objects[canonical_path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -1169,10 +1169,43 @@ def append_record_v3(
             )
 
         if record_kind in {"knowledge_record", "facet_assignment"}:
-            if additional_objects:
-                raise MemoryStoreError(
-                    f"{record_kind} records cannot add payload chunk objects"
-                )
+            if additional_objects is not None:
+                if not isinstance(additional_objects, Mapping):
+                    raise MemoryStoreError(
+                        "additional_objects must be a path-to-bytes mapping"
+                    )
+                try:
+                    if isinstance(additional_objects, dict):
+                        # Read builtin storage directly, never a dict
+                        # subclass's caller-controlled __len__. If builtin
+                        # storage is empty, inspect one iterator key because a
+                        # subclass may expose virtual entries.
+                        has_additional_objects = dict.__len__(additional_objects) > 0
+                        if (
+                            not has_additional_objects
+                            and type(additional_objects) is not dict
+                        ):
+                            iterator = iter(additional_objects)
+                            sentinel = object()
+                            has_additional_objects = (
+                                next(iterator, sentinel) is not sentinel
+                            )
+                    else:
+                        # Mapping.__len__ is caller code and is not needed to
+                        # reject a forbidden payload. Inspect at most one key.
+                        iterator = iter(additional_objects)
+                        sentinel = object()
+                        has_additional_objects = (
+                            next(iterator, sentinel) is not sentinel
+                        )
+                except Exception:
+                    raise MemoryStoreError(
+                        "additional payload object mapping could not be enumerated safely"
+                    ) from None
+                if has_additional_objects:
+                    raise MemoryStoreError(
+                        f"{record_kind} records cannot add payload chunk objects"
+                    )
             payload = _PreparedPayload(
                 namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
                 manifest=None,
@@ -2441,28 +2474,6 @@ def _preflight_taxonomy_snapshot_event_references(
                             payload_record,
                             cardinality_one=cardinality_one,
                         )
-                        if group_key is not None:
-                            prior_reference = cardinality_current_references.get(group_key)
-                            validate_cardinality_one_assignment(
-                                lineage_index,
-                                payload_record,
-                                cardinality_one=True,
-                                load_assignment=lambda digest: store._read_candidate_assignment_object(
-                                    commit_sha,
-                                    digest,
-                                ),
-                                prior_reference=prior_reference,
-                                use_prior_reference=True,
-                                event_sequence=expected_sequence,
-                                taxonomy_continuity_validated=taxonomy_continuity_validated,
-                            )
-                            if prior_reference is None:
-                                cardinality_first_references[group_key] = assignment_reference
-                                facet_assignment_cardinality_groups_verified += 1
-                                cardinality_current_references[group_key] = assignment_reference
-                            elif first_assignment_reference.sequence == expected_sequence:
-                                cardinality_current_references[group_key] = assignment_reference
-
                         if predecessor is not None:
                             if assignment_state == "superseded":
                                 transition_validator = validate_assignment_supersession_transition
@@ -2492,6 +2503,29 @@ def _preflight_taxonomy_snapshot_event_references(
                                 "confirmed", "rejected", "disputed", "superseded",
                             }:
                                 facet_assignment_reviews_verified += 1
+
+                        if group_key is not None:
+                            prior_reference = cardinality_current_references.get(group_key)
+                            validate_cardinality_one_assignment(
+                                lineage_index,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: store._read_candidate_assignment_object(
+                                    commit_sha,
+                                    digest,
+                                ),
+                                prior_reference=prior_reference,
+                                use_prior_reference=True,
+                                event_sequence=expected_sequence,
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
+                            )
+                            if prior_reference is None:
+                                cardinality_first_references[group_key] = assignment_reference
+                                facet_assignment_cardinality_groups_verified += 1
+                                cardinality_current_references[group_key] = assignment_reference
+                            elif first_assignment_reference.sequence == expected_sequence:
+                                cardinality_current_references[group_key] = assignment_reference
+
                     except (FacetAssignmentLineageError, FacetValidationError) as exc:
                         raise MemoryStoreError(
                             f"candidate facet-assignment lineage replay failed: {exc}"
