@@ -590,6 +590,44 @@ def test_bounded_capture_json_normalizes_custom_mapping_access_errors(
         )
 
 
+def test_bounded_capture_mapping_looks_up_values_with_builtin_normalized_keys() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined key hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined key inequality must not run")
+
+    hostile_key = HostileKey("safe_key")
+
+    class HostileKeyMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield hostile_key
+
+        def __getitem__(self, key):
+            assert type(key) is str, "lookup must receive the normalized builtin key"
+            assert key == "safe_key"
+            return "safe_value"
+
+    result, _payload = capture_module._bounded_capture_json(
+        HostileKeyMapping(),
+        label="custom_mapping",
+        maximum_bytes=1024,
+    )
+
+    assert result == {"safe_key": "safe_value"}
+    assert type(next(iter(result))) is str
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):
