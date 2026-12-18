@@ -125,7 +125,7 @@ def _bounded_utf8_string_size(value: str, maximum_bytes: int, label: str) -> int
         codepoint = ord(character)
         if 0xD800 <= codepoint <= 0xDFFF:
             raise _BoundedJsonPreflightError(
-                f"{label} contains a string that is not valid UTF-8"
+                f"{label} contains an unpaired surrogate"
             )
         if codepoint <= 0x7F:
             size += 1
