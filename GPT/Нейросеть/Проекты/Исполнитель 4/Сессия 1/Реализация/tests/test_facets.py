@@ -293,6 +293,129 @@ def test_facet_filter_normalizes_hostile_query_values_to_builtin_scalars() -> No
     ) == [candidate]
 
 
+def test_facet_filter_normalizes_all_public_identifier_inputs_before_set_membership() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined identifier hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined identifier equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined identifier inequality must not run")
+
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["assignment_id"] = "sha256:" + "f" * 64
+    candidate = {
+        "id": "candidate",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        states=[HostileString("confirmed")],
+        taxonomy_compatible_assignment_ids=[
+            HostileString(candidate_assignment["assignment_id"])
+        ],
+    ) == [candidate]
+
+    predecessor = assignment(state="confirmed")
+    predecessor_id = "sha256:" + "a" * 64
+    predecessor["assignment_id"] = predecessor_id
+    successor = assignment(state="superseded")
+    successor_id = "sha256:" + "b" * 64
+    successor["assignment_id"] = successor_id
+    successor["supersedes"] = predecessor_id
+    transition_candidate = {
+        "id": "transition",
+        "facet_assignments": [predecessor, successor],
+    }
+
+    assert filter_candidates_by_facets(
+        [transition_candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        states=(HostileString("confirmed"),),
+        validated_successor_assignment_ids=[HostileString(successor_id)],
+    ) == []
+    assert effective_facet_assignments(
+        [predecessor, successor],
+        validated_successor_assignment_ids=[HostileString(successor_id)],
+    ) == [successor]
+
+
+def test_facet_filter_bounds_identifier_iterables_without_calling_len(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_FILTER_IDENTIFIERS", 2)
+
+    class UnderreportedIdentifiers:
+        def __init__(self) -> None:
+            self.read = 0
+
+        def __len__(self):
+            raise AssertionError("caller-defined identifier __len__ must not run")
+
+        def __iter__(self):
+            while True:
+                self.read += 1
+                yield "sha256:" + f"{self.read:064x}"
+
+    supplied = UnderreportedIdentifiers()
+    with pytest.raises(
+        ValueError,
+        match="taxonomy-compatible assignment IDs exceeds the configured item-count limit",
+    ):
+        filter_candidates_by_facets(
+            [{"id": "candidate", "facet_assignments": [assignment()]}],
+            [{"facet_id": "subject"}],
+            taxonomy_compatible_assignment_ids=supplied,
+        )
+    assert supplied.read == 3
+
+
+@pytest.mark.parametrize(
+    ("parameter", "message"),
+    [
+        ("states", "states could not be enumerated safely"),
+        ("validated_successor_assignment_ids", "validated successor assignment IDs could not be enumerated safely"),
+        ("taxonomy_compatible_assignment_ids", "taxonomy-compatible assignment IDs could not be enumerated safely"),
+    ],
+)
+def test_facet_filter_normalizes_identifier_iterator_failures(
+    parameter: str,
+    message: str,
+) -> None:
+    class BrokenIdentifiers:
+        def __iter__(self):
+            raise RuntimeError("caller iterator setup failed")
+
+    arguments = {parameter: BrokenIdentifiers()}
+    with pytest.raises(ValueError, match=message):
+        filter_candidates_by_facets(
+            [{"id": "candidate", "facet_assignments": [assignment()]}],
+            [{"facet_id": "subject"}],
+            **arguments,
+        )
+
+
+def test_effective_facet_assignments_normalizes_identifier_iterator_failures() -> None:
+    class BrokenIdentifiers:
+        def __iter__(self):
+            raise RuntimeError("caller iterator setup failed")
+
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs could not be enumerated safely",
+    ):
+        effective_facet_assignments(
+            [assignment()],
+            validated_successor_assignment_ids=BrokenIdentifiers(),
+        )
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()

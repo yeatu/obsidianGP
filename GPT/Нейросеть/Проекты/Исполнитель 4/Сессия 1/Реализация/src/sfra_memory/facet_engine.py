@@ -871,9 +871,12 @@ def effective_facet_assignments(
         or not isinstance(validated_successor_assignment_ids, Iterable)
     ):
         raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = _normalize_facet_filter_identifiers(
+        validated_successor_assignment_ids,
+        label="validated successor assignment IDs",
+        invalid_item_message="validated successor assignment IDs contain an invalid value",
+        maximum_items=_MAX_FACET_FILTER_IDENTIFIERS,
+    )
 
     assignment_by_id = {
         item.get("assignment_id"): item
@@ -937,6 +940,48 @@ def effective_facet_assignments(
 
 
 _MAX_FACET_QUERY_FILTERS = 128
+_MAX_FACET_FILTER_IDENTIFIERS = 100_000
+_ALLOWED_FACET_ASSIGNMENT_STATES = frozenset({
+    "proposed", "confirmed", "rejected", "disputed", "superseded",
+})
+
+
+def _normalize_facet_filter_identifiers(
+    values: Any,
+    *,
+    label: str,
+    invalid_item_message: str,
+    maximum_items: int,
+    allowed_values: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """Bound an untrusted iterable and retain only builtin string identifiers."""
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Iterable):
+        raise ValueError(f"{label} must be an iterable")
+    try:
+        iterator = iter(values)
+    except Exception:
+        raise ValueError(f"{label} could not be enumerated safely") from None
+
+    normalized: set[str] = set()
+    observed = 0
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} could not be enumerated safely") from None
+
+        observed += 1
+        if observed > maximum_items:
+            raise ValueError(f"{label} exceeds the configured item-count limit")
+        if not isinstance(item, str) or not item:
+            raise ValueError(invalid_item_message)
+        builtin_item = str.__str__(item)
+        if allowed_values is not None and builtin_item not in allowed_values:
+            raise ValueError(invalid_item_message)
+        normalized.add(builtin_item)
+    return frozenset(normalized)
 
 
 def _copy_facet_filter_mapping(
@@ -1084,17 +1129,24 @@ def filter_candidates_by_facets(
         raise ValueError("mode must be 'all' or 'any'")
     required = _normalize_facet_filter_queries(required, "required facet filters")
     exclude = _normalize_facet_filter_queries(exclude, "excluded facet filters")
-    allowed_states = set(states)
-    if not allowed_states.issubset({"proposed", "confirmed", "rejected", "disputed", "superseded"}):
-        raise ValueError("states contains an unsupported assignment status")
+    allowed_states = _normalize_facet_filter_identifiers(
+        states,
+        label="states",
+        invalid_item_message="states contains an unsupported assignment status",
+        maximum_items=len(_ALLOWED_FACET_ASSIGNMENT_STATES),
+        allowed_values=_ALLOWED_FACET_ASSIGNMENT_STATES,
+    )
     if (
         isinstance(validated_successor_assignment_ids, (str, bytes))
         or not isinstance(validated_successor_assignment_ids, Iterable)
     ):
         raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = _normalize_facet_filter_identifiers(
+        validated_successor_assignment_ids,
+        label="validated successor assignment IDs",
+        invalid_item_message="validated successor assignment IDs contain an invalid value",
+        maximum_items=_MAX_FACET_FILTER_IDENTIFIERS,
+    )
     if taxonomy_compatible_assignment_ids is None:
         # None means a legacy Reader path has no EventLedger compatibility
         # inventory, so preserve exact taxonomy ID/version matching.
@@ -1105,9 +1157,12 @@ def filter_candidates_by_facets(
             or not isinstance(taxonomy_compatible_assignment_ids, Iterable)
         ):
             raise ValueError("taxonomy-compatible assignment IDs must be an iterable")
-        taxonomy_compatible = frozenset(taxonomy_compatible_assignment_ids)
-        if any(not isinstance(item, str) or not item for item in taxonomy_compatible):
-            raise ValueError("taxonomy-compatible assignment IDs contain an invalid value")
+        taxonomy_compatible = _normalize_facet_filter_identifiers(
+            taxonomy_compatible_assignment_ids,
+            label="taxonomy-compatible assignment IDs",
+            invalid_item_message="taxonomy-compatible assignment IDs contain an invalid value",
+            maximum_items=_MAX_FACET_FILTER_IDENTIFIERS,
+        )
 
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
