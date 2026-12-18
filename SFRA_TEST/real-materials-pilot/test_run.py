@@ -41,9 +41,10 @@ def test_current_owner_pilot_pr_is_admitted_only_with_read_only_source_guards():
     assert "ГП/" in workflow
     assert 'test -d "$expected"' in workflow
     assert "git -C source-checkout status --porcelain" in workflow
-    assert 'test ! -e "source-checkout/GPT"' in workflow
-    assert 'test ! -e "source-checkout/.github"' in workflow
-    assert 'test ! -e "source-checkout/SFRA_TEST"' in workflow
+    assert 'test "$source_sparse_paths" = "/ГП/"' in workflow
+    assert 'find source-checkout -mindepth 1 -maxdepth 1 ! -name .git ! -name ГП -print -quit' in workflow
+    assert 'echo "SOURCE_ROOT_ISOLATION=PASSED"' in workflow
+    assert "sparse-checkout-cone-mode: false" in workflow
     assert 'test ! -e "sfra-state"' in workflow
     assert "TemporaryDirectory(prefix=\"sfra-real-materials-pilot-\")" in _RUNNER.read_text(encoding="utf-8")
 
@@ -648,7 +649,10 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
-    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "sparse-checkout: |\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
+    assert 'test "$source_sparse_paths" = "/ГП/"' in workflow
+    assert 'test -z "$unexpected_source_entries"' in workflow
     assert "issues: write" not in workflow
     assert "permissions: {}" in workflow
 
@@ -702,7 +706,10 @@ def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
-    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "sparse-checkout: |\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
+    assert 'test "$source_sparse_paths" = "/ГП/"' in workflow
+    assert 'test -z "$unexpected_source_entries"' in workflow
     assert "permissions: {}" in workflow
     assert "contents: read" in workflow
     assert "issues: write" not in workflow
