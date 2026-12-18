@@ -1944,6 +1944,27 @@ def test_empty_assignment_snapshots_bound_both_lineage_and_taxonomy_caches() -> 
     assert len(reader._taxonomy_compatible_assignment_ids) <= 8
 
 
+def test_empty_assignment_snapshots_bound_both_lineage_and_taxonomy_caches() -> None:
+    reader = MemoryReader(ExactCommitFamilyPort())
+    observed_heads = []
+
+    for index in range(12):
+        head = f"{index + 1:040x}"
+        observed_heads.append(head)
+        assert reader._candidate_v2_facet_assignments(
+            head,
+            {},
+            _taxonomy(),
+            digests=(),
+        ) == []
+
+    expected = tuple(observed_heads[-8:])
+    assert tuple(reader._validated_assignment_successor_ids) == expected
+    assert tuple(reader._taxonomy_compatible_assignment_ids) == expected
+    assert len(reader._validated_assignment_successor_ids) <= 8
+    assert len(reader._taxonomy_compatible_assignment_ids) <= 8
+
+
 
 def test_empty_assignment_snapshots_bound_both_lineage_and_taxonomy_caches() -> None:
     reader = MemoryReader(ExactCommitFamilyPort())
