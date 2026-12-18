@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
-from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -13,78 +12,235 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
-def _format_path(path_node: tuple[Any, str]) -> str:
-    """Materialize a linked JSON path only when an error needs to report it."""
-    segments: list[str] = []
-    current: tuple[Any, str] | None = path_node
-    while current is not None:
-        parent, segment = current
-        segments.append(segment)
-        current = parent
-    segments.reverse()
-    return "".join(segments)
+_MAX_CANONICAL_JSON_NESTING_DEPTH = 4096
+_UNICODE_KEY_PATH_SEGMENT = object()
 
+_MAX_UNICODE_DIAGNOSTIC_PATH_CHARS = 2048
+_UNICODE_PATH_TRUNCATION_PREFIX = "$…<path truncated>…"
+
+
+def _format_unicode_path(path: Any) -> str:
+    """Render a bounded diagnostic path, preserving its deepest suffix."""
+    # A linked path avoids copying prefixes during the successful validation
+    # walk. Error reporting must be bounded too: a deep structure can reuse a
+    # very large key at every level, so rendering the entire path would merely
+    # move the old quadratic-memory problem into the exceptional code path.
+    remaining = (
+        _MAX_UNICODE_DIAGNOSTIC_PATH_CHARS
+        - len(_UNICODE_PATH_TRUNCATION_PREFIX)
+    )
+    segments: list[Any] = []
+    truncated = False
+    while path is not None and remaining > 0:
+        parent, segment = path
+        if (
+            isinstance(segment, tuple)
+            and len(segment) == 2
+            and segment[0] is _UNICODE_KEY_PATH_SEGMENT
+        ):
+            key = segment[1]
+            segment_length = str.__len__(key) + 1
+            if segment_length <= remaining:
+                # Retain the original key by reference until final rendering.
+                segments.append((_UNICODE_KEY_PATH_SEGMENT, key))
+                remaining -= segment_length
+            else:
+                # Keep only the tail of an overlong key. str.__getitem__ and
+                # str.__iter__ bypass subclass overrides and copy at most the
+                # remaining diagnostic budget.
+                key_tail_length = remaining - 1
+                if key_tail_length > 0:
+                    key_tail = str.__getitem__(
+                        key,
+                        slice(-key_tail_length, None),
+                    )
+                    segments.append("." + "".join(str.__iter__(key_tail)))
+                elif remaining > 0:
+                    key_tail = str.__getitem__(key, slice(-1, None))
+                    segments.append("".join(str.__iter__(key_tail)))
+                truncated = True
+                break
+        else:
+            segment_length = str.__len__(segment)
+            if segment_length <= remaining:
+                segments.append(segment)
+                remaining -= segment_length
+            else:
+                tail = str.__getitem__(segment, slice(-remaining, None))
+                segments.append("".join(str.__iter__(tail)))
+                truncated = True
+                break
+        path = parent
+
+    if path is not None:
+        truncated = True
+
+    rendered: list[str] = []
+    for segment in reversed(segments):
+        if (
+            isinstance(segment, tuple)
+            and len(segment) == 2
+            and segment[0] is _UNICODE_KEY_PATH_SEGMENT
+        ):
+            rendered.append(".")
+            rendered.append("".join(str.__iter__(segment[1])))
+        else:
+            rendered.append(segment)
+    suffix = "".join(rendered)
+    return (
+        _UNICODE_PATH_TRUNCATION_PREFIX + suffix
+        if truncated
+        else suffix
+    )
+
+
+
+def _format_path(path: Any) -> str:
+    """Compatibility seam for the parent-linked Unicode path formatter."""
+    return _format_unicode_path(path)
 
 def _check_unicode(value: Any, path: str = "$") -> None:
-    """Validate nested strings and keys without retaining quadratic path copies.
-
-    Diagnostic paths are parent-linked nodes. A deep valid value therefore
-    retains O(depth) path segments; the complete path is rendered only when
-    validation needs to report an error.
-    """
-    root_path: tuple[Any, str] = (None, path)
-    pending: list[tuple[str, Any, tuple[Any, str]]] = [
-        ("value", value, root_path)
-    ]
-    visited_containers: set[int] = set()
+    """Validate nested strings and keys without recursion or quadratic path copies."""
+    # A linked (parent, segment) path keeps one small node per active traversal
+    # level. Storing the full rendered path on every pending frame made a deep
+    # but otherwise valid object consume O(depth²) temporary string memory.
+    pending: list[tuple[Any, ...]] = [("value", value, (None, path), 0)]
+    # A shared container may be encountered at progressively deeper paths.
+    # Cache its deepest checked depth and re-walk only when that depth grows.
+    # Active references are cycles; leave their established diagnostic to
+    # json.dumps after the iterative Unicode/depth preflight has completed.
+    deepest_container_depth: dict[int, int] = {}
+    active_containers: set[int] = set()
     while pending:
-        kind, current, current_path = pending.pop()
+        task = pending.pop()
+        kind = task[0]
         if kind == "mapping":
-            iterator = current
+            _kind, iterator, current_path, depth, identity = task
             try:
                 key, item = next(iterator)
             except StopIteration:
+                active_containers.remove(identity)
                 continue
-            pending.append(("mapping", iterator, current_path))
-            if not isinstance(key, str):
+            pending.append(("mapping", iterator, current_path, depth, identity))
+            if type(key) is not str:
+                location = _format_path(current_path)
                 raise CanonicalizationError(
-                    f"{_format_path(current_path)} has a non-string object key"
+                    f"{location} has a non-string object key; object keys must be plain strings"
                 )
-            key_segment = str.__str__(key)
-            pending.append(("value", item, (current_path, f".{key_segment}")))
-            pending.append(("value", key, (current_path, ".<key>")))
+            pending.append((
+                "value",
+                item,
+                (current_path, (_UNICODE_KEY_PATH_SEGMENT, key)),
+                depth + 1,
+            ))
+            pending.append(("value", key, (current_path, ".<key>"), depth + 1))
             continue
         if kind == "sequence":
-            iterator = current
+            _kind, iterator, current_path, depth, identity = task
             try:
                 index, item = next(iterator)
             except StopIteration:
+                active_containers.remove(identity)
                 continue
-            pending.append(("sequence", iterator, current_path))
-            pending.append(("value", item, (current_path, f"[{index}]")))
+            pending.append(("sequence", iterator, current_path, depth, identity))
+            pending.append(("value", item, (current_path, f"[{index}]"), depth + 1))
             continue
 
+        if kind != "value":
+            raise AssertionError("unknown Unicode preflight task")
+        _kind, current, current_path, depth = task
         if isinstance(current, str):
-            if current != unicodedata.normalize("NFC", current):
+            if not unicodedata.is_normalized("NFC", current):
+                location = _format_path(current_path)
                 raise CanonicalizationError(
-                    f"{_format_path(current_path)} must use Unicode NFC normalization"
+                    f"{location} must use Unicode NFC normalization"
                 )
-            if any(unicodedata.category(char) == "Cs" for char in current):
+            if any(
+                unicodedata.category(char) == "Cs"
+                for char in str.__iter__(current)
+            ):
+                location = _format_path(current_path)
                 raise CanonicalizationError(
-                    f"{_format_path(current_path)} contains an unpaired surrogate"
+                    f"{location} contains an unpaired surrogate"
                 )
-        elif isinstance(current, Mapping):
+        elif isinstance(current, dict):
+            if type(current) is not dict:
+                location = _format_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON object"
+                )
+            if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
+                location = _format_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} exceeds maximum JSON nesting depth "
+                    f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
+                )
             identity = id(current)
-            if identity not in visited_containers:
-                visited_containers.add(identity)
-                pending.append(("mapping", iter(current.items()), current_path))
-        elif isinstance(current, Sequence) and not isinstance(
-            current, (bytes, bytearray, str)
-        ):
+            if identity in active_containers:
+                continue
+            previous_depth = deepest_container_depth.get(identity)
+            if previous_depth is None or depth > previous_depth:
+                deepest_container_depth[identity] = depth
+                active_containers.add(identity)
+                pending.append((
+                    "mapping",
+                    iter(dict.items(current)),
+                    current_path,
+                    depth,
+                    identity,
+                ))
+        elif isinstance(current, list):
+            if type(current) is not list:
+                location = _format_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON array"
+                )
+            if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
+                location = _format_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} exceeds maximum JSON nesting depth "
+                    f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
+                )
             identity = id(current)
-            if identity not in visited_containers:
-                visited_containers.add(identity)
-                pending.append(("sequence", iter(enumerate(current)), current_path))
+            if identity in active_containers:
+                continue
+            previous_depth = deepest_container_depth.get(identity)
+            if previous_depth is None or depth > previous_depth:
+                deepest_container_depth[identity] = depth
+                active_containers.add(identity)
+                pending.append((
+                    "sequence",
+                    iter(enumerate(list.__iter__(current))),
+                    current_path,
+                    depth,
+                    identity,
+                ))
+        elif isinstance(current, tuple):
+            if type(current) is not tuple:
+                location = _format_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} must use a built-in JSON sequence"
+                )
+            if depth >= _MAX_CANONICAL_JSON_NESTING_DEPTH:
+                location = _format_path(current_path)
+                raise CanonicalizationError(
+                    f"{location} exceeds maximum JSON nesting depth "
+                    f"({_MAX_CANONICAL_JSON_NESTING_DEPTH})"
+                )
+            identity = id(current)
+            if identity in active_containers:
+                continue
+            previous_depth = deepest_container_depth.get(identity)
+            if previous_depth is None or depth > previous_depth:
+                deepest_container_depth[identity] = depth
+                active_containers.add(identity)
+                pending.append((
+                    "sequence",
+                    iter(enumerate(tuple.__iter__(current))),
+                    current_path,
+                    depth,
+                    identity,
+                ))
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -108,9 +264,17 @@ def content_digest(payload: bytes) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
-def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
-    """Hash record content without its self-referential logical ID field."""
-    if not isinstance(id_field, str) or not id_field:
-        raise ValueError("id_field must be a non-empty string")
-    unsigned = {key: value for key, value in record.items() if key != id_field}
+def logical_record_id(record: dict[str, Any], id_field: str) -> str:
+    """Hash a built-in JSON object without its self-referential logical ID field."""
+    if type(record) is not dict:
+        raise TypeError("record must be a built-in JSON object")
+    if type(id_field) is not str or not id_field:
+        raise ValueError("id_field must be a non-empty plain string")
+
+    unsigned: dict[str, Any] = {}
+    for key, value in dict.items(record):
+        if type(key) is not str:
+            raise CanonicalizationError("object keys must be plain strings")
+        if key != id_field:
+            unsigned[key] = value
     return content_digest(canonical_json_bytes(unsigned))
