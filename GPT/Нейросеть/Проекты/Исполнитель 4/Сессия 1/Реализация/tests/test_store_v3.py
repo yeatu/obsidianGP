@@ -1489,6 +1489,60 @@ def test_v3_high_level_chunked_decision_interaction_preserves_event_classificati
     }
 
 
+def test_v3_artifact_helper_bounds_nested_metadata_before_value_lookup(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 17)
+
+    class GuardedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield from ("media_type", "k0", "k1", "k2", "k3")
+
+        def __len__(self) -> int:
+            return 5
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            return "application/octet-stream" if key == "media_type" else "synthetic"
+
+    metadata = GuardedMapping()
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": metadata,
+    }
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="configured JSON item-count limit"):
+        MemoryStore(port).append_artifact_payload_v3(
+            artifact,
+            b"synthetic-payload",
+            event_id="bounded-artifact-metadata-v3",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert metadata.reads == ["media_type", "k0", "k1"]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def test_v3_store_high_level_interaction_and_artifact_helpers_round_trip_atomically() -> None:
     from sfra_memory.reader import MemoryReader
 
