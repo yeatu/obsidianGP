@@ -31,7 +31,13 @@ _RFC3339_DATETIME_RE = re.compile(
 
 def _parse_facet_datetime(value: Any, label: str) -> datetime:
     """Parse one RFC3339 instant and normalize it to UTC."""
-    if not isinstance(value, str) or not _RFC3339_DATETIME_RE.fullmatch(value):
+    if not isinstance(value, str):
+        raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    # Treat a caller-owned str subclass as untrusted. All parsing, slicing and
+    # suffix handling below must operate on an exact builtin string, never on
+    # an override of __getitem__, endswith, replace or __str__.
+    value = str.__str__(value)
+    if not _RFC3339_DATETIME_RE.fullmatch(value):
         raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
     # RFC 3339's -00:00 carries a known UTC time with an unknown local
     # offset. Valid-time queries compare instants, so its zero offset is

@@ -363,6 +363,29 @@ def test_normalize_facet_as_of_accepts_rfc3339_lowercase_separators() -> None:
     assert assignment_validity_intervals_overlap(left, right) is True
 
 
+def test_facet_datetime_normalizes_hostile_string_subclass_before_parsing() -> None:
+    class HostileDateTime(str):
+        def __getitem__(self, key):
+            raise AssertionError("caller-defined date-time slicing must not run")
+
+        def endswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined date-time endswith must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined date-time replace must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined date-time __str__ must not run")
+
+    value = HostileDateTime("2026-12-10t00:00:00z")
+    assert normalize_facet_as_of(value) == "2026-12-10T00:00:00Z"
+
+    candidate = assignment(state="confirmed")
+    candidate["valid_from"] = value
+    candidate["valid_until"] = "2026-12-11T00:00:00Z"
+    validate_facet_assignment(candidate, taxonomy())
+
+
 def test_assignment_validity_and_as_of_accept_rfc3339_unknown_local_offset() -> None:
     candidate_assignment = assignment(state="confirmed")
     candidate_assignment["valid_from"] = "2026-12-10T00:00:00-00:00"
