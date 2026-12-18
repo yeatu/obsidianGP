@@ -1117,7 +1117,7 @@ def filter_candidates_by_facets(
         raise ValueError("mode must be 'all' or 'any'")
     required = _normalize_facet_filter_queries(required, "required facet filters")
     exclude = _normalize_facet_filter_queries(exclude, "excluded facet filters")
-    if isinstance(states, (str, bytes)) or not isinstance(states, Sequence):
+    if isinstance(states, (str, bytes)) or not isinstance(states, Iterable):
         raise ValueError("states contains an unsupported assignment status")
     allowed_states = set(
         _normalize_facet_filter_string_values(

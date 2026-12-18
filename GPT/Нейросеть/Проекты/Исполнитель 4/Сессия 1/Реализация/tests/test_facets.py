@@ -318,7 +318,7 @@ def test_facet_filter_normalizes_mode_states_and_lineage_id_strings() -> None:
         [candidate],
         [{"facet_id": "subject", "value": "person"}],
         mode=HostileString("all"),
-        states=[HostileString("confirmed")],
+        states=(HostileString("confirmed") for _ in range(1)),
         validated_successor_assignment_ids=[HostileString(candidate_id)],
         taxonomy_compatible_assignment_ids=[HostileString(candidate_id)],
     ) == [candidate]
