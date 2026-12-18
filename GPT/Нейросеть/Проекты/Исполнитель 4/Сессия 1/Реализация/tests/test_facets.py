@@ -361,6 +361,90 @@ def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch
         )
 
 
+def test_effective_facet_assignments_normalizes_hostile_successor_ids() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined successor hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined successor equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined successor inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined successor stringification must not run")
+
+    predecessor = assignment(state="confirmed")
+    predecessor_id = "sha256:" + "a" * 64
+    predecessor["assignment_id"] = predecessor_id
+    successor = assignment(state="superseded")
+    successor_id = "sha256:" + "b" * 64
+    successor["assignment_id"] = successor_id
+    successor["supersedes"] = predecessor_id
+
+    assert effective_facet_assignments(
+        [predecessor, successor],
+        validated_successor_assignment_ids=(HostileString(successor_id) for _ in range(1)),
+    ) == [successor]
+
+
+def test_effective_facet_assignments_bounds_successor_ids_without_len(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_SET_ITEMS", 2)
+
+    class UnderreportedIdentifiers:
+        def __init__(self) -> None:
+            self.read = 0
+
+        def __len__(self):
+            raise AssertionError("caller-defined successor __len__ must not run")
+
+        def __iter__(self):
+            while True:
+                self.read += 1
+                yield "sha256:" + f"{self.read:064x}"
+
+    supplied = UnderreportedIdentifiers()
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs exceeds the configured item-count limit",
+    ):
+        effective_facet_assignments(
+            [assignment()],
+            validated_successor_assignment_ids=supplied,
+        )
+    assert supplied.read == 3
+
+
+@pytest.mark.parametrize("failure_phase", ["iter", "next"])
+def test_effective_facet_assignments_normalizes_successor_iterator_failures(
+    failure_phase: str,
+) -> None:
+    class BrokenIdentifiers:
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller iterator setup failed")
+
+            def values():
+                yield "sha256:" + "a" * 64
+                raise RuntimeError("caller iterator failed during traversal")
+
+            return values()
+
+    with pytest.raises(
+        ValueError,
+        match="validated successor assignment IDs could not be enumerated safely",
+    ):
+        effective_facet_assignments(
+            [assignment()],
+            validated_successor_assignment_ids=BrokenIdentifiers(),
+        )
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()

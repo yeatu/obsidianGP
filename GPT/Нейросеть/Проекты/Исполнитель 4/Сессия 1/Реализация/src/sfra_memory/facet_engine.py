@@ -871,9 +871,11 @@ def effective_facet_assignments(
         or not isinstance(validated_successor_assignment_ids, Iterable)
     ):
         raise ValueError("validated successor assignment IDs must be an iterable")
-    validated_successors = frozenset(validated_successor_assignment_ids)
-    if any(not isinstance(item, str) or not item for item in validated_successors):
-        raise ValueError("validated successor assignment IDs contain an invalid value")
+    validated_successors = _normalize_facet_filter_string_set(
+        validated_successor_assignment_ids,
+        "validated successor assignment IDs",
+        max_items=_MAX_FACET_QUERY_SET_ITEMS,
+    )
 
     assignment_by_id = {
         item.get("assignment_id"): item
