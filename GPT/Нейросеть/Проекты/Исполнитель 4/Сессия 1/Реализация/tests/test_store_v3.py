@@ -16508,3 +16508,126 @@ def test_v3_rejected_assignment_releases_cardinality_slot_and_preserves_auditabl
         taxonomy=taxonomy,
         validated_successor_assignment_ids=successors,
     ) == [candidate]
+
+@pytest.mark.parametrize("record_kind", ["knowledge_record", "facet_assignment"])
+@pytest.mark.parametrize(
+    "mapping_kind",
+    [
+        "custom_mapping",
+        "dict_subclass",
+        "dict_subclass_virtual_iterator",
+        "custom_mapping_hostile_len",
+    ],
+)
+def test_v3_non_payload_append_rejects_underreported_additional_objects(
+    record_kind: str,
+    mapping_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class UnderreportedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __iter__(self):
+            self.iterated += 1
+            yield "memory/v1/artifacts/chunks/ignored.bin"
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("forbidden payload values must not be retrieved")
+
+    class UnderreportedDict(dict):
+        def __len__(self) -> int:
+            return 0
+
+    class VirtualKeyDict(dict):
+        def __init__(self) -> None:
+            super().__init__()
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __len__(self) -> int:
+            raise AssertionError("dict subclass __len__ must not be called")
+
+        def __iter__(self):
+            self.iterated += 1
+            yield "memory/v1/artifacts/chunks/virtual.bin"
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("virtual forbidden payload values must not be retrieved")
+
+    class OverreportedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iterated = 0
+            self.looked_up: list[str] = []
+
+        def __len__(self) -> int:
+            raise AssertionError("non-dict Mapping __len__ must not be called")
+
+        def __iter__(self):
+            self.iterated += 1
+            yield "memory/v1/artifacts/chunks/ignored.bin"
+
+        def __getitem__(self, key: str) -> bytes:
+            self.looked_up.append(key)
+            raise AssertionError("forbidden payload values must not be retrieved")
+
+    port = _candidate_port()
+    if record_kind == "knowledge_record":
+        _install_candidate_knowledge_schema(port)
+        record = _candidate_entity_record(
+            "sfra",
+            "person",
+            "fixture/person/v3-underreported-additional-objects",
+            "Synthetic underreported-mapping guard",
+        )
+        target_type = "entity"
+    else:
+        taxonomy_sha = _seed_v3_assignment_environment(port)
+        record = _v3_assignment_with_taxonomy(taxonomy_sha)
+        target_type = "facet_assignment"
+
+    original_head = port.head
+    original_commits = port.commits
+    if mapping_kind == "custom_mapping":
+        additional = UnderreportedMapping()
+    elif mapping_kind == "dict_subclass":
+        additional = UnderreportedDict({
+            "memory/v1/artifacts/chunks/ignored.bin": b"synthetic-payload",
+        })
+    elif mapping_kind == "dict_subclass_virtual_iterator":
+        additional = VirtualKeyDict()
+    else:
+        additional = OverreportedMapping()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match=f"{record_kind} records cannot add payload chunk objects",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind=record_kind,
+            event_id=f"store-v3-{record_kind}-{mapping_kind}-underreported-additional-objects",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+            additional_objects=additional,
+        )
+
+    if mapping_kind in {
+        "custom_mapping",
+        "dict_subclass_virtual_iterator",
+        "custom_mapping_hostile_len",
+    }:
+        assert additional.iterated == 1
+        assert additional.looked_up == []
+    assert port.head == original_head
+    assert port.commits == original_commits
+    assert len(port.snapshots) == 1
