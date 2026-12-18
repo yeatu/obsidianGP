@@ -1063,6 +1063,12 @@ def _iter_candidate_v3_interaction_entries_json(
             require_builtin_containers=True,
         ):
             yield emit(fragment)
+        # A concurrent same-cardinality replacement of this list slot would
+        # otherwise be invisible: the local entry reference is still a valid
+        # object and its bytes can match the first pass. Check that the exact
+        # object serialized is still the one stored at this source index.
+        if list.__getitem__(entries, index) is not entry:
+            changed_array()
     if list.__len__(entries) != item_count:
         changed_array()
     yield emit(b"]")
