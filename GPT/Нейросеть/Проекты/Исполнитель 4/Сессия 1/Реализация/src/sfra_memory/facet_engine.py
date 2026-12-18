@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from .canonical import canonical_json_bytes
+
 
 class FacetValidationError(ValueError):
     """Taxonomy or assignment violates the SFRA facet contract."""
@@ -83,6 +85,57 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
         {facet_id: facet.get("parent_id") for facet_id, facet in facets.items()},
         "facet hierarchy",
     )
+
+
+def validate_taxonomy_activation_preserves_review_snapshot(
+    review_snapshot: Mapping[str, Any],
+    active_snapshot: Mapping[str, Any],
+) -> None:
+    """Require activation to preserve every field of the exact reviewed snapshot.
+
+    Activation is a review decision, not a taxonomy edit. The active snapshot
+    must therefore be byte-semantically identical to the preceding review
+    snapshot after normalizing only the status and review-decision fields.
+    """
+    reviewed = _mapping(review_snapshot, "review taxonomy snapshot")
+    active = _mapping(active_snapshot, "active taxonomy snapshot")
+    if reviewed.get("status") != "review" or reviewed.get("review") is not None:
+        raise FacetValidationError(
+            "taxonomy activation predecessor is not an undecided review snapshot"
+        )
+    decision = _mapping(active.get("review"), "active taxonomy review decision")
+    if (
+        active.get("status") != "active"
+        or decision.get("outcome") != "approved"
+    ):
+        raise FacetValidationError(
+            "taxonomy activation does not contain an approved active review"
+        )
+
+    normalized_active = dict(active)
+    normalized_active["status"] = "review"
+    if "review" in reviewed:
+        normalized_active["review"] = reviewed["review"]
+    else:
+        # Preserve the reviewed snapshot's exact optional-field shape. A
+        # legacy-valid review snapshot may omit `review` entirely; adding
+        # an explicit null during normalization would be a false mutation.
+        normalized_active.pop("review", None)
+    try:
+        # Python equality collapses distinct JSON scalar types (True == 1 and
+        # 1 == 1.0). Compare canonical JSON bytes so activation cannot mutate
+        # the reviewed definition while passing a type-insensitive dict check.
+        unchanged = canonical_json_bytes(normalized_active) == canonical_json_bytes(
+            dict(reviewed)
+        )
+    except (TypeError, ValueError, RecursionError):
+        raise FacetValidationError(
+            "taxonomy activation snapshot cannot be compared as canonical JSON"
+        ) from None
+    if not unchanged:
+        raise FacetValidationError(
+            "taxonomy activation changed the exact reviewed snapshot"
+        )
 
 
 def _assert_acyclic(parents: Mapping[str, Any], label: str) -> None:
