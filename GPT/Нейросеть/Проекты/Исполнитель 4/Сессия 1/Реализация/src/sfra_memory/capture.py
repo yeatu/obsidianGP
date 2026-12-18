@@ -175,7 +175,7 @@ def _bounded_capture_json(
                         f"{label} mapping could not be enumerated safely"
                     ) from None
 
-                pairs: list[tuple[str, int, Any, Any]] = []
+                pairs: list[tuple[str, int, Any, bool]] = []
                 seen: set[str] = set()
                 key_total = 2
                 if key_total > remaining_bytes:
@@ -225,16 +225,19 @@ def _bounded_capture_json(
                         normalized_key,
                         key_size,
                         child,
-                        None if is_builtin_dict else key,
+                        not is_builtin_dict,
                     ))
 
                 pairs.sort(key=lambda pair: pair[0])
                 total = key_total
                 copied: dict[str, Any] = {}
-                for normalized_key, _key_size, child, original_key in pairs:
-                    if original_key is not None:
+                for normalized_key, _key_size, child, requires_lookup in pairs:
+                    if requires_lookup:
                         try:
-                            child = item[original_key]
+                            # Look up with the exact builtin key that will be
+                            # emitted. Never re-enter caller-defined str
+                            # subclass hashing/equality after normalization.
+                            child = item[normalized_key]
                         except CaptureError:
                             raise
                         except Exception:
