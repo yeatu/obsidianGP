@@ -307,3 +307,29 @@ def test_published_search_vault_schema_exposes_structured_path_and_task_filters(
     assert search_schema["$defs"]["excludedSourcePath"] == issue_schema["$defs"]["excludedSourcePath"]
     assert search_schema["$defs"]["taskMarker"] == issue_schema["$defs"]["taskMarker"]
     assert "query text alone does not exclude" in properties["excluded_paths"]["description"]
+
+    # Validate the published example against the public payload contract. This
+    # catches drift between the schema and the request callers are told to use.
+    example_relative_path = (
+        Path("Этап А")
+        / "Примеры"
+        / "issue.search_vault.request.json"
+    )
+    example_path = next(
+        (
+            parent / example_relative_path
+            for parent in Path(__file__).resolve().parents
+            if (parent / example_relative_path).is_file()
+        ),
+        None,
+    )
+    assert example_path is not None, (
+        "published SearchVault request example must be present in the test checkout"
+    )
+    example = json.loads(example_path.read_text(encoding="utf-8"))
+    from jsonschema import Draft202012Validator
+
+    Draft202012Validator.check_schema(search_schema)
+    assert example.get("operation") == "search_vault"
+    Draft202012Validator(search_schema).validate(example["payload"])
+
