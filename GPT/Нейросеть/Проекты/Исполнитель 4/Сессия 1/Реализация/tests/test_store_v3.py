@@ -17110,3 +17110,6 @@ def test_v3_auditor_reads_long_cardinality_successor_chain_linearly() -> None:
     assert max(reads_by_assignment.values()) <= 2
     assert len(assignment_object_reads) <= 2 * len(assignments)
     assert len(all_exact_reads) < 20 * len(assignments)
+    assert len(invocation_budgets) == 1
+    assert invocation_budgets[0].used == 2 * len(all_exact_reads)
+    assert invocation_budgets[0].used < 40 * len(assignments)
