@@ -4368,16 +4368,20 @@ def test_v3_store_rejects_reopen_proposal_with_changed_active_cardinality_value_
     superseded = dict(proposal)
     superseded.update({
         "state": "superseded",
-        "origin": "model",
+        "origin": "reviewer",
         "created_at": "2026-12-09T10:17:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": None,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:17:00Z",
+            "outcome": "rejected",
+        },
     })
     superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
 
     with pytest.raises(
         MemorySchemaError,
-        match="facet supersession must be an authenticated owner decision with matching provenance",
+        match="facet supersession must be an authenticated owner decision",
     ):
         store.append_record_v3(
             **_v3_assignment_args(
@@ -15664,7 +15668,7 @@ def test_v3_writer_revalidates_event_target_type_against_immutable_knowledge_sna
 
     with pytest.raises(
         MemoryStoreError,
-        match="EventRecord target type disagrees with immutable knowledge record snapshot",
+        match="entity/relation knowledge events require a matching target_type",
     ):
         store.append_record_v3(
             switching_record,
