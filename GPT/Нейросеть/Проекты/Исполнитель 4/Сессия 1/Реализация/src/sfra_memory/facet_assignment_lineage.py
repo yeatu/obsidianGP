@@ -1429,6 +1429,10 @@ def validate_cardinality_one_assignment(
                 "cardinality assignment validity interval is invalid"
             ) from exc
         if overlaps:
+            if current_state == "proposed" and predecessor_id == prior_id:
+                raise FacetAssignmentLineageConflict(
+                    "successor proposal cannot change an active cardinality-one value during an overlapping validity window"
+                )
             raise FacetAssignmentLineageConflict(
                 "single-cardinality facet already has a different active value during an overlapping validity window"
             )
