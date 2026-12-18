@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -7119,14 +7120,68 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     # Record only the properties under test instead of retaining one Python
     # tuple per exact read across the complete 65k-event replay.
     port.read_file = observe_exact_read
+
+    def iter_event_record_paths_without_materializing_the_snapshot(
+        pinned_commit: str,
+        prefix: str,
+    ):
+        # The generic fake adapter sorts every snapshot key for deterministic
+        # small tests. Sorting this 65k-event fixture would allocate a
+        # ledger-sized temporary list inside tracemalloc and measure the
+        # adapter, not the public Auditor. Terminal inventory semantics do
+        # not require path ordering, so stream the immutable dict keys in
+        # insertion order while preserving exact-commit and prefix checks.
+        if pinned_commit != exact_commit:
+            raise ValueError("unknown immutable commit")
+        snapshot = port.snapshots.get(pinned_commit)
+        if snapshot is None:
+            raise ValueError("unknown immutable commit")
+        port.path_scan_calls.append((pinned_commit, prefix))
+        for snapshot_path in snapshot:
+            if snapshot_path.startswith(prefix):
+                yield snapshot_path
+
+    port.iter_paths = iter_event_record_paths_without_materializing_the_snapshot
     port.path_scan_calls.clear()
 
-    report = audit_event_ledger_stream(
-        port,
-        exact_commit,
-        page_size=page_size,
-        scan_orphan_event_records=True,
-    )
+    peak_traced_bytes: int | None = None
+    if event_count == 4_097:
+        if tracemalloc.is_tracing():
+            raise RuntimeError("public-audit memory probe requires exclusive tracemalloc ownership")
+        tracemalloc.start()
+        try:
+            report = audit_event_ledger_stream(
+                port,
+                exact_commit,
+                page_size=page_size,
+                scan_orphan_event_records=True,
+            )
+            _current_bytes, peak_traced_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    else:
+        report = audit_event_ledger_stream(
+            port,
+            exact_commit,
+            page_size=page_size,
+            scan_orphan_event_records=True,
+        )
+
+    # Snapshot fixture storage and Git blobs were built before tracing and are
+    # intentionally excluded. Measure the public Auditor's Python allocation
+    # peak on the 4,097-event / 65-page representative replay. The full
+    # 65,537-event / 1,025-page integrity replay above remains uninstrumented:
+    # tracing every allocation at that scale dominates Foundation runtime and
+    # is not needed to assert complete page/hash-chain/physical-record coverage.
+    # The 512 KiB ceiling below applies only to the 4,097-event measurement; it
+    # is not claimed for the 65,537-event run, RSS or native SQLite memory.
+    if peak_traced_bytes is not None:
+        max_audit_working_set_bytes = 512 * 1024
+        assert peak_traced_bytes <= max_audit_working_set_bytes, (
+            "public Auditor working set grew with the complete EventLedger: "
+            f"{event_count:,} events peaked at {peak_traced_bytes:,} bytes "
+            f"(limit {max_audit_working_set_bytes:,})"
+        )
 
     assert expected_pages == (event_count + page_size - 1) // page_size
     assert report.complete is True
