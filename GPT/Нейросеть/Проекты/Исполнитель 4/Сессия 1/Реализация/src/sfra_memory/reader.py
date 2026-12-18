@@ -1830,10 +1830,12 @@ class MemoryReader:
         if not digests:
             self._validated_assignment_successor_ids[head] = frozenset()
             self._taxonomy_compatible_assignment_ids[head] = frozenset()
-            while len(self._validated_assignment_successor_ids) > 8:
-                self._validated_assignment_successor_ids.pop(
-                    next(iter(self._validated_assignment_successor_ids))
-                )
+            for cache in (
+                self._validated_assignment_successor_ids,
+                self._taxonomy_compatible_assignment_ids,
+            ):
+                while len(cache) > 8:
+                    cache.pop(next(iter(cache)))
             return []
 
         event_head_probe = self._read_exact_file(head, EVENT_LEDGER_HEAD_PATH)
@@ -2066,6 +2068,13 @@ class MemoryReader:
             compatible = True
             for next_index in range(start_index + 1, len(taxonomy_timeline)):
                 next_entry = taxonomy_timeline[next_index]
+                # A taxonomy version is a new classification namespace.
+                # Historical assignments are still validated at their exact
+                # EventLedger sequence, but do not leak into a later version;
+                # same-version review -> active snapshots remain compatible.
+                if next_entry[4] != previous_entry[4]:
+                    compatible = False
+                    break
                 next_snapshot = load_taxonomy_snapshot(
                     next_entry[3],
                     next_entry[4],
