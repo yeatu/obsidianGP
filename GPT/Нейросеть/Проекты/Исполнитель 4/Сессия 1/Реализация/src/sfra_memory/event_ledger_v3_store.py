@@ -2474,28 +2474,6 @@ def _preflight_taxonomy_snapshot_event_references(
                             payload_record,
                             cardinality_one=cardinality_one,
                         )
-                        if group_key is not None:
-                            prior_reference = cardinality_current_references.get(group_key)
-                            validate_cardinality_one_assignment(
-                                lineage_index,
-                                payload_record,
-                                cardinality_one=True,
-                                load_assignment=lambda digest: store._read_candidate_assignment_object(
-                                    commit_sha,
-                                    digest,
-                                ),
-                                prior_reference=prior_reference,
-                                use_prior_reference=True,
-                                event_sequence=expected_sequence,
-                                taxonomy_continuity_validated=taxonomy_continuity_validated,
-                            )
-                            if prior_reference is None:
-                                cardinality_first_references[group_key] = assignment_reference
-                                facet_assignment_cardinality_groups_verified += 1
-                                cardinality_current_references[group_key] = assignment_reference
-                            elif first_assignment_reference.sequence == expected_sequence:
-                                cardinality_current_references[group_key] = assignment_reference
-
                         if predecessor is not None:
                             if assignment_state == "superseded":
                                 transition_validator = validate_assignment_supersession_transition
@@ -2525,6 +2503,29 @@ def _preflight_taxonomy_snapshot_event_references(
                                 "confirmed", "rejected", "disputed", "superseded",
                             }:
                                 facet_assignment_reviews_verified += 1
+
+                        if group_key is not None:
+                            prior_reference = cardinality_current_references.get(group_key)
+                            validate_cardinality_one_assignment(
+                                lineage_index,
+                                payload_record,
+                                cardinality_one=True,
+                                load_assignment=lambda digest: store._read_candidate_assignment_object(
+                                    commit_sha,
+                                    digest,
+                                ),
+                                prior_reference=prior_reference,
+                                use_prior_reference=True,
+                                event_sequence=expected_sequence,
+                                taxonomy_continuity_validated=taxonomy_continuity_validated,
+                            )
+                            if prior_reference is None:
+                                cardinality_first_references[group_key] = assignment_reference
+                                facet_assignment_cardinality_groups_verified += 1
+                                cardinality_current_references[group_key] = assignment_reference
+                            elif first_assignment_reference.sequence == expected_sequence:
+                                cardinality_current_references[group_key] = assignment_reference
+
                     except (FacetAssignmentLineageError, FacetValidationError) as exc:
                         raise MemoryStoreError(
                             f"candidate facet-assignment lineage replay failed: {exc}"
