@@ -613,7 +613,7 @@ def _prepare_payload(
                         "additional payload chunks must use canonical paths in their record namespace"
                     ) from None
                 if not is_builtin_dict:
-                    chunk = additional_objects[canonical_path]
+                    chunk = additional_objects[path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
@@ -945,7 +945,7 @@ def append_record_v3(
             if minimum_object_bytes > MAX_BLOB_BYTES:
                 raise MemoryStoreError("record exceeds the single-object size limit")
             if not is_builtin_dict:
-                item_value = record[canonical_key]
+                item_value = record[key]
             supplied[canonical_key] = item_value
     except MemoryStoreError:
         raise
