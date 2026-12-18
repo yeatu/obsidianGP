@@ -1067,7 +1067,10 @@ def _iter_candidate_v3_interaction_entries_json(
         # otherwise be invisible: the local entry reference is still a valid
         # object and its bytes can match the first pass. Check that the exact
         # object serialized is still the one stored at this source index.
-        if list.__getitem__(entries, index) is not entry:
+        if (
+            list.__len__(entries) != item_count
+            or list.__getitem__(entries, index) is not entry
+        ):
             changed_array()
     if list.__len__(entries) != item_count:
         changed_array()
