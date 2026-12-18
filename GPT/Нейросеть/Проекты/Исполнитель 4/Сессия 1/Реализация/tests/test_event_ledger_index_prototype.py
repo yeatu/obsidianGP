@@ -7120,6 +7120,28 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     # Record only the properties under test instead of retaining one Python
     # tuple per exact read across the complete 65k-event replay.
     port.read_file = observe_exact_read
+
+    def iter_event_record_paths_without_materializing_the_snapshot(
+        pinned_commit: str,
+        prefix: str,
+    ):
+        # The generic fake adapter sorts every snapshot key for deterministic
+        # small tests. Sorting this 65k-event fixture would allocate a
+        # ledger-sized temporary list inside tracemalloc and measure the
+        # adapter, not the public Auditor. Terminal inventory semantics do
+        # not require path ordering, so stream the immutable dict keys in
+        # insertion order while preserving exact-commit and prefix checks.
+        if pinned_commit != exact_commit:
+            raise ValueError("unknown immutable commit")
+        snapshot = port.snapshots.get(pinned_commit)
+        if snapshot is None:
+            raise ValueError("unknown immutable commit")
+        port.path_scan_calls.append((pinned_commit, prefix))
+        for snapshot_path in snapshot:
+            if snapshot_path.startswith(prefix):
+                yield snapshot_path
+
+    port.iter_paths = iter_event_record_paths_without_materializing_the_snapshot
     port.path_scan_calls.clear()
 
     peak_traced_bytes: int | None = None
