@@ -351,6 +351,18 @@ def test_assignment_validity_window_requires_ordered_timezone_aware_instants(
         validate_facet_assignment(candidate, taxonomy())
 
 
+def test_normalize_facet_as_of_accepts_rfc3339_lowercase_separators() -> None:
+    assert normalize_facet_as_of("2026-12-10t00:00:00z") == "2026-12-10T00:00:00Z"
+    assert normalize_facet_as_of("2026-12-10t01:00:00+01:00") == "2026-12-10T00:00:00Z"
+
+    left = assignment()
+    left["valid_from"] = "2026-12-10t00:00:00z"
+    left["valid_until"] = "2026-12-11T00:00:00Z"
+    right = assignment()
+    right["valid_from"] = "2026-12-10T12:00:00Z"
+    assert assignment_validity_intervals_overlap(left, right) is True
+
+
 def test_assignment_validity_and_as_of_accept_rfc3339_unknown_local_offset() -> None:
     candidate_assignment = assignment(state="confirmed")
     candidate_assignment["valid_from"] = "2026-12-10T00:00:00-00:00"
