@@ -667,7 +667,7 @@ def _prepare_payload(
                         "additional payload chunks must use canonical paths in their record namespace"
                     ) from None
                 if not is_builtin_dict:
-                    chunk = additional_objects[path]
+                    chunk = additional_objects[canonical_path]
                 if type(chunk) is not bytes or not chunk:
                     raise MemoryStoreError(
                         "additional payload chunks must map canonical paths to non-empty bytes"
