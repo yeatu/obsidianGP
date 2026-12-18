@@ -3289,6 +3289,179 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert successor.sequence == 2
 
 
+
+
+def test_v1_writer_rejects_inverted_assignment_validity_before_commit() -> None:
+    port = FakeGitDataPort()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = make_candidate_assignment()
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["valid_from"] = "2026-12-11T00:00:00Z"
+    assignment["valid_until"] = "2026-12-10T00:00:00Z"
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        store.append_record(
+            assignment,
+            record_kind="facet_assignment",
+            event_id="facet-v1-invalid-validity-window",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=assignment["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+def test_v1_reopened_proposal_rejects_overlapping_cardinality_change_before_commit() -> None:
+    port = FakeGitDataPort()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["valid_from"] = "2026-12-09T10:00:00Z"
+    proposal["valid_until"] = "2026-12-09T12:00:00Z"
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v1-window-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    successor = make_candidate_assignment(
+        "artifact.kind.two",
+        created_at="2026-12-09T10:05:00Z",
+        supersedes=proposal["assignment_id"],
+    )
+    successor["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    successor["valid_from"] = proposal["valid_from"]
+    successor["valid_until"] = proposal["valid_until"]
+    successor["assignment_id"] = logical_record_id(successor, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment proposal transition failed lineage validation",
+    ):
+        store.append_record(
+            successor,
+            record_kind="facet_assignment",
+            event_id="facet-v1-overlapping-successor-proposal",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=successor["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head == first.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
+
+
+def test_v1_supersession_must_preserve_exact_validity_window_before_commit() -> None:
+    port = FakeGitDataPort()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    proposal = make_candidate_assignment()
+    proposal["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    proposal["valid_from"] = "2026-12-09T09:00:00Z"
+    proposal["valid_until"] = "2026-12-09T12:00:00Z"
+    proposal["assignment_id"] = logical_record_id(proposal, "assignment_id")
+    first = store.append_record(
+        proposal,
+        record_kind="facet_assignment",
+        event_id="facet-v1-window-proposal",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=proposal["created_at"],
+        target_type="facet_assignment",
+    )
+
+    superseded = dict(proposal)
+    superseded.update({
+        "state": "superseded",
+        "origin": "reviewer",
+        "created_at": "2026-12-09T10:15:00Z",
+        "supersedes": proposal["assignment_id"],
+        "valid_until": "2026-12-09T11:00:00Z",
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": "2026-12-09T10:15:00Z",
+            "outcome": "rejected",
+        },
+    })
+    superseded["assignment_id"] = logical_record_id(superseded, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment supersession transition failed owner/predecessor validation",
+    ):
+        store.append_record(
+            superseded,
+            record_kind="facet_assignment",
+            event_id="facet-v1-window-supersession",
+            actor_type="user",
+            actor_id="owner",
+            created_at=superseded["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head == first.commit_sha
+    assert port.commits == before_commits == 1
+    assert len(port.snapshots) == before_snapshots == 2
+
+
+def test_v2_writer_rejects_inverted_assignment_validity_before_commit() -> None:
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    store = MemoryStore(port)
+    assignment = make_candidate_assignment()
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["valid_from"] = "2026-12-11T00:00:00Z"
+    assignment["valid_until"] = "2026-12-10T00:00:00Z"
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="facet assignment failed taxonomy, cardinality or review validation",
+    ):
+        store.append_record_v2(
+            assignment,
+            record_kind="facet_assignment",
+            event_id="facet-invalid-validity-window",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=assignment["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
 def test_v2_writer_rejects_cardinality_conflict_and_second_review_successor() -> None:
     port = make_v2_fake_port()
     taxonomy_sha = seed_candidate_assignment_environment(port)
@@ -3625,7 +3798,6 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
-    proposed_child["value"] = "artifact.kind.two"
     proposed_child["assignment_id"] = logical_record_id(
         proposed_child,
         "assignment_id",
@@ -3647,14 +3819,10 @@ def test_v2_writer_rejects_unreconciled_assignment_predecessor_shapes_before_com
     superseded_child = dict(proposal)
     superseded_child.update({
         "state": "superseded",
-        "origin": "reviewer",
+        "origin": "model",
         "created_at": "2026-12-09T10:02:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": {
-            "reviewer": "owner",
-            "reviewed_at": "2026-12-09T10:02:00Z",
-            "outcome": "rejected",
-        },
+        "review": None,
     })
     superseded_child["assignment_id"] = logical_record_id(
         superseded_child,
@@ -3708,7 +3876,6 @@ def test_v2_writer_rejects_unsupported_assignment_predecessor_shapes_before_comm
         "supersedes": proposal["assignment_id"],
         "review": None,
     })
-    proposed_child["value"] = "artifact.kind.two"
     proposed_child["assignment_id"] = logical_record_id(
         proposed_child,
         "assignment_id",
@@ -3727,14 +3894,10 @@ def test_v2_writer_rejects_unsupported_assignment_predecessor_shapes_before_comm
     superseded_child = dict(proposal)
     superseded_child.update({
         "state": "superseded",
-        "origin": "reviewer",
+        "origin": "model",
         "created_at": "2026-12-09T10:02:00Z",
         "supersedes": proposal["assignment_id"],
-        "review": {
-            "reviewer": "owner",
-            "reviewed_at": "2026-12-09T10:02:00Z",
-            "outcome": "rejected",
-        },
+        "review": None,
     })
     superseded_child["assignment_id"] = logical_record_id(
         superseded_child,
