@@ -1870,6 +1870,9 @@ def test_cursor_normalizes_canonical_json_failures_to_catalogue_index_error() ->
 
 def test_catalogue_index_validation_rejects_mixed_leaf_depths() -> None:
     tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    # Construct an intentionally malformed legacy tree so the validator,
+    # rather than the height-aware writer, is the component rejecting it.
+    tree._height_metadata_enabled = False
     shallow = tree._store_leaf([(0, digest_for(0))])
     deep_left = tree._store_leaf([(1, digest_for(1))])
     deep_right = tree._store_leaf([(2, digest_for(2))])
