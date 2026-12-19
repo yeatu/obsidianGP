@@ -182,3 +182,31 @@ def test_full_gold_gq015_dependency_root_is_retrieved_before_b1_resolution(
 
     assert "launch_z9" in found
     assert found["launch_z9"]["source_path"] == "synthetic/dependencies/chain.md"
+
+
+def test_full_gold_gq019_empty_root_is_retrieved_from_source_metadata(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(
+        full_gold_e2_index,
+        "проверить пустую корневую заметку",
+    )
+
+    assert "empty_root" in found
+    assert found["empty_root"]["source_path"] == "synthetic/empty/blank-note.md"
+
+    # E2 search deliberately returns metadata rather than source text. Verify
+    # the empty body against the active indexed version without widening the
+    # public search response contract.
+    connection = full_gold_e2_index._connect()
+    try:
+        stored = connection.execute(
+            "SELECT v.raw_text FROM nodes n "
+            "JOIN node_versions v ON v.version_id = n.current_version_id "
+            "WHERE n.node_id = ?",
+            ("empty_root",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert stored is not None
+    assert stored["raw_text"] == ""
