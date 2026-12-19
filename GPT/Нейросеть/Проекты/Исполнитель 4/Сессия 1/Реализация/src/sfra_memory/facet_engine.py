@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -1352,7 +1353,10 @@ def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
             raise ValueError(f"{label} exceeds the configured integer digit limit")
         return normalized
     if isinstance(value, float):
-        return float.__float__(value)
+        normalized = float.__float__(value)
+        if not math.isfinite(normalized):
+            raise ValueError(f"{label} must be a finite JSON number")
+        return normalized
     raise ValueError(f"{label} must be a scalar facet value")
 
 
