@@ -542,3 +542,76 @@ def test_v2_entity_registry_rejects_non_string_assignment_target_type():
 
     with pytest.raises(MemoryReadError, match="target identity is malformed"):
         MemoryReader(port).list_entity_registry(commit_sha=COMMIT)
+
+def test_reader_entity_queries_normalize_hostile_string_subclasses() -> None:
+    class HostileText(str):
+        def __hash__(self):
+            raise AssertionError("caller string hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller string equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller string inequality override must not run")
+
+        def strip(self, *args, **kwargs):
+            raise AssertionError("caller string strip override must not run")
+
+        def startswith(self, *args, **kwargs):
+            raise AssertionError("caller string startswith override must not run")
+
+        def lower(self):
+            raise AssertionError("caller string lower override must not run")
+
+    ada = _entity_record(
+        "fixture/person/hostile-reader-ada",
+        "Synthetic Ada",
+        [{"value": "Synthetic Ada Alias", "kind": "alternate", "language": "en"}],
+    )
+    bob = _entity_record("fixture/person/hostile-reader-bob", "Synthetic Bob")
+    ada_id = ada["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+    relation = _relation_record("member_of", ada_id, bob_id)
+    reader = MemoryReader(_registry_port([ada, bob, relation]))
+
+    exact = reader.resolve_entity(
+        HostileText(ada_id),
+        entity_type=HostileText("person"),
+        namespace=HostileText("sfra"),
+        commit_sha=COMMIT,
+    )
+    assert exact["status"] == "resolved"
+    assert exact["candidates"][0]["entity_id"] == ada_id
+
+    alias = reader.resolve_entity(
+        HostileText("Synthetic Ada Alias"),
+        entity_type=HostileText("person"),
+        namespace=HostileText("sfra"),
+        language=HostileText("EN"),
+        commit_sha=COMMIT,
+    )
+    assert alias["status"] == "resolved"
+    assert alias["candidates"][0]["entity_id"] == ada_id
+
+    edges = reader.list_entity_relations(
+        HostileText(ada_id),
+        relation_type=HostileText("member_of"),
+        direction=HostileText("outgoing"),
+        commit_sha=COMMIT,
+    )
+    assert edges["match_count"] == 1
+    assert edges["relations"][0]["target"]["entity_id"] == bob_id
+
+
+def test_reader_entity_query_rejects_non_string_filters_before_snapshot() -> None:
+    class SnapshotGuardReader(MemoryReader):
+        def _entity_registry_snapshot(self, commit_sha=None):
+            raise AssertionError("invalid scalar filters must fail before loading a snapshot")
+
+    reader = SnapshotGuardReader(None)
+
+    with pytest.raises(ValueError, match="entity type filter must be a string"):
+        reader.resolve_entity("Synthetic Ada", entity_type=object())
+
+    with pytest.raises(ValueError, match="direction must be a string"):
+        reader.list_entity_relations(direction=object())

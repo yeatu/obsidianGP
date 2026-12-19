@@ -169,6 +169,98 @@ def _snapshot_registry_json_value(
     item_count = 0
     active_containers: set[int] = set()
     container_snapshots: list[tuple[str, Any, Any]] = []
+    guarded_builtin_ids: set[int] = set()
+    guarded_builtin_items = 0
+
+    def capture_builtin_graph(item: Any, depth: int) -> None:
+        """Capture reachable builtin containers before caller Mapping callbacks."""
+        nonlocal guarded_builtin_items
+        pending = [(item, depth)]
+        while pending:
+            current, current_depth = pending.pop()
+            if current_depth >= _MAX_REGISTRY_JSON_DEPTH:
+                continue
+            if not isinstance(current, (dict, list, tuple)):
+                # Custom containers stay opaque until the bounded snapshot
+                # obtains their values through the public Mapping contract.
+                continue
+            identity = id(current)
+            if identity in guarded_builtin_ids:
+                continue
+            guarded_builtin_ids.add(identity)
+
+            if isinstance(current, dict):
+                size = dict.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                entries: list[tuple[Any, Any]] = []
+                try:
+                    iterator = iter(dict.items(current))
+                    while True:
+                        try:
+                            entry = next(iterator)
+                        except StopIteration:
+                            break
+                        if len(entries) >= size:
+                            raise EntityRegistryValidationError(
+                                f"{label} mapping changed during normalization"
+                            )
+                        entries.append(entry)
+                except RuntimeError:
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during normalization"
+                    ) from None
+                if (
+                    dict.__len__(current) != size
+                    or len(entries) != size
+                    or not _registry_mapping_matches_snapshot(current, entries)
+                ):
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during normalization"
+                    )
+                guarded_builtin_items += size
+                container_snapshots.append(("mapping", current, entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in entries
+                )
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                if (
+                    list.__len__(current) != size
+                    or any(
+                        list.__getitem__(current, index) is not child
+                        for index, child in enumerate(children)
+                    )
+                ):
+                    raise EntityRegistryValidationError(
+                        f"{label} array changed during normalization"
+                    )
+                guarded_builtin_items += size
+                container_snapshots.append(("list", current, list(children)))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    tuple.__getitem__(current, index)
+                    for index in range(size)
+                )
+                guarded_builtin_items += size
+                pending.extend((child, current_depth + 1) for child in children)
 
     def charge(amount: int) -> None:
         nonlocal total_bytes
@@ -184,6 +276,7 @@ def _snapshot_registry_json_value(
             raise EntityRegistryValidationError(
                 f"{label} exceeds the configured JSON nesting limit"
             )
+        capture_builtin_graph(item, depth)
         item_count += 1
         if item_count > _MAX_REGISTRY_JSON_ITEMS:
             raise EntityRegistryValidationError(
@@ -197,6 +290,11 @@ def _snapshot_registry_json_value(
             charge(4 if item else 5)
             return item
         if isinstance(item, str):
+            # Reject over-budget string subclasses before allocating a builtin copy.
+            if str.__len__(item) + 2 > maximum_bytes - total_bytes:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured canonical JSON byte limit"
+                )
             normalized = str.__str__(item)
             charge(_registry_json_string_size(
                 normalized,
@@ -205,17 +303,17 @@ def _snapshot_registry_json_value(
             ))
             return normalized
         if isinstance(item, int):
-            normalized = int.__int__(item)
-            bit_length = int.bit_length(normalized)
-            # 0.30103 is a safe upper approximation to log10(2); prove the
-            # decimal representation fits before asking Python to materialize it.
+            # Estimate decimal digits from the original integer before int.__int__
+            # can allocate a second large integer for a caller-owned subclass.
+            bit_length = int.bit_length(item)
             decimal_bound = 1 if bit_length == 0 else (bit_length * 30103) // 100000 + 1
-            if int.__lt__(normalized, 0):
+            if int.__lt__(item, 0):
                 decimal_bound += 1
             if decimal_bound > maximum_bytes - total_bytes:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured canonical JSON byte limit"
                 )
+            normalized = int.__int__(item)
             try:
                 decimal_text = int.__str__(normalized)
             except ValueError:
@@ -268,6 +366,10 @@ def _snapshot_registry_json_value(
                         raise EntityRegistryValidationError(
                             f"{label} contains a non-string JSON object key"
                         )
+                    if str.__len__(key) + 2 > maximum_bytes - total_bytes:
+                        raise EntityRegistryValidationError(
+                            f"{label} exceeds the configured canonical JSON byte limit"
+                        )
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise EntityRegistryValidationError(
@@ -295,7 +397,6 @@ def _snapshot_registry_json_value(
                         raise EntityRegistryValidationError(
                             f"{label} mapping changed during normalization"
                         )
-                    container_snapshots.append(("mapping", item, original_signature))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -334,7 +435,6 @@ def _snapshot_registry_json_value(
                     raise EntityRegistryValidationError(
                         f"{label} array changed during normalization"
                     )
-                container_snapshots.append(("list", item, original_items))
             except EntityRegistryValidationError:
                 raise
             except Exception:
