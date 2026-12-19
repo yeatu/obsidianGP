@@ -1553,3 +1553,36 @@ def test_registry_record_sequence_preflights_first_record_graph_before_later_cal
             records,
             label="synthetic nested registry sequence",
         )
+
+
+def test_registry_custom_sequence_preflights_each_builtin_graph_before_next_yield() -> None:
+    from collections.abc import Sequence
+    import sfra_memory.entity_registry as entity_module
+
+    nested = {"state": "original"}
+    first = {"nested": nested}
+    second = {"record_kind": "claim"}
+
+    class MutatingSequence(Sequence):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, index: int):
+            if index == 0:
+                return first
+            if index == 1:
+                # The sequence's own iterator mutates the first yielded record
+                # before the full sequence has been enumerated.
+                nested["state"] = "changed"
+                return second
+            raise IndexError
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        entity_module._snapshot_registry_record_sequence(
+            MutatingSequence(),
+            label="synthetic custom sequence graph",
+        )
+
