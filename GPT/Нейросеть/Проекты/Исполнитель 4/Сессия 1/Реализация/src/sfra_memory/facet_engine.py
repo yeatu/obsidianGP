@@ -857,7 +857,7 @@ _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
-    "assignment_id", "supersedes", "state", "valid_from", "valid_until",
+    "assignment_id", "supersedes", "state", "facet_id", "valid_from", "valid_until",
 })
 
 
@@ -916,6 +916,33 @@ def _snapshot_effective_facet_assignment(
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
             if isinstance(item_value, str):
                 item_value = str.__str__(item_value)
+        elif canonical_key == "value":
+            item_value = _normalize_facet_filter_value(
+                item_value,
+                f"{label}.value",
+            )
+        elif canonical_key == "taxonomy":
+            if not isinstance(item_value, Mapping):
+                raise ValueError(f"{label}.taxonomy must be an object")
+            item_value = _copy_facet_filter_mapping(
+                item_value,
+                label=f"{label}.taxonomy",
+                allowed_keys=frozenset({"taxonomy_id", "version", "taxonomy_sha256"}),
+                required_keys=frozenset({"taxonomy_id", "version"}),
+            )
+            taxonomy_id = item_value["taxonomy_id"]
+            version = item_value["version"]
+            if not isinstance(taxonomy_id, str) or not taxonomy_id:
+                raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
+            if type(version) is not int or version < 1:
+                raise ValueError(f"{label}.taxonomy.version must be a positive integer")
+            item_value["taxonomy_id"] = str.__str__(taxonomy_id)
+            if "taxonomy_sha256" in item_value:
+                digest = item_value["taxonomy_sha256"]
+                if digest is not None and not isinstance(digest, str):
+                    raise ValueError(f"{label}.taxonomy.taxonomy_sha256 must be a string or null")
+                if isinstance(digest, str):
+                    item_value["taxonomy_sha256"] = str.__str__(digest)
         copied[canonical_key] = item_value
 
     guard = (
