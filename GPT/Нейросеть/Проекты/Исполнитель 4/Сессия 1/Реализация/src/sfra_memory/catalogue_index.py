@@ -587,9 +587,11 @@ class PersistentBPlusTree:
         """
         if type(clear_cache_after_node) is not bool:
             raise CatalogueIndexError("clear_cache_after_node must be a boolean")
-        pending = [self.root]
+        pending = [(self.root, 0)]
         while pending:
-            ref = pending.pop()
+            ref, depth = pending.pop()
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 if self.kind == "membership":
@@ -608,7 +610,7 @@ class PersistentBPlusTree:
                 if clear_cache_after_node:
                     self.nodes.clear()
                     self.refs.clear()
-                pending.extend(reversed(children))
+                pending.extend((child, depth + 1) for child in reversed(children))
 
     def page(self, start: int, limit: int) -> list[tuple[int | str, str]]:
         """Read a bounded page from the ordered tree by zero-based ordinal."""
@@ -843,10 +845,12 @@ class PersistentBPlusTree:
 
     def reachable_node_hashes(self, roots: Sequence[str] | None = None) -> set[str]:
         """Return hashes reachable from current or explicitly retained historical roots."""
-        pending = [self.root.sha256] if roots is None else list(roots)
+        pending = [(self.root.sha256, 0)] if roots is None else [(sha, 0) for sha in roots]
         reachable: set[str] = set()
         while pending:
-            sha = pending.pop()
+            sha, depth = pending.pop()
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             if sha in reachable:
                 continue
             raw = self.nodes.get(sha)
@@ -855,7 +859,10 @@ class PersistentBPlusTree:
             reachable.add(sha)
             node = json.loads(raw.decode("utf-8"))
             if node.get("leaf") is False:
-                pending.extend(item["sha256"] for item in node.get("children", []))
+                pending.extend(
+                    (item["sha256"], depth + 1)
+                    for item in node.get("children", [])
+                )
         return reachable
 
 
