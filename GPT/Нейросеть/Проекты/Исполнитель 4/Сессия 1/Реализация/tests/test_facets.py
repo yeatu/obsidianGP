@@ -11,6 +11,7 @@ from sfra_memory.facet_engine import (
     validate_assignment_review_transition,
     validate_assignment_supersession_transition,
     validate_facet_assignment,
+    validate_facet_taxonomy_continuity,
     validate_taxonomy,
 )
 
