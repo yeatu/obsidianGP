@@ -35,6 +35,8 @@ MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
 # Hard cap for every root-to-leaf descent: 64 edges / at most 65 node levels.
 MAX_INDEX_TREE_HEIGHT = 64
+# Absolute cap for the rare persisted full-tree scan before a root split.
+MAX_INDEX_HEIGHT_SCAN_NODE_VISITS = 8_192
 _MAX_CURSOR_TOKEN_CHARS = 512
 _MAX_CURSOR_JSON_BYTES = (_MAX_CURSOR_TOKEN_CHARS // 4) * 3
 _CURSOR_FIXED_JSON_BYTES = len(
@@ -230,7 +232,10 @@ class PersistentBPlusTree:
         pending: list[tuple[NodeRef, int]] = [(root, 0)]
         visited_nodes = 0
         maximum_depth = 0
-        maximum_node_visits = max(1, root.count * 2 + 1)
+        maximum_node_visits = min(
+            max(1, root.count * 2 + 1),
+            MAX_INDEX_HEIGHT_SCAN_NODE_VISITS,
+        )
         try:
             while pending:
                 ref, depth = pending.pop()
