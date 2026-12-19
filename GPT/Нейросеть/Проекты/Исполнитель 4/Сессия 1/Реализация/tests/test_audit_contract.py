@@ -1609,3 +1609,49 @@ def test_audit_builtin_phase_counts_rechecks_size_after_nested_callbacks() -> No
             completed_phases=("events",),
             phase_counts=raw_counts,
         )
+
+
+def test_serialize_audit_report_encodes_the_snapshot_captured_before_nested_callbacks() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+        phase_counts={
+            "events": {"event_count": 1},
+            "index_reconciliation": {},
+        },
+    )
+    original_counters = report["phase_counters"]
+    original_commit = report["snapshot"]["memory_commit_sha"]
+
+    class MutatingCounters(Mapping):
+        def __iter__(self):
+            return iter(SUPPORTED_AUDIT_PHASES)
+
+        def __len__(self):
+            raise AssertionError("caller counter Mapping.__len__ must not run")
+
+        def __getitem__(self, phase):
+            if phase == "events":
+                report["snapshot"]["memory_commit_sha"] = "b" * 40
+            return original_counters[phase]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller counter Mapping.get must not run")
+
+        def items(self):
+            raise AssertionError("caller counter Mapping.items must not run")
+
+    report["phase_counters"] = MutatingCounters()
+
+    encoded = serialize_audit_report(report)
+    decoded = json.loads(encoded)
+
+    # The callback changed the caller-owned input after the validator captured
+    # its snapshot. The serialized bytes must still represent the detached,
+    # already-validated snapshot, never the later mutation.
+    assert report["snapshot"]["memory_commit_sha"] == "b" * 40
+    assert decoded["snapshot"]["memory_commit_sha"] == original_commit
+    validate_audit_report(report) is None
