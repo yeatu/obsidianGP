@@ -1868,21 +1868,40 @@ def test_search_rejects_non_builtin_limit_before_opening_database(index, monkeyp
         index.search("query", limit=limit)
 
 
-def test_search_clamps_builtin_limit_to_supported_result_range(index, monkeypatch) -> None:
-    calls: list[int] = []
-
-    class ResultProbe:
-        def search(self, query, entities=None, limit=20):
-            calls.append(limit)
-            return {"results": []}
-
-    # Exercise the shared contract independently of candidate-generation details.
+def test_search_clamps_builtin_limit_to_supported_result_range() -> None:
     from sfra_search.normalize import validate_search_limit
 
     assert validate_search_limit(-10) == 1
     assert validate_search_limit(1) == 1
     assert validate_search_limit(20) == 20
     assert validate_search_limit(MAX_SEARCH_RESULTS + 1) == MAX_SEARCH_RESULTS
+
+
+def test_search_limit_rejects_int_subclasses_without_calling_custom_conversion() -> None:
+    from sfra_search.normalize import validate_search_limit
+
+    class HostileInt(int):
+        def __int__(self):
+            raise AssertionError("custom __int__ must never be invoked")
+
+    with pytest.raises(TypeError, match="built-in integer"):
+        validate_search_limit(HostileInt(20))
+
+
+def test_search_rejects_str_subclass_query_before_opening_database(index, monkeypatch) -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("custom __len__ must never be invoked")
+
+        def strip(self):
+            raise AssertionError("custom strip must never be invoked")
+
+    def unexpected_connect():
+        raise AssertionError("query validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(TypeError, match="built-in string"):
+        index.search(HostileString("query"))
 
 
 
