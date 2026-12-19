@@ -84,13 +84,13 @@ class AuditContractError(ValueError):
 def _require_digest(value: object, label: str, *, nullable: bool = False) -> str | None:
     if value is None and nullable:
         return None
-    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+    if type(value) is not str or not _SHA256_RE.fullmatch(value):
         raise AuditContractError(f"{label} must be a lowercase sha256 reference")
     return value
 
 
 def _require_identifier(value: object, label: str) -> str:
-    if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+    if type(value) is not str or not _IDENTIFIER_RE.fullmatch(value):
         raise AuditContractError(f"{label} must be a stable lowercase identifier")
     return value
 
@@ -132,9 +132,9 @@ class AuditProfile:
 
     def __post_init__(self) -> None:
         phases = self.required_phases
-        if not isinstance(phases, tuple) or not phases:
+        if type(phases) is not tuple or not phases:
             raise AuditContractError("required_phases must be a non-empty ordered tuple")
-        if any(not isinstance(phase, str) for phase in phases):
+        if any(type(phase) is not str for phase in phases):
             raise AuditContractError("required_phases contains a non-string value")
         if len(set(phases)) != len(phases):
             raise AuditContractError("required_phases contains duplicate phases")
@@ -310,9 +310,9 @@ class AuditSnapshot:
     )
 
     def __post_init__(self) -> None:
-        if not isinstance(self.repository, str) or not _REPOSITORY_RE.fullmatch(self.repository):
+        if type(self.repository) is not str or not _REPOSITORY_RE.fullmatch(self.repository):
             raise AuditContractError("repository must use owner/name syntax")
-        if not isinstance(self.memory_commit_sha, str) or not _GIT_SHA_RE.fullmatch(
+        if type(self.memory_commit_sha) is not str or not _GIT_SHA_RE.fullmatch(
             self.memory_commit_sha
         ):
             raise AuditContractError("memory_commit_sha must be a lowercase 40-character Git SHA")
@@ -415,7 +415,7 @@ def build_audit_report(
     ):
         raise AuditContractError("completed_phases must be an ordered sequence")
     completed = tuple(completed_phases)
-    if any(not isinstance(phase, str) for phase in completed):
+    if any(type(phase) is not str for phase in completed):
         raise AuditContractError("completed_phases contains a non-string value")
     if len(set(completed)) != len(completed):
         raise AuditContractError("completed_phases contains duplicate phases")
@@ -440,7 +440,7 @@ def build_audit_report(
             raise AuditContractError(f"phase_counts.{phase} must be a mapping")
         metrics: dict[str, int] = {}
         for metric, count in raw_counts.items():
-            if not isinstance(metric, str) or not _METRIC_RE.fullmatch(metric):
+            if type(metric) is not str or not _METRIC_RE.fullmatch(metric):
                 raise AuditContractError(f"phase_counts.{phase} contains an invalid metric name")
             if type(count) is not int or count < 0:
                 raise AuditContractError(
@@ -495,7 +495,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     }
     if set(report) != required_report_keys:
         raise AuditContractError("report fields do not match the strict v1 envelope")
-    if report.get("format") != AUDIT_REPORT_FORMAT:
+    if type(report.get("format")) is not str or report.get("format") != AUDIT_REPORT_FORMAT:
         raise AuditContractError("report format is unsupported")
     if type(report.get("schema_version")) is not int or report["schema_version"] != 1:
         raise AuditContractError("report schema_version is unsupported")
@@ -521,14 +521,19 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         phase_profile_keys,
     ):
         raise AuditContractError("report audit_profile does not match the strict v1 profile")
-    if profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
+    if type(profile_payload.get("format")) is not str or profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
         raise AuditContractError("report audit_profile format is unsupported")
     if (
         type(profile_payload.get("schema_version")) is not int
         or profile_payload["schema_version"] != 1
     ):
         raise AuditContractError("report audit_profile schema_version is unsupported")
-    if profile_payload.get("supported_phases") != list(SUPPORTED_AUDIT_PHASES):
+    supported_phases = profile_payload.get("supported_phases")
+    if (
+        type(supported_phases) is not list
+        or any(type(phase) is not str for phase in supported_phases)
+        or supported_phases != list(SUPPORTED_AUDIT_PHASES)
+    ):
         raise AuditContractError("report audit_profile supported_phases are unsupported")
     profile_phases = profile_payload.get("required_phases")
     if not isinstance(profile_phases, list):
@@ -559,7 +564,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         raise AuditContractError("report audit_profile digest does not match its payload")
     if report.get("auditor_contract") != report_profile.auditor_contract:
         raise AuditContractError("report auditor_contract disagrees with its audit_profile")
-    if not isinstance(report.get("completion_status"), str) or report.get(
+    if type(report.get("completion_status")) is not str or report.get(
         "completion_status"
     ) not in {"partial", "complete"}:
         raise AuditContractError("report completion_status is invalid")
@@ -573,7 +578,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         if not isinstance(value, list):
             raise AuditContractError(f"report phase_coverage.{label} must be an array")
         phases = tuple(value)
-        if any(not isinstance(phase, str) for phase in phases):
+        if any(type(phase) is not str for phase in phases):
             raise AuditContractError(f"report phase_coverage.{label} contains a non-string")
         if len(set(phases)) != len(phases):
             raise AuditContractError(f"report phase_coverage.{label} contains duplicates")
@@ -621,7 +626,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
                 f"report phase_counters.{phase} must be a metric mapping for a completed phase"
             )
         for metric, count in values.items():
-            if not isinstance(metric, str) or not _METRIC_RE.fullmatch(metric):
+            if type(metric) is not str or not _METRIC_RE.fullmatch(metric):
                 raise AuditContractError(
                     f"report phase_counters.{phase} contains an invalid metric name"
                 )

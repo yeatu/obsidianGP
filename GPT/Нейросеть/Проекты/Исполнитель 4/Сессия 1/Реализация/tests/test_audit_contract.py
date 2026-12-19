@@ -727,3 +727,141 @@ def test_v3_payload_map_bound_fits_complete_manifest_descriptor_chunk_inventory(
         max_items_per_invocation=MAX_AUDIT_ITEMS_PER_INVOCATION,
     )
     assert profile.max_items_per_invocation == 300_000
+
+
+
+class _SpoofedEqualityString(str):
+    """A str subclass that lies during equality-based protocol checks."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+def test_profile_rejects_str_subclasses_in_phases_and_identifiers() -> None:
+    with pytest.raises(AuditContractError, match="non-string value"):
+        AuditProfile(
+            required_phases=(
+                "events",
+                "index_reconciliation",
+                _SpoofedEqualityString("unsupported_phase"),
+            )
+        )
+
+    profile = AuditProfile()
+    with pytest.raises(AuditContractError, match="stable lowercase identifier"):
+        AuditProfile(
+            auditor_contract=_SpoofedEqualityString(profile.auditor_contract)
+        )
+    with pytest.raises(AuditContractError, match="stable lowercase identifier"):
+        AuditProfile(
+            path_traversal_contract=_SpoofedEqualityString(
+                profile.path_traversal_contract
+            )
+        )
+
+
+def test_snapshot_rejects_str_subclasses_in_identity_and_digest_fields() -> None:
+    invalid_values = (
+        ("repository", "yeatu/obsidianGP", "owner/name"),
+        ("memory_commit_sha", COMMIT, "lowercase 40-character Git SHA"),
+        ("event_head_sha256", D1, "lowercase sha256 reference"),
+        ("event_root_sha256", D2, "lowercase sha256 reference"),
+    )
+    for field, value, message in invalid_values:
+        with pytest.raises(AuditContractError, match=message):
+            make_snapshot(**{field: _SpoofedEqualityString(value)})
+
+
+
+def test_build_audit_report_rejects_str_subclasses_in_phases_and_metric_names() -> None:
+    profile = AuditProfile()
+    with pytest.raises(AuditContractError, match="non-string value"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=(
+                "events",
+                _SpoofedEqualityString("not-a-supported-phase"),
+            ),
+        )
+
+    with pytest.raises(AuditContractError, match="invalid metric name"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=profile.required_phases,
+            phase_counts={
+                "events": {
+                    _SpoofedEqualityString("count"): 1,
+                }
+            },
+        )
+
+
+def test_report_validation_rejects_str_subclasses_in_envelope_and_coverage() -> None:
+    profile = AuditProfile()
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["format"] = _SpoofedEqualityString(report["format"])
+    with pytest.raises(AuditContractError, match="format is unsupported"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"] = dict(report["audit_profile"])
+    report["audit_profile"]["format"] = _SpoofedEqualityString(
+        report["audit_profile"]["format"]
+    )
+    with pytest.raises(AuditContractError, match="audit_profile format is unsupported"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"] = dict(report["audit_profile"])
+    report["audit_profile"]["supported_phases"] = list(
+        report["audit_profile"]["supported_phases"]
+    )
+    report["audit_profile"]["supported_phases"][0] = _SpoofedEqualityString(
+        report["audit_profile"]["supported_phases"][0]
+    )
+    with pytest.raises(AuditContractError, match="supported_phases are unsupported"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["completion_status"] = _SpoofedEqualityString(
+        report["completion_status"]
+    )
+    with pytest.raises(AuditContractError, match="completion_status is invalid"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["phase_coverage"] = dict(report["phase_coverage"])
+    report["phase_coverage"]["completed"] = [
+        "events",
+        _SpoofedEqualityString("index_reconciliation"),
+    ]
+    with pytest.raises(AuditContractError, match="contains a non-string"):
+        serialize_audit_report(report)
