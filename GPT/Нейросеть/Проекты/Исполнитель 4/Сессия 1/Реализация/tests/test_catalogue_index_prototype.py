@@ -11,6 +11,8 @@ from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
     FORMAT_NODE,
+    FORMAT_NODE_HEIGHT,
+    FORMAT_ROOT_HEIGHT,
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
@@ -2108,3 +2110,63 @@ def test_pinned_reader_rejects_child_blob_with_forged_height() -> None:
         match="index node authenticated height is invalid",
     ):
         reader.page(0, len(values))
+
+
+
+def test_v3_catalogue_nodes_and_root_commit_authenticated_subtree_heights() -> None:
+    values = [digest_for(number) for number in range(37)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=2,
+        fanout=5,
+    )
+    root = json.loads(root_bytes)
+
+    assert root["format"] == FORMAT_ROOT_HEIGHT
+    assert root["schema_version"] == 3
+    assert root["ordered_root"]["height"] == ordered.height
+    assert root["membership_root"]["height"] == membership.height
+
+    for tree in (ordered, membership):
+        pending = [tree.root]
+        visited: set[str] = set()
+        while pending:
+            ref = pending.pop()
+            if ref.sha256 in visited:
+                continue
+            visited.add(ref.sha256)
+            node = json.loads(tree.nodes[ref.sha256])
+            assert node["format"] == FORMAT_NODE_HEIGHT
+            assert node["schema_version"] == 3
+            assert node["height"] == ref.height
+            if node["leaf"]:
+                assert node["height"] == 0
+                continue
+            assert node["height"] >= 1
+            children = [
+                NodeRef(
+                    child["sha256"],
+                    child["min"],
+                    child["max"],
+                    child["count"],
+                    child["height"],
+                )
+                for child in node["children"]
+            ]
+            assert all(child.height == node["height"] - 1 for child in children)
+            pending.extend(children)
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "a" * 40,
+        root_bytes,
+    )
+    assert reader.page(30, 7) == [
+        (sequence, values[sequence]) for sequence in range(30, 37)
+    ]
+    assert reader.contains(values[18]) is True
