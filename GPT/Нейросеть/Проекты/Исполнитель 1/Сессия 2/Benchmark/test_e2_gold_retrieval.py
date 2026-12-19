@@ -99,6 +99,22 @@ def test_full_gold_gq017_parallel_same_basename_sources_are_both_retrieved_and_s
     )
 
 
+
+def test_full_gold_gq030_document_scope_query_retrieves_profile_identity(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(
+        full_gold_e2_index,
+        "прочитать весь документ профиля Aylin",
+    )
+
+    assert "aylin_identity" in found
+    assert (
+        found["aylin_identity"]["source_path"]
+        == "synthetic/entities/aylin-profile.md"
+    )
+
+
 def test_full_gold_gq015_dependency_root_is_retrieved_before_b1_resolution(
     full_gold_e2_index: SFRAIndex,
 ):
