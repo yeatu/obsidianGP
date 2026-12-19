@@ -1236,3 +1236,108 @@ def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback(
     ):
         alias_candidates(entities, "First Person")
 
+
+
+
+def test_registry_json_snapshot_rejects_oversized_string_before_builtin_copy() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import _snapshot_registry_json_value
+
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined string iteration must not run")
+
+    # The caller-owned object is created before tracing. Only validation-time
+    # allocations are measured.
+    oversized = HostileText("x" * 4_000_000)
+
+    class OversizedKeyMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+
+        def __iter__(self):
+            yield oversized
+
+        def __len__(self):
+            raise AssertionError("caller-defined Mapping length must not run")
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            raise AssertionError("oversized key must be rejected before lookup")
+
+    def peak_delta(call) -> int:
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+        baseline, _ = tracemalloc.get_traced_memory()
+        try:
+            with pytest.raises(
+                EntityRegistryValidationError,
+                match="canonical JSON byte limit",
+            ):
+                call()
+            _current, peak = tracemalloc.get_traced_memory()
+            return max(0, peak - baseline)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    supplied_mapping = OversizedKeyMapping()
+    key_peak = peak_delta(
+        lambda: _snapshot_registry_json_value(
+            supplied_mapping,
+            label="oversized key",
+            maximum_bytes=1024,
+        )
+    )
+    assert key_peak < 1_000_000
+    assert supplied_mapping.lookups == 0
+
+    value_peak = peak_delta(
+        lambda: _snapshot_registry_json_value(
+            {"value": oversized},
+            label="oversized value",
+            maximum_bytes=1024,
+        )
+    )
+    assert value_peak < 1_000_000
+
+
+def test_registry_json_snapshot_rejects_oversized_integer_before_copy() -> None:
+    import tracemalloc
+    from sfra_memory.entity_registry import _snapshot_registry_json_value
+
+    class HostileInt(int):
+        def __int__(self):
+            raise AssertionError("caller-defined integer conversion must not run")
+
+    # About 1 MiB of caller-owned integer storage is allocated before tracing.
+    oversized = HostileInt(1 << 8_000_000)
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="canonical JSON byte limit",
+        ):
+            _snapshot_registry_json_value(
+                {"value": oversized},
+                label="oversized integer",
+                maximum_bytes=1024,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()

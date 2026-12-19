@@ -279,25 +279,29 @@ def _snapshot_registry_json_value(
             charge(4 if item else 5)
             return item
         if isinstance(item, str):
-            normalized = str.__str__(item)
-            charge(_registry_json_string_size(
-                normalized,
+            # Count canonical UTF-8 bytes against the original subclass before
+            # allocating an exact builtin copy with str.__str__.
+            string_size = _registry_json_string_size(
+                item,
                 maximum_bytes - total_bytes,
                 label,
-            ))
+            )
+            normalized = str.__str__(item)
+            charge(string_size)
             return normalized
         if isinstance(item, int):
-            normalized = int.__int__(item)
-            bit_length = int.bit_length(normalized)
-            # 0.30103 is a safe upper approximation to log10(2); prove the
-            # decimal representation fits before asking Python to materialize it.
+            # Estimate decimal digits from the underlying integer before
+            # int.__int__ can allocate another large integer for a subclass.
+            bit_length = int.bit_length(item)
+            # 0.30103 is a safe upper approximation to log10(2).
             decimal_bound = 1 if bit_length == 0 else (bit_length * 30103) // 100000 + 1
-            if int.__lt__(normalized, 0):
+            if int.__lt__(item, 0):
                 decimal_bound += 1
             if decimal_bound > maximum_bytes - total_bytes:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured canonical JSON byte limit"
                 )
+            normalized = int.__int__(item)
             try:
                 decimal_text = int.__str__(normalized)
             except ValueError:
@@ -350,16 +354,17 @@ def _snapshot_registry_json_value(
                         raise EntityRegistryValidationError(
                             f"{label} contains a non-string JSON object key"
                         )
+                    key_size = _registry_json_string_size(
+                        key,
+                        maximum_bytes - total_bytes,
+                        label,
+                    )
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise EntityRegistryValidationError(
                             f"{label} contains duplicate keys after canonical normalization"
                         )
-                    charge(_registry_json_string_size(
-                        canonical_key,
-                        maximum_bytes - total_bytes,
-                        label,
-                    ))
+                    charge(key_size)
                     charge(1)
                     if not builtin_dict:
                         # Fail before a caller-controlled lookup once the node budget is spent.
