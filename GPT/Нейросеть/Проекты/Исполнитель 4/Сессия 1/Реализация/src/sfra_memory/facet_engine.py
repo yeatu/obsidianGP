@@ -886,9 +886,17 @@ def _facet_descendants_from_index(
 def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
-    """Return one facet and all descendants using the taxonomy's parent links."""
-    validate_taxonomy(taxonomy)
-    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
+    """Return one facet and all descendants using a bounded taxonomy snapshot."""
+    if type(include_self) is not bool:
+        raise FacetValidationError("include_self must be a boolean")
+    try:
+        normalized_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
+        validate_taxonomy(normalized_taxonomy)
+    except ValueError as exc:
+        if isinstance(exc, FacetValidationError):
+            raise
+        raise FacetValidationError(str(exc)) from exc
+    facets = {item["facet_id"]: item for item in normalized_taxonomy["facets"]}
     children_by_parent = _facet_children_by_parent(facets)
     return _facet_descendants_from_index(
         facets,
