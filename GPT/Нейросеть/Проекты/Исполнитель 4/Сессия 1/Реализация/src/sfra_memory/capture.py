@@ -183,11 +183,11 @@ def _bounded_capture_json(
                 )
             elif isinstance(current, list):
                 size = list.__len__(current)
-                guarded_builtin_items += size
-                if guarded_builtin_items > _MAX_CAPTURE_JSON_ITEMS:
+                if size > _MAX_CAPTURE_JSON_ITEMS - guarded_builtin_items:
                     raise CaptureError(
                         f"{label} exceeds the configured JSON item-count limit"
                     )
+                guarded_builtin_items += size
                 children = tuple(
                     list.__getitem__(current, index)
                     for index in range(size)
@@ -196,11 +196,11 @@ def _bounded_capture_json(
                 pending.extend((child, current_depth + 1) for child in children)
             else:
                 size = tuple.__len__(current)
-                guarded_builtin_items += size
-                if guarded_builtin_items > _MAX_CAPTURE_JSON_ITEMS:
+                if size > _MAX_CAPTURE_JSON_ITEMS - guarded_builtin_items:
                     raise CaptureError(
                         f"{label} exceeds the configured JSON item-count limit"
                     )
+                guarded_builtin_items += size
                 children = tuple(
                     tuple.__getitem__(current, index)
                     for index in range(size)
