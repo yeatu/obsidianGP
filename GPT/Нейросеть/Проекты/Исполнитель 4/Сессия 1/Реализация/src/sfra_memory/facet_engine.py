@@ -560,9 +560,37 @@ def validate_facet_assignment(
     """
     if type(allow_proposal_continuation) is not bool:
         raise FacetValidationError("proposal-continuation marker must be boolean")
-    assignment = _mapping(assignment, "assignment")
-    # Keep every later status/facet/value lookup on the exact builtin copy
-    # that passed taxonomy validation. Never return to the caller's Mapping.
+    try:
+        # Validate and compare only normalized builtin assignment values.
+        # This is especially important for numeric subclasses whose equality
+        # hooks must not execute in the cardinality-one scan.
+        assignment = _snapshot_effective_facet_assignments((assignment,))[0]
+        if isinstance(existing_assignments, Sequence):
+            existing_assignments = _snapshot_effective_facet_assignments(
+                existing_assignments
+            )
+        else:
+            iterator = iter(existing_assignments)
+            raw_existing: list[Mapping[str, Any]] = []
+            for index in range(_MAX_EFFECTIVE_FACET_ASSIGNMENTS + 1):
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+                if index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+                    raise ValueError(
+                        "existing facet assignments exceed the configured item-count limit"
+                    )
+                if not isinstance(item, Mapping):
+                    raise ValueError("existing facet assignments must contain mapping objects")
+                raw_existing.append(item)
+            existing_assignments = _snapshot_effective_facet_assignments(
+                tuple(raw_existing)
+            )
+    except ValueError as exc:
+        raise FacetValidationError(str(exc)) from None
+    # Keep every later taxonomy lookup on the exact builtin copy that passed
+    # snapshot and validation. Never return to the caller's Mapping.
     taxonomy = _snapshot_and_validate_taxonomy(taxonomy)
     if taxonomy.get("status") == "retired":
         raise FacetValidationError("retired taxonomies cannot receive new assignments")
@@ -1029,6 +1057,15 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+        elif canonical_key == "value" and isinstance(item_value, Mapping):
+            # Interval assignments are structured values, not JSON scalars.
+            # Snapshot their bounded start/end shape when normalization is
+            # requested so the deferred source guard still detects mutation.
+            if normalize_values:
+                item_value = _normalize_facet_filter_value(
+                    item_value,
+                    f"{label} field 'value'",
+                )
         elif canonical_key == "value" and (
             normalize_values
             or item_value is None
