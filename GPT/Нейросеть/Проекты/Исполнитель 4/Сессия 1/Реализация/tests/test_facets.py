@@ -2232,6 +2232,55 @@ def test_taxonomy_continuity_rejects_mapping_mutation_during_snapshot() -> None:
     assert current["taxonomy_id"] == "other"
 
 
+def test_taxonomy_continuity_revalidates_builtin_root_after_nested_custom_mapping() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_facet_taxonomy_continuity,
+    )
+
+    previous = taxonomy(status="active")
+    current = {
+        **taxonomy(status="review"),
+        "version": 2,
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": "sha256:" + "a" * 64,
+        },
+    }
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            return iter(("trigger",))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, _key):
+            # The root builtin dict is snapshotted before this nested custom
+            # Mapping is visited. Its deferred guard must run after callbacks.
+            current["taxonomy_id"] = "other"
+            return "changed"
+
+    current["extra_metadata"] = Mutator()
+
+    with pytest.raises(
+        FacetValidationError,
+        match="taxonomy changed during continuity snapshot",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+    assert current["taxonomy_id"] == "other"
+
+
 def test_taxonomy_activation_uses_full_review_metadata_snapshot() -> None:
     from sfra_memory.facet_engine import (
         FacetValidationError,
