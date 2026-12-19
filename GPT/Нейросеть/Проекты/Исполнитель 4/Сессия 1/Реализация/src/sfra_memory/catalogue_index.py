@@ -788,6 +788,7 @@ class PersistentBPlusTree:
             skip = 0
             if remaining <= 0:
                 return
+    @classmethod
     def bulk_load(
         cls,
         kind: str,
@@ -863,7 +864,6 @@ class PersistentBPlusTree:
             tree.created_nodes.pop(initial_root_sha, None)
         return tree
 
-    @property
     @property
     def height(self) -> int:
         height = 0
