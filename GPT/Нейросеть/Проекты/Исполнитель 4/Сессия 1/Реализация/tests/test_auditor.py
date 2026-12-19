@@ -636,3 +636,152 @@ def test_auditor_verifies_chunked_computation_artifact_payload():
     assert report["events_verified"] == 1
     assert report["objects_verified"] == 1
     assert report["payload_chunks_verified"] == 1
+
+
+
+def test_auditor_streams_only_bounded_entity_registry_metadata(monkeypatch):
+    import sfra_memory.auditor as auditor_module
+    from sfra_memory.entity_registry import entity_id_for, relation_id_for
+    from sfra_memory.entity_registry_stream import EntityRegistryStreamAudit
+
+    observed_audits = []
+
+    class ObservedEntityRegistryAudit:
+        def __init__(self):
+            self.delegate = EntityRegistryStreamAudit()
+            self.input_summary = []
+            self.summary = None
+            observed_audits.append(self)
+
+        def add_knowledge_record(self, record):
+            self.input_summary.append((
+                record.get("record_kind"),
+                len(record.get("body", {}).get("content", "")),
+            ))
+            self.delegate.add_knowledge_record(record)
+
+        def validate(self):
+            self.summary = self.delegate.validate()
+            return self.summary
+
+    monkeypatch.setattr(
+        auditor_module,
+        "EntityRegistryStreamAudit",
+        ObservedEntityRegistryAudit,
+    )
+
+    port = AuditPort()
+    store = MemoryStore(port)
+
+    def append_knowledge(record, event_id, target_type="knowledge_record"):
+        store.append_record(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="user",
+            actor_id="yeatu",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    def entity_record(identity_key, label):
+        identity = {
+            "namespace": "sfra",
+            "entity_type": "person",
+            "identity_key": identity_key,
+        }
+        descriptor = {
+            "entity_id": entity_id_for(**identity),
+            **identity,
+            "preferred_label": label,
+            "aliases": [],
+        }
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "entity",
+            "created_at": "2026-12-09T12:00:00Z",
+            "source": None,
+            "body": {
+                "label": label,
+                "content": "synthetic entity description",
+                "entity": descriptor,
+            },
+            "facet_assignments": [],
+        }
+        record["record_id"] = logical_record_id(record, "record_id")
+        return record
+
+    first = entity_record("fixture/person/one", "Person One")
+    second = entity_record("fixture/person/two", "Person Two")
+    append_knowledge(first, "auditor-entity-one")
+    append_knowledge(second, "auditor-entity-two")
+
+    relation_type = "part_of"
+    relation_descriptor = {
+        "relation_id": relation_id_for(
+            relation_type,
+            first["body"]["entity"]["entity_id"],
+            second["body"]["entity"]["entity_id"],
+            {},
+        ),
+        "relation_type": relation_type,
+        "source_entity_id": first["body"]["entity"]["entity_id"],
+        "target_entity_id": second["body"]["entity"]["entity_id"],
+        "qualifiers": {},
+    }
+    relation = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": "2026-12-09T12:01:00Z",
+        "source": None,
+        "body": {
+            "label": "Person One is part of Person Two",
+            "content": "synthetic relation description",
+            "relation": relation_descriptor,
+        },
+        "facet_assignments": [],
+    }
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    append_knowledge(relation, "auditor-relation-one")
+
+    # Ordinary Knowledge payloads may be much larger than the identity
+    # descriptors needed for Entity Registry validation. They must not be
+    # retained by the registry accumulator after the per-record audit.
+    note = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "note",
+        "created_at": "2026-12-09T12:02:00Z",
+        "source": None,
+        "body": {
+            "label": "Large ordinary knowledge note",
+            "content": "synthetic-note-content-" * 12_000,
+        },
+        "facet_assignments": [],
+    }
+    note["record_id"] = logical_record_id(note, "record_id")
+    append_knowledge(note, "auditor-large-knowledge-note")
+
+    report = MemoryAuditor(port).audit()
+
+    assert report["events_verified"] == 4
+    assert report["objects_verified"] == 4
+    assert len(observed_audits) == 1
+    observed = observed_audits[0]
+    assert [kind for kind, _size in observed.input_summary] == [
+        "entity",
+        "entity",
+        "relation",
+    ]
+    assert observed.summary == {
+        "entity_revision_count": 2,
+        "entity_count": 2,
+        "relation_revision_count": 1,
+        "relation_count": 1,
+    }
+    assert len(observed.delegate._entities) == 2
+    assert len(observed.delegate._relations) == 1
+    assert not hasattr(observed.delegate._entities[0], "body")
+    assert not hasattr(observed.delegate._relations[0], "body")
