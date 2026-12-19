@@ -134,10 +134,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_candidate_origin
 """
 
 
-def _related_structural_version_ids(
+def _related_structural_groups(
     rows: Iterable[sqlite3.Row],
-) -> set[int]:
-    """Collect IDs in explicit structural groups in linear time."""
+) -> list[set[int]]:
+    """Return explicit parent/child, sibling and heading groups in linear time."""
     rows_by_node_id: dict[tuple[str, str], set[int]] = {}
     rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
     rows_by_heading: dict[tuple[str, str], set[int]] = {}
@@ -162,23 +162,34 @@ def _related_structural_version_ids(
                 set(),
             ).add(version_id)
 
-    preferred: set[int] = set()
-    for parent_key, child_ids in rows_by_parent_id.items():
-        # Shared-parent siblings form an explicit group even if the parent row
-        # itself did not qualify for the FTS fallback.
-        if len(child_ids) >= 2:
-            preferred.update(child_ids)
+    groups: list[set[int]] = []
+    seen: set[frozenset[int]] = set()
 
+    def add_group(ids: set[int]) -> None:
+        if len(ids) < 2:
+            return
+        frozen = frozenset(ids)
+        if frozen not in seen:
+            seen.add(frozen)
+            groups.append(set(ids))
+
+    for parent_key, child_ids in rows_by_parent_id.items():
+        add_group(child_ids)
         parent_ids = rows_by_node_id.get(parent_key, set())
         if parent_ids and child_ids:
-            preferred.update(parent_ids)
-            preferred.update(child_ids)
+            add_group(parent_ids | child_ids)
 
     for heading_ids in rows_by_heading.values():
-        if len(heading_ids) >= 2:
-            preferred.update(heading_ids)
+        add_group(heading_ids)
 
-    return preferred
+    return groups
+
+
+def _related_structural_version_ids(
+    rows: Iterable[sqlite3.Row],
+) -> set[int]:
+    """Collect IDs in explicit structural groups in linear time."""
+    return set().union(*_related_structural_groups(rows)) if rows else set()
 
 
 class SFRAIndex:
@@ -1157,12 +1168,57 @@ class SFRAIndex:
                                 and str(row["node_type"]).casefold() != "document"
                             ]
 
-                            # Each explicit group is unioned once. In particular,
-                            # thousands of siblings sharing one parent must not cause
-                            # each candidate to re-copy the entire sibling set.
-                            preferred_structural_ids = _related_structural_version_ids(
-                                structural_rows
-                            )
+                            query_terms = {
+                                (
+                                    self.morphology.normalize_word(term)
+                                    if channel == "morphology"
+                                    else term
+                                )
+                                for term in _non_numeric_query_tokens(query)
+                                if len(term) >= 3
+                            }
+                            row_query_terms: dict[int, set[str]] = {}
+                            for row in structural_rows:
+                                indexed_text = " ".join(
+                                    str(row[field] or "")
+                                    for field in (
+                                        "raw_text",
+                                        "title_original",
+                                        "path_original",
+                                        "heading_original",
+                                    )
+                                )
+                                indexed_terms = set(tokenize(indexed_text))
+                                if channel == "morphology":
+                                    indexed_terms = {
+                                        self.morphology.normalize_word(term)
+                                        for term in indexed_terms
+                                    }
+                                row_query_terms[int(row["version_id"])] = (
+                                    query_terms & indexed_terms
+                                )
+
+                            # Prefer a structural group only when query evidence
+                            # is genuinely distributed across its members. If
+                            # one section alone already covers the full query,
+                            # preserve the broader document result for callers
+                            # that need complete source context.
+                            preferred_structural_ids: set[int] = set()
+                            if query_terms:
+                                for group in _related_structural_groups(structural_rows):
+                                    member_terms = [
+                                        row_query_terms.get(version_id, set())
+                                        for version_id in group
+                                    ]
+                                    group_terms: set[str] = set().union(*member_terms)
+                                    if (
+                                        query_terms.issubset(group_terms)
+                                        and not any(
+                                            query_terms.issubset(terms_for_member)
+                                            for terms_for_member in member_terms
+                                        )
+                                    ):
+                                        preferred_structural_ids.update(group)
 
                             preferred_paths = {
                                 row["source_path"]
