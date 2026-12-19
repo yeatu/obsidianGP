@@ -579,8 +579,11 @@ def validate_facet_assignment(
             raise FacetValidationError("assignment value is not in the controlled vocabulary")
     elif value_type == "string" and not isinstance(value, str):
         raise FacetValidationError("facet value must be a string")
-    elif value_type == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
-        raise FacetValidationError("facet value must be a number")
+    elif value_type == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise FacetValidationError("facet value must be a number")
+        if isinstance(value, float) and not math.isfinite(float.__float__(value)):
+            raise FacetValidationError("facet value must be a finite number")
     elif value_type == "boolean" and type(value) is not bool:
         raise FacetValidationError("facet value must be boolean")
     elif value_type in {"date", "datetime"} and not isinstance(value, str):
