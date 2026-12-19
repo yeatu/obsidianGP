@@ -81,6 +81,7 @@ class PayloadChunkVerificationResult:
 def _snapshot_manifest_parts_before_outer_callbacks(
     value: object,
     *,
+    max_parts: int,
     mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]], str]],
     list_guards: list[tuple[list[Any], list[Any]]],
 ) -> list[dict[str, Any]]:
@@ -95,7 +96,7 @@ def _snapshot_manifest_parts_before_outer_callbacks(
             "payload manifest is invalid or outside configured bounds"
         )
     size = list.__len__(value)
-    if size < 1 or size > MAX_PAYLOAD_MANIFEST_PARTS:
+    if size < 1 or size > min(max_parts, MAX_PAYLOAD_MANIFEST_PARTS):
         raise PayloadChunkManifestError(
             "payload manifest is invalid or outside configured bounds"
         )
@@ -128,6 +129,7 @@ def _snapshot_manifest_mapping(
     mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]], str]],
     list_guards: list[tuple[list[Any], list[Any]]] | None = None,
     snapshot_nested_parts: bool = False,
+    max_nested_parts: int = MAX_PAYLOAD_MANIFEST_PARTS,
 ) -> dict[str, Any]:
     """Copy a bounded manifest Mapping without trusting keys(), len(), get() or items()."""
     if not isinstance(value, Mapping):
@@ -205,6 +207,7 @@ def _snapshot_manifest_mapping(
                     )
                 copied[key] = _snapshot_manifest_parts_before_outer_callbacks(
                     item,
+                    max_parts=max_nested_parts,
                     mapping_guards=mapping_guards,
                     list_guards=list_guards,
                 )
@@ -359,6 +362,7 @@ def parse_payload_chunk_manifest(
         mapping_guards=mapping_guards,
         list_guards=list_guards,
         snapshot_nested_parts=True,
+        max_nested_parts=max_parts,
     )
 
     has_version_marker = "format" in raw_manifest or "schema_version" in raw_manifest

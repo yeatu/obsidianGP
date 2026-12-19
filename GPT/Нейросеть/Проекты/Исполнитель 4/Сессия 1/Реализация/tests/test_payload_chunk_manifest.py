@@ -1148,6 +1148,52 @@ def test_payload_manifest_snapshots_custom_outer_and_part_mappings_with_builtin_
     assert all(type(key) is str for key in manifest.lookups + part.lookups)
 
 
+def test_custom_outer_manifest_mapping_enforces_caller_part_limit_before_part_callbacks() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    raw["parts"].append(dict(raw["parts"][0]))
+    part_callbacks = []
+
+    class ObservedPart(Mapping):
+        def __init__(self, value):
+            self.value = value
+
+        def __iter__(self):
+            return iter(self.value)
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            part_callbacks.append(key)
+            return self.value[key]
+
+    raw["parts"] = [ObservedPart(dict(part)) for part in raw["parts"]]
+
+    class OuterManifest(Mapping):
+        def __iter__(self):
+            return iter(("media_type", "parts", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            return raw[key]
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="outside configured bounds",
+    ):
+        parse_payload_chunk_manifest(
+            OuterManifest(),
+            namespace="interactions",
+            max_parts=1,
+        )
+
+    assert part_callbacks == []
+
+
 def test_custom_outer_manifest_mapping_snapshots_parts_before_later_callbacks() -> None:
     from collections.abc import Mapping
 
