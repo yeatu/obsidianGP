@@ -186,6 +186,45 @@ def test_stream_auditor_snapshots_hostile_record_mappings_before_retaining_metad
         assert audit._relations[0].record_id == expected_id
 
 
+def test_stream_auditor_snapshots_custom_mapping_before_non_registry_skip() -> None:
+    from collections.abc import Mapping
+
+    class OrderedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iteration_started = False
+            self.lookup_keys: list[str] = []
+            self.values = {
+                "format": "sfra.knowledge-record.v1",
+                "record_kind": "claim",
+                "label": "Synthetic claim",
+                "content": "Synthetic non-registry record.",
+            }
+
+        def __iter__(self):
+            self.iteration_started = True
+            return iter(self.values)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert self.iteration_started, (
+                "custom Mapping values must not be read before bounded snapshot iteration"
+            )
+            assert type(key) is str
+            self.lookup_keys.append(key)
+            return self.values[key]
+
+    record = OrderedMapping()
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(record)
+
+    assert record.iteration_started
+    assert record.lookup_keys == list(record.values)
+    assert audit.entity_revision_count == 0
+    assert audit.relation_revision_count == 0
+
+
 def test_entity_revision_requires_one_complete_linear_history():
     root = entity_record("person-1", "Root")
     child = entity_record("person-1", "Child", supersedes=root["record_id"])
