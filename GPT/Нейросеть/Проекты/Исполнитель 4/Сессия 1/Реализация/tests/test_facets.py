@@ -3969,3 +3969,56 @@ def test_query_taxonomy_rejects_custom_mapping_mutation_during_projection() -> N
         )
 
     assert changed is True
+
+
+def test_query_taxonomy_identity_rejects_custom_mapping_mutation_between_field_reads() -> None:
+    from collections.abc import Mapping
+
+    backing = {
+        "taxonomy_id": "demo",
+        "version": 1,
+    }
+    changed = False
+
+    class MutatingIdentityTaxonomy(Mapping):
+        def __iter__(self):
+            return iter(("taxonomy_id", "version"))
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            nonlocal changed
+            value = backing[key]
+            if key == "version" and not changed:
+                # The identity path reads taxonomy_id first. The later version
+                # callback must not be allowed to replace that earlier value.
+                backing["taxonomy_id"] = "mutated-after-identity-read"
+                changed = True
+            return value
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping.get must not run")
+
+    candidate = {
+        "id": "mutating-query-taxonomy-identity",
+        "facet_assignments": [
+            assignment(
+                state="confirmed",
+                facet_id="subject",
+                value="person",
+            ),
+        ],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="taxonomy Mapping changed during identity snapshot",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": "person"}],
+            taxonomy=MutatingIdentityTaxonomy(),
+        )
+
+    assert changed is True
