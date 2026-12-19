@@ -1590,7 +1590,7 @@ def test_v3_direct_append_bounds_caller_controlled_additional_object_mapping(mon
     assert port.commits == 0
 
 
-def test_v3_direct_append_rejects_string_subclass_additional_path_before_lookup() -> None:
+def test_v3_direct_append_uses_builtin_key_for_string_subclass_additional_path() -> None:
     from collections.abc import Mapping
 
     class HostilePath(str):
@@ -1600,9 +1600,15 @@ def test_v3_direct_append_rejects_string_subclass_additional_path_before_lookup(
         def __eq__(self, other):
             raise AssertionError("path subclass equality override must not run")
 
+        def __ne__(self, other):
+            raise AssertionError("path subclass inequality override must not run")
+
+    record, valid_chunks = _chunked_interaction()
+    path_text, payload = next(iter(valid_chunks.items()))
+
     class HostileAdditionalObjects(Mapping):
         def __init__(self) -> None:
-            self.path = HostilePath("memory/v1/interactions/chunks/synthetic.bin")
+            self.path = HostilePath(path_text)
             self.lookups = []
 
         def __iter__(self):
@@ -1612,33 +1618,33 @@ def test_v3_direct_append_rejects_string_subclass_additional_path_before_lookup(
             return 1
 
         def __getitem__(self, key):
+            assert type(key) is str, "V3 lookup must receive a builtin canonical path"
+            assert key == path_text
             self.lookups.append(key)
-            raise AssertionError("V3 additional-object lookup must not receive a string subclass")
+            return payload
 
-    record, valid_chunks = _chunked_interaction()
     additional = HostileAdditionalObjects()
     port = _candidate_port()
     original_head = port.head
 
-    with pytest.raises(
-        MemoryStoreError,
-        match="additional objects contains a non-string or duplicate key",
-    ):
-        MemoryStore(port).append_record_v3(
-            record,
-            record_kind="interaction_record",
-            event_id="store-v3-reject-string-subclass-additional-path",
-            actor_type="user",
-            actor_id="synthetic-test",
-            created_at=record["created_at"],
-            target_type="interaction",
-            additional_objects=additional,
-        )
+    appended = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="interaction_record",
+        event_id="store-v3-canonical-string-subclass-additional-path",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+        target_type="interaction",
+        additional_objects=additional,
+    )
 
-    assert additional.lookups == []
-    assert port.head == original_head
-    assert port.commits == 0
+    assert additional.lookups == [path_text]
+    assert type(additional.lookups[0]) is str
+    assert port.head == appended.commit_sha
+    assert port.head != original_head
+    assert port.read_file(appended.commit_sha, path_text) == payload
 
+def test_v3_high_level_chunked_decision_interaction_preserves_event_classification()
 
 def test_v3_high_level_chunked_decision_interaction_preserves_event_classification() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
