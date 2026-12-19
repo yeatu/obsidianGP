@@ -104,12 +104,57 @@ def _copy_digest_map(
     label: str,
     required_when_present: bool,
 ) -> dict[str, str | None]:
-    if not isinstance(value, Mapping) or set(value) != set(keys):
-        raise AuditContractError(f"{label} must contain exactly: {', '.join(keys)}")
+    expected_keys = frozenset(keys)
+    error_message = f"{label} must contain exactly: {', '.join(keys)}"
+    if not isinstance(value, Mapping):
+        raise AuditContractError(error_message)
+
+    def validate_key(key: object) -> None:
+        if type(key) is not str or key not in expected_keys:
+            raise AuditContractError(error_message)
+
+    observed_keys = _bounded_mapping_keys(
+        value,
+        label=label,
+        maximum_items=len(keys),
+        key_validator=validate_key,
+    )
+    if frozenset(observed_keys) != expected_keys:
+        raise AuditContractError(error_message)
+
+    original_values: dict[str, object] = {}
+    try:
+        for key in observed_keys:
+            original_values[key] = (
+                dict.__getitem__(value, key)
+                if isinstance(value, dict)
+                else value[key]
+            )
+        final_keys = _bounded_mapping_keys(
+            value,
+            label=label,
+            maximum_items=len(keys),
+            key_validator=validate_key,
+        )
+        if frozenset(final_keys) != expected_keys:
+            raise AuditContractError(f"{label} changed during snapshot")
+        for key, original in original_values.items():
+            current = (
+                dict.__getitem__(value, key)
+                if isinstance(value, dict)
+                else value[key]
+            )
+            if current is not original:
+                raise AuditContractError(f"{label} changed during snapshot")
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(f"{label} could not be copied safely") from None
+
     result: dict[str, str | None] = {}
     for key in keys:
         digest = _require_digest(
-            value[key],
+            original_values[key],
             f"{label}.{key}",
             nullable=not required_when_present,
         )
@@ -136,6 +181,10 @@ class AuditProfile:
         phases = self.required_phases
         if type(phases) is not tuple or not phases:
             raise AuditContractError("required_phases must be a non-empty ordered tuple")
+        if len(phases) > len(SUPPORTED_AUDIT_PHASES):
+            raise AuditContractError(
+                "required_phases exceeds the supported phase count"
+            )
         if any(type(phase) is not str for phase in phases):
             raise AuditContractError("required_phases contains a non-string value")
         if len(set(phases)) != len(phases):
