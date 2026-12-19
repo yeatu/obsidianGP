@@ -933,15 +933,6 @@ def test_historical_audit_rejects_current_catalogue_pointer_extensions() -> None
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("sequence", 2),
-        ("event_id", "different-event"),
-        ("event_sha256", "sha256:" + "f" * 64),
-        ("unreviewed", True),
-    ],
-)
-@pytest.mark.parametrize(
     ("events", "previous_event_sha256", "message"),
     [
         (
@@ -981,6 +972,15 @@ def test_historical_audit_enforces_event_head_predecessor_nullability_by_sequenc
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("sequence", 2),
+        ("event_id", "different-event"),
+        ("event_sha256", "sha256:" + "f" * 64),
+        ("unreviewed", True),
+    ],
+)
 def test_historical_audit_reconciles_current_catalogue_event_head_with_ledger_head(
     field: str,
     value: object,
