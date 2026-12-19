@@ -10,6 +10,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    FORMAT_NODE,
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
