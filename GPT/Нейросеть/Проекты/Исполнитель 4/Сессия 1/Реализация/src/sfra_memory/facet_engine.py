@@ -886,21 +886,6 @@ def _facet_descendants_from_index(
 def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
-    """Return one facet and all descendants using the taxonomy's parent links."""
-    validate_taxonomy(taxonomy)
-    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
-    children_by_parent = _facet_children_by_parent(facets)
-    return _facet_descendants_from_index(
-        facets,
-        children_by_parent,
-        facet_id,
-        include_self=include_self,
-    )
-
-
-def facet_descendants(
-    taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
-) -> frozenset[str]:
     """Return one facet and all descendants using a bounded taxonomy snapshot."""
     if type(include_self) is not bool:
         raise FacetValidationError("include_self must be a boolean")
@@ -1950,18 +1935,11 @@ def filter_candidates_by_facets(
         for query, query_facet in zip(exclude, excluded_facet_ids)
     ]
 
-    def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
-        query_facet = query.get("facet_id")
-        if not isinstance(query_facet, str) or not query_facet:
-            raise ValueError("each facet filter requires facet_id")
-        if include_descendants and query_taxonomy is None:
-            raise ValueError("taxonomy is required when include_descendants is enabled")
-        accepted_facets = (
-            facet_descendants(query_taxonomy, query_facet)
-            if include_descendants
-            else frozenset({query_facet})
-        )
-        wanted_value = query.get("value")
+    def matches(
+        assignments: list[Mapping[str, Any]],
+        query: tuple[frozenset[str], bool, Any],
+    ) -> bool:
+        accepted_facets, has_wanted_value, wanted_value = query
         assignment_by_id = {
             item.get("assignment_id"): item
             for item in assignments
@@ -2048,7 +2026,7 @@ def filter_candidates_by_facets(
                 )
             )
             and (
-                "value" not in query
+                not has_wanted_value
                 or _normalize_facet_filter_value(
                     item.get("value"),
                     "candidate facet assignment value",
