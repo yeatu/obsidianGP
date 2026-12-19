@@ -3038,7 +3038,7 @@ def test_record_writers_bound_revalidation_after_nested_mapping_growth(
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
-    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 16)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
     earlier: dict[str, object] = {"already_read": "before"}
 
     class Mutator(Mapping):
