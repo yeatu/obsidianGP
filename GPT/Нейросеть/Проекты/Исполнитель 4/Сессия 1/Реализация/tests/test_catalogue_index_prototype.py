@@ -291,24 +291,63 @@ def test_paired_append_rolls_back_both_index_paths_on_second_tree_failure(monkey
 
 def test_fanout_and_fanout_squared_boundaries_produce_balanced_roots() -> None:
     leaf_capacity = 4
-    fanout = 3
-    sizes = [0, 1, leaf_capacity, leaf_capacity + 1, fanout * leaf_capacity,
-             fanout * leaf_capacity + 1, fanout**2 * leaf_capacity,
-             fanout**2 * leaf_capacity + 1]
+    for fanout in (3, 4):
+        sizes = [
+            0,
+            1,
+            leaf_capacity,
+            leaf_capacity + 1,
+            fanout * leaf_capacity,
+            fanout * leaf_capacity + 1,
+            fanout**2 * leaf_capacity,
+            fanout**2 * leaf_capacity + 1,
+        ]
 
-    for size in sizes:
-        values = [digest_for(i) for i in range(size)]
-        ordered, membership, root_bytes = build_catalogue_indexes(
-            values, leaf_capacity=leaf_capacity, fanout=fanout
+        for size in sizes:
+            values = [digest_for(i) for i in range(size)]
+            ordered, membership, root_bytes = build_catalogue_indexes(
+                values, leaf_capacity=leaf_capacity, fanout=fanout
+            )
+            descriptor = json.loads(root_bytes)
+            assert ordered.root.count == membership.root.count == size
+            assert descriptor["record_count"] == size
+            assert ordered.height <= 3
+            assert membership.height <= 3
+            assert ordered.validate().count == membership.validate().count == size
+            assert max(map(len, ordered.nodes.values())) < 64 * 1024
+            assert max(map(len, membership.nodes.values())) < 64 * 1024
+
+
+@pytest.mark.parametrize("fanout", [3, 4])
+def test_incremental_writer_validates_at_supported_fanout_boundaries(
+    fanout: int,
+) -> None:
+    values = [digest_for(number) for number in range(250)]
+    ordered = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=fanout)
+    membership = PersistentBPlusTree("membership", leaf_capacity=2, fanout=fanout)
+
+    for sequence, digest in enumerate(values):
+        assert ordered.append(digest) is True
+        assert membership.insert(digest, digest) is True
+
+    assert ordered.validate().count == len(values)
+    assert membership.validate().count == len(values)
+
+
+def test_catalogue_index_rejects_unsupported_fanout_two() -> None:
+    with pytest.raises(ValueError, match="fanout must be an integer >= 3"):
+        PersistentBPlusTree("ordered", fanout=2)
+
+    _ordered, _membership, root_bytes = build_catalogue_indexes([])
+    root = json.loads(root_bytes)
+    root["fanout"] = 2
+    malformed = canonical_json_bytes(root)
+    with pytest.raises(CatalogueIndexError, match="catalogue index root descriptor is malformed"):
+        PersistentCatalogueIndexReader(
+            InMemoryPinnedReadPort({}),
+            "a" * 40,
+            malformed,
         )
-        descriptor = json.loads(root_bytes)
-        assert ordered.root.count == membership.root.count == size
-        assert descriptor["record_count"] == size
-        assert ordered.height <= 3
-        assert membership.height <= 3
-        assert ordered.validate().count == membership.validate().count == size
-        assert max(map(len, ordered.nodes.values())) < 64 * 1024
-        assert max(map(len, membership.nodes.values())) < 64 * 1024
 
 
 def test_path_copy_splits_keep_previous_roots_and_exact_replay_is_idempotent() -> None:
@@ -1082,7 +1121,7 @@ def _build_deep_synthetic_tree(
     depth: int,
 ) -> tuple[PersistentBPlusTree, list[str]]:
     """Build a hash/count/range-consistent but deliberately unbalanced tree."""
-    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
+    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
     if kind == "ordered":
         values = [digest_for(number) for number in range(depth + 1)]
         subtree = tree._store_leaf([(depth, values[depth])])
@@ -1120,15 +1159,19 @@ def _build_full_rightmost_tree(
     depth: int,
     *,
     extra_left: int = 0,
+    rightmost_leaf_entries: int = 2,
 ) -> tuple[PersistentBPlusTree, list[str]]:
-    """Build a full-fanout chain whose rightmost leaf is full."""
+    """Build a full-fanout chain with a configurable rightmost leaf occupancy."""
+    if type(rightmost_leaf_entries) is not int or rightmost_leaf_entries not in {1, 2}:
+        raise AssertionError("rightmost_leaf_entries must be 1 or 2")
     tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
-    total = (2 * depth) + 2 + extra_left
+    total = (2 * depth) + rightmost_leaf_entries + extra_left
     if kind == "ordered":
         values = [digest_for(number) for number in range(total)]
+        first_tail_sequence = total - rightmost_leaf_entries
         subtree = tree._store_leaf([
-            (total - 2, values[-2]),
-            (total - 1, values[-1]),
+            (sequence, values[sequence])
+            for sequence in range(first_tail_sequence, total)
         ])
         for index in reversed(range(depth)):
             if extra_left and index == 0:
@@ -1147,8 +1190,8 @@ def _build_full_rightmost_tree(
     elif kind == "membership":
         values = sorted(digest_for(number) for number in range(total))
         subtree = tree._store_leaf([
-            (values[-2], values[-2]),
-            (values[-1], values[-1]),
+            (value, value)
+            for value in values[-rightmost_leaf_entries:]
         ])
         for index in reversed(range(depth)):
             if extra_left and index == 0:
@@ -1369,16 +1412,35 @@ def test_catalogue_index_rejects_root_growth_past_height_cap_and_rolls_back() ->
     assert set(membership.created_nodes) == pair_membership_created
 
 
-def test_catalogue_index_accepts_exact_maximum_height() -> None:
-    depth = MAX_INDEX_TREE_HEIGHT
-    ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
-    membership, membership_values = _build_deep_synthetic_tree("membership", depth)
-    assert sorted(ordered_values) == membership_values
+def test_catalogue_index_accepts_exact_maximum_height(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
 
-    assert ordered.page(depth, 1) == [(depth, ordered_values[-1])]
-    assert ordered.validate().count == depth + 1
-    assert list(ordered.iter_items())[-1] == (depth, ordered_values[-1])
+    # A balanced tree at the configured cap proves that the writer's
+    # supported shape also satisfies the validator's uniform-leaf-depth rule.
+    monkeypatch.setattr(catalogue_module, "MAX_INDEX_TREE_HEIGHT", 3)
+    values = [digest_for(number) for number in range(54)]
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    membership_values = sorted(values)
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(digest, digest) for digest in membership_values],
+        leaf_capacity=2,
+        fanout=3,
+    )
+
+    assert ordered.height == membership.height == 3
+    assert ordered.page(53, 1) == [(53, values[-1])]
+    assert ordered.validate().count == 54
+    assert list(ordered.iter_items())[-1] == (53, values[-1])
     assert membership.get(membership_values[-1]) == membership_values[-1]
+    assert membership.validate().count == 54
 
 
 def test_persisted_catalogue_reader_accepts_exact_maximum_tree_height() -> None:
@@ -1391,25 +1453,31 @@ def test_persisted_catalogue_reader_accepts_exact_maximum_tree_height() -> None:
 
 def test_append_at_maximum_tree_height_rejects_root_split_atomically() -> None:
     depth = MAX_INDEX_TREE_HEIGHT
-    tree, values = _build_deep_synthetic_tree("ordered", depth)
+    tree, _values = _build_full_rightmost_tree(
+        "ordered",
+        depth,
+        rightmost_leaf_entries=1,
+    )
+    next_sequence = tree.root.count
+    first_added = digest_for(100_000)
 
     # The rightmost leaf has one slot available, so this append can path-copy
-    # without changing the root-to-leaf height.
-    assert tree.append(digest_for(depth + 1)) is True
-    assert tree.root.count == depth + 2
-    assert tree.root.maximum == depth + 1
+    # without changing the root-to-leaf height or splitting any ancestor.
+    assert tree.append(first_added) is True
+    assert tree.root.count == next_sequence + 1
+    assert tree.root.maximum == next_sequence
 
     stable_root = tree.root
     stable_nodes = set(tree.nodes)
-    # The next append fills and splits the rightmost leaf, then all full
-    # ancestors. Publishing the resulting new root would create edge 65.
+    # The next append splits the rightmost leaf and every full ancestor.
+    # Publishing the resulting new root would create edge 65.
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
-        tree.append(digest_for(depth + 2))
+        tree.append(digest_for(100_001))
 
     assert tree.root is stable_root
-    assert tree.root.count == depth + 2
+    assert tree.root.count == next_sequence + 1
     assert set(tree.nodes) == stable_nodes
-    assert tree.page(depth + 1, 1) == [(depth + 1, digest_for(depth + 1))]
+    assert tree.page(next_sequence, 1) == [(next_sequence, first_added)]
 
 
 def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
@@ -1462,24 +1530,26 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
     import sfra_memory.catalogue_index as catalogue_module
 
     monkeypatch.setattr(catalogue_module, "MAX_INDEX_TREE_HEIGHT", 1)
-    values = [digest_for(number) for number in range(5)]
+    values = [digest_for(number) for number in range(7)]
 
     if kind == "ordered":
-        # With leaf capacity 2 and fanout 2, three entries produce two leaves
-        # and a height-1 root; five entries need a height-2 root.
+        # With leaf capacity 2 and the minimum supported fanout 3, three
+        # entries produce two leaves and a height-1 root; seven entries need
+        # four leaves, two internal nodes and a height-2 root.
         at_limit = PersistentBPlusTree.bulk_load(
             "ordered",
             [(index, values[index]) for index in range(3)],
             leaf_capacity=2,
-            fanout=2,
+            fanout=3,
         )
         assert at_limit.height == 1
+        assert at_limit.validate().count == 3
         with pytest.raises(CatalogueIndexError, match="configured height limit"):
             PersistentBPlusTree.bulk_load(
                 "ordered",
-                [(index, values[index]) for index in range(5)],
+                [(index, values[index]) for index in range(7)],
                 leaf_capacity=2,
-                fanout=2,
+                fanout=3,
             )
     else:
         membership_values = sorted(values)
@@ -1490,9 +1560,10 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
                 for value in membership_values[:3]
             ],
             leaf_capacity=2,
-            fanout=2,
+            fanout=3,
         )
         assert at_limit.height == 1
+        assert at_limit.validate().count == 3
         with pytest.raises(CatalogueIndexError, match="configured height limit"):
             PersistentBPlusTree.bulk_load(
                 "membership",
@@ -1501,7 +1572,7 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
                     for value in membership_values
                 ],
                 leaf_capacity=2,
-                fanout=2,
+                fanout=3,
             )
 
 
@@ -1785,7 +1856,20 @@ def test_catalogue_index_validation_rejects_single_child_non_root_internal_nodes
     tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     first = tree._store_leaf([(0, digest_for(0))])
     second = tree._store_leaf([(1, digest_for(1))])
-    unary_branch = tree._store_internal([first])
+    with pytest.raises(CatalogueIndexError, match="internal node fanout"):
+        tree._store_internal([first])
+    unary_branch = tree._store(
+        {
+            "children": [first.as_json()],
+            "format": FORMAT_NODE,
+            "kind": "ordered",
+            "leaf": False,
+            "schema_version": 2,
+        },
+        first.minimum,
+        first.maximum,
+        first.count,
+    )
     tree.root = tree._store_internal([unary_branch, second])
 
     with pytest.raises(
