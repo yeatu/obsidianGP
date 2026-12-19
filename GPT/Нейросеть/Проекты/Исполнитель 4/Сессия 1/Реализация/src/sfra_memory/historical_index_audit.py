@@ -484,7 +484,10 @@ def _walk_tree(
             continue
 
         try:
-            node = tree._load(ref)
+            # Preserve the retained-root position. At fanout > 3 a valid root
+            # may have two children, while a non-root internal node needs the
+            # configured minimum occupancy.
+            node = tree._load(ref, is_root=is_root)
         except CatalogueIndexError as exc:
             raise HistoricalIndexAuditError(
                 f"historical B+ node failed structural or digest validation: {exc}"
