@@ -1623,6 +1623,60 @@ def test_audit_builtin_phase_counts_rechecks_size_after_nested_callbacks() -> No
         )
 
 
+def test_serialize_audit_report_detaches_coverage_lists_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": 1}},
+    )
+    backing = dict(report["phase_coverage"])
+    expected_completed = list(backing["completed"])
+    expected_incomplete = list(backing["incomplete"])
+
+    class MutatingCoverage(Mapping):
+        def __init__(self) -> None:
+            self.mutated = False
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            return iter(("completed", "incomplete", "not_requested", "required"))
+
+        def __len__(self):
+            raise AssertionError("caller coverage Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            if key == "incomplete" and not self.mutated:
+                # The completed list was already read by the snapshot helper.
+                # Mutating it in place used to alter that earlier read because
+                # only its outer object identity was revalidated.
+                backing["completed"].clear()
+                self.mutated = True
+            return backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller coverage Mapping.get must not run")
+
+        def items(self):
+            raise AssertionError("caller coverage Mapping.items must not run")
+
+    coverage = MutatingCoverage()
+    supplied = dict(report)
+    supplied["phase_coverage"] = coverage
+
+    encoded = serialize_audit_report(supplied)
+    decoded = json.loads(encoded)
+
+    assert backing["completed"] == []
+    assert decoded["phase_coverage"]["completed"] == expected_completed
+    assert decoded["phase_coverage"]["incomplete"] == expected_incomplete
+    assert validate_audit_report(supplied) is None
+
+
 def test_serialize_audit_report_encodes_the_snapshot_captured_before_nested_callbacks() -> None:
     from collections.abc import Mapping
 
