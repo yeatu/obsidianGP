@@ -1952,6 +1952,39 @@ def test_pinned_reader_rejects_underfull_nonroot_internal_node_at_larger_fanout(
         reader.page(0, len(values))
 
 
+def test_lazy_persisted_tree_accepts_two_child_root_at_larger_fanout() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(3)]
+    for fanout in (5, 128):
+        source = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [(sequence, digest) for sequence, digest in enumerate(values)],
+            leaf_capacity=2,
+            fanout=fanout,
+        )
+        root_node = json.loads(source.nodes[source.root.sha256])
+        assert len(root_node["children"]) == 2
+
+        files = {
+            catalogue_index_node_path(digest, sharded=True): raw
+            for digest, raw in source.nodes.items()
+        }
+        port = InMemoryPinnedReadPort(files)
+        persisted = PersistentBPlusTree.from_persisted_root(
+            "ordered",
+            source.root,
+            leaf_capacity=2,
+            fanout=fanout,
+            port=port,
+            commit_sha="c" * 40,
+            node_path_sharded=True,
+        )
+
+        assert persisted.validate().count == len(values)
+        assert persisted.page(0, len(values)) == list(enumerate(values))
+
+
 def test_pinned_reader_accepts_two_child_root_at_larger_fanout() -> None:
     from sfra_memory.catalogue_index import catalogue_index_node_path
 
