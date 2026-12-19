@@ -2840,21 +2840,36 @@ def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callbac
         filter_candidates_by_facets([], [], include_descendants=HostileFlag())
 
 
-def test_facet_filter_precomputes_descendant_sets_once_per_query(monkeypatch) -> None:
+def test_facet_filter_validates_taxonomy_once_and_precomputes_descendants_per_query(
+    monkeypatch,
+) -> None:
     import sfra_memory.facet_engine as facet_engine
 
-    original = facet_engine.facet_descendants
+    original_validate = facet_engine.validate_taxonomy
+    original_descendants = facet_engine._facet_descendants_from_index
+    validations = 0
     calls: list[str] = []
 
-    def counted_descendants(taxonomy_value, facet_id, *, include_self=True):
+    def counted_validate(taxonomy_value):
+        nonlocal validations
+        validations += 1
+        return original_validate(taxonomy_value)
+
+    def counted_descendants(facets, children_by_parent, facet_id, *, include_self=True):
         calls.append(facet_id)
-        return original(
-            taxonomy_value,
+        return original_descendants(
+            facets,
+            children_by_parent,
             facet_id,
             include_self=include_self,
         )
 
-    monkeypatch.setattr(facet_engine, "facet_descendants", counted_descendants)
+    monkeypatch.setattr(facet_engine, "validate_taxonomy", counted_validate)
+    monkeypatch.setattr(
+        facet_engine,
+        "_facet_descendants_from_index",
+        counted_descendants,
+    )
     candidates = [
         {
             "id": f"candidate-{index}",
@@ -2877,6 +2892,7 @@ def test_facet_filter_precomputes_descendant_sets_once_per_query(monkeypatch) ->
     )
 
     assert result == candidates
+    assert validations == 1
     assert calls == ["subject", "subject"]
 
 
