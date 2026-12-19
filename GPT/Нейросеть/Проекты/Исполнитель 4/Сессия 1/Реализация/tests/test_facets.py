@@ -3057,7 +3057,7 @@ def test_taxonomy_validation_normalizes_hostile_string_mapping_and_list_subclass
             "value_type",
             "cardinality",
         ):
-            if isinstance(facet.get(field), str):
+            if isinstance(dict.get(facet, field), str):
                 facet[field] = HostileString(dict.__getitem__(facet, field))
         facet["applies_to"] = HostileList(
             HostileString(scope) for scope in dict.__getitem__(facet, "applies_to")
