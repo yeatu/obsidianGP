@@ -1,6 +1,6 @@
 {
-  "benchmark_version": "1.3.0",
-  "description": "Synthetic-only, deterministic Russian lexical search corpus. No Vault excerpts, private document names or real source paths. Version 1.3.0 gates the project task/status intent channel using open-question cue phrases and explicit negative controls.",
+  "benchmark_version": "1.6.0",
+  "description": "Synthetic-only, deterministic Russian lexical search corpus. Version 1.6.0 gates unresolved design-question and explicitly in-progress task-status discovery while excluding completed tasks with direct and descriptive wording.",
   "documents": [
     {
       "node_id": "bench_morph_target",
@@ -215,7 +215,7 @@
       "heading_path": [
         "Завершённые дела"
       ],
-      "raw_text": "Работа выполнена, решение принято, проект завершён."
+      "raw_text": "Задача выполнена, результат утверждён, текущий статус: завершено."
     },
     {
       "node_id": "bench_open_task_generic_need_decoy",
@@ -234,6 +234,25 @@
         "Утверждённое решение"
       ],
       "raw_text": "Не нужно продумывать отдельный механизм: решение уже принято."
+    },
+    {
+      "node_id": "bench_open_task_in_progress",
+      "source_path": "synthetic/open-questions/in-progress.md",
+      "node_type": "section",
+      "heading_path": [
+        "Текущая работа"
+      ],
+      "raw_text": "Задача не выполнена, текущий статус: в работе."
+    },
+    {
+      "node_id": "bench_open_task_completed_descriptor_decoy",
+      "source_path": "synthetic/open-questions/completed-descriptor.md",
+      "node_type": "section",
+      "heading_path": [
+        "Завершённые работы",
+        "Подготовка пилота"
+      ],
+      "raw_text": "Задача по подготовке пилота полностью выполнена. Дополнительных действий не требуется."
     }
   ],
   "cases": [
@@ -384,15 +403,17 @@
         "bench_open_task_student_trial",
         "bench_open_task_space_tattoos",
         "bench_open_task_ritual_inventory",
-        "bench_open_task_magic_limits"
+        "bench_open_task_magic_limits",
+        "bench_open_task_in_progress"
       ],
       "k": 10,
       "gate": true,
-      "notes": "Synthetic-only gated retrieval contract for broad project task/status intent. Retrieve notes with explicit unresolved-design cues; do not promote completed items, ordinary instructions or negated requirements. The index must not invent workflow status, assignee or due date fields.",
+      "notes": "Synthetic gated query for broad project task/status intent. Retrieve unresolved design questions and explicitly in-progress tasks; exclude completed tasks with matching query vocabulary, ordinary instructions and negated requirements. Do not invent status, assignee or due-date fields.",
       "forbidden_node_ids": [
         "bench_open_task_completed_decoy",
         "bench_open_task_generic_need_decoy",
-        "bench_open_task_negated_need_decoy"
+        "bench_open_task_negated_need_decoy",
+        "bench_open_task_completed_descriptor_decoy"
       ]
     }
   ]
