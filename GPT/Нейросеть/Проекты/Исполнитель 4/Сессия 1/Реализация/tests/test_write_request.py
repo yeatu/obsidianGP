@@ -469,3 +469,124 @@ def test_taxonomy_action_cannot_be_smuggled_into_other_record_kinds(tmp_path):
     root, path = make_request(tmp_path, request)
     with pytest.raises(MemoryWriteRequestError, match="v1 contract"):
         process_write_request(path, inbox_root=root, store=FakeStore(), authenticated_actor="yeatu")
+
+
+
+def test_write_request_rejects_deep_json_before_store_dispatch(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "deep-json-1",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {"format": "sfra.knowledge-record.v1", "schema_version": 1, "created_at": "2026-12-09T12:00:00Z"},
+    }
+    root, path = make_request(tmp_path, request)
+    raw = path.read_text(encoding="utf-8")
+    nested = "[" * 1_500 + "0" + "]" * 1_500
+    raw = raw.replace(
+        '"record":{"format":',
+        '"record":{"deep":' + nested + ',"format":',
+    )
+    path.write_text(raw, encoding="utf-8")
+    store = FakeStore()
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="JSON decoding limits",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
+
+
+def test_write_request_sensitive_scan_rejects_depth_over_limit(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "deep-record-1",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "nested": "leaf",
+        },
+    }
+    nested = "leaf"
+    for _ in range(80):
+        nested = [nested]
+    request["record"]["nested"] = nested
+    root, path = make_request(tmp_path, request)
+    store = FakeStore()
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="sensitive-data scan depth limit",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
+
+
+def test_interaction_payload_integer_conversion_limit_is_normalized(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "interaction-huge-int-1",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "format": "sfra.interaction-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b'[{"entry_id":"turn-1","content":' + (b"9" * 5_000) + b"}]"
+    digest = content_digest(payload)
+    payload_path = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_path.parent.mkdir()
+    payload_path.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    store = FakeStore()
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="interaction transcript payload is not valid JSON",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
