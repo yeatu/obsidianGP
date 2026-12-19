@@ -11,6 +11,7 @@ from sfra_memory.catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    MAX_INDEX_TREE_HEIGHT,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
@@ -411,6 +412,72 @@ def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
     # A generated token must obey the same limit as externally supplied tokens.
     with pytest.raises(CatalogueIndexError, match="configured length limit"):
         encode_cursor(commit_sha, root_sha, 10 ** 600)
+
+
+def _build_deep_synthetic_tree(kind: str, depth: int) -> tuple[PersistentBPlusTree, list[str]]:
+    """Build a hash/count/range-consistent but deliberately unbalanced tree."""
+    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
+    if kind == "ordered":
+        values = [digest_for(number) for number in range(depth + 1)]
+        subtree = tree._store_leaf([(depth, values[depth])])
+        for sequence in reversed(range(depth)):
+            left = tree._store_leaf([(sequence, values[sequence])])
+            subtree = tree._store_internal([left, subtree])
+    elif kind == "membership":
+        values = sorted(digest_for(number) for number in range(depth + 1))
+        subtree = tree._store_leaf([(values[depth], values[depth])])
+        for index in reversed(range(depth)):
+            left = tree._store_leaf([(values[index], values[index])])
+            subtree = tree._store_internal([left, subtree])
+    else:
+        raise AssertionError("unsupported synthetic tree kind")
+    tree.root = subtree
+    return tree, values
+
+
+def _persist_deep_catalogue_pair(depth: int):
+    ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
+    membership, membership_values = _build_deep_synthetic_tree("membership", depth)
+    assert ordered_values == membership_values
+    pair = CatalogueIndexPair(ordered, membership)
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, pair.root_descriptor())
+    return ordered, membership, ordered_values, port, reader
+
+
+def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT + 1
+    tree, values = _build_deep_synthetic_tree("ordered", depth)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.page(depth, 1)
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.validate()
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        _ = tree.height
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(depth + 1))
+
+    assert tree.root.count == depth + 1
+    assert values[-1] == digest_for(depth)
+
+
+def test_persisted_catalogue_reader_rejects_excessive_page_and_membership_depth() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT + 1
+    _ordered, _membership, values, port, reader = _persist_deep_catalogue_pair(depth)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        reader.page(depth, 1)
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        reader.contains(values[-1])
+
+    # The pinned Reader must stop after the configured path bound rather than
+    # consuming an attacker-controlled chain all the way to its leaf.
+    assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
 
 
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
