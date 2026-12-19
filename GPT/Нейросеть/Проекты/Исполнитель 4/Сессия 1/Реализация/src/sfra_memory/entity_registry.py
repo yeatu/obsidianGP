@@ -127,7 +127,7 @@ def _registry_mapping_matches_snapshot(
 
 def _registry_list_matches_snapshot(
     original: list[Any],
-    expected_items: list[Any],
+    expected_items: Sequence[Any],
 ) -> bool:
     return (
         list.__len__(original) == len(expected_items)
@@ -226,12 +226,12 @@ class _RegistryBuiltinGraphSnapshot:
                     list.__getitem__(current, index)
                     for index in range(size)
                 )
-                if not _registry_list_matches_snapshot(current, list(children)):
+                if not _registry_list_matches_snapshot(current, children):
                     raise EntityRegistryValidationError(
                         f"{self.label} array changed during JSON snapshot"
                     )
                 self._item_count += size
-                captured.append(("list", current, list(children)))
+                captured.append(("list", current, children))
                 pending.extend((child, current_depth + 1) for child in children)
             else:
                 size = tuple.__len__(current)
