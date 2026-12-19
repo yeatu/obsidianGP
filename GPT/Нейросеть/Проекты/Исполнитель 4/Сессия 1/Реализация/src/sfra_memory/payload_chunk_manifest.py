@@ -20,6 +20,7 @@ from typing import Any
 from .github_gitdata import MAX_BLOB_BYTES
 from .payload_chunks import (
     FLAT_SHA256_V1,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS,
     PAYLOAD_CHUNK_NAMESPACES,
     SHA256_PREFIX_2_V1,
     PayloadChunkPathError,
@@ -262,7 +263,11 @@ def parse_payload_chunk_manifest(
     max_parts: int = MAX_PAYLOAD_MANIFEST_PARTS,
 ) -> PayloadChunkManifest:
     """Validate a legacy v1 or explicit v2 manifest without reading chunk bytes."""
-    if type(namespace) is not str or namespace not in PAYLOAD_CHUNK_NAMESPACES:
+    if (
+        type(namespace) is not str
+        or len(namespace) > MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS
+        or namespace not in PAYLOAD_CHUNK_NAMESPACES
+    ):
         raise PayloadChunkManifestError("payload manifest namespace is unsupported")
     if expected_media_type is not None and (
         type(expected_media_type) is not str
@@ -501,6 +506,7 @@ def verify_payload_chunk_manifest(
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
     if (
         type(namespace) is not str
+        or len(namespace) > MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS
         or namespace not in PAYLOAD_CHUNK_NAMESPACES
         or type(media_type) is not str
         or len(media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
