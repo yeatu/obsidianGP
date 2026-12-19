@@ -2062,6 +2062,12 @@ def test_facet_filter_snapshots_assignment_facet_and_value_as_builtin_strings() 
         def __str__(self):
             raise AssertionError("caller-defined assignment stringification must not run")
 
+        def __bool__(self):
+            raise AssertionError("caller-defined assignment string truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment string length must not run")
+
     candidate_assignment = assignment(
         state="confirmed",
         facet_id=HostileString("subject"),
@@ -2082,8 +2088,18 @@ def test_facet_filter_snapshots_assignment_facet_and_value_as_builtin_strings() 
 def test_facet_filter_snapshots_custom_assignment_taxonomy_mapping_with_builtin_keys() -> None:
     from collections.abc import Mapping
 
+    class HostileTaxonomyId(str):
+        def __bool__(self):
+            raise AssertionError("caller-defined taxonomy ID truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy ID length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined taxonomy ID stringification must not run")
+
     backing = {
-        "taxonomy_id": "demo",
+        "taxonomy_id": HostileTaxonomyId("demo"),
         "version": 1,
         "taxonomy_sha256": None,
     }
