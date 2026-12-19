@@ -920,7 +920,11 @@ def test_pinned_reader_rejects_invalid_child_ranges_before_following_them() -> N
 
 
 
-def make_persisted_index_port(values: list[str]):
+def make_persisted_index_port(
+    values: list[str],
+    *,
+    height_metadata_enabled: bool = True,
+):
     from sfra_memory.catalogue_index import CatalogueIndexReadPort
 
     class Port(CatalogueIndexReadPort):
@@ -932,7 +936,33 @@ def make_persisted_index_port(values: list[str]):
             self.calls.append((commit_sha, path))
             return self.files.get(path)
 
-    ordered, membership, root_bytes = build_catalogue_indexes(values, leaf_capacity=16, fanout=8)
+    if height_metadata_enabled:
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            values,
+            leaf_capacity=16,
+            fanout=8,
+        )
+    else:
+        # Legacy v2 roots have no authenticated height fields. Build through
+        # the incremental writer in its legacy mode to exercise the bounded
+        # whole-tree admission scan without paying for synthetic bulk metadata.
+        ordered = PersistentBPlusTree(
+            "ordered",
+            leaf_capacity=16,
+            fanout=8,
+        )
+        membership = PersistentBPlusTree(
+            "membership",
+            leaf_capacity=16,
+            fanout=8,
+        )
+        ordered._height_metadata_enabled = False
+        membership._height_metadata_enabled = False
+        for digest in values:
+            ordered.append(digest)
+            membership.insert(digest, digest)
+        root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
+
     files: dict[str, bytes] = {}
     for tree in (ordered, membership):
         for node_digest, node_bytes in tree.nodes.items():
@@ -1888,7 +1918,10 @@ def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
         3,
     )
     values = [digest_for(number) for number in range(1_024)]
-    port, old_ordered, old_membership, old_root = make_persisted_index_port(values)
+    port, old_ordered, old_membership, old_root = make_persisted_index_port(
+        values,
+        height_metadata_enabled=False,
+    )
     pair = CatalogueIndexPair.from_root_descriptor(port, "d" * 40, old_root)
     port.calls.clear()
 
