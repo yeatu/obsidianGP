@@ -34,6 +34,7 @@ from .event_ledger import (
     EVENT_LEDGER_ROOT_PATH_PREFIX,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    event_id_key,
     event_ledger_root_path,
 )
 from .facet_assignment_lineage import (
@@ -606,6 +607,7 @@ def _verify_current_root_anchors(
         request_budget=request_budget,
         network_backed=network_backed,
     )
+    catalogue: dict[str, Any] | None = None
     if catalogue_raw is not None:
         catalogue = _strict_json_object(catalogue_raw, "current candidate catalogue")
         if (
@@ -683,8 +685,20 @@ def _verify_current_root_anchors(
         event_head = _strict_json_object(event_head_raw, "current EventLedger HEAD")
         root_sha = event_head.get("root_sha256")
         root_path = event_head.get("root_path")
+        required_event_head_fields = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
         if (
-            event_head.get("format") != "sfra.memory.event-ledger-head.v2"
+            set(event_head) != required_event_head_fields
+            or event_head.get("format") != "sfra.memory.event-ledger-head.v2"
             or type(event_head.get("schema_version")) is not int
             or event_head.get("schema_version") != 2
             or type(event_head.get("event_count")) is not int
@@ -696,6 +710,31 @@ def _verify_current_root_anchors(
             or root_path != event_ledger_root_path(root_sha)
         ):
             raise HistoricalIndexAuditError("current EventLedger HEAD root identity is malformed")
+        if event_head["event_count"] == 0:
+            if any(
+                event_head.get(field) is not None
+                for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+            ):
+                raise HistoricalIndexAuditError(
+                    "empty current EventLedger HEAD has non-empty tail metadata"
+                )
+        else:
+            if (
+                not isinstance(event_head.get("event_id_key"), str)
+                or not SHA256_REF_RE.fullmatch(event_head["event_id_key"])
+                or not isinstance(event_head.get("event_sha256"), str)
+                or not SHA256_REF_RE.fullmatch(event_head["event_sha256"])
+                or (
+                    event_head.get("previous_event_sha256") is not None
+                    and (
+                        not isinstance(event_head["previous_event_sha256"], str)
+                        or not SHA256_REF_RE.fullmatch(event_head["previous_event_sha256"])
+                    )
+                )
+            ):
+                raise HistoricalIndexAuditError(
+                    "non-empty current EventLedger HEAD has invalid tail metadata"
+                )
         found = connection.execute(
             """
             SELECT item_count FROM root_files
@@ -711,6 +750,38 @@ def _verify_current_root_anchors(
             raise HistoricalIndexAuditError(
                 "current EventLedger event_count disagrees with its immutable root descriptor"
             )
+
+    if catalogue is not None:
+        catalogue_event_head = catalogue.get("event_head")
+        event_count = 0 if event_head is None else event_head["event_count"]
+        if event_count == 0:
+            if catalogue_event_head is not None:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head must be null for an empty EventLedger"
+                )
+        else:
+            if (
+                not isinstance(catalogue_event_head, Mapping)
+                or set(catalogue_event_head) != {"sequence", "event_id", "event_sha256"}
+                or type(catalogue_event_head.get("sequence")) is not int
+                or catalogue_event_head.get("sequence") != event_count
+                or not isinstance(catalogue_event_head.get("event_id"), str)
+                or not isinstance(catalogue_event_head.get("event_sha256"), str)
+                or catalogue_event_head.get("event_sha256") != event_head["event_sha256"]
+            ):
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head does not match the current EventLedger HEAD"
+                )
+            try:
+                expected_event_id_key = event_id_key(catalogue_event_head["event_id"])
+            except EventLedgerIndexError:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head event_id is invalid"
+                ) from None
+            if expected_event_id_key != event_head["event_id_key"]:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head does not match the current EventLedger HEAD"
+                )
 
     lineage_head_raw = _read_exact(
         port,
