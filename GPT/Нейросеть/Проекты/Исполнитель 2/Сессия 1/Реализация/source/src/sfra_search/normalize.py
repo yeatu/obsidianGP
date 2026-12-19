@@ -8,6 +8,7 @@ from typing import Iterable
 
 WORD_RE = re.compile(r"[^\W_]+(?:['’ʼ-][^\W_]+)*", re.UNICODE)
 MAX_SEARCH_QUERY_CHARS = 4_096
+MAX_SEARCH_QUERY_TERMS = 64
 MAX_SEARCH_ENTITY_NAMES = 32
 MAX_SEARCH_ENTITY_CHARS = 256
 MAX_SEARCH_RESULTS = 500
@@ -154,6 +155,14 @@ def validate_search_request(
     if len(query) > MAX_SEARCH_QUERY_CHARS:
         raise ValueError(
             f"query exceeds the {MAX_SEARCH_QUERY_CHARS}-character search limit"
+        )
+    unique_lexical_terms = set(_non_numeric_query_tokens(query))
+    unique_numeric_terms = {
+        key for key, _surface, _start, _end in extract_numbers(query)
+    }
+    if len(unique_lexical_terms) + len(unique_numeric_terms) > MAX_SEARCH_QUERY_TERMS:
+        raise ValueError(
+            f"query exceeds the {MAX_SEARCH_QUERY_TERMS}-term search limit"
         )
 
     if entities is None:
