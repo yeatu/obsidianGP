@@ -3482,3 +3482,38 @@ def test_taxonomy_snapshot_preserves_and_bounds_parent_descriptor() -> None:
     with pytest.raises(FacetValidationError, match="unsupported field"):
         facet_engine._snapshot_and_validate_taxonomy(supplied)
 
+
+
+def test_taxonomy_continuity_rejects_hostile_controlled_assignment_value_string() -> None:
+    previous = taxonomy(status="active")
+    previous["version"] = 1
+    current = taxonomy(status="review")
+    current["version"] = 2
+    previous_sha = "sha256:" + "1" * 64
+    current_sha = "sha256:" + "2" * 64
+    current["parent_taxonomy"] = {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "sha256": previous_sha,
+    }
+
+    class HostileValue(str):
+        def __hash__(self):
+            raise AssertionError("assignment value hash override must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("assignment value equality override must not run")
+
+    with pytest.raises(
+        FacetValidationError,
+        match="assignment controlled value must be a builtin string",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value=HostileValue("person"),
+        )
+
