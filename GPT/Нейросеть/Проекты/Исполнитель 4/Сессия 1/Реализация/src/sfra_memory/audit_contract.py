@@ -473,11 +473,48 @@ def _validate_audit_counter(value: object, *, label: str) -> int:
     return value
 
 
+def _audit_builtin_metric_mapping_matches_snapshot(
+    original: dict[str, int],
+    expected_entries: Sequence[tuple[str, int]],
+) -> bool:
+    """Verify builtin metric keys by identity without invoking key equality."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+
+    current_by_identity: dict[int, tuple[object, object]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, value = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, value)
+    except RuntimeError:
+        return False
+
+    if (
+        dict.__len__(original) != expected_count
+        or len(current_by_identity) != expected_count
+    ):
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and type(current_by_identity[id(key)][1]) is int
+        and int.__eq__(current_by_identity[id(key)][1], expected_value)
+        for key, expected_value in expected_entries
+    )
+
+
 def _snapshot_phase_metric_mapping(
     raw_counts: object,
     *,
     phase: str,
-    _builtin_snapshots: list[tuple[dict[str, int], dict[str, int]]] | None = None,
+    _builtin_snapshots: list[tuple[dict[str, int], list[tuple[str, int]]]] | None = None,
 ) -> dict[str, int]:
     label = f"phase_counts.{phase}"
     if not isinstance(raw_counts, Mapping):
@@ -493,7 +530,7 @@ def _snapshot_phase_metric_mapping(
                 f"{label} exceeds the configured metric-count limit"
             )
         metrics: dict[str, int] = {}
-        original_values: dict[str, int] = {}
+        original_entries: list[tuple[str, int]] = []
         try:
             for metric, count in dict.items(raw_counts):
                 validate_key(metric)
@@ -502,22 +539,20 @@ def _snapshot_phase_metric_mapping(
                     label=f"{label}.{metric}",
                 )
                 metrics[metric] = normalized_count
-                original_values[metric] = count
+                original_entries.append((metric, count))
         except AuditContractError:
             raise
         except Exception:
             raise AuditContractError(f"{label} could not be snapshotted safely") from None
         if dict.__len__(raw_counts) != expected_size or len(metrics) != expected_size:
             raise AuditContractError(f"{label} changed during snapshot")
-        for metric, original in original_values.items():
-            try:
-                current = dict.__getitem__(raw_counts, metric)
-            except Exception:
-                raise AuditContractError(f"{label} changed during snapshot") from None
-            if type(current) is not int or current != original:
-                raise AuditContractError(f"{label} changed during snapshot")
+        if not _audit_builtin_metric_mapping_matches_snapshot(
+            raw_counts,
+            original_entries,
+        ):
+            raise AuditContractError(f"{label} changed during snapshot")
         if _builtin_snapshots is not None:
-            _builtin_snapshots.append((raw_counts, original_values))
+            _builtin_snapshots.append((raw_counts, original_entries))
         return metrics
 
     keys = _bounded_mapping_keys(
@@ -622,7 +657,7 @@ def _snapshot_audit_phase_counts(
 
     normalized: dict[str, dict[str, int]] = {}
     builtin_metric_snapshots: list[
-        tuple[dict[str, int], dict[str, int]]
+        tuple[dict[str, int], list[tuple[str, int]]]
     ] = []
     for phase, raw_counts in raw_by_phase.items():
         normalized[phase] = _snapshot_phase_metric_mapping(
@@ -634,20 +669,12 @@ def _snapshot_audit_phase_counts(
     # Later custom phase Mappings can call back into builtin metric dicts
     # already copied for earlier phases. Revalidate every retained source map
     # only after the complete phase-count envelope has been normalized.
-    for original, expected_values in builtin_metric_snapshots:
-        if dict.__len__(original) != len(expected_values):
+    for original, expected_entries in builtin_metric_snapshots:
+        if not _audit_builtin_metric_mapping_matches_snapshot(
+            original,
+            expected_entries,
+        ):
             raise AuditContractError("phase metric mapping changed during snapshot")
-        for metric, expected_value in expected_values.items():
-            try:
-                current = dict.__getitem__(original, metric)
-            except Exception:
-                raise AuditContractError(
-                    "phase metric mapping changed during snapshot"
-                ) from None
-            if type(current) is not int or current != expected_value:
-                raise AuditContractError(
-                    "phase metric mapping changed during snapshot"
-                )
 
     if isinstance(phase_counts, dict):
         for phase, original in raw_by_phase.items():
@@ -825,7 +852,7 @@ def _snapshot_report_phase_counters(
 
     normalized: dict[str, dict[str, int] | None] = {}
     builtin_metric_snapshots: list[
-        tuple[dict[str, int], dict[str, int]]
+        tuple[dict[str, int], list[tuple[str, int]]]
     ] = []
     completed_set = set(completed)
     for phase in SUPPORTED_AUDIT_PHASES:
@@ -848,22 +875,14 @@ def _snapshot_report_phase_counters(
         )
 
     # Revalidate builtin metric maps after all phase callbacks have completed.
-    for original, expected_values in builtin_metric_snapshots:
-        if dict.__len__(original) != len(expected_values):
+    for original, expected_entries in builtin_metric_snapshots:
+        if not _audit_builtin_metric_mapping_matches_snapshot(
+            original,
+            expected_entries,
+        ):
             raise AuditContractError(
                 "report phase metric mapping changed during snapshot"
             )
-        for metric, expected_value in expected_values.items():
-            try:
-                current = dict.__getitem__(original, metric)
-            except Exception:
-                raise AuditContractError(
-                    "report phase metric mapping changed during snapshot"
-                ) from None
-            if type(current) is not int or current != expected_value:
-                raise AuditContractError(
-                    "report phase metric mapping changed during snapshot"
-                )
     return normalized
 
 
