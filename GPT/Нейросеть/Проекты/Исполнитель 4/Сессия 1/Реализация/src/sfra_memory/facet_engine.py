@@ -1162,6 +1162,7 @@ def effective_facet_assignments(
 
 _MAX_FACET_QUERY_FILTERS = 128
 _MAX_FACET_QUERY_CANDIDATES = 5_000
+_MAX_FACET_QUERY_CANDIDATE_FIELDS = 64
 
 
 def _copy_facet_filter_mapping(
@@ -1482,20 +1483,43 @@ def filter_candidates_by_facets(
         )
 
     def candidate_assignments(candidate: Any, index: int, remaining: int) -> list[Mapping[str, Any]]:
+        label = f"candidates[{index}]"
         if not isinstance(candidate, Mapping):
-            raise ValueError(f"candidates[{index}] must be an object")
-        if isinstance(candidate, dict):
-            # Bypass a dict subclass's caller-defined get/lookup hooks.
-            raw = dict.get(candidate, "facet_assignments", [])
-        else:
+            raise ValueError(f"{label} must be an object")
+        is_builtin_dict = isinstance(candidate, dict)
+        try:
+            iterator = iter(dict.items(candidate) if is_builtin_dict else candidate)
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
+        snapshot: dict[str, Any] = {}
+        member_count = 0
+        while True:
             try:
-                raw = candidate["facet_assignments"]
-            except KeyError:
-                raw = []
+                entry = next(iterator)
+            except StopIteration:
+                break
             except Exception:
-                raise ValueError(
-                    f"candidates[{index}] facet_assignments lookup failed safely"
-                ) from None
+                raise ValueError(f"{label} mapping could not be enumerated safely") from None
+            if member_count >= _MAX_FACET_QUERY_CANDIDATE_FIELDS:
+                raise ValueError(f"{label} exceeds the configured field-count limit")
+            member_count += 1
+            if is_builtin_dict:
+                key, item_value = entry
+            else:
+                key, item_value = entry, None
+            if not isinstance(key, str):
+                raise ValueError(f"{label} contains a non-string field key")
+            canonical_key = str.__str__(key)
+            if not canonical_key or canonical_key in snapshot:
+                raise ValueError(f"{label} contains an empty or duplicate canonical field key")
+            if not is_builtin_dict:
+                try:
+                    item_value = candidate[canonical_key]
+                except Exception:
+                    raise ValueError(f"{label} mapping lookup failed safely") from None
+            snapshot[canonical_key] = item_value
+
+        raw = snapshot.get("facet_assignments", [])
         if not isinstance(raw, list):
             raise ValueError("candidate facet_assignments must be a list")
         try:
