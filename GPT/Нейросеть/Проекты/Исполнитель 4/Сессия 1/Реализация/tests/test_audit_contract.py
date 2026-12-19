@@ -1391,7 +1391,7 @@ def test_audit_report_validator_snapshots_all_outer_mappings_without_get_or_item
     assert report["snapshot"].lookups > 0
 
 
-def test_audit_report_snapshot_normalizes_hostile_scalar_subclasses() -> None:
+def test_audit_report_snapshot_rejects_hostile_scalar_subclasses() -> None:
     report = build_audit_report(
         AuditProfile(),
         make_snapshot(),
@@ -1410,19 +1410,18 @@ def test_audit_report_snapshot_normalizes_hostile_scalar_subclasses() -> None:
             raise AssertionError("caller-defined report string conversion must not run")
 
     report["auditor_contract"] = HostileText(DEFAULT_AUDITOR_CONTRACT)
-    report["audit_profile"]["auditor_contract"] = HostileText(
-        DEFAULT_AUDITOR_CONTRACT
-    )
+    with pytest.raises(AuditContractError, match="report.auditor_contract must be a built-in string"):
+        validate_audit_report(report)
+
+    report = build_audit_report(AuditProfile(), make_snapshot(), completed_phases=("events",))
+    report["audit_profile"]["auditor_contract"] = HostileText(DEFAULT_AUDITOR_CONTRACT)
+    with pytest.raises(AuditContractError, match="report audit_profile.auditor_contract must be a built-in string"):
+        validate_audit_report(report)
+
+    report = build_audit_report(AuditProfile(), make_snapshot(), completed_phases=("events",))
     report["snapshot"]["repository"] = HostileText("yeatu/obsidianGP")
-
-    validate_audit_report(report)
-    encoded = serialize_audit_report(report)
-    normalized = json.loads(encoded)
-
-    assert type(normalized["auditor_contract"]) is str
-    assert type(normalized["audit_profile"]["auditor_contract"]) is str
-    assert type(normalized["snapshot"]["repository"]) is str
-    assert normalized["snapshot"]["repository"] == "yeatu/obsidianGP"
+    with pytest.raises(AuditContractError, match="report snapshot.repository must be a built-in string"):
+        validate_audit_report(report)
 
 
 def test_audit_report_snapshot_rejects_oversized_scalar_before_builtin_copy() -> None:
@@ -1438,7 +1437,7 @@ def test_audit_report_snapshot_rejects_oversized_scalar_before_builtin_copy() ->
         def __str__(self):
             raise AssertionError("caller-defined report string conversion must not run")
 
-    report["snapshot"]["repository"] = OversizedText("x" * 4_000_000)
+    report["snapshot"]["repository"] = "x" * 4_000_000
 
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
@@ -1471,8 +1470,11 @@ def test_audit_report_validator_rejects_cross_envelope_mutation_during_snapshot(
     coverage_values = dict(report["phase_coverage"])
 
     class MutatingCoverage(Mapping):
+        def __init__(self, data):
+            self.data = data
+
         def __iter__(self):
-            return iter(tuple(coverage_values.keys()))
+            return iter(tuple(self.data.keys()))
 
         def __len__(self):
             raise AssertionError("caller phase coverage length must not run")
@@ -1482,7 +1484,7 @@ def test_audit_report_validator_rejects_cross_envelope_mutation_during_snapshot(
                 # This callback occurs after audit_profile was copied. The
                 # outer-envelope guard must catch the torn report snapshot.
                 profile["page_size"] = 1234567
-            return coverage_values[key]
+            return self.data[key]
 
         def get(self, *_args, **_kwargs):
             raise AssertionError("caller phase coverage get must not run")
