@@ -53,6 +53,8 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
+        # One shared position preserves EventLedger order across entity and relation records.
+        self._next_position = 0
         self._validated = False
 
     @property
@@ -118,9 +120,10 @@ class EntityRegistryStreamAudit:
                     stable_id=str(descriptor["entity_id"]),
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
-                    position=len(self._entities),
+                    position=self._next_position,
                 )
             )
+            self._next_position += 1
         elif record_kind_hint == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
                 raise EntityRegistryStreamAuditError(
@@ -139,9 +142,10 @@ class EntityRegistryStreamAudit:
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
                     target_entity_id=str(descriptor["target_entity_id"]),
-                    position=len(self._relations),
+                    position=self._next_position,
                 )
             )
+            self._next_position += 1
 
     @staticmethod
     def _latest_revisions(
@@ -221,16 +225,23 @@ class EntityRegistryStreamAudit:
             self._relations,
             label="relation",
         )
-        entity_ids = set(latest_entities)
-        for relation in latest_relations.values():
+        first_entity_positions: dict[str, int] = {}
+        for entity in self._entities:
+            first_entity_positions.setdefault(entity.stable_id, entity.position)
+        # Every relation revision must reference entities that already existed
+        # at that point in the append-only EventLedger, not merely in its final state.
+        for relation in self._relations:
             assert isinstance(relation, _RelationRef)
-            if (
-                relation.source_entity_id not in entity_ids
-                or relation.target_entity_id not in entity_ids
-            ):
-                raise EntityRegistryStreamAuditError(
-                    "relation references an entity missing from this memory snapshot"
-                )
+            for endpoint in (relation.source_entity_id, relation.target_entity_id):
+                entity_position = first_entity_positions.get(endpoint)
+                if entity_position is None:
+                    raise EntityRegistryStreamAuditError(
+                        "relation references an entity missing from this memory snapshot"
+                    )
+                if entity_position >= relation.position:
+                    raise EntityRegistryStreamAuditError(
+                        "relation endpoint must appear earlier in the EventLedger"
+                    )
         return {
             "entity_revision_count": len(self._entities),
             "entity_count": len(latest_entities),

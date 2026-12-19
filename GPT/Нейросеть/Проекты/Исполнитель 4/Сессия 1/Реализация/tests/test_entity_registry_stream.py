@@ -217,6 +217,33 @@ def test_relation_revision_chain_and_both_endpoints_must_resolve():
         missing_endpoint.validate()
 
 
+def test_each_relation_revision_requires_preexisting_entity_endpoints():
+    entity_a = entity_record("ordered-endpoint-a", "A")
+    entity_b = entity_record("ordered-endpoint-b", "B")
+    edge_v1 = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        label="Relation before second endpoint",
+    )
+    edge_v2 = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        label="Later relation revision",
+        supersedes=edge_v1["record_id"],
+    )
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(entity_a)
+    audit.add_knowledge_record(edge_v1)
+    audit.add_knowledge_record(entity_b)
+    audit.add_knowledge_record(edge_v2)
+
+    # The final snapshot has both endpoint entities and a valid relation
+    # revision chain, but the first relation event predates one endpoint.
+    with pytest.raises(EntityRegistryStreamAuditError, match="relation endpoint must appear earlier"):
+        audit.validate()
+
+
 def test_invalid_entity_identity_descriptor_is_rejected_before_metadata_is_retained():
     record = entity_record("entity-invalid", "Invalid")
     record["body"]["entity"]["entity_id"] = "ent:" + "0" * 64
