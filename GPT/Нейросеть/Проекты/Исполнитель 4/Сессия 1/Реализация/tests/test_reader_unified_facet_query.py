@@ -217,12 +217,7 @@ def test_query_family_payload_excludes_incompatible_taxonomy_assignments(
     current_taxonomy["version"] = 2
     current_taxonomy["status"] = "active"
     current_taxonomy["facets"][0]["applies_to"] = ["interaction", "knowledge"]
-    taxonomy_digests = {
-        version: "sha256:" + (str(version) * 64)
-        for version in (1, 2)
-    }
-
-    def make_assignment(version: int, marker: str) -> dict:
+    def make_assignment(marker: str, taxonomy_digest: str) -> dict:
         item = {
             "format": "sfra.facet-assignment.v1",
             "schema_version": 1,
@@ -233,8 +228,10 @@ def test_query_family_payload_excludes_incompatible_taxonomy_assignments(
             },
             "taxonomy": {
                 "taxonomy_id": current_taxonomy["taxonomy_id"],
-                "version": version,
-                "taxonomy_sha256": taxonomy_digests[version],
+                # Both snapshots deliberately share the same numeric version;
+                # compatibility is distinguished by their exact digest.
+                "version": current_taxonomy["version"],
+                "taxonomy_sha256": taxonomy_digest,
             },
             "facet_id": "interaction.kind",
             "value": "interaction.kind.retrieval",
@@ -251,8 +248,8 @@ def test_query_family_payload_excludes_incompatible_taxonomy_assignments(
         item["assignment_id"] = logical_record_id(item, "assignment_id")
         return item
 
-    historical = make_assignment(1, "a")
-    current = make_assignment(2, "b")
+    historical = make_assignment("a", "sha256:" + "1" * 64)
+    current = make_assignment("b", "sha256:" + "2" * 64)
     if family == "knowledge":
         record = {
             "format": "sfra.knowledge-record.v1",
