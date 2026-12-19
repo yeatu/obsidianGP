@@ -1559,7 +1559,7 @@ def test_project_task_status_intent_retrieves_open_question_cues_without_assigni
         node(
             "completed_task_decoy",
             "synthetic/open-questions/completed.md",
-            "Работа выполнена, решение принято, проект завершён.",
+            "Задача выполнена, результат утверждён, текущий статус: завершено.",
             heading=["Завершённые дела"],
         ),
         node(
@@ -1591,6 +1591,50 @@ def test_project_task_status_intent_retrieves_open_question_cues_without_assigni
         assert "project_task_open_question_cue" in found_by_id[node_id]["match_reasons"]
         assert "status" not in found_by_id[node_id]
         assert "task_status" not in found_by_id[node_id]
+
+
+def test_task_status_intent_preserves_open_tasks_and_excludes_completed_decoys(index):
+    index.import_nodes([
+        node(
+            "open_question_with_completed_history",
+            "synthetic/open-questions/mixed-history.md",
+            "Задача по подготовке пилота выполнена. При этом остаётся определить, "
+            "какие навыки сохраняются после завершения испытания.",
+            heading=["Испытание", "Открытый вопрос"],
+        ),
+        node(
+            "closed_task_matching_status_terms",
+            "synthetic/open-questions/closed-match.md",
+            "Задача завершена, результат утверждён, текущий статус: выполнено.",
+            heading=["Завершённые задачи"],
+        ),
+        node(
+            "closed_task_with_descriptor",
+            "synthetic/open-questions/closed-descriptor.md",
+            "Задача по подготовке пилота полностью выполнена.",
+            heading=["Завершённые задачи"],
+        ),
+        node(
+            "not_finished_task",
+            "synthetic/open-questions/not-finished.md",
+            "Задача не выполнена, текущий статус: в работе.",
+            heading=["Текущая работа"],
+        ),
+    ])
+
+    found = results(
+        index,
+        "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+    )
+    found_ids = {item["node_id"] for item in found}
+
+    assert "open_question_with_completed_history" in found_ids
+    assert "closed_task_matching_status_terms" not in found_ids
+    assert "closed_task_with_descriptor" not in found_ids
+    assert "not_finished_task" in found_ids
+    unfinished = next(item for item in found if item["node_id"] == "not_finished_task")
+    assert "explicit_open_task_status_cue" in unfinished["match_reasons"]
+    assert unfinished["relevance"]["tier"] == 6
 
 
 def test_project_task_open_question_channel_requires_both_task_and_status_intent(index):
