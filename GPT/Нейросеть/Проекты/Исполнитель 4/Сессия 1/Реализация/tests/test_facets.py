@@ -2946,3 +2946,48 @@ def test_validate_facet_assignment_normalizes_float_subclass_without_hooks() -> 
         numeric_taxonomy,
         existing_assignments=[previous],
     )
+
+
+def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypatch) -> None:
+    import sfra_memory.facet_engine as facet_engine
+    from collections.abc import Mapping
+
+    count = 1_000
+
+    class CountingFacet(Mapping):
+        parent_reads = 0
+
+        def __init__(self, index: int) -> None:
+            self.data = {
+                "facet_id": f"facet-{index}",
+                "parent_id": None if index == 0 else f"facet-{index - 1}",
+            }
+
+        def __iter__(self):
+            return iter(self.data)
+
+        def __len__(self):
+            return len(self.data)
+
+        def __getitem__(self, key):
+            return self.data[key]
+
+        def get(self, key, default=None):
+            if key == "parent_id":
+                type(self).parent_reads += 1
+            return self.data.get(key, default)
+
+    # The validation boundary is covered independently. The counting mappings
+    # isolate descendant traversal and place children before their parents,
+    # the adversarial order that forces the former repeated-scan algorithm to
+    # walk the entire taxonomy once per depth level.
+    monkeypatch.setattr(facet_engine, "validate_taxonomy", lambda _taxonomy: None)
+    facets = [CountingFacet(index) for index in reversed(range(count))]
+
+    descendants = facet_engine.facet_descendants(
+        {"facets": facets},
+        "facet-0",
+    )
+
+    assert descendants == frozenset(f"facet-{index}" for index in range(count))
+    assert CountingFacet.parent_reads == count
