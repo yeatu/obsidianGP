@@ -33,6 +33,25 @@ LEGACY_INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
 MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
+# Hard cap for every root-to-leaf descent: 64 edges / at most 65 node levels.
+MAX_INDEX_TREE_HEIGHT = 64
+_MAX_CURSOR_TOKEN_CHARS = 512
+_MAX_CURSOR_JSON_BYTES = (_MAX_CURSOR_TOKEN_CHARS // 4) * 3
+_CURSOR_FIXED_JSON_BYTES = len(
+    canonical_json_bytes(
+        {
+            "format": FORMAT_CURSOR,
+            "memory_commit_sha": "0" * 40,
+            "next_sequence": 0,
+            "root_sha256": "sha256:" + "0" * 64,
+            "schema_version": 2,
+        }
+    )
+)
+_MAX_CURSOR_SEQUENCE_DIGITS = (
+    _MAX_CURSOR_JSON_BYTES - _CURSOR_FIXED_JSON_BYTES + 1
+)
+_MAX_CURSOR_SEQUENCE_VALUE = 10 ** _MAX_CURSOR_SEQUENCE_DIGITS - 1
 
 
 class CatalogueIndexError(ValueError):
@@ -43,18 +62,20 @@ def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
-def _validate_ref(value: str) -> None:
-    if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
+def _validate_ref(value: str) -> str:
+    if not isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
-
-
+    normalized = str.__str__(value)
+    if not SHA256_REF_RE.fullmatch(normalized):
+        raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
+    return normalized
 def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
     """Return the canonical path for one catalogue node.
 
     New nodes use 256 one-byte SHA-256 prefix shards. Flat paths remain
     readable for immutable roots written before sharding.
     """
-    _validate_ref(digest)
+    digest = _validate_ref(digest)
     if type(sharded) is not bool:
         raise CatalogueIndexError("catalogue index node path mode must be boolean")
     hex_digest = digest.split(":", 1)[1]
@@ -117,6 +138,7 @@ class PersistentBPlusTree:
         self._read_path_streaming = False
         self._read_tree_get_budget: Any | None = None
         self.root = self._store_leaf([])
+        self._maximum_height_cache: tuple[NodeRef, int] | None = (self.root, 0)
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
         raw = canonical_json_bytes(payload)
@@ -189,6 +211,96 @@ class PersistentBPlusTree:
             children[-1].maximum,
             sum(child.count for child in children),
         )
+
+
+    def _maximum_tree_height(self) -> int:
+        """Return the maximum leaf depth across every branch of this immutable tree.
+
+        Root splits increase the depth of every leaf path, not only the branch
+        being inserted. Persisted trees are loaded lazily, so the first root
+        split performs one bounded DFS and caches the result against the exact
+        immutable root descriptor. Subsequent mutations of the same root use
+        the cached maximum.
+        """
+        cached = self._maximum_height_cache
+        if cached is not None and cached[0] == self.root:
+            return cached[1]
+
+        root = self.root
+        pending: list[tuple[NodeRef, int]] = [(root, 0)]
+        visited_nodes = 0
+        maximum_depth = 0
+        maximum_node_visits = max(1, root.count * 2 + 1)
+        try:
+            while pending:
+                ref, depth = pending.pop()
+                if depth > MAX_INDEX_TREE_HEIGHT:
+                    raise CatalogueIndexError(
+                        "index tree exceeds the configured height limit"
+                    )
+                visited_nodes += 1
+                if visited_nodes > maximum_node_visits:
+                    raise CatalogueIndexError(
+                        "index tree exceeds the configured structural node bound"
+                    )
+                node = self._load(ref)
+                if node["leaf"]:
+                    maximum_depth = max(maximum_depth, depth)
+                    if maximum_depth >= MAX_INDEX_TREE_HEIGHT:
+                        self._maximum_height_cache = (root, MAX_INDEX_TREE_HEIGHT)
+                        return MAX_INDEX_TREE_HEIGHT
+                else:
+                    if depth >= MAX_INDEX_TREE_HEIGHT:
+                        raise CatalogueIndexError(
+                            "index tree exceeds the configured height limit"
+                        )
+                    for child_data in reversed(node["children"]):
+                        pending.append((
+                            NodeRef(
+                                child_data["sha256"],
+                                child_data["min"],
+                                child_data["max"],
+                                child_data["count"],
+                            ),
+                            depth + 1,
+                        ))
+            if self.root != root:
+                raise CatalogueIndexError(
+                    "index root changed during maximum-height verification"
+                )
+            self._maximum_height_cache = (root, maximum_depth)
+            return maximum_depth
+        finally:
+            # Persisted scans may touch every node. Retain newly-created
+            # path-copy blobs but discard fetched old nodes to avoid turning a
+            # rare root split into a full-tree in-memory cache.
+            if self._read_port is not None:
+                self.nodes = {
+                    sha: raw
+                    for sha, raw in self.nodes.items()
+                    if sha in self.created_nodes
+                }
+                self.refs = {
+                    sha: ref_value
+                    for sha, ref_value in self.refs.items()
+                    if sha in self.created_nodes
+                }
+
+    def _publish_root(
+        self,
+        updated_root: NodeRef,
+        planned_height: int | None,
+    ) -> None:
+        previous_root = self.root
+        previous_cache = self._maximum_height_cache
+        self.root = updated_root
+        if planned_height is not None:
+            self._maximum_height_cache = (updated_root, planned_height)
+        elif previous_cache is not None and previous_cache[0] == previous_root:
+            self._maximum_height_cache = (updated_root, previous_cache[1])
+        else:
+            self._maximum_height_cache = None
+
 
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
@@ -438,11 +550,24 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("API request budget requires a Tree GET budget")
         tree._read_api_request_budget = request_budget
         tree.root = root
+        tree._maximum_height_cache = None
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
         return tree
 
-    def _insert(self, ref: NodeRef, key: int | str, value: str) -> list[NodeRef]:
+    def _insert(
+        self,
+        ref: NodeRef,
+        key: int | str,
+        value: str,
+        *,
+        depth: int = 0,
+        deepest_path_depth: list[int] | None = None,
+    ) -> list[NodeRef]:
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
+        if deepest_path_depth is not None and depth > deepest_path_depth[0]:
+            deepest_path_depth[0] = depth
         node = self._load(ref)
         if node["leaf"]:
             entries = node["entries"]
@@ -468,7 +593,13 @@ class PersistentBPlusTree:
         at = bisect.bisect_left(maxima, key)
         if at == len(children):
             at -= 1
-        replacement = self._insert(children[at], key, value)
+        replacement = self._insert(
+            children[at],
+            key,
+            value,
+            depth=depth + 1,
+            deepest_path_depth=deepest_path_depth,
+        )
         updated_children = children[:at] + replacement + children[at + 1:]
         if len(updated_children) <= self.fanout:
             return [self._store_internal(updated_children)]
@@ -477,18 +608,34 @@ class PersistentBPlusTree:
             self._store_internal(updated_children[:middle]),
             self._store_internal(updated_children[middle:]),
         ]
-
     def append(self, value: str) -> bool:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
             raise CatalogueIndexError("append is supported only by the ordered index")
-        _validate_ref(value)
+        value = _validate_ref(value)
         return self.insert(self.root.count, value)
-
-    def _planned_root(self, key: int | str, value: str) -> NodeRef:
-        result = self._insert(self.root, key, value)
-        return result[0] if len(result) == 1 else self._store_internal(result)
-
+    def _planned_root(
+        self,
+        key: int | str,
+        value: str,
+    ) -> tuple[NodeRef, int | None]:
+        deepest_path_depth = [0]
+        result = self._insert(
+            self.root,
+            key,
+            value,
+            deepest_path_depth=deepest_path_depth,
+        )
+        if len(result) == 1:
+            return result[0], None
+        # A root split adds one edge to every branch. The insertion path may
+        # be shallow while an untouched sibling is already at the height cap.
+        if deepest_path_depth[0] >= MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree would exceed the configured height limit")
+        previous_maximum_height = self._maximum_tree_height()
+        if previous_maximum_height >= MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree would exceed the configured height limit")
+        return self._store_internal(result), previous_maximum_height + 1
     def insert(self, key: int | str, value: str) -> bool:
         """Insert one key/value pair; return False for an exact replay."""
         if self.kind == "ordered":
@@ -496,23 +643,34 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("ordered index keys must be non-negative integer sequences")
             if key > self.root.count:
                 raise CatalogueIndexError("ordered index append would create a sequence gap")
-            _validate_ref(value)
+            value = _validate_ref(value)
         elif self.kind == "membership":
             if not isinstance(key, str):
                 raise CatalogueIndexError("membership index keys must be strings")
-            _validate_ref(key)
-            _validate_ref(value)
+            key = _validate_ref(key)
+            value = _validate_ref(value)
             if key != value:
                 raise CatalogueIndexError("membership index key and value must be the same digest")
         else:
             if not isinstance(key, str):
                 raise CatalogueIndexError("mapping index keys must be SHA-256 references")
-            _validate_ref(key)
-            _validate_ref(value)
+            key = _validate_ref(key)
+            value = _validate_ref(value)
         before = self.root.sha256
-        self.root = self._planned_root(key, value)
+        owns_transaction = self._transaction_created is None
+        if owns_transaction:
+            self._begin_transaction()
+        try:
+            updated_root, planned_height = self._planned_root(key, value)
+        except Exception:
+            if owns_transaction:
+                self._rollback_transaction()
+                self._finish_transaction()
+            raise
+        self._publish_root(updated_root, planned_height)
+        if owns_transaction:
+            self._finish_transaction()
         return self.root.sha256 != before
-
     def get(self, key: int | str) -> str | None:
         if self.kind == "ordered":
             if type(key) is not int or key < 0:
@@ -520,10 +678,13 @@ class PersistentBPlusTree:
                     "ordered index keys must be non-negative integer sequences"
                 )
         else:
-            _validate_ref(key)
+            key = _validate_ref(key)
 
         ref = self.root
+        depth = 0
         while True:
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 entries = node["entries"]
@@ -562,7 +723,7 @@ class PersistentBPlusTree:
                 child["max"],
                 child["count"],
             )
-
+            depth += 1
     def iter_items(
         self,
         *,
@@ -576,9 +737,11 @@ class PersistentBPlusTree:
         """
         if type(clear_cache_after_node) is not bool:
             raise CatalogueIndexError("clear_cache_after_node must be a boolean")
-        pending = [self.root]
+        pending = [(self.root, 0)]
         while pending:
-            ref = pending.pop()
+            ref, depth = pending.pop()
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 if self.kind == "membership":
@@ -597,8 +760,7 @@ class PersistentBPlusTree:
                 if clear_cache_after_node:
                     self.nodes.clear()
                     self.refs.clear()
-                pending.extend(reversed(children))
-
+                pending.extend((child, depth + 1) for child in reversed(children))
     def page(self, start: int, limit: int) -> list[tuple[int | str, str]]:
         """Read a bounded page from the ordered tree by zero-based ordinal."""
         if self.kind != "ordered":
@@ -615,7 +777,17 @@ class PersistentBPlusTree:
         self._collect(self.root, start, limit, result)
         return result
 
-    def _collect(self, ref: NodeRef, skip: int, remaining: int, out: list[tuple[int | str, str]]) -> None:
+    def _collect(
+        self,
+        ref: NodeRef,
+        skip: int,
+        remaining: int,
+        out: list[tuple[int | str, str]],
+        *,
+        depth: int = 0,
+    ) -> None:
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
         if remaining <= 0 or skip >= ref.count:
             return
         node = self._load(ref)
@@ -628,14 +800,12 @@ class PersistentBPlusTree:
             if skip >= child.count:
                 skip -= child.count
                 continue
-            take_before = len(out)
-            self._collect(child, skip, remaining, out)
-            added = len(out) - take_before
-            remaining -= added
+            before = len(out)
+            self._collect(child, skip, remaining, out, depth=depth + 1)
+            remaining -= len(out) - before
             skip = 0
             if remaining <= 0:
                 return
-
     @classmethod
     def bulk_load(
         cls,
@@ -660,19 +830,19 @@ class PersistentBPlusTree:
                 if key != expected_sequence:
                     raise CatalogueIndexError("ordered bulk-load sequences must be contiguous from zero")
                 expected_sequence += 1
-                _validate_ref(value)
+                value = _validate_ref(value)
             elif kind == "membership":
                 if not isinstance(key, str):
                     raise CatalogueIndexError("membership index keys must be strings")
-                _validate_ref(key)
-                _validate_ref(value)
+                key = _validate_ref(key)
+                value = _validate_ref(value)
                 if key != value:
                     raise CatalogueIndexError("membership index key and value must be the same digest")
             else:
                 if not isinstance(key, str):
                     raise CatalogueIndexError("mapping index keys must be SHA-256 references")
-                _validate_ref(key)
-                _validate_ref(value)
+                key = _validate_ref(key)
+                value = _validate_ref(value)
             if seen and key <= previous:
                 raise CatalogueIndexError("bulk-load keys must be strictly increasing and unique")
             seen = True
@@ -685,7 +855,12 @@ class PersistentBPlusTree:
             leaves.append(tree._store_leaf(chunk))
 
         level = leaves
+        tree_height = 0
         while len(level) > 1:
+            if tree_height >= MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError(
+                    "index tree exceeds the configured height limit"
+                )
             next_level: list[NodeRef] = []
             group_count = (len(level) + fanout - 1) // fanout
             base_size, remainder = divmod(len(level), group_count)
@@ -695,7 +870,9 @@ class PersistentBPlusTree:
                 next_level.append(tree._store_internal(level[offset:offset + group_size]))
                 offset += group_size
             level = next_level
+            tree_height += 1
         tree.root = level[0]
+        tree._maximum_height_cache = (tree.root, tree_height)
         # The constructor creates an empty placeholder root. For a non-empty
         # bulk load the real root replaces it; do not retain or persist that
         # now-unreachable blob as a created index node.
@@ -710,21 +887,24 @@ class PersistentBPlusTree:
         height = 0
         ref = self.root
         while True:
+            if height > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 return height
             first = node["children"][0]
             ref = NodeRef(first["sha256"], first["min"], first["max"], first["count"])
             height += 1
-
     def validate(self, root_sha: str | None = None) -> NodeRef:
         """Verify hashes, node envelopes, ordering, ranges, fanout, and counts."""
-        root_hash = self.root.sha256 if root_sha is None else root_sha
+        root_hash = self.root.sha256 if root_sha is None else _validate_ref(root_sha)
         root_ref = self.refs.get(root_hash)
         if root_ref is None:
             raise CatalogueIndexError("requested index root is missing")
 
-        def visit(ref: NodeRef, *, is_root: bool) -> NodeRef:
+        def visit(ref: NodeRef, *, is_root: bool, depth: int = 0) -> NodeRef:
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 entries = node.get("entries")
@@ -795,7 +975,7 @@ class PersistentBPlusTree:
                         or child.minimum > child.maximum
                     ):
                         raise CatalogueIndexError("membership child range is invalid")
-                    actual_child = visit(child, is_root=False)
+                    actual_child = visit(child, is_root=False, depth=depth + 1)
                     if actual_child != child:
                         raise CatalogueIndexError("index child descriptor disagrees with its immutable node")
                     if children:
@@ -814,14 +994,19 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("index node descriptor count/range mismatch")
             return actual
 
-        return visit(root_ref, is_root=True)
-
+        return visit(root_ref, is_root=True, depth=0)
     def reachable_node_hashes(self, roots: Sequence[str] | None = None) -> set[str]:
         """Return hashes reachable from current or explicitly retained historical roots."""
-        pending = [self.root.sha256] if roots is None else list(roots)
+        pending = (
+            [(self.root.sha256, 0)]
+            if roots is None
+            else [(_validate_ref(root), 0) for root in roots]
+        )
         reachable: set[str] = set()
         while pending:
-            sha = pending.pop()
+            sha, depth = pending.pop()
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             if sha in reachable:
                 continue
             raw = self.nodes.get(sha)
@@ -830,10 +1015,11 @@ class PersistentBPlusTree:
             reachable.add(sha)
             node = json.loads(raw.decode("utf-8"))
             if node.get("leaf") is False:
-                pending.extend(item["sha256"] for item in node.get("children", []))
+                pending.extend(
+                    (item["sha256"], depth + 1)
+                    for item in node.get("children", [])
+                )
         return reachable
-
-
 class CatalogueIndexPair:
     """Pair the ordered stream and unique membership index as one draft update.
 
@@ -920,7 +1106,7 @@ class CatalogueIndexPair:
         return paths
 
     def append(self, digest: str) -> bool:
-        _validate_ref(digest)
+        digest = _validate_ref(digest)
         if self.membership.get(digest) is not None:
             return False
 
@@ -932,8 +1118,8 @@ class CatalogueIndexPair:
             self.membership._begin_transaction()
             membership_started = True
             sequence = self.ordered.root.count
-            ordered_root = self.ordered._planned_root(sequence, digest)
-            membership_root = self.membership._planned_root(digest, digest)
+            ordered_root, ordered_height = self.ordered._planned_root(sequence, digest)
+            membership_root, membership_height = self.membership._planned_root(digest, digest)
         except Exception:
             if membership_started:
                 self.membership._rollback_transaction()
@@ -946,10 +1132,9 @@ class CatalogueIndexPair:
             if ordered_started:
                 self.ordered._finish_transaction()
 
-        self.ordered.root = ordered_root
-        self.membership.root = membership_root
+        self.ordered._publish_root(ordered_root, ordered_height)
+        self.membership._publish_root(membership_root, membership_height)
         return True
-
     def validate(self) -> int:
         """Verify both roots and prove every ordered digest has one membership entry."""
         ordered_count = self.ordered.validate().count
@@ -1000,34 +1185,44 @@ def build_catalogue_indexes(
     """Build the append-order and uniqueness indexes for synthetic SHA refs."""
     if not isinstance(digests, Sequence):
         raise CatalogueIndexError("digests must be a finite sequence")
-    if any(not isinstance(item, str) or not SHA256_REF_RE.fullmatch(item) for item in digests):
-        raise CatalogueIndexError("catalogue contains an invalid object SHA-256 reference")
-    if len(set(digests)) != len(digests):
+    normalized_digests = [_validate_ref(item) for item in digests]
+    if len(set(normalized_digests)) != len(normalized_digests):
         raise CatalogueIndexError("catalogue contains duplicate object SHA-256 references")
 
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
-        ((sequence, digest) for sequence, digest in enumerate(digests)),
+        ((sequence, digest) for sequence, digest in enumerate(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
     membership = PersistentBPlusTree.bulk_load(
         "membership",
-        ((digest, digest) for digest in sorted(digests)),
+        ((digest, digest) for digest in sorted(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
     index = CatalogueIndexPair(ordered, membership)
     return ordered, membership, index.root_descriptor()
-
-
 def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if not isinstance(commit_sha, str) or str.__len__(commit_sha) != 40:
         raise CatalogueIndexError("cursor commit SHA is invalid")
-    if not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha):
+    if not isinstance(root_sha, str) or str.__len__(root_sha) != 71:
+        raise CatalogueIndexError("cursor root SHA is invalid")
+    # Check fixed lengths through builtin descriptors before copying any
+    # caller-owned str subclass, then normalize before regex or JSON work.
+    commit_sha = str.__str__(commit_sha)
+    root_sha = str.__str__(root_sha)
+    if not GIT_SHA_RE.fullmatch(commit_sha):
+        raise CatalogueIndexError("cursor commit SHA is invalid")
+    if not SHA256_REF_RE.fullmatch(root_sha):
         raise CatalogueIndexError("cursor root SHA is invalid")
     if type(next_sequence) is not int or next_sequence < 0:
         raise CatalogueIndexError("cursor sequence is invalid")
+    # Reject huge sequence integers without materializing their decimal form.
+    if next_sequence > _MAX_CURSOR_SEQUENCE_VALUE:
+        raise CatalogueIndexError(
+            "cursor sequence exceeds the configured token payload limit"
+        )
     payload = canonical_json_bytes(
         {
             "format": FORMAT_CURSOR,
@@ -1037,16 +1232,30 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
             "schema_version": 2,
         }
     )
-    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-
-
+    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    if len(token) > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
+    return token
 def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
-    if not isinstance(expected_commit_sha, str) or not GIT_SHA_RE.fullmatch(expected_commit_sha):
+    if not isinstance(expected_commit_sha, str) or str.__len__(expected_commit_sha) != 40:
         raise CatalogueIndexError("expected cursor commit SHA is invalid")
-    if not isinstance(expected_root_sha, str) or not SHA256_REF_RE.fullmatch(expected_root_sha):
+    if not isinstance(expected_root_sha, str) or str.__len__(expected_root_sha) != 71:
         raise CatalogueIndexError("expected cursor root SHA is invalid")
-    if not isinstance(token, str) or not token:
+    if not isinstance(token, str):
         raise CatalogueIndexError("cursor token is empty")
+    token_length = str.__len__(token)
+    if token_length == 0:
+        raise CatalogueIndexError("cursor token is empty")
+    if token_length > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
+    expected_commit_sha = str.__str__(expected_commit_sha)
+    expected_root_sha = str.__str__(expected_root_sha)
+    token = str.__str__(token)
+    if not GIT_SHA_RE.fullmatch(expected_commit_sha):
+        raise CatalogueIndexError("expected cursor commit SHA is invalid")
+    if not SHA256_REF_RE.fullmatch(expected_root_sha):
+        raise CatalogueIndexError("expected cursor root SHA is invalid")
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -1062,12 +1271,15 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         raise CatalogueIndexError("cursor token is malformed") from None
 
-    # Require one canonical base64url representation and canonical UTF-8 JSON.
-    # This prevents alternate encodings and hidden extension fields in cursors.
+    try:
+        canonical_value = canonical_json_bytes(value)
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise CatalogueIndexError("cursor token is malformed") from None
+
     if (
         base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != token
         or not isinstance(value, dict)
-        or canonical_json_bytes(value) != raw
+        or canonical_value != raw
         or set(value) != {
             "format",
             "memory_commit_sha",
@@ -1076,6 +1288,7 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
             "schema_version",
         }
         or value.get("format") != FORMAT_CURSOR
+        or type(value.get("schema_version")) is not int
         or value.get("schema_version") != 2
         or value.get("memory_commit_sha") != expected_commit_sha
         or value.get("root_sha256") != expected_root_sha
@@ -1084,8 +1297,6 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     ):
         raise CatalogueIndexError("cursor does not belong to the exact memory commit and index root")
     return value["next_sequence"]
-
-
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -1366,9 +1577,8 @@ class PersistentCatalogueIndexReader:
         if start == self.record_count:
             return []
         out: list[tuple[int, str]] = []
-        self._collect_page(self.ordered_root, start, limit, out, is_root=True)
+        self._collect_page(self.ordered_root, start, limit, out, is_root=True, depth=0)
         return out
-
     def _collect_page(
         self,
         ref: NodeRef,
@@ -1377,7 +1587,10 @@ class PersistentCatalogueIndexReader:
         out: list[tuple[int, str]],
         *,
         is_root: bool = False,
+        depth: int = 0,
     ) -> None:
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
         if remaining <= 0 or skip >= ref.count:
             return
         node = self._read_node(ref, "ordered", is_root=is_root)
@@ -1391,18 +1604,20 @@ class PersistentCatalogueIndexReader:
                 skip -= child_ref.count
                 continue
             before = len(out)
-            self._collect_page(child_ref, skip, remaining, out)
+            self._collect_page(child_ref, skip, remaining, out, depth=depth + 1)
             remaining -= len(out) - before
             skip = 0
             if remaining <= 0:
                 return
-
     def contains(self, digest: str) -> bool:
         """Check membership by following one root-to-leaf path at the pinned commit."""
-        _validate_ref(digest)
+        digest = _validate_ref(digest)
         ref = self.membership_root
         is_root = True
+        depth = 0
         while True:
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._read_node(ref, "membership", is_root=is_root)
             if node["leaf"]:
                 keys = node["entries"]
@@ -1415,7 +1630,7 @@ class PersistentCatalogueIndexReader:
                 return False
             ref = child_refs[at]
             is_root = False
-
+            depth += 1
     def cursor(self, next_sequence: int) -> str:
         """Create a continuation token pinned to this exact commit and root descriptor."""
         if type(next_sequence) is not int or not 0 <= next_sequence <= self.record_count:
