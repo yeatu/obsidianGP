@@ -59,6 +59,8 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
+    except (RecursionError, ValueError):
+        raise InboxPlanError("rejection record exceeds the configured JSON decoding limits") from None
     if not isinstance(value, dict):
         raise InboxPlanError("rejection record must be a JSON object")
     expected_fields = {
@@ -71,7 +73,12 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
     }
     if set(value) != expected_fields:
         raise InboxPlanError("rejection record fields do not match the v1 contract")
-    if value.get("format") != "sfra.memory.inbox-rejection.v1" or value.get("schema_version") != 1:
+    if (
+        type(value.get("format")) is not str
+        or value.get("format") != "sfra.memory.inbox-rejection.v1"
+        or type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 1
+    ):
         raise InboxPlanError("unsupported inbox rejection format")
     request_id = value.get("request_id")
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id) or request_id != expected_id:
