@@ -94,6 +94,40 @@ def _registry_json_string_size(value: str, remaining_bytes: int, label: str) -> 
     return size
 
 
+def _registry_mapping_matches_snapshot(
+    original: dict[Any, Any],
+    expected_entries: list[tuple[Any, Any]],
+) -> bool:
+    """Verify a builtin dict without scanning beyond its bounded original size."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+    current_by_identity: dict[int, tuple[Any, Any]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, child = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, child)
+    except RuntimeError:
+        return False
+    if (
+        dict.__len__(original) != expected_count
+        or len(current_by_identity) != expected_count
+    ):
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and current_by_identity[id(key)][1] is child
+        for key, child in expected_entries
+    )
+
+
 def _snapshot_registry_json_value(
     value: Any,
     *,
@@ -106,6 +140,8 @@ def _snapshot_registry_json_value(
     total_bytes = 0
     item_count = 0
     active_containers: set[int] = set()
+    mapping_snapshots: list[tuple[dict[Any, Any], list[tuple[Any, Any]]]] = []
+    list_snapshots: list[tuple[list[Any], list[Any]]] = []
 
     def charge(amount: int) -> None:
         nonlocal total_bytes
@@ -176,7 +212,7 @@ def _snapshot_registry_json_value(
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON mapping")
             active_containers.add(identity)
             copied: dict[str, Any] = {}
-            original_signature: list[tuple[int, int]] = []
+            original_signature: list[tuple[Any, Any]] = []
             charge(2)
             try:
                 if isinstance(item, dict):
@@ -219,30 +255,17 @@ def _snapshot_registry_json_value(
                                 f"{label} exceeds the configured JSON item-count limit"
                             )
                         child = item[canonical_key]
-                    original_signature.append((id(key), id(child)))
+                    if builtin_dict:
+                        original_signature.append((key, child))
                     copied[canonical_key] = snapshot(child, depth + 1)
                     member_index += 1
 
                 if builtin_dict:
-                    try:
-                        current_signature: list[tuple[int, int]] = []
-                        for key, child in dict.items(item):
-                            if len(current_signature) >= _MAX_REGISTRY_JSON_ITEMS:
-                                raise EntityRegistryValidationError(
-                                    f"{label} exceeds the configured JSON item-count limit"
-                                )
-                            current_signature.append((id(key), id(child)))
-                    except RuntimeError:
-                        raise EntityRegistryValidationError(
-                            f"{label} mapping changed during normalization"
-                        ) from None
-                    if (
-                        dict.__len__(item) != len(original_signature)
-                        or current_signature != original_signature
-                    ):
+                    if not _registry_mapping_matches_snapshot(item, original_signature):
                         raise EntityRegistryValidationError(
                             f"{label} mapping changed during normalization"
                         )
+                    mapping_snapshots.append((item, original_signature))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -283,6 +306,7 @@ def _snapshot_registry_json_value(
                     raise EntityRegistryValidationError(
                         f"{label} array changed during normalization"
                     )
+                list_snapshots.append((item, original_items))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -320,6 +344,24 @@ def _snapshot_registry_json_value(
 
     try:
         normalized = snapshot(value, 0)
+        # Revalidate every mutable builtin container after the entire recursive
+        # copy. Later custom Mapping callbacks may mutate earlier descendants.
+        for original, expected_entries in mapping_snapshots:
+            if not _registry_mapping_matches_snapshot(original, expected_entries):
+                raise EntityRegistryValidationError(
+                    f"{label} mapping changed during normalization"
+                )
+        for original, expected_items in list_snapshots:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise EntityRegistryValidationError(
+                    f"{label} array changed during normalization"
+                )
     except EntityRegistryValidationError:
         raise
     except Exception:
