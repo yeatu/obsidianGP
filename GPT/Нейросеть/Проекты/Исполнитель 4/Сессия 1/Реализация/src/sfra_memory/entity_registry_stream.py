@@ -13,6 +13,7 @@ from .entity_registry import (
     _MAX_ENTITIES,
     _MAX_RELATIONS,
     EntityRegistryValidationError,
+    _snapshot_registry_record,
     validate_entity_record,
     validate_relation_record,
 )
@@ -67,7 +68,54 @@ class EntityRegistryStreamAudit:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
             )
-        if record.get("record_kind") == "entity":
+        if isinstance(record, dict):
+            # Parsed V1 EventLedger records are builtin dictionaries. Keep the
+            # unrelated-Knowledge fast-skip without invoking caller overrides.
+            record_kind_hint = dict.get(record, "record_kind")
+            if not isinstance(record_kind_hint, str):
+                return
+            record_kind_hint = str.__str__(record_kind_hint)
+            if record_kind_hint not in {"entity", "relation"}:
+                return
+        elif not isinstance(record, Mapping):
+            raise EntityRegistryStreamAuditError(
+                "knowledge record kind could not be read safely"
+            )
+        else:
+            # Never dispatch a caller-controlled Mapping based on a preliminary
+            # __getitem__ result. Snapshot the complete bounded object first;
+            # its normalized builtin record_kind is the sole authority.
+            try:
+                record, _ = _snapshot_registry_record(
+                    record,
+                    label="Entity Registry stream knowledge record",
+                )
+            except EntityRegistryValidationError as exc:
+                raise EntityRegistryStreamAuditError(
+                    f"Entity Registry stream record is invalid: {exc}"
+                ) from exc
+            record_kind_hint = record.get("record_kind")
+            if not isinstance(record_kind_hint, str):
+                return
+            record_kind_hint = str.__str__(record_kind_hint)
+            if record_kind_hint not in {"entity", "relation"}:
+                return
+
+        # Builtin dictionaries from the EventLedger are trusted JSON objects,
+        # but snapshot registry records before retaining even compact metadata
+        # so callers of this public auditor cannot mutate a record after checks.
+        if isinstance(record, dict) and record_kind_hint in {"entity", "relation"}:
+            try:
+                record, _ = _snapshot_registry_record(
+                    record,
+                    label="Entity Registry stream knowledge record",
+                )
+            except EntityRegistryValidationError as exc:
+                raise EntityRegistryStreamAuditError(
+                    f"Entity Registry stream record is invalid: {exc}"
+                ) from exc
+
+        if record_kind_hint == "entity":
             if len(self._entities) >= _MAX_ENTITIES:
                 raise EntityRegistryStreamAuditError(
                     "Entity Registry entity revision count exceeds the v1 bound"
@@ -86,7 +134,7 @@ class EntityRegistryStreamAudit:
                     position=len(self._entities),
                 )
             )
-        elif record.get("record_kind") == "relation":
+        elif record_kind_hint == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
                 raise EntityRegistryStreamAuditError(
                     "Entity Registry relation revision count exceeds the v1 bound"
