@@ -1504,15 +1504,15 @@ def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
             self.lookups = 0
 
         def __iter__(self):
-            return iter(("events",))
+            return iter(SUPPORTED_AUDIT_PHASES)
 
         def __len__(self):
             raise AssertionError("outer phase-count length must not be trusted")
 
         def __getitem__(self, key):
-            assert key == "events"
+            assert key in SUPPORTED_AUDIT_PHASES
             self.lookups += 1
-            return self.value
+            return self.value if key == "events" else None
 
         def get(self, *_args, **_kwargs):
             raise AssertionError("outer phase-count get must not be called")
@@ -1576,7 +1576,7 @@ def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
         ):
             validate_audit_report(report)
 
-    assert outer.lookups == 2
+    assert outer.lookups == 2 * len(SUPPORTED_AUDIT_PHASES)
     assert metrics.lookups == 2
 
 
