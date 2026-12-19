@@ -604,6 +604,10 @@ def test_manifest_verifier_snapshots_base_slots_before_reader_callbacks() -> Non
         # has captured base slots. The verifier must continue using its tuple.
         object.__setattr__(hostile_part, "sha256", digest("ff"))
         object.__setattr__(hostile_part, "byte_size", 1)
+        object.__setattr__(hostile_manifest, "sha256", digest("aa"))
+        object.__setattr__(hostile_manifest, "byte_size", 1)
+        object.__setattr__(hostile_manifest, "namespace", "interactions")
+        object.__setattr__(hostile_manifest, "parts", ())
         return content_by_path[part.path]
 
     def on_verified(part: PayloadChunkManifestPart, chunk: bytes) -> None:
@@ -634,6 +638,10 @@ def test_manifest_verifier_snapshots_base_slots_before_reader_callbacks() -> Non
     assert result.verified_parts == 1
     assert hostile_part.sha256 == digest("ff")
     assert hostile_part.byte_size == 1
+    assert hostile_manifest.sha256 == digest("aa")
+    assert hostile_manifest.byte_size == 1
+    assert hostile_manifest.namespace == "interactions"
+    assert hostile_manifest.parts == ()
 
 
 def test_manifest_verifier_accepts_hostile_bytes_subclass_without_length_hook() -> None:
