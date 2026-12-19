@@ -93,10 +93,6 @@ def _snapshot_manifest_mapping(
     observed_keys: list[str] = []
     if isinstance(value, dict):
         expected_size = dict.__len__(value)
-        if expected_size > len(allowed_fields):
-            raise PayloadChunkManifestError(
-                f"{label} exceeds the configured field-count limit"
-            )
         expected_entries: list[tuple[str, Any]] = []
         try:
             iterator = iter(dict.items(value))
@@ -136,12 +132,12 @@ def _snapshot_manifest_mapping(
                 key = next(iterator)
             except StopIteration:
                 break
+            if type(key) is not str or key not in allowed_fields or key in seen_keys:
+                raise PayloadChunkManifestError(invalid_message)
             if len(observed_keys) >= len(allowed_fields):
                 raise PayloadChunkManifestError(
                     f"{label} exceeds the configured field-count limit"
                 )
-            if type(key) is not str or key not in allowed_fields or key in seen_keys:
-                raise PayloadChunkManifestError(invalid_message)
             seen_keys.add(key)
             observed_keys.append(key)
     except PayloadChunkManifestError:
@@ -616,7 +612,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
         tuple[PayloadChunkManifestPart, tuple[Any, Any, Any, Any]]
     ] = []
 
-    def capture(value: object, index: int) -> None:
+    def capture(value: object) -> None:
         record, fields = _snapshot_manifest_part_record(value)
         snapshots.append(record)
         record_guards.append((value, fields))
@@ -630,7 +626,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
                 "payload manifest exceeds the maximum part-count bound"
             )
         for index in range(size):
-            capture(list.__getitem__(parts, index), index)
+            capture(list.__getitem__(parts, index))
     elif isinstance(parts, tuple):
         size = tuple.__len__(parts)
         if size == 0:
@@ -640,7 +636,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
                 "payload manifest exceeds the maximum part-count bound"
             )
         for index in range(size):
-            capture(tuple.__getitem__(parts, index), index)
+            capture(tuple.__getitem__(parts, index))
     else:
         try:
             iterator = iter(parts)
@@ -653,7 +649,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
                     raise PayloadChunkManifestError(
                         "payload manifest exceeds the maximum part-count bound"
                     )
-                capture(part, len(snapshots))
+                capture(part)
         except PayloadChunkManifestError:
             raise
         except Exception:
