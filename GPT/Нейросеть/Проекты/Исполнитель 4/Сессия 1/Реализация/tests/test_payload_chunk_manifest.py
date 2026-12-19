@@ -944,12 +944,19 @@ def test_payload_manifest_rejects_builtin_graph_mutation_from_custom_part_callba
 
     raw = v1_manifest()
     original_sha = raw["sha256"]
-    sibling = dict(raw["parts"][0])
-    sibling["path"] = payload_chunk_path(
-        "interactions",
-        digest("cd"),
-        FLAT_SHA256_V1,
-    )
+    first_digest = raw["parts"][0]["sha256"]
+    second_digest = digest("cd")
+    raw["parts"][0]["byte_size"] = 3
+    raw["byte_size"] = 7
+    sibling = {
+        "path": payload_chunk_path(
+            "interactions",
+            second_digest,
+            FLAT_SHA256_V1,
+        ),
+        "sha256": second_digest,
+        "byte_size": 4,
+    }
 
     part_backing = dict(raw["parts"][0])
 
