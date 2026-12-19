@@ -538,6 +538,7 @@ def _walk_tree(
                     item["min"],
                     item["max"],
                     item["count"],
+                    item.get("height"),
                 )
                 pending.append((
                     child,
