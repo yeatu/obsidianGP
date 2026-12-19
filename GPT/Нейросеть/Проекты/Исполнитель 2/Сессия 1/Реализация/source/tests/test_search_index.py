@@ -1380,3 +1380,74 @@ def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
     # Only the narrowest typed source span should survive as the identity hit.
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
+
+def test_related_structural_version_ids_builds_only_explicit_same_document_groups():
+    from sfra_search.db import _related_structural_version_ids
+
+    rows = [
+        {
+            "version_id": 1,
+            "source_path": "same.md",
+            "node_id": "parent",
+            "parent_node_id": None,
+            "heading_path_json": "[]",
+        },
+        {
+            "version_id": 2,
+            "source_path": "same.md",
+            "node_id": "identity",
+            "parent_node_id": "parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 3,
+            "source_path": "same.md",
+            "node_id": "specialty",
+            "parent_node_id": "parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 4,
+            "source_path": "other.md",
+            "node_id": "unrelated",
+            "parent_node_id": "parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 5,
+            "source_path": "same.md",
+            "node_id": "lonely",
+            "parent_node_id": None,
+            "heading_path_json": "[]",
+        },
+    ]
+
+    assert _related_structural_version_ids(rows) == {1, 2, 3}
+
+
+def test_related_structural_version_ids_uses_linear_row_reads_for_large_sibling_groups():
+    from sfra_search.db import _related_structural_version_ids
+
+    class CountingRow:
+        reads = 0
+
+        def __init__(self, version_id: int) -> None:
+            self.data = {
+                "version_id": version_id,
+                "source_path": "same.md",
+                "node_id": f"node-{version_id}",
+                "parent_node_id": "shared-parent",
+                "heading_path_json": "[]",
+            }
+
+        def __getitem__(self, key):
+            type(self).reads += 1
+            return self.data[key]
+
+    rows = [CountingRow(index) for index in range(5_000)]
+    CountingRow.reads = 0
+
+    selected = _related_structural_version_ids(rows)
+
+    assert selected == set(range(5_000))
+    assert CountingRow.reads == len(rows) * 5
