@@ -19,6 +19,7 @@ from .normalize import (
     build_morph_fts_query,
     extract_numbers,
     tokenize,
+    validate_search_limit,
     validate_search_request,
     _non_numeric_query_tokens,
 )
@@ -916,6 +917,7 @@ class SFRAIndex:
 
     def search_entity(self, name: str, limit: int = 20) -> dict[str, Any]:
         name = validate_search_request("", [name])[0]
+        limit = validate_search_limit(limit)
         conn = self._connect()
         try:
             entity_ids, resolutions = self._resolve_entity_names([name], conn)
@@ -971,7 +973,7 @@ class SFRAIndex:
         entities = validate_search_request(query, entities)
         if not query.strip() and not entities:
             raise ValueError("query or entities must be provided")
-        limit = max(1, min(int(limit), 500))
+        limit = validate_search_limit(limit)
         conn = self._connect()
         try:
             candidates: dict[int, dict[str, Any]] = {}
