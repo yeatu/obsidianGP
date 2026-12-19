@@ -43,6 +43,26 @@ from .entity_registry import (
     build_entity_registry,
 )
 
+def _builtin_reader_text(
+    value: Any,
+    label: str,
+    *,
+    maximum_length: int,
+    optional: bool = False,
+) -> str | None:
+    """Normalize caller strings without invoking subclass hooks or copying oversized input."""
+    if value is None and optional:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if str.__len__(value) > maximum_length:
+        raise ValueError(f"{label} exceeds the configured length limit")
+    normalized = str.__str__(value)
+    if any(ord(character) < 32 for character in str.__iter__(normalized)):
+        raise ValueError(f"{label} contains control characters")
+    return normalized
+
+
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_INTERACTION_RECORDS = 1000
@@ -1579,8 +1599,39 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Resolve an exact entity ID or label/alias without guessing across collisions."""
-        if not isinstance(identifier, str) or not identifier.strip():
+        identifier = _builtin_reader_text(
+            identifier,
+            "entity identifier",
+            maximum_length=512,
+        )
+        if not str.strip(identifier):
             raise ValueError("entity identifier is required")
+        entity_type = _builtin_reader_text(
+            entity_type,
+            "entity type filter",
+            maximum_length=64,
+            optional=True,
+        )
+        namespace = _builtin_reader_text(
+            namespace,
+            "entity namespace filter",
+            maximum_length=128,
+            optional=True,
+        )
+        language = _builtin_reader_text(
+            language,
+            "entity alias language filter",
+            maximum_length=35,
+            optional=True,
+        )
+        scope = _builtin_reader_text(
+            scope,
+            "entity alias scope filter",
+            maximum_length=256,
+            optional=True,
+        )
+        if language is not None:
+            language = str.lower(language)
         snapshot = self._entity_registry_snapshot(commit_sha)
         entities = snapshot["registry"]["entities"]
         if identifier.startswith("ent:"):
@@ -1637,10 +1688,25 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """List one-hop relation edges without recursively embedding related objects."""
-        if entity_id is not None and (
-            not isinstance(entity_id, str) or not re.fullmatch(r"ent:[0-9a-f]{64}", entity_id)
-        ):
+        entity_id = _builtin_reader_text(
+            entity_id,
+            "entity_id",
+            maximum_length=68,
+            optional=True,
+        )
+        if entity_id is not None and not re.fullmatch(r"ent:[0-9a-f]{64}", entity_id):
             raise ValueError("entity_id must be an exact stable entity ID")
+        relation_type = _builtin_reader_text(
+            relation_type,
+            "relation_type",
+            maximum_length=64,
+            optional=True,
+        )
+        direction = _builtin_reader_text(
+            direction,
+            "direction",
+            maximum_length=8,
+        )
         if direction not in {"both", "outgoing", "incoming"}:
             raise ValueError("direction must be both, outgoing or incoming")
         snapshot = self._entity_registry_snapshot(commit_sha)

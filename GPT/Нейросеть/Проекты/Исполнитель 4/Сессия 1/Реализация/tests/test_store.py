@@ -1977,6 +1977,171 @@ def test_v2_writer_does_not_mutate_branch_when_catalogue_schema_is_invalid():
 
 
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_bound_caller_controlled_record_mappings(monkeypatch, writer_version: str) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    base_record = sample_interaction()
+
+    class OversizedRecord(Mapping):
+        def __init__(self):
+            self.iterated_keys = []
+            self.read_keys = []
+
+        def __iter__(self):
+            for key in (*base_record.keys(), "overflow"):
+                self.iterated_keys.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return base_record[key] if key in base_record else "ignored"
+
+    record = OversizedRecord()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": record,
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-bounded-record-mapping",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+    }
+
+    with pytest.raises(ValueError, match="record exceeds the configured object member-count limit"):
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert record.iterated_keys == list(base_record)[:4]
+    assert record.read_keys == list(base_record)[:3]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_bound_caller_controlled_additional_object_mappings(monkeypatch, writer_version: str) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_MAPPING_ITEMS", 3)
+    payload = b"synthetic bounded mapping payload"
+    payload_digest = content_digest(payload).split(":", 1)[1]
+    paths = [
+        f"memory/v1/interactions/chunks/{payload_digest}.bin",
+        f"memory/v1/interactions/chunks/{'1' * 64}.bin",
+        f"memory/v1/interactions/chunks/{'2' * 64}.bin",
+        f"memory/v1/interactions/chunks/{'3' * 64}.bin",
+    ]
+
+    class OversizedAdditionalObjects(Mapping):
+        def __init__(self):
+            self.iterated_paths = []
+            self.read_paths = []
+
+        def __iter__(self):
+            for path in paths:
+                self.iterated_paths.append(path)
+                yield path
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, path):
+            self.read_paths.append(path)
+            return payload
+
+    additional = OversizedAdditionalObjects()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-bounded-additional-object-mapping",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional,
+    }
+
+    with pytest.raises(ValueError, match="additional objects exceeds the configured object member-count limit"):
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert additional.iterated_paths == paths[:4]
+    assert additional.read_paths == paths[:3]
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_reject_duplicate_serialized_additional_object_keys(writer_version: str) -> None:
+    from collections.abc import Mapping
+
+    class AdversarialPath(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    payload = b"synthetic duplicate-path payload"
+    digest = content_digest(payload).split(":", 1)[1]
+    path_text = f"memory/v1/interactions/chunks/{digest}.bin"
+    first = AdversarialPath(path_text)
+    second = AdversarialPath(path_text)
+
+    class DuplicatePathMapping(Mapping):
+        def __init__(self):
+            self.read_keys = []
+
+        def __iter__(self):
+            yield first
+            yield second
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return payload
+
+    additional = DuplicatePathMapping()
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": sample_interaction(),
+        "record_kind": "interaction_record",
+        "event_id": f"{writer_version}-duplicate-serialized-additional-paths",
+        "actor_type": "user",
+        "actor_id": "synthetic-test",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+        "additional_objects": additional,
+    }
+
+    with pytest.raises(ValueError, match="additional objects contains a non-string or duplicate key"):
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert additional.read_keys == [path_text]
+    assert type(additional.read_keys[0]) is str
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v2_writer_chunks_and_verifies_large_interaction_transcripts():
     port = make_v2_fake_port()
     record = sample_interaction("transcript-" + ("x" * 600_000))
@@ -1996,6 +2161,333 @@ def test_v2_writer_chunks_and_verifies_large_interaction_transcripts():
     assert len(restored) == manifest["byte_size"]
     assert content_digest(restored) == manifest["sha256"]
     assert json.loads(restored)[0]["content"] == record["entries"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_high_level_interaction_bounds_nested_mapping_before_value_lookup(
+    writer_name: str,
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    # Tune the shared budget so only three nested keys are read;
+    # the fourth must be rejected before its value is requested.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 22)
+
+    class GuardedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield from ("k0", "k1", "k2", "k3", "k4")
+
+        def __len__(self) -> int:
+            return 5
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            return "synthetic"
+
+    nested = GuardedMapping()
+    interaction = sample_interaction(content="")
+    interaction["entries"][0]["metadata"] = nested
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
+    original_head = port.head
+
+    if writer_name == "append_interaction_record":
+        with pytest.raises(ValueError, match="configured JSON item-count limit"):
+            MemoryStore(port).append_interaction_record(
+                interaction,
+                event_id="bounded-nested-mapping-v1",
+                actor_type="user",
+                actor_id="synthetic-test",
+                created_at=interaction["created_at"],
+            )
+    else:
+        with pytest.raises(
+            MemoryStoreError,
+            match="cannot be canonically serialized within the configured bounds",
+        ):
+            MemoryStore(port).append_interaction_record_v2(
+                interaction,
+                event_id="bounded-nested-mapping-v2",
+                actor_type="user",
+                actor_id="synthetic-test",
+                created_at=interaction["created_at"],
+            )
+
+    assert nested.reads == ["k0", "k1", "k2"]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_interaction_snapshots_list_and_dict_subclasses_without_overrides(
+    writer_name: str,
+) -> None:
+    class HostileEntry(dict):
+        def __iter__(self):
+            raise AssertionError("dict subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("dict subclass length override must not be invoked")
+
+        def items(self):
+            raise AssertionError("dict subclass items override must not be invoked")
+
+    class HostileEntries(list):
+        def __iter__(self):
+            raise AssertionError("list subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("list subclass length override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("list subclass item override must not be invoked")
+
+    interaction = sample_interaction(content="bounded subclass snapshot")
+    expected = dict(interaction["entries"][0])
+    interaction["entries"] = HostileEntries([HostileEntry(expected)])
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
+
+    if writer_name == "append_interaction_record":
+        result = MemoryStore(port).append_interaction_record(
+            interaction,
+            event_id="interaction-container-subclass-v1",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+    else:
+        result = MemoryStore(port).append_interaction_record_v2(
+            interaction,
+            event_id="interaction-container-subclass-v2",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"] == [expected]
+    assert port.commits == 1
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_artifact_payload", "append_artifact_payload_v2"],
+)
+def test_v1_v2_artifact_helpers_bound_nested_metadata_before_value_lookup(
+    writer_name: str,
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 17)
+
+    class GuardedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield from ("media_type", "k0", "k1", "k2", "k3")
+
+        def __len__(self) -> int:
+            return 5
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            return "application/octet-stream" if key == "media_type" else "synthetic"
+
+    metadata = GuardedMapping()
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": metadata,
+    }
+    port = FakeGitDataPort() if writer_name == "append_artifact_payload" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="configured JSON item-count limit"):
+        getattr(MemoryStore(port), writer_name)(
+            artifact,
+            b"synthetic-payload",
+            event_id=f"bounded-artifact-metadata-{writer_name}",
+            actor_type="system",
+            actor_id="synthetic-test",
+            created_at=artifact["created_at"],
+        )
+
+    assert metadata.reads == ["media_type", "k0", "k1"]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_store_bounded_mapping_copies_lookup_custom_values_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class HostileStringKey(str):
+        def __hash__(self):
+            raise AssertionError("string-subclass hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("string-subclass equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("string-subclass inequality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, key_text: str, value) -> None:
+            self.key = HostileStringKey(key_text)
+            self.value = value
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str, "custom Mapping lookup must receive a builtin key"
+            assert key == str.__str__(self.key)
+            self.lookups.append(key)
+            return self.value
+
+    top_level = HostileMapping("synthetic", "value")
+    assert store_module._copy_bounded_write_mapping(
+        top_level,
+        label="synthetic top-level mapping",
+    ) == {"synthetic": "value"}
+    assert top_level.lookups == ["synthetic"]
+    assert type(top_level.lookups[0]) is str
+
+    nested = HostileMapping("nested", "value")
+    assert store_module._copy_bounded_json_value(
+        {"metadata": nested},
+        label="synthetic nested JSON",
+    ) == {"metadata": {"nested": "value"}}
+    assert nested.lookups == ["nested"]
+    assert type(nested.lookups[0]) is str
+
+    path_text = "memory/v1/interactions/chunks/synthetic.bin"
+    additional = HostileMapping(path_text, b"synthetic-payload")
+    normalized = store_module._copy_bounded_additional_objects(additional)
+    assert normalized == {path_text: b"synthetic-payload"}
+    assert additional.lookups == [path_text]
+    assert type(additional.lookups[0]) is str
+
+def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
+    import sfra_memory.store as store_module
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("bytes subclass indexing override must not be invoked")
+
+        def __iter__(self):
+            raise AssertionError("bytes subclass iterator must not be invoked")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not be invoked")
+
+    class FalseNonEmptyBytes(bytes):
+        def __len__(self):
+            return 1
+
+        def __bool__(self):
+            return True
+
+    payload = b"bounded immutable chunk"
+    normalized = store_module._copy_bounded_additional_objects(
+        {"memory/v1/interactions/chunks/synthetic.bin": HostileBytes(payload)}
+    )
+    assert type(normalized["memory/v1/interactions/chunks/synthetic.bin"]) is bytes
+    assert normalized["memory/v1/interactions/chunks/synthetic.bin"] == payload
+
+    empty = store_module._copy_bounded_additional_objects(
+        {"memory/v1/interactions/chunks/empty.bin": FalseNonEmptyBytes(b"")}
+    )["memory/v1/interactions/chunks/empty.bin"]
+    assert type(empty) is bytes
+    assert bytes.__len__(empty) == 0
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_artifact_payload", "append_artifact_payload_v2"],
+)
+def test_v1_v2_artifact_helpers_snapshot_hostile_bytes_before_chunking(writer_name: str):
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not be invoked")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("bytes subclass indexing override must not be invoked")
+
+        def __iter__(self):
+            raise AssertionError("bytes subclass iterator must not be invoked")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not be invoked")
+
+    expected = b"synthetic immutable artifact payload for subclass snapshot"
+    payload = HostileBytes(expected)
+    artifact = {
+        "format": "sfra.computation-artifact.v1",
+        "schema_version": 1,
+        "artifact_kind": "b1_context_pack",
+        "created_at": "2026-12-09T12:00:00Z",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "B1", "version": "1.0", "schema_version": 1},
+        "payload": {"media_type": "application/octet-stream"},
+    }
+    port = FakeGitDataPort() if writer_name == "append_artifact_payload" else make_v2_fake_port()
+    result = getattr(MemoryStore(port), writer_name)(
+        artifact,
+        payload,
+        event_id=f"hostile-bytes-{writer_name}",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=artifact["created_at"],
+    )
+    snapshot = port.snapshots[result.commit_sha]
+    stored = json.loads(snapshot[result.object_path])
+    restored = b"".join(snapshot[part["path"]] for part in stored["payload"]["parts"])
+    assert restored == expected
+    assert all(type(snapshot[part["path"]]) is bytes for part in stored["payload"]["parts"])
 
 
 def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
@@ -2458,3 +2950,396 @@ def test_v2_high_level_interaction_normalizes_canonicalization_value_errors_befo
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_record_writers_reject_torn_nested_json_container_snapshots(
+    writer_version: str,
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        parent: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                parent["already_read"] = "after"
+                return "value"
+
+        parent["mutator"] = Mutator()
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        parent_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                parent_list[0] = "after"
+                return "value"
+
+        parent_list.append(Mutator())
+        parent = {"items": parent_list}
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = parent
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match=expected_message):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-torn-json-snapshot-{container_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-11T12:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_record_writers_reject_in_place_mutation_of_previously_copied_json_containers(
+    writer_version: str,
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        earlier: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier["already_read"] = "after"
+                return "value"
+
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        earlier_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier_list[0] = "after"
+                return "value"
+
+        earlier = earlier_list
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = {
+        "previously_copied": earlier,
+        "later_callback": Mutator(),
+    }
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match=expected_message):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-in-place-json-snapshot-{container_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-11T12:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+def test_record_writers_bound_revalidation_after_nested_mapping_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    earlier: dict[str, object] = {"already_read": "before"}
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "nested"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier.update({f"extra-{index}": "value" for index in range(4096)})
+            return "value"
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = {
+        "a_previously_copied": earlier,
+        "z_later_callback": Mutator(),
+    }
+    port = FakeGitDataPort()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="record mapping changed during JSON normalization"):
+        MemoryStore(port).append_record(
+            record,
+            record_kind="interaction_record",
+            event_id="v1-mapping-growth-snapshot",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["builtin-list-child", "custom-parent"],
+)
+def test_record_writers_reject_nested_builtin_graph_mutation(
+    writer_version: str,
+    mutation_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    if mutation_kind == "builtin-list-child":
+        untrusted = [MutatingMapping(), nested]
+    else:
+        class ParentMapping(Mapping):
+            def __len__(self):
+                return 2
+
+            def __iter__(self):
+                yield "a"
+                yield "b"
+
+            def __getitem__(self, key):
+                return nested if key == "a" else MutatingMapping()
+
+        untrusted = ParentMapping()
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = untrusted
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        ValueError,
+        match="record mapping changed during JSON normalization",
+    ):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-nested-builtin-graph-{mutation_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-19T00:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_record_writers_reject_deep_mutation_of_revisited_json_containers(
+    writer_version: str,
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                shared["value"] = "after"
+                return "mutation completed"
+
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                shared_list[0] = "after"
+                return "mutation completed"
+
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    parent = {
+        "first": shared if container_kind == "mapping" else shared_list,
+        "mutator": Mutator(),
+        "second": shared if container_kind == "mapping" else shared_list,
+    }
+    record = sample_interaction()
+    record["untrusted_metadata"] = parent
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match=expected_message):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-deep-torn-json-snapshot-{container_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-11T12:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> None:
+    from sfra_memory.store import (
+        _MAX_WRITE_JSON_DEPTH,
+        _copy_bounded_json_value,
+        _iter_canonical_json_bytes,
+    )
+
+    wrappers = (
+        ("mapping", lambda child: {"value": child}, {}),
+        ("list", lambda child: [child], []),
+        ("tuple", lambda child: (child,), ()),
+    )
+    for kind, wrap, empty in wrappers:
+        # The streaming serializer accepts 64 container levels (depth 0..63)
+        # and a scalar at depth 64. Preflight must accept the same shape.
+        accepted: object = "leaf"
+        for _ in range(_MAX_WRITE_JSON_DEPTH):
+            accepted = wrap(accepted)
+        normalized = _copy_bounded_json_value(
+            accepted,
+            label=f"{kind} depth-boundary value",
+        )
+        encoded = b"".join(_iter_canonical_json_bytes(normalized))
+        assert encoded
+
+        # Add a 65th container at depth 64. Even an empty deepest container
+        # must be rejected by both preflight and the streaming serializer.
+        rejected: object = empty
+        for _ in range(_MAX_WRITE_JSON_DEPTH):
+            rejected = wrap(rejected)
+        with pytest.raises(ValueError, match="configured JSON nesting limit"):
+            _copy_bounded_json_value(
+                rejected,
+                label=f"{kind} over-depth value",
+            )
+        with pytest.raises(
+            ValueError,
+            match="JSON nesting exceeds the configured streaming depth limit",
+        ):
+            list(_iter_canonical_json_bytes(rejected))
+
+
+@pytest.mark.parametrize("container_kind", ["list", "tuple"])
+def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+) -> None:
+    import tracemalloc
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    # Construct the caller-owned input before tracing. The test measures only
+    # temporary allocations made by the preflight when it rejects the input.
+    large_list = [None] * 300_000
+    oversized = large_list if container_kind == "list" else tuple(large_list)
+    del large_list
+    supplied = {"nested": oversized}
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        with pytest.raises(
+            ValueError,
+            match="configured JSON item-count limit",
+        ):
+            store_module._copy_bounded_json_value(
+                supplied,
+                label="oversized builtin sequence preflight",
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - baseline < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
