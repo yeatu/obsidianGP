@@ -159,6 +159,7 @@ def _copy_digest_map(
             nullable=not required_when_present,
         )
     return result
+@dataclass(frozen=True)
 class AuditProfile:
     """Immutable description of the exact audit work and resource bounds."""
 
