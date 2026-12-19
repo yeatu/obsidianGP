@@ -940,6 +940,15 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+        elif canonical_key == "value" and isinstance(item_value, Mapping):
+            # Interval-valued assignments use the same bounded start/end
+            # snapshot as query values. For facet-only retrieval, retain other
+            # structured values without interpreting or comparing them.
+            if normalize_values:
+                item_value = _normalize_facet_filter_value(
+                    item_value,
+                    f"{label} field 'value'",
+                )
         elif canonical_key == "value" and (
             normalize_values
             or item_value is None
@@ -948,8 +957,8 @@ def _snapshot_effective_facet_assignment(
         ):
             # Unrequested strings stay opaque for facet-only retrieval, while
             # numeric/null/bool scalars still pass JSON scalar validation
-            # (including the finite-float and integer-size checks). Structured
-            # values are normalized only when the query compares them.
+            # (including finite-float and integer-size checks). Structured
+            # values are copied only by the explicit interval branch above.
             item_value = _normalize_facet_filter_scalar(
                 item_value,
                 f"{label} field 'value'",
