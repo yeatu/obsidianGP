@@ -608,15 +608,31 @@ def _verify_current_root_anchors(
     )
     if catalogue_raw is not None:
         catalogue = _strict_json_object(catalogue_raw, "current candidate catalogue")
-        if catalogue.get("format") == "sfra.memory.catalogue.v2":
-            indexes = catalogue.get("catalogue_indexes")
+        if (
+            type(catalogue.get("format")) is not str
+            or catalogue.get("format") != "sfra.memory.catalogue.v2"
+            or type(catalogue.get("schema_version")) is not int
+            or catalogue.get("schema_version") != 2
+            or type(catalogue.get("generation")) is not int
+            or catalogue.get("generation") < 0
+            or catalogue.get("branch") != MEMORY_BRANCH
+            or catalogue.get("root") != "memory/v1"
+        ):
+            raise HistoricalIndexAuditError(
+                "current candidate catalogue format, version or identity is unsupported or malformed"
+            )
+        indexes = catalogue.get("catalogue_indexes")
             if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
                 raise HistoricalIndexAuditError(
                     "current candidate catalogue does not reference all four family roots"
                 )
             for family in CATALOGUE_FAMILIES:
                 pointer = indexes.get(family)
-                if not isinstance(pointer, Mapping):
+                if not isinstance(pointer, Mapping) or set(pointer) != {
+                    "count",
+                    "path",
+                    "sha256",
+                }:
                     raise HistoricalIndexAuditError(
                         f"current catalogue pointer for {family} is malformed"
                     )
