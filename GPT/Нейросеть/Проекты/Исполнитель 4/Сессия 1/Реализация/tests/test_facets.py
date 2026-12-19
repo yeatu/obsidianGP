@@ -3621,3 +3621,107 @@ def test_public_taxonomy_validation_and_assignment_use_one_builtin_snapshot(
 
     assert SwitchingTaxonomy.facets_reads == 1
 
+
+def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions() -> None:
+    import copy
+    from collections.abc import Mapping
+    from sfra_memory.facet_engine import validate_assignment_taxonomy_lineage
+
+    sha1 = "sha256:" + "1" * 64
+    sha2 = "sha256:" + "2" * 64
+    sha3 = "sha256:" + "3" * 64
+    taxonomy_v1 = taxonomy(status="active")
+    taxonomy_v2 = copy.deepcopy(taxonomy_v1)
+    taxonomy_v2.update(
+        {
+            "version": 2,
+            "status": "active",
+            "parent_taxonomy": {
+                "taxonomy_id": "demo",
+                "version": 1,
+                "sha256": sha1,
+            },
+        }
+    )
+    taxonomy_v3 = copy.deepcopy(taxonomy_v2)
+    taxonomy_v3.update(
+        {
+            "version": 3,
+            "status": "review",
+            "parent_taxonomy": {
+                "taxonomy_id": "demo",
+                "version": 2,
+                "sha256": sha2,
+            },
+        }
+    )
+    v1_source = copy.deepcopy(taxonomy_v1)
+    v2_source = copy.deepcopy(taxonomy_v2)
+    v3_source = copy.deepcopy(taxonomy_v3)
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing):
+            self.backing = backing
+
+        def __iter__(self):
+            return iter(tuple(self.backing))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return self.backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run")
+
+    predecessor = HostileMapping(
+        {"taxonomy": HostileMapping({
+            "taxonomy_id": "demo",
+            "version": 1,
+            "taxonomy_sha256": sha1,
+        })}
+    )
+    successor = HostileMapping(
+        {
+            "facet_id": "subject",
+            "value": "person",
+            "taxonomy": HostileMapping({
+                "taxonomy_id": "demo",
+                "version": 3,
+                "taxonomy_sha256": sha3,
+            }),
+        }
+    )
+    loader_calls = []
+
+    def load_taxonomy_snapshot(taxonomy_id, version, digest):
+        loader_calls.append((taxonomy_id, version, digest))
+        if version == 1:
+            # This callback runs only after current_taxonomy has been
+            # snapshotted. Its mutation must not change the in-flight proof.
+            v3_source["status"] = "retired"
+            return HostileMapping(v1_source)
+        if version == 2:
+            # Mutate an already-loaded source after its detached snapshot was
+            # taken. The version-1 object must be reused from the local cache.
+            v1_source["facets"][0]["definition"] = "tampered after snapshot"
+            return HostileMapping(v2_source)
+        raise AssertionError("unexpected taxonomy version lookup")
+
+    result = validate_assignment_taxonomy_lineage(
+        predecessor,
+        successor,
+        HostileMapping(v3_source),
+        current_taxonomy_sha256=sha3,
+        load_taxonomy_snapshot=load_taxonomy_snapshot,
+    )
+
+    assert result is True
+    assert loader_calls == [
+        ("demo", 1, sha1),
+        ("demo", 2, sha2),
+    ]
+    assert v3_source["status"] == "retired"
+    assert v1_source["facets"][0]["definition"] == "tampered after snapshot"
