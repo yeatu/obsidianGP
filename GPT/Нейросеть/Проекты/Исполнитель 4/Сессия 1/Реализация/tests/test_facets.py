@@ -3322,3 +3322,56 @@ def test_taxonomy_facets_are_not_reread_after_validation(entrypoint: str) -> Non
         assert result == [candidate]
 
     assert SwitchingTaxonomy.facets_reads == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["validate", "assignment"])
+def test_public_taxonomy_validation_and_assignment_use_one_builtin_snapshot(
+    entrypoint: str,
+) -> None:
+    from collections.abc import Mapping
+
+    backing = taxonomy()
+    valid_facets = backing["facets"]
+    poisoned_facets = [
+        {
+            **valid_facets[0],
+            "value_type": "unsupported",
+            "values": [],
+        },
+        valid_facets[1],
+    ]
+
+    class SwitchingTaxonomy(Mapping):
+        facets_reads = 0
+
+        def __iter__(self):
+            return iter(backing)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            if key == "facets":
+                type(self).facets_reads += 1
+                return (
+                    valid_facets
+                    if type(self).facets_reads == 1
+                    else poisoned_facets
+                )
+            return backing[key]
+
+    supplied = SwitchingTaxonomy()
+    if entrypoint == "validate":
+        validate_taxonomy(supplied)
+    else:
+        with pytest.raises(
+            FacetValidationError,
+            match="assignment value is not in the controlled vocabulary",
+        ):
+            validate_facet_assignment(
+                assignment(value="not-in-the-controlled-vocabulary"),
+                supplied,
+            )
+
+    assert SwitchingTaxonomy.facets_reads == 1
+
