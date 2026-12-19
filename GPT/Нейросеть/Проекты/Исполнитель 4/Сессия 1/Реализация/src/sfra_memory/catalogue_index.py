@@ -1090,12 +1090,20 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         raise CatalogueIndexError("cursor token is malformed") from None
 
+    # Canonicalization can reject valid UTF-8 JSON that contains values outside
+    # the SFRA canonical JSON contract (for example decomposed Unicode or NaN).
+    # Normalize those failures to the public cursor error type.
+    try:
+        canonical_value = canonical_json_bytes(value)
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise CatalogueIndexError("cursor token is malformed") from None
+
     # Require one canonical base64url representation and canonical UTF-8 JSON.
     # This prevents alternate encodings and hidden extension fields in cursors.
     if (
         base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != token
         or not isinstance(value, dict)
-        or canonical_json_bytes(value) != raw
+        or canonical_value != raw
         or set(value) != {
             "format",
             "memory_commit_sha",

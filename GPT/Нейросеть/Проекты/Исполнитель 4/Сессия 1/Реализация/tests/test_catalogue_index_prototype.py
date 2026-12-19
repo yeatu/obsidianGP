@@ -455,6 +455,42 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
 
 
 
+def test_cursor_normalizes_canonical_json_failures_to_catalogue_index_error() -> None:
+    import base64
+    import json
+    from sfra_memory.catalogue_index import (
+        CatalogueIndexError,
+        FORMAT_CURSOR,
+        decode_cursor,
+    )
+
+    value = {
+        "extension": "e\\u0301",
+        "format": FORMAT_CURSOR,
+        "memory_commit_sha": "a" * 40,
+        "next_sequence": 7,
+        "root_sha256": "sha256:" + "b" * 64,
+        "schema_version": 2,
+    }
+    # This is syntactically valid, compact, sorted UTF-8 JSON, but it contains
+    # decomposed Unicode and therefore cannot be represented as SFRA canonical
+    # JSON. decode_cursor must not leak CanonicalizationError to its caller.
+    raw = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    with pytest.raises(CatalogueIndexError, match="cursor token is malformed"):
+        decode_cursor(
+            token,
+            expected_commit_sha="a" * 40,
+            expected_root_sha="sha256:" + "b" * 64,
+        )
+
+
 def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions() -> None:
     commit_sha = "a" * 40
     root_sha = "sha256:" + "b" * 64
