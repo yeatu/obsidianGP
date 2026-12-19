@@ -206,6 +206,153 @@ def test_filter_uses_confirmed_assignments_and_supports_hierarchy_and_exclusion(
 
 
 
+def test_facet_filter_rejects_oversized_query_string_before_builtin_copy() -> None:
+    import tracemalloc
+
+    class OversizedText(str):
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+    oversized = OversizedText("x" * 4_000_000)
+    candidate = {
+        "id": "bounded-query-scalar",
+        "facet_assignments": [assignment()],
+    }
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(ValueError, match="configured scalar length limit"):
+            filter_candidates_by_facets(
+                [candidate],
+                [{"facet_id": "subject", "value": oversized}],
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_facet_filter_rejects_oversized_assignment_string_before_builtin_copy() -> None:
+    import tracemalloc
+
+    class OversizedText(str):
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+    oversized = OversizedText("x" * 4_000_000)
+    candidate_assignment = assignment()
+    candidate_assignment["facet_id"] = oversized
+    candidate = {
+        "id": "bounded-candidate-assignment",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(ValueError, match="configured length limit"):
+            filter_candidates_by_facets(
+                [candidate],
+                [{"facet_id": "subject"}],
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_facet_filter_rejects_oversized_integer_before_builtin_copy() -> None:
+    import tracemalloc
+
+    class OversizedInteger(int):
+        def __int__(self):
+            raise AssertionError("caller-defined integer conversion must not run")
+
+    oversized = OversizedInteger(1 << 32_000_000)
+    candidate = {
+        "id": "bounded-query-integer",
+        "facet_assignments": [assignment(value=7)],
+    }
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(ValueError, match="configured integer digit limit"):
+            filter_candidates_by_facets(
+                [candidate],
+                [{"facet_id": "subject", "value": oversized}],
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_facet_only_filter_does_not_copy_or_compare_unrequested_large_values() -> None:
+    class HostileLargeValue(str):
+        def __eq__(self, other):
+            raise AssertionError("unrequested facet value equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("unrequested facet value inequality must not run")
+
+    candidate = {
+        "id": "large-value-not-requested",
+        "facet_assignments": [
+            assignment(value=HostileLargeValue("x" * 4_000_000)),
+        ],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+    ) == [candidate]
+
+
+def test_facet_filter_rejects_oversized_control_set_string_before_copy() -> None:
+    class OversizedText(str):
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+    oversized = OversizedText("x" * 4_000_000)
+    with pytest.raises(ValueError, match="contains an oversized string"):
+        filter_candidates_by_facets(
+            [],
+            [],
+            validated_successor_assignment_ids=(oversized,),
+        )
+
+
+def test_facet_filter_rejects_oversized_candidate_field_key_before_copy() -> None:
+    class OversizedKey(str):
+        def __str__(self):
+            raise AssertionError("caller-defined key conversion must not run")
+
+    oversized = OversizedKey("x" * 4_000_000)
+    candidate = {
+        oversized: "not-needed",
+        "facet_assignments": [assignment()],
+    }
+    with pytest.raises(ValueError, match="oversized field key"):
+        filter_candidates_by_facets([candidate], [])
+
+
 def test_facet_filter_normalizes_inconsistent_custom_query_mappings() -> None:
     from collections.abc import Mapping
 
