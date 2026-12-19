@@ -794,3 +794,217 @@ def test_manifest_verifier_rejects_valid_looking_string_subclasses_before_reads(
                 forged,
                 read_part=lambda _part: pytest.fail("untrusted part metadata must fail before reads"),
             )
+
+def test_payload_manifest_snapshots_custom_outer_and_part_mappings_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    raw_part = raw["parts"][0]
+
+    class GuardedMapping(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return iter(dict.keys(self.backing))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+        def keys(self):
+            raise AssertionError("caller Mapping.keys must not be trusted")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not be trusted")
+
+        def items(self):
+            raise AssertionError("caller Mapping.items must not be trusted")
+
+    part = GuardedMapping(raw_part)
+    raw["parts"] = [part]
+    manifest = GuardedMapping(raw)
+
+    parsed = parse_payload_chunk_manifest(manifest, namespace="interactions")
+
+    assert parsed.version == 1
+    assert parsed.parts[0].path == raw_part["path"]
+    assert manifest.iterations == 2
+    assert part.iterations == 2
+    assert manifest.lookups == list(raw) * 2
+    assert part.lookups == list(raw_part) * 2
+    assert all(type(key) is str for key in manifest.lookups + part.lookups)
+
+
+def test_payload_manifest_rejects_unbounded_outer_mapping_before_value_lookup() -> None:
+    from collections.abc import Mapping
+
+    allowed = list(v1_manifest())
+    allowed.extend(("format", "schema_version"))
+
+    class UnboundedManifest(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for key in (*allowed, "extra"):
+                self.reads += 1
+                yield key
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("manifest values must not be read after overflow is proven")
+
+    manifest = UnboundedManifest()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest exceeds the configured field-count limit",
+    ):
+        parse_payload_chunk_manifest(manifest, namespace="interactions")
+
+    assert manifest.reads == len(allowed) + 1
+    assert manifest.lookups == 0
+
+
+def test_payload_manifest_rejects_unbounded_part_mapping_before_value_lookup() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    backing = raw["parts"][0]
+
+    class UnboundedPart(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for key in (*backing, "path_scheme"):
+                self.reads += 1
+                yield key
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("part values must not be read after overflow is proven")
+
+    part = UnboundedPart()
+    raw["parts"] = [part]
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part 0 exceeds the configured field-count limit",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    assert part.reads == len(backing) + 1
+    assert part.lookups == 0
+
+
+def test_payload_manifest_uses_builtin_dict_storage_for_container_subclasses() -> None:
+    class HostileDict(dict):
+        def __iter__(self):
+            raise AssertionError("dict subclass iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("dict subclass length override must not run")
+
+        def keys(self):
+            raise AssertionError("dict subclass keys must not run")
+
+        def items(self):
+            raise AssertionError("dict subclass items override must not run")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("dict subclass get must not run")
+
+    raw = v1_manifest()
+    raw["parts"] = [HostileDict(raw["parts"][0])]
+    manifest = HostileDict(raw)
+
+    parsed = parse_payload_chunk_manifest(manifest, namespace="interactions")
+
+    assert parsed.version == 1
+    assert parsed.parts[0].sha256 == raw["parts"][0]["sha256"]
+
+
+def test_payload_manifest_rejects_builtin_graph_mutation_from_custom_part_callback() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    original_sha = raw["sha256"]
+    sibling = dict(raw["parts"][0])
+    sibling["path"] = payload_chunk_path(
+        "interactions",
+        digest("cd"),
+        FLAT_SHA256_V1,
+    )
+
+    class MutatingPart(Mapping):
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            # Mutate both an already-snapshotted outer dict and a sibling
+            # builtin part dict after their preflight snapshots were captured.
+            raw["sha256"] = digest("ee")
+            sibling["path"] = "memory/v1/interactions/chunks/forged.bin"
+            return {
+                "path": raw["parts"][0]["path"],
+                "sha256": raw["parts"][0]["sha256"],
+                "byte_size": raw["parts"][0]["byte_size"],
+            }[key]
+
+    raw["parts"] = [MutatingPart(), sibling]
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    assert raw["sha256"] == digest("ee")
+    assert original_sha != raw["sha256"]
+
+
+def test_payload_manifest_rejects_parts_list_mutation_from_custom_part_callback() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    parts = raw["parts"]
+
+    class MutatingPart(Mapping):
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            parts.append(dict(parts[0]))
+            return dict.__getitem__(raw["parts"][0], key)
+
+    raw["parts"] = [MutatingPart()]
+    parts = raw["parts"]
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest parts changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+
