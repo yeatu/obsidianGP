@@ -87,9 +87,17 @@ def _read_bounded_rejection_text(path: Path) -> str:
         if (
             stat.S_ISLNK(named.st_mode)
             or not stat.S_ISREG(named.st_mode)
-            or metadata_signature(named) != metadata_signature(opened)
+            or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
         ):
             raise InboxPlanError("rejection record must be a regular file")
+        if named.st_size <= 0 or named.st_size > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+        if named.st_size != opened.st_size:
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            )
 
         raw = bytearray()
         while len(raw) <= _MAX_REJECTION_BYTES:
