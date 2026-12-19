@@ -998,3 +998,172 @@ def test_entity_registry_preflights_oversized_string_subclasses_before_copy() ->
     # input is rejected before NFKC/case-fold creates another large string.
     alias_peak = peak_for(lambda: registry_module.alias_candidates({}, oversized))
     assert alias_peak < 1_000_000
+
+def test_alias_candidates_snapshots_hostile_entity_mapping_and_filter_strings() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import alias_candidates, build_entity_registry
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("alias lookup string hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("alias lookup string equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("alias lookup string inequality override must not run")
+
+        def lower(self):
+            raise AssertionError("alias language lower override must not run")
+
+    class HostileEntities(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileString(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/hostile-alias-map",
+        "Synthetic Person",
+        [{"value": "Synthetic Alias", "kind": "alternate", "language": "en"}],
+    )
+    registry = build_entity_registry([record])
+    hostile = HostileEntities(registry["entities"])
+    matches = alias_candidates(
+        hostile,
+        HostileString("Synthetic Alias"),
+        entity_type=HostileString("person"),
+        namespace=HostileString("sfra"),
+        language=HostileString("EN"),
+    )
+
+    assert len(matches) == 1
+    assert matches[0]["record_id"] == record["record_id"]
+    assert hostile.lookups
+    assert all(type(key) is str for key in hostile.lookups)
+
+
+def test_alias_candidates_rejects_entity_mapping_over_count_after_bounded_snapshot(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    monkeypatch.setattr(entity_module, "_MAX_ENTITIES", 1)
+    first = _entity_record("sfra", "person", "fixture/person/alias-limit-1", "First")
+    second = _entity_record("sfra", "person", "fixture/person/alias-limit-2", "Second")
+
+    class UnderreportedEntities(Mapping):
+        def __iter__(self):
+            yield first["body"]["entity"]["entity_id"]
+            yield second["body"]["entity"]["entity_id"]
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            if key == first["body"]["entity"]["entity_id"]:
+                return first
+            if key == second["body"]["entity"]["entity_id"]:
+                return second
+            raise KeyError(key)
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="entity count limit",
+    ):
+        entity_module.alias_candidates(
+            UnderreportedEntities(),
+            "First",
+        )
+
+
+def test_alias_candidates_applies_item_budget_per_entity_record(monkeypatch) -> None:
+    from sfra_memory.entity_registry import alias_candidates, build_entity_registry
+    import sfra_memory.entity_registry as entity_module
+
+    first_aliases = [
+        {"value": f"First Alias {index}", "kind": "alternate", "language": "en"}
+        for index in range(30)
+    ]
+    second_aliases = [
+        {"value": f"Second Alias {index}", "kind": "alternate", "language": "en"}
+        for index in range(30)
+    ]
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-budget-1",
+        "First Person",
+        first_aliases,
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-budget-2",
+        "Second Person",
+        second_aliases,
+    )
+    registry = build_entity_registry([first, second])
+    monkeypatch.setattr(entity_module, "_MAX_REGISTRY_JSON_ITEMS", 200)
+
+    matches = alias_candidates(registry["entities"], "First Alias 7")
+    assert len(matches) == 1
+    assert matches[0]["record_id"] == first["record_id"]
+
+
+
+def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import alias_candidates
+
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-map-torn-first",
+        "First Person",
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-map-torn-second",
+        "Second Person",
+    )
+    second_id = second["body"]["entity"]["entity_id"]
+    entities = {
+        first["body"]["entity"]["entity_id"]: first,
+        second_id: second,
+    }
+    replacement = dict(second)
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            entities[second_id] = replacement
+            return "captured"
+
+    first["body"]["metadata"] = Mutator()
+    first["record_id"] = logical_record_id(first, "record_id")
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        alias_candidates(entities, "First Person")
+
