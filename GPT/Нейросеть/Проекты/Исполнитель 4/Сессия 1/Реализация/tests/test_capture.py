@@ -1514,3 +1514,60 @@ def test_bounded_capture_json_rejects_late_in_place_mutation_of_copied_container
             label="capture snapshot regression",
             maximum_bytes=4096,
         )
+
+
+
+@pytest.mark.parametrize("mutation_target", ["batch", "pair"])
+def test_preview_artifact_batch_rejects_later_item_replacement_during_earlier_preview(
+    mutation_target: str,
+) -> None:
+    from collections.abc import Mapping
+
+    payload = b"synthetic batch payload"
+
+    def make_request(request_id: str) -> dict[str, object]:
+        return build_computation_artifact_request(
+            request_id=request_id,
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1.0.0"},
+            payload_bytes=payload,
+            media_type="application/octet-stream",
+        )
+
+    original_second = (make_request("batch-second-original"), payload)
+    replacement_second = (make_request("batch-second-replacement"), payload)
+    mutable_pair = list(original_second)
+    batch: list[object] = [
+        None,
+        mutable_pair if mutation_target == "pair" else original_second,
+    ]
+
+    class MutatingRequest(Mapping):
+        def __init__(self, data):
+            self.data = data
+            self.mutated = False
+
+        def __iter__(self):
+            return iter(self.data)
+
+        def __len__(self):
+            return len(self.data)
+
+        def __getitem__(self, key):
+            if not self.mutated:
+                self.mutated = True
+                if mutation_target == "batch":
+                    batch[1] = replacement_second
+                else:
+                    mutable_pair[0] = replacement_second[0]
+            return self.data[key]
+
+    first = (
+        MutatingRequest(make_request("batch-first")),
+        payload,
+    )
+    batch[0] = first
+
+    with pytest.raises(CaptureError, match="artifact batch (item )?changed during preview"):
+        preview_computation_artifact_batch(batch)
