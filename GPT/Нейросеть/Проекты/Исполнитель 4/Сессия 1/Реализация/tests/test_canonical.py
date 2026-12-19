@@ -288,15 +288,13 @@ def test_canonical_json_normalizes_float_subclasses_before_encoding() -> None:
 
 
 def test_canonical_json_accounts_for_object_and_array_separators() -> None:
-    import sfra_memory.canonical as canonical_module
-
     assert canonical_json_bytes({
         "quote": '"',
         "slash": "\\",
         "control": "\\n",
         "array": [1, 2, 3],
     }) == (
-        b'{"array":[1,2,3],"control":"\\\\n","quote":"\\\\\\"","slash":"\\\\\\\\"}'
+        b'{"array":[1,2,3],"control":"\\\\n","quote":"\\"","slash":"\\\\"}'
     )
 
 
