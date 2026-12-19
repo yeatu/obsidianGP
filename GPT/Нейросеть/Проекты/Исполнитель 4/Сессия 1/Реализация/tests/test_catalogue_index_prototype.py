@@ -1586,9 +1586,13 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
                 fanout=2,
             )
     else:
+        membership_values = sorted(values)
         at_limit = PersistentBPlusTree.bulk_load(
             "membership",
-            [(values[0], values[0]), (values[1], values[1])],
+            [
+                (membership_values[0], membership_values[0]),
+                (membership_values[1], membership_values[1]),
+            ],
             leaf_capacity=1,
             fanout=2,
         )
@@ -1597,9 +1601,9 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
             PersistentBPlusTree.bulk_load(
                 "membership",
                 [
-                    (values[0], values[0]),
-                    (values[1], values[1]),
-                    (values[2], values[2]),
+                    (membership_values[0], membership_values[0]),
+                    (membership_values[1], membership_values[1]),
+                    (membership_values[2], membership_values[2]),
                 ],
                 leaf_capacity=1,
                 fanout=2,
