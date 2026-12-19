@@ -48,7 +48,16 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _read_bounded_rejection_text(path: Path) -> str:
-    """Read one rejection record with a hard descriptor-level byte ceiling."""
+    """Read one rejection record with a hard byte ceiling and stable file identity."""
+    def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (
+            value.st_dev,
+            value.st_ino,
+            value.st_mode,
+            value.st_size,
+            value.st_mtime_ns,
+            value.st_ctime_ns,
+        )
     if path.is_symlink() or not path.is_file():
         raise InboxPlanError("rejection record must be a regular file")
 
@@ -78,7 +87,7 @@ def _read_bounded_rejection_text(path: Path) -> str:
         if (
             stat.S_ISLNK(named.st_mode)
             or not stat.S_ISREG(named.st_mode)
-            or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+            or metadata_signature(named) != metadata_signature(opened)
         ):
             raise InboxPlanError("rejection record must be a regular file")
 
@@ -95,6 +104,28 @@ def _read_bounded_rejection_text(path: Path) -> str:
         if not raw or len(raw) > _MAX_REJECTION_BYTES:
             raise InboxPlanError(
                 "rejection record size is outside the configured limit"
+            )
+
+        # A writer may modify the same inode while this descriptor is being
+        # read. Recheck both the open descriptor and the current path before
+        # decoding; the planner must never accept a mixed-time rejection
+        # snapshot even when the replacement has the same byte length.
+        try:
+            opened_after = os.fstat(descriptor)
+            named_after = path.lstat()
+        except OSError:
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            ) from None
+        if (
+            not stat.S_ISREG(named_after.st_mode)
+            or stat.S_ISLNK(named_after.st_mode)
+            or metadata_signature(opened_after) != metadata_signature(opened)
+            or metadata_signature(named_after) != metadata_signature(opened)
+            or len(raw) != opened.st_size
+        ):
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
             )
         try:
             return bytes(raw).decode("utf-8")
