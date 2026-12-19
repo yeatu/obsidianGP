@@ -343,7 +343,7 @@ def _walk_tree(
 ) -> int:
     """Validate every node under one retained root and record disk-backed reachability."""
     pending: list[
-        tuple[NodeRef, bool, bool, int, tuple[NodeRef, ...] | None]
+        tuple[NodeRef, bool, bool, int, tuple[str, ...] | None]
     ] = [(tree.root, True, False, 0, None)]
     tree.nodes.clear()
     tree.refs.clear()
@@ -374,29 +374,28 @@ def _walk_tree(
             if row is None or row[1] != 1 or not children:
                 raise HistoricalIndexAuditError("historical B+ traversal lost an active node")
             child_heights: list[int] = []
-            for child in children:
+            for child_sha in children:
                 child_row = connection.execute(
                     """
-                    SELECT descriptor, state, subtree_height
+                    SELECT state, subtree_height
                     FROM reachable_nodes
                     WHERE namespace = ? AND kind = ? AND digest = ?
                     """,
                     (
                         namespace,
                         tree.kind,
-                        child.sha256,
+                        child_sha,
                     ),
                 ).fetchone()
                 if (
                     child_row is None
-                    or bytes(child_row[0]) != canonical_json_bytes(child.as_json())
-                    or child_row[1] != 2
-                    or type(child_row[2]) is not int
+                    or child_row[0] != 2
+                    or type(child_row[1]) is not int
                 ):
                     raise HistoricalIndexAuditError(
                         "historical B+ traversal lost a completed child node"
                     )
-                child_heights.append(child_row[2])
+                child_heights.append(child_row[1])
             if any(height != child_heights[0] for height in child_heights[1:]):
                 raise HistoricalIndexAuditError(
                     "historical B+ tree leaves are not at a uniform depth"
@@ -476,7 +475,7 @@ def _walk_tree(
                 NodeRef(item["sha256"], item["min"], item["max"], item["count"])
                 for item in node["children"]
             )
-            pending.append((ref, is_root, True, depth, child_refs))
+            pending.append((ref, is_root, True, depth, tuple(child.sha256 for child in child_refs)))
             for child in reversed(child_refs):
                 pending.append((child, False, False, depth + 1, None))
         else:
