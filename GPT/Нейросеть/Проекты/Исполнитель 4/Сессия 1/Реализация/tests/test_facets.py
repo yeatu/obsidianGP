@@ -2046,3 +2046,94 @@ def test_facet_filter_reads_custom_candidate_with_builtin_field_key() -> None:
     result = filter_candidates_by_facets([candidate], [])
     assert len(result) == 1
     assert result[0] is candidate
+
+
+def test_facet_filter_snapshots_assignment_facet_and_value_as_builtin_strings() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined assignment string hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined assignment string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined assignment string inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined assignment stringification must not run")
+
+    candidate_assignment = assignment(
+        state="confirmed",
+        facet_id=HostileString("subject"),
+        value=HostileString("person"),
+    )
+    candidate = {
+        "id": "hostile-assignment-scalars",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=taxonomy(),
+    ) == [candidate]
+
+
+def test_facet_filter_snapshots_custom_assignment_taxonomy_mapping_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+
+    backing = {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "taxonomy_sha256": None,
+    }
+
+    class TaxonomyMapping(Mapping):
+        def __iter__(self):
+            yield from backing
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            assert key in backing
+            return backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping get must not run")
+
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["taxonomy"] = TaxonomyMapping()
+    candidate = {
+        "id": "custom-taxonomy-mapping",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=taxonomy(),
+    ) == [candidate]
+
+
+@pytest.mark.parametrize("bad_facet_id", [None, "", 7])
+def test_facet_filter_rejects_missing_or_invalid_assignment_facet_identity(
+    bad_facet_id,
+) -> None:
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["facet_id"] = bad_facet_id
+    candidate = {
+        "id": "invalid-assignment-facet-id",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] field 'facet_id' must be a non-empty string",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject"}],
+            taxonomy=taxonomy(),
+        )
