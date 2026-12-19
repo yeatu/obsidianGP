@@ -35,6 +35,23 @@ MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
 # Hard cap for every root-to-leaf descent: 64 edges / at most 65 node levels.
 MAX_INDEX_TREE_HEIGHT = 64
+_MAX_CURSOR_TOKEN_CHARS = 512
+_MAX_CURSOR_JSON_BYTES = (_MAX_CURSOR_TOKEN_CHARS // 4) * 3
+_CURSOR_FIXED_JSON_BYTES = len(
+    canonical_json_bytes(
+        {
+            "format": FORMAT_CURSOR,
+            "memory_commit_sha": "0" * 40,
+            "next_sequence": 0,
+            "root_sha256": "sha256:" + "0" * 64,
+            "schema_version": 2,
+        }
+    )
+)
+_MAX_CURSOR_SEQUENCE_DIGITS = (
+    _MAX_CURSOR_JSON_BYTES - _CURSOR_FIXED_JSON_BYTES + 1
+)
+_MAX_CURSOR_SEQUENCE_VALUE = 10 ** _MAX_CURSOR_SEQUENCE_DIGITS - 1
 
 
 class CatalogueIndexError(ValueError):
@@ -45,18 +62,20 @@ def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
-def _validate_ref(value: str) -> None:
-    if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
+def _validate_ref(value: str) -> str:
+    if not isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
-
-
+    normalized = str.__str__(value)
+    if not SHA256_REF_RE.fullmatch(normalized):
+        raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
+    return normalized
 def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
     """Return the canonical path for one catalogue node.
 
     New nodes use 256 one-byte SHA-256 prefix shards. Flat paths remain
     readable for immutable roots written before sharding.
     """
-    _validate_ref(digest)
+    digest = _validate_ref(digest)
     if type(sharded) is not bool:
         raise CatalogueIndexError("catalogue index node path mode must be boolean")
     hex_digest = digest.split(":", 1)[1]
@@ -593,9 +612,8 @@ class PersistentBPlusTree:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
             raise CatalogueIndexError("append is supported only by the ordered index")
-        _validate_ref(value)
+        value = _validate_ref(value)
         return self.insert(self.root.count, value)
-
     def _planned_root(
         self,
         key: int | str,
@@ -625,19 +643,19 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("ordered index keys must be non-negative integer sequences")
             if key > self.root.count:
                 raise CatalogueIndexError("ordered index append would create a sequence gap")
-            _validate_ref(value)
+            value = _validate_ref(value)
         elif self.kind == "membership":
             if not isinstance(key, str):
                 raise CatalogueIndexError("membership index keys must be strings")
-            _validate_ref(key)
-            _validate_ref(value)
+            key = _validate_ref(key)
+            value = _validate_ref(value)
             if key != value:
                 raise CatalogueIndexError("membership index key and value must be the same digest")
         else:
             if not isinstance(key, str):
                 raise CatalogueIndexError("mapping index keys must be SHA-256 references")
-            _validate_ref(key)
-            _validate_ref(value)
+            key = _validate_ref(key)
+            value = _validate_ref(value)
         before = self.root.sha256
         owns_transaction = self._transaction_created is None
         if owns_transaction:
@@ -660,7 +678,7 @@ class PersistentBPlusTree:
                     "ordered index keys must be non-negative integer sequences"
                 )
         else:
-            _validate_ref(key)
+            key = _validate_ref(key)
 
         ref = self.root
         depth = 0
@@ -812,19 +830,19 @@ class PersistentBPlusTree:
                 if key != expected_sequence:
                     raise CatalogueIndexError("ordered bulk-load sequences must be contiguous from zero")
                 expected_sequence += 1
-                _validate_ref(value)
+                value = _validate_ref(value)
             elif kind == "membership":
                 if not isinstance(key, str):
                     raise CatalogueIndexError("membership index keys must be strings")
-                _validate_ref(key)
-                _validate_ref(value)
+                key = _validate_ref(key)
+                value = _validate_ref(value)
                 if key != value:
                     raise CatalogueIndexError("membership index key and value must be the same digest")
             else:
                 if not isinstance(key, str):
                     raise CatalogueIndexError("mapping index keys must be SHA-256 references")
-                _validate_ref(key)
-                _validate_ref(value)
+                key = _validate_ref(key)
+                value = _validate_ref(value)
             if seen and key <= previous:
                 raise CatalogueIndexError("bulk-load keys must be strictly increasing and unique")
             seen = True
@@ -879,7 +897,7 @@ class PersistentBPlusTree:
             height += 1
     def validate(self, root_sha: str | None = None) -> NodeRef:
         """Verify hashes, node envelopes, ordering, ranges, fanout, and counts."""
-        root_hash = self.root.sha256 if root_sha is None else root_sha
+        root_hash = self.root.sha256 if root_sha is None else _validate_ref(root_sha)
         root_ref = self.refs.get(root_hash)
         if root_ref is None:
             raise CatalogueIndexError("requested index root is missing")
@@ -982,7 +1000,7 @@ class PersistentBPlusTree:
         pending = (
             [(self.root.sha256, 0)]
             if roots is None
-            else [(root, 0) for root in roots]
+            else [(_validate_ref(root), 0) for root in roots]
         )
         reachable: set[str] = set()
         while pending:
@@ -1088,7 +1106,7 @@ class CatalogueIndexPair:
         return paths
 
     def append(self, digest: str) -> bool:
-        _validate_ref(digest)
+        digest = _validate_ref(digest)
         if self.membership.get(digest) is not None:
             return False
 
@@ -1167,34 +1185,44 @@ def build_catalogue_indexes(
     """Build the append-order and uniqueness indexes for synthetic SHA refs."""
     if not isinstance(digests, Sequence):
         raise CatalogueIndexError("digests must be a finite sequence")
-    if any(not isinstance(item, str) or not SHA256_REF_RE.fullmatch(item) for item in digests):
-        raise CatalogueIndexError("catalogue contains an invalid object SHA-256 reference")
-    if len(set(digests)) != len(digests):
+    normalized_digests = [_validate_ref(item) for item in digests]
+    if len(set(normalized_digests)) != len(normalized_digests):
         raise CatalogueIndexError("catalogue contains duplicate object SHA-256 references")
 
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
-        ((sequence, digest) for sequence, digest in enumerate(digests)),
+        ((sequence, digest) for sequence, digest in enumerate(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
     membership = PersistentBPlusTree.bulk_load(
         "membership",
-        ((digest, digest) for digest in sorted(digests)),
+        ((digest, digest) for digest in sorted(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
     index = CatalogueIndexPair(ordered, membership)
     return ordered, membership, index.root_descriptor()
-
-
 def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if not isinstance(commit_sha, str) or str.__len__(commit_sha) != 40:
         raise CatalogueIndexError("cursor commit SHA is invalid")
-    if not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha):
+    if not isinstance(root_sha, str) or str.__len__(root_sha) != 71:
+        raise CatalogueIndexError("cursor root SHA is invalid")
+    # Check fixed lengths through builtin descriptors before copying any
+    # caller-owned str subclass, then normalize before regex or JSON work.
+    commit_sha = str.__str__(commit_sha)
+    root_sha = str.__str__(root_sha)
+    if not GIT_SHA_RE.fullmatch(commit_sha):
+        raise CatalogueIndexError("cursor commit SHA is invalid")
+    if not SHA256_REF_RE.fullmatch(root_sha):
         raise CatalogueIndexError("cursor root SHA is invalid")
     if type(next_sequence) is not int or next_sequence < 0:
         raise CatalogueIndexError("cursor sequence is invalid")
+    # Reject huge sequence integers without materializing their decimal form.
+    if next_sequence > _MAX_CURSOR_SEQUENCE_VALUE:
+        raise CatalogueIndexError(
+            "cursor sequence exceeds the configured token payload limit"
+        )
     payload = canonical_json_bytes(
         {
             "format": FORMAT_CURSOR,
@@ -1204,16 +1232,30 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
             "schema_version": 2,
         }
     )
-    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-
-
+    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    if len(token) > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
+    return token
 def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
-    if not isinstance(expected_commit_sha, str) or not GIT_SHA_RE.fullmatch(expected_commit_sha):
+    if not isinstance(expected_commit_sha, str) or str.__len__(expected_commit_sha) != 40:
         raise CatalogueIndexError("expected cursor commit SHA is invalid")
-    if not isinstance(expected_root_sha, str) or not SHA256_REF_RE.fullmatch(expected_root_sha):
+    if not isinstance(expected_root_sha, str) or str.__len__(expected_root_sha) != 71:
         raise CatalogueIndexError("expected cursor root SHA is invalid")
-    if not isinstance(token, str) or not token:
+    if not isinstance(token, str):
         raise CatalogueIndexError("cursor token is empty")
+    token_length = str.__len__(token)
+    if token_length == 0:
+        raise CatalogueIndexError("cursor token is empty")
+    if token_length > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
+    expected_commit_sha = str.__str__(expected_commit_sha)
+    expected_root_sha = str.__str__(expected_root_sha)
+    token = str.__str__(token)
+    if not GIT_SHA_RE.fullmatch(expected_commit_sha):
+        raise CatalogueIndexError("expected cursor commit SHA is invalid")
+    if not SHA256_REF_RE.fullmatch(expected_root_sha):
+        raise CatalogueIndexError("expected cursor root SHA is invalid")
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -1229,12 +1271,15 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         raise CatalogueIndexError("cursor token is malformed") from None
 
-    # Require one canonical base64url representation and canonical UTF-8 JSON.
-    # This prevents alternate encodings and hidden extension fields in cursors.
+    try:
+        canonical_value = canonical_json_bytes(value)
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise CatalogueIndexError("cursor token is malformed") from None
+
     if (
         base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != token
         or not isinstance(value, dict)
-        or canonical_json_bytes(value) != raw
+        or canonical_value != raw
         or set(value) != {
             "format",
             "memory_commit_sha",
@@ -1243,6 +1288,7 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
             "schema_version",
         }
         or value.get("format") != FORMAT_CURSOR
+        or type(value.get("schema_version")) is not int
         or value.get("schema_version") != 2
         or value.get("memory_commit_sha") != expected_commit_sha
         or value.get("root_sha256") != expected_root_sha
@@ -1251,8 +1297,6 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     ):
         raise CatalogueIndexError("cursor does not belong to the exact memory commit and index root")
     return value["next_sequence"]
-
-
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -1567,7 +1611,7 @@ class PersistentCatalogueIndexReader:
                 return
     def contains(self, digest: str) -> bool:
         """Check membership by following one root-to-leaf path at the pinned commit."""
-        _validate_ref(digest)
+        digest = _validate_ref(digest)
         ref = self.membership_root
         is_root = True
         depth = 0
