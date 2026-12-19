@@ -2185,3 +2185,229 @@ def test_v3_high_level_interaction_normalizes_canonicalization_value_errors_befo
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_direct_append_rejects_nested_builtin_graph_mutation_before_commit() -> None:
+    from collections.abc import Mapping
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    record["untrusted_metadata"] = [MutatingMapping(), nested]
+    original_head = port.head
+    original_commits = port.commits
+    original_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="record mapping changed during JSON normalization",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-nested-builtin-graph-mutation",
+                record,
+                chunks,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == original_commits
+    assert len(port.snapshots) == original_snapshots
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_v3_direct_record_append_rejects_torn_nested_json_container_snapshots(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        parent: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                parent["already_read"] = "after"
+                return "value"
+
+        parent["mutator"] = Mutator()
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        parent_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                parent_list[0] = "after"
+                return "value"
+
+        parent_list.append(Mutator())
+        parent = {"items": parent_list}
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    record = sample_interaction(content="bounded torn-snapshot regression")
+    record["untrusted_metadata"] = parent
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match=expected_message):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id=f"store-v3-torn-json-snapshot-{container_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_v3_direct_record_append_rejects_in_place_mutation_of_previously_copied_containers(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        earlier: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier["already_read"] = "after"
+                return "value"
+
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        earlier_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier_list[0] = "after"
+                return "value"
+
+        earlier = earlier_list
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    record = sample_interaction(content="bounded in-place torn-snapshot regression")
+    record["untrusted_metadata"] = {
+        "previously_copied": earlier,
+        "later_callback": Mutator(),
+    }
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match=expected_message):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id=f"store-v3-in-place-json-snapshot-{container_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_containers(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                shared["value"] = "after"
+                return "mutation completed"
+
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                shared_list[0] = "after"
+                return "mutation completed"
+
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    parent = {
+        "first": shared if container_kind == "mapping" else shared_list,
+        "mutator": Mutator(),
+        "second": shared if container_kind == "mapping" else shared_list,
+    }
+    record = sample_interaction(content="deep torn JSON snapshot regression")
+    record["untrusted_metadata"] = parent
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match=expected_message):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id=f"store-v3-deep-torn-json-snapshot-{container_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
