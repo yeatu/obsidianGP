@@ -1108,10 +1108,29 @@ def test_historical_audit_allows_legacy_snapshot_without_current_catalogue() -> 
     assert report.orphan_node_count == 0
 
 
+def _new_historical_walk_connection() -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        """
+        CREATE TABLE reachable_nodes (
+            namespace TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            descriptor BLOB NOT NULL,
+            state INTEGER NOT NULL,
+            subtree_height INTEGER,
+            PRIMARY KEY(namespace, kind, digest)
+        ) WITHOUT ROWID
+        """
+    )
+    return connection
+
+
 def _run_historical_tree_walk(
     tree: PersistentBPlusTree,
     *,
     monkeypatch: pytest.MonkeyPatch,
+    connection: sqlite3.Connection | None = None,
 ) -> None:
     saved_nodes = dict(tree.nodes)
     original_load = tree._load
@@ -1123,19 +1142,9 @@ def _run_historical_tree_walk(
         return original_load(ref)
 
     monkeypatch.setattr(tree, "_load", load_saved_node)
-    connection = sqlite3.connect(":memory:")
-    connection.execute(
-        """
-        CREATE TABLE reachable_nodes (
-            namespace TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            digest TEXT NOT NULL,
-            descriptor BLOB NOT NULL,
-            state INTEGER NOT NULL,
-            PRIMARY KEY(namespace, kind, digest)
-        ) WITHOUT ROWID
-        """
-    )
+    owns_connection = connection is None
+    if connection is None:
+        connection = _new_historical_walk_connection()
     try:
         historical_index_audit._walk_tree(
             connection,
@@ -1145,7 +1154,8 @@ def _run_historical_tree_walk(
             max_reachable_nodes=128,
         )
     finally:
-        connection.close()
+        if owns_connection:
+            connection.close()
 
 
 def test_historical_tree_walk_rejects_excessive_depth_before_loading_child(
@@ -1190,3 +1200,45 @@ def test_historical_tree_walk_rejects_nonuniform_leaf_depth(
         match="historical B\+ tree leaves are not at a uniform depth",
     ):
         _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+
+def test_historical_tree_walk_checks_cached_subtree_height_in_each_retained_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    shared_leaf = first._store_leaf([(0, "sha256:" + "0" * 64)])
+    first_other_leaf = first._store_leaf([(1, "sha256:" + "1" * 64)])
+    first.root = first._store_internal([shared_leaf, first_other_leaf])
+
+    connection = _new_historical_walk_connection()
+    try:
+        _run_historical_tree_walk(
+            first,
+            monkeypatch=monkeypatch,
+            connection=connection,
+        )
+
+        second = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+        second.nodes[shared_leaf.sha256] = first.nodes[shared_leaf.sha256]
+        second.refs[shared_leaf.sha256] = shared_leaf
+        deeper_branch = second._store_internal([
+            second._store_leaf([(1, "sha256:" + "1" * 64)]),
+            second._store_leaf([(2, "sha256:" + "2" * 64)]),
+        ])
+        second.root = second._store_internal([shared_leaf, deeper_branch])
+
+        # The shared leaf was already inventoried as a completed node at
+        # relative height zero. Its absolute depth in this second root must
+        # still be compared with the leaves below the newly visited branch.
+        with pytest.raises(
+            HistoricalIndexAuditError,
+            match=r"historical B\+ tree leaves are not at a uniform depth",
+        ):
+            _run_historical_tree_walk(
+                second,
+                monkeypatch=monkeypatch,
+                connection=connection,
+            )
+    finally:
+        connection.close()
