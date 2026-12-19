@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import Iterator
 
@@ -1105,3 +1106,87 @@ def test_historical_audit_allows_legacy_snapshot_without_current_catalogue() -> 
     assert report.commit_sha == PINNED_COMMIT
     assert report.root_descriptor_count > 0
     assert report.orphan_node_count == 0
+
+
+def _run_historical_tree_walk(
+    tree: PersistentBPlusTree,
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_nodes = dict(tree.nodes)
+    original_load = tree._load
+
+    def load_saved_node(ref):
+        raw = saved_nodes.get(ref.sha256)
+        if raw is not None:
+            tree.nodes[ref.sha256] = raw
+        return original_load(ref)
+
+    monkeypatch.setattr(tree, "_load", load_saved_node)
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        """
+        CREATE TABLE reachable_nodes (
+            namespace TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            descriptor BLOB NOT NULL,
+            state INTEGER NOT NULL,
+            PRIMARY KEY(namespace, kind, digest)
+        ) WITHOUT ROWID
+        """
+    )
+    try:
+        historical_index_audit._walk_tree(
+            connection,
+            "catalogue",
+            tree,
+            max_pending_nodes=64,
+            max_reachable_nodes=128,
+        )
+    finally:
+        connection.close()
+
+
+def test_historical_tree_walk_rejects_excessive_depth_before_loading_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    left = tree._store_internal([
+        tree._store_leaf([(0, "sha256:" + "0" * 64)]),
+        tree._store_leaf([(1, "sha256:" + "1" * 64)]),
+    ])
+    right = tree._store_internal([
+        tree._store_leaf([(2, "sha256:" + "2" * 64)]),
+        tree._store_leaf([(3, "sha256:" + "3" * 64)]),
+    ])
+    tree.root = tree._store_internal([left, right])
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_HISTORICAL_INDEX_TREE_HEIGHT",
+        1,
+    )
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical B\+ traversal exceeded its configured tree-height limit",
+    ):
+        _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+def test_historical_tree_walk_rejects_nonuniform_leaf_depth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    shallow = tree._store_leaf([(0, "sha256:" + "0" * 64)])
+    deep = tree._store_internal([
+        tree._store_leaf([(1, "sha256:" + "1" * 64)]),
+        tree._store_leaf([(2, "sha256:" + "2" * 64)]),
+    ])
+    tree.root = tree._store_internal([shallow, deep])
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical B\+ tree leaves are not at a uniform depth",
+    ):
+        _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
