@@ -715,35 +715,61 @@ def preview_computation_artifact_batch(
     """Validate a bounded set of computation artifacts without writing or networking."""
     if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
         raise CaptureError("artifacts must be a sequence")
-    try:
-        # Bypass list/tuple subclass iteration hooks. For other Sequence
-        # implementations, iteration is bounded below and never trusts __len__.
-        if isinstance(artifacts, list):
-            iterator = iter(list.__iter__(artifacts))
-        elif isinstance(artifacts, tuple):
-            iterator = iter(tuple.__iter__(artifacts))
-        else:
-            iterator = iter(artifacts)
-    except Exception:
-        raise CaptureError("artifact batch could not be enumerated safely") from None
 
-    reports: list[dict[str, Any]] = []
-    request_ids: set[str] = set()
-    total_payload_bytes = 0
-    counts: dict[str, int] = {}
-    for index in range(101):
+    original_list = artifacts if isinstance(artifacts, list) else None
+    batch_items: list[Any] = []
+    if original_list is not None:
+        # Snapshot builtin list inputs before any request Mapping can execute
+        # caller code. Do not iterate the live list while previewing its items.
+        initial_size = list.__len__(original_list)
+        if not 1 <= initial_size <= 100:
+            raise CaptureError("artifact batch must contain between 1 and 100 items")
+        for index in range(initial_size):
+            if list.__len__(original_list) != initial_size:
+                raise CaptureError("artifact batch changed during preview")
+            batch_items.append(list.__getitem__(original_list, index))
+        if (
+            list.__len__(original_list) != initial_size
+            or any(
+                list.__getitem__(original_list, index) is not item
+                for index, item in enumerate(batch_items)
+            )
+        ):
+            raise CaptureError("artifact batch changed during preview")
+    elif isinstance(artifacts, tuple):
+        initial_size = tuple.__len__(artifacts)
+        if not 1 <= initial_size <= 100:
+            raise CaptureError("artifact batch must contain between 1 and 100 items")
+        batch_items = [
+            tuple.__getitem__(artifacts, index)
+            for index in range(initial_size)
+        ]
+    else:
+        # Other Sequence implementations may lie about __len__. Drain their
+        # iterator once, with a single bounded look-ahead, before invoking any
+        # request Mapping supplied by the caller.
         try:
-            item = next(iterator)
-        except StopIteration:
-            break
+            iterator = iter(artifacts)
         except Exception:
             raise CaptureError("artifact batch could not be enumerated safely") from None
-
-        if index >= 100:
+        for index in range(101):
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise CaptureError("artifact batch could not be enumerated safely") from None
+            if index >= 100:
+                raise CaptureError("artifact batch must contain between 1 and 100 items")
+            batch_items.append(item)
+        if not batch_items:
             raise CaptureError("artifact batch must contain between 1 and 100 items")
 
-        # Do not call caller-overridden __len__ or __iter__ on tuple/list
-        # subclasses supplied as batch members.
+    # Snapshot pair lists as well: a request callback for an earlier item must
+    # not be able to replace the request or payload of a later item in-place.
+    entries: list[tuple[Any, bytes]] = []
+    pair_snapshots: list[tuple[list[Any], Any, Any]] = []
+    for index, item in enumerate(batch_items):
         if isinstance(item, tuple):
             if tuple.__len__(item) != 2:
                 raise CaptureError(
@@ -758,13 +784,20 @@ def preview_computation_artifact_batch(
                 )
             request = list.__getitem__(item, 0)
             payload = list.__getitem__(item, 1)
+            pair_snapshots.append((item, request, payload))
         else:
             raise CaptureError(
                 f"artifact batch item {index} must contain a request and payload"
             )
-
         if type(payload) is not bytes or not payload:
             raise CaptureError("payload_bytes must be non-empty bytes")
+        entries.append((request, payload))
+
+    reports: list[dict[str, Any]] = []
+    request_ids: set[str] = set()
+    total_payload_bytes = 0
+    counts: dict[str, int] = {}
+    for request, payload in entries:
         payload_size = bytes.__len__(payload)
         if payload_size > MAX_PAYLOAD_BYTES:
             raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -780,6 +813,22 @@ def preview_computation_artifact_batch(
         total_payload_bytes += payload_size
         artifact_kind = report["artifact_kind"]
         counts[artifact_kind] = counts.get(artifact_kind, 0) + 1
+
+    if original_list is not None and (
+        list.__len__(original_list) != len(batch_items)
+        or any(
+            list.__getitem__(original_list, index) is not item
+            for index, item in enumerate(batch_items)
+        )
+    ):
+        raise CaptureError("artifact batch changed during preview")
+    if any(
+        list.__len__(pair) != 2
+        or list.__getitem__(pair, 0) is not request
+        or list.__getitem__(pair, 1) is not payload
+        for pair, request, payload in pair_snapshots
+    ):
+        raise CaptureError("artifact batch item changed during preview")
 
     if not reports:
         raise CaptureError("artifact batch must contain between 1 and 100 items")
@@ -800,6 +849,7 @@ def preview_computation_artifact_batch(
         "inbox_modified": False,
         "network_accessed": False,
     }
+
 def _capture_stat_signature(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return (
         info.st_dev,
