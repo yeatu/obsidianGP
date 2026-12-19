@@ -273,6 +273,7 @@ def _validate_taxonomy_snapshot(taxonomy: Mapping[str, Any]) -> dict[str, Any]:
     facet_parents: dict[str, str | None] = {}
     global_values: set[str] = set()
     total_values = 0
+    normalized_facets: list[dict[str, Any]] = []
     for index, raw in enumerate(raw_facets):
         facet = _snapshot_taxonomy_mapping(
             raw,
@@ -365,6 +366,7 @@ def _validate_taxonomy_snapshot(taxonomy: Mapping[str, Any]) -> dict[str, Any]:
             raise FacetValidationError("taxonomy values exceed the configured total item-count limit")
         local_values: dict[str, Mapping[str, Any]] = {}
         value_parents: dict[str, str | None] = {}
+        normalized_values: list[dict[str, Any]] = []
         for value_index, raw_value in enumerate(raw_values):
             item = _snapshot_taxonomy_mapping(
                 raw_value,
@@ -390,6 +392,8 @@ def _validate_taxonomy_snapshot(taxonomy: Mapping[str, Any]) -> dict[str, Any]:
             item["value_id"] = value_id
             item["parent_value_id"] = parent_value
             value_parents[value_id] = parent_value
+            normalized_values.append(item)
+        facet["values"] = normalized_values
         if value_type == "controlled" and not local_values:
             raise FacetValidationError(f"controlled facet {facet_id} has no values")
         for value_id, parent_value in value_parents.items():
@@ -409,7 +413,9 @@ def _validate_taxonomy_snapshot(taxonomy: Mapping[str, Any]) -> dict[str, Any]:
         )
         facet["facet_id"] = facet_id
         facet["parent_id"] = parent_id
+        facet["applies_to"] = list(facet["applies_to"])
         facet_parents[facet_id] = parent_id
+        normalized_facets.append(facet)
 
     for facet_id, parent in facet_parents.items():
         if parent is not None and (
