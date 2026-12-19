@@ -73,6 +73,179 @@ class PayloadChunkVerificationResult:
     verified_parts: int
 
 
+def _snapshot_manifest_mapping(
+    value: object,
+    *,
+    allowed_fields: frozenset[str],
+    label: str,
+    invalid_message: str,
+    mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]], str]],
+) -> dict[str, Any]:
+    """Copy a bounded manifest Mapping without trusting keys(), len(), get() or items()."""
+    if not isinstance(value, Mapping):
+        raise PayloadChunkManifestError(invalid_message)
+
+    copied: dict[str, Any] = {}
+    observed_keys: list[str] = []
+    if isinstance(value, dict):
+        expected_size = dict.__len__(value)
+        if expected_size > len(allowed_fields):
+            raise PayloadChunkManifestError(
+                f"{label} exceeds the configured field-count limit"
+            )
+        expected_entries: list[tuple[str, Any]] = []
+        try:
+            iterator = iter(dict.items(value))
+            while True:
+                try:
+                    key, item = next(iterator)
+                except StopIteration:
+                    break
+                if type(key) is not str or key not in allowed_fields or key in copied:
+                    raise PayloadChunkManifestError(invalid_message)
+                observed_keys.append(key)
+                copied[key] = item
+                expected_entries.append((key, item))
+        except PayloadChunkManifestError:
+            raise
+        except Exception:
+            raise PayloadChunkManifestError(
+                f"{label} could not be enumerated safely"
+            ) from None
+        if (
+            dict.__len__(value) != expected_size
+            or len(observed_keys) != expected_size
+        ):
+            raise PayloadChunkManifestError(
+                f"{label} changed during snapshot"
+            )
+        mapping_guards.append((value, expected_size, expected_entries, label))
+        return copied
+
+    # Custom Mappings are traversed directly and bounded by the fixed schema.
+    # Never call caller-controlled keys(), items(), len(), get() or contains.
+    try:
+        iterator = iter(value)
+        while True:
+            try:
+                key = next(iterator)
+            except StopIteration:
+                break
+            if len(observed_keys) >= len(allowed_fields):
+                raise PayloadChunkManifestError(
+                    f"{label} exceeds the configured field-count limit"
+                )
+            if type(key) is not str or key not in allowed_fields or key in copied:
+                raise PayloadChunkManifestError(invalid_message)
+            observed_keys.append(key)
+    except PayloadChunkManifestError:
+        raise
+    except Exception:
+        raise PayloadChunkManifestError(
+            f"{label} could not be enumerated safely"
+        ) from None
+
+    try:
+        for key in observed_keys:
+            copied[key] = value[key]
+        # Verify the same ordered key inventory and the value identities
+        # immediately. Later nested callbacks only consume this detached copy.
+        final_keys: list[str] = []
+        iterator = iter(value)
+        while True:
+            try:
+                key = next(iterator)
+            except StopIteration:
+                break
+            if len(final_keys) >= len(allowed_fields):
+                raise PayloadChunkManifestError(
+                    f"{label} changed during snapshot"
+                )
+            if type(key) is not str or key not in allowed_fields or key in final_keys:
+                raise PayloadChunkManifestError(
+                    f"{label} changed during snapshot"
+                )
+            final_keys.append(key)
+        if final_keys != observed_keys:
+            raise PayloadChunkManifestError(
+                f"{label} changed during snapshot"
+            )
+        for key in observed_keys:
+            if value[key] is not copied[key]:
+                raise PayloadChunkManifestError(
+                    f"{label} changed during snapshot"
+                )
+    except PayloadChunkManifestError:
+        raise
+    except Exception:
+        raise PayloadChunkManifestError(
+            f"{label} could not be snapshotted safely"
+        ) from None
+    return copied
+
+
+def _snapshot_manifest_parts(
+    value: object,
+    *,
+    max_parts: int,
+    list_guards: list[tuple[list[Any], list[Any]]],
+) -> list[Any]:
+    """Copy a JSON parts array using builtin list storage accessors."""
+    if not isinstance(value, list):
+        raise PayloadChunkManifestError(
+            "payload manifest is invalid or outside configured bounds"
+        )
+    size = list.__len__(value)
+    if size < 1 or size > max_parts:
+        raise PayloadChunkManifestError(
+            "payload manifest is invalid or outside configured bounds"
+        )
+    snapshot = [list.__getitem__(value, index) for index in range(size)]
+    list_guards.append((value, snapshot))
+    return snapshot
+
+
+def _verify_manifest_builtin_snapshots(
+    mapping_guards: list[
+        tuple[dict[Any, Any], int, list[tuple[str, Any]], str]
+    ],
+    list_guards: list[tuple[list[Any], list[Any]]],
+) -> None:
+    """Revalidate builtin source containers after every custom Mapping callback."""
+    for original, expected_size, expected_entries, label in mapping_guards:
+        if dict.__len__(original) != expected_size:
+            raise PayloadChunkManifestError(
+                f"{label} changed during snapshot"
+            )
+        try:
+            for key, expected_value in expected_entries:
+                if dict.__getitem__(original, key) is not expected_value:
+                    raise PayloadChunkManifestError(
+                        f"{label} changed during snapshot"
+                    )
+        except PayloadChunkManifestError:
+            raise
+        except Exception:
+            raise PayloadChunkManifestError(
+                f"{label} changed during snapshot"
+            ) from None
+        if dict.__len__(original) != expected_size:
+            raise PayloadChunkManifestError(
+                f"{label} changed during snapshot"
+            )
+
+    for original, expected_items in list_guards:
+        if list.__len__(original) != len(expected_items):
+            raise PayloadChunkManifestError(
+                "payload manifest parts changed during snapshot"
+            )
+        for index, expected_item in enumerate(expected_items):
+            if list.__getitem__(original, index) is not expected_item:
+                raise PayloadChunkManifestError(
+                    "payload manifest parts changed during snapshot"
+                )
+
+
 def parse_payload_chunk_manifest(
     manifest: Mapping[str, Any],
     *,
@@ -82,20 +255,9 @@ def parse_payload_chunk_manifest(
     max_part_bytes: int = MAX_BLOB_BYTES,
     max_parts: int = MAX_PAYLOAD_MANIFEST_PARTS,
 ) -> PayloadChunkManifest:
-    """Validate a legacy v1 or explicit v2 manifest without reading chunk bytes.
-
-    V1 manifests have no version marker and every part is implicitly the flat
-    SHA-256 path scheme. V2 manifests require the exact format identifier and
-    integer schema version 2; every part must declare its own path scheme.
-    Mixed v2 flat/sharded parts are accepted because each path is independently
-    re-derived from its namespace, digest and declared scheme.
-    """
+    """Validate a legacy v1 or explicit v2 manifest without reading chunk bytes."""
     if type(namespace) is not str or namespace not in PAYLOAD_CHUNK_NAMESPACES:
         raise PayloadChunkManifestError("payload manifest namespace is unsupported")
-    if not isinstance(manifest, Mapping):
-        raise PayloadChunkManifestError("payload manifest must be a mapping")
-    if any(type(key) is not str for key in manifest.keys()):
-        raise PayloadChunkManifestError("payload manifest field names must be built-in strings")
     if expected_media_type is not None and type(expected_media_type) is not str:
         raise PayloadChunkManifestError("expected payload media type must be a built-in string")
     if (
@@ -114,13 +276,26 @@ def parse_payload_chunk_manifest(
     ):
         raise PayloadChunkManifestError("payload manifest validation limits cannot exceed the hard contract ceilings")
 
-    has_version_marker = "format" in manifest or "schema_version" in manifest
+    mapping_guards: list[
+        tuple[dict[Any, Any], int, list[tuple[str, Any]], str]
+    ] = []
+    list_guards: list[tuple[list[Any], list[Any]]] = []
+    manifest_fields = _V1_FIELDS | _V2_FIELDS
+    raw_manifest = _snapshot_manifest_mapping(
+        manifest,
+        allowed_fields=manifest_fields,
+        label="payload manifest",
+        invalid_message="payload manifest contains missing or unknown fields",
+        mapping_guards=mapping_guards,
+    )
+
+    has_version_marker = "format" in raw_manifest or "schema_version" in raw_manifest
     if has_version_marker:
         if (
-            type(manifest.get("format")) is not str
-            or manifest.get("format") != PAYLOAD_CHUNK_MANIFEST_V2_FORMAT
-            or type(manifest.get("schema_version")) is not int
-            or manifest.get("schema_version") != 2
+            type(raw_manifest.get("format")) is not str
+            or raw_manifest.get("format") != PAYLOAD_CHUNK_MANIFEST_V2_FORMAT
+            or type(raw_manifest.get("schema_version")) is not int
+            or raw_manifest.get("schema_version") != 2
         ):
             raise PayloadChunkManifestError("payload manifest version marker is unsupported or inconsistent")
         version = 2
@@ -131,13 +306,17 @@ def parse_payload_chunk_manifest(
         expected_fields = _V1_FIELDS
         expected_part_fields = _V1_PART_FIELDS
 
-    if set(manifest.keys()) != expected_fields:
+    if set(raw_manifest) != expected_fields:
         raise PayloadChunkManifestError("payload manifest contains missing or unknown fields")
 
-    media_type = manifest.get("media_type")
-    total_digest = manifest.get("sha256")
-    total_size = manifest.get("byte_size")
-    parts = manifest.get("parts")
+    media_type = raw_manifest["media_type"]
+    total_digest = raw_manifest["sha256"]
+    total_size = raw_manifest["byte_size"]
+    raw_parts = _snapshot_manifest_parts(
+        raw_manifest["parts"],
+        max_parts=max_parts,
+        list_guards=list_guards,
+    )
     if (
         type(media_type) is not str
         or not media_type.strip()
@@ -146,26 +325,57 @@ def parse_payload_chunk_manifest(
         or _SHA256_REF_RE.fullmatch(total_digest) is None
         or type(total_size) is not int
         or not 1 <= total_size <= max_total_bytes
-        or not isinstance(parts, list)
-        or not parts
-        or len(parts) > max_parts
     ):
         raise PayloadChunkManifestError("payload manifest is invalid or outside configured bounds")
+
+    # Snapshot all builtin part dictionaries before invoking any custom
+    # Mapping lookup. A hostile custom part may mutate the outer manifest,
+    # parts list, or a sibling builtin part during its own value reads.
+    raw_part_snapshots: list[dict[str, Any] | None] = [None] * len(raw_parts)
+    for index, part in enumerate(raw_parts):
+        if not isinstance(part, Mapping):
+            raise PayloadChunkManifestError("payload chunk part contains missing or unknown fields")
+        if isinstance(part, dict):
+            raw_part_snapshots[index] = _snapshot_manifest_mapping(
+                part,
+                allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
+                label=f"payload chunk part {index}",
+                invalid_message="payload chunk part contains missing or unknown fields",
+                mapping_guards=mapping_guards,
+            )
+
+    # Only after builtin graph capture is complete do custom Mapping callbacks
+    # run. Reuse a detached snapshot if the same Mapping object appears twice.
+    custom_cache: dict[int, dict[str, Any]] = {}
+    for index, part in enumerate(raw_parts):
+        if raw_part_snapshots[index] is not None:
+            continue
+        identity = id(part)
+        cached = custom_cache.get(identity)
+        if cached is None:
+            cached = _snapshot_manifest_mapping(
+                part,
+                allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
+                label=f"payload chunk part {index}",
+                invalid_message="payload chunk part contains missing or unknown fields",
+                mapping_guards=mapping_guards,
+            )
+            custom_cache[identity] = cached
+        raw_part_snapshots[index] = cached
 
     parsed_parts: list[PayloadChunkManifestPart] = []
     seen_paths: set[str] = set()
     seen_digests: set[str] = set()
     observed_total = 0
 
-    for part in parts:
-        if not isinstance(part, Mapping):
+    for index, raw_part in enumerate(raw_part_snapshots):
+        assert raw_part is not None
+        if set(raw_part) != expected_part_fields:
             raise PayloadChunkManifestError("payload chunk part contains missing or unknown fields")
-        if any(type(key) is not str for key in part.keys()) or set(part.keys()) != expected_part_fields:
-            raise PayloadChunkManifestError("payload chunk part contains missing or unknown fields")
-        digest = part.get("sha256")
-        path = part.get("path")
-        byte_size = part.get("byte_size")
-        path_scheme = FLAT_SHA256_V1 if version == 1 else part.get("path_scheme")
+        digest = raw_part["sha256"]
+        path = raw_part["path"]
+        byte_size = raw_part["byte_size"]
+        path_scheme = FLAT_SHA256_V1 if version == 1 else raw_part["path_scheme"]
 
         if (
             type(digest) is not str
@@ -209,6 +419,7 @@ def parse_payload_chunk_manifest(
     if observed_total != total_size:
         raise PayloadChunkManifestError("payload chunk part sizes do not equal the aggregate manifest size")
 
+    _verify_manifest_builtin_snapshots(mapping_guards, list_guards)
     return PayloadChunkManifest(
         version=version,
         namespace=namespace,
@@ -217,8 +428,6 @@ def parse_payload_chunk_manifest(
         byte_size=total_size,
         parts=tuple(parsed_parts),
     )
-
-
 def verify_payload_chunk_manifest(
     manifest: PayloadChunkManifest,
     *,
