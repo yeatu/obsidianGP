@@ -1472,6 +1472,92 @@ def test_payload_manifest_builder_rejects_part_mutation_from_later_sequence_call
     assert first.sha256 == digest("ff")
 
 
+def test_payload_manifest_builder_rejects_overstated_sequence_length_before_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "MAX_PAYLOAD_MANIFEST_PARTS",
+        2,
+    )
+
+    class OverstatedLengthParts(Sequence):
+        def __init__(self) -> None:
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            raise AssertionError("an overstated length must reject before iteration")
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence indexing must not run")
+
+    parts = OverstatedLengthParts()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="maximum part-count bound",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=5,
+            parts=parts,
+        )
+
+    assert parts.iterations == 0
+
+
+def test_payload_manifest_builder_overrun_precedes_invalid_item_when_length_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "MAX_PAYLOAD_MANIFEST_PARTS",
+        2,
+    )
+    valid_part = v2_part("artifacts", digest("ee"), 5, FLAT_SHA256_V1)
+
+    class InvalidThenOversizedParts(Sequence):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __iter__(self):
+            for part in (object(), valid_part, valid_part, valid_part):
+                self.reads += 1
+                yield part
+
+        def __len__(self):
+            raise AssertionError("bounded iteration must handle unavailable length")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence indexing must not run")
+
+    parts = InvalidThenOversizedParts()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="maximum part-count bound",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=5,
+            parts=parts,
+        )
+
+    # The third item is the one-item lookahead that proves overflow. Its
+    # validation must not be masked by the invalid first yielded object.
+    assert parts.reads == 3
+
+
 def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
