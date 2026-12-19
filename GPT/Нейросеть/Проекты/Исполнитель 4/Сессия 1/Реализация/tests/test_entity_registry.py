@@ -662,6 +662,40 @@ def test_alias_candidates_rejects_entity_mapping_over_count_after_bounded_snapsh
         )
 
 
+def test_alias_candidates_applies_item_budget_per_entity_record(monkeypatch) -> None:
+    from sfra_memory.entity_registry import alias_candidates, build_entity_registry
+    import sfra_memory.entity_registry as entity_module
+
+    first_aliases = [
+        {"value": f"First Alias {index}", "kind": "alternate", "language": "en"}
+        for index in range(30)
+    ]
+    second_aliases = [
+        {"value": f"Second Alias {index}", "kind": "alternate", "language": "en"}
+        for index in range(30)
+    ]
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-budget-1",
+        "First Person",
+        first_aliases,
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-budget-2",
+        "Second Person",
+        second_aliases,
+    )
+    registry = build_entity_registry([first, second])
+    monkeypatch.setattr(entity_module, "_MAX_REGISTRY_JSON_ITEMS", 200)
+
+    matches = alias_candidates(registry["entities"], "First Alias 7")
+    assert len(matches) == 1
+    assert matches[0]["record_id"] == first["record_id"]
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
