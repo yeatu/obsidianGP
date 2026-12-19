@@ -357,6 +357,34 @@ def test_relation_id_normalizes_integer_and_float_subclass_qualifier_values() ->
     assert observed == expected
 
 
+def test_relation_id_normalizes_hostile_endpoint_string_subclasses() -> None:
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("endpoint string length override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("endpoint string equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("endpoint string inequality override must not run")
+
+    source_id = "ent:" + "a" * 64
+    target_id = "ent:" + "b" * 64
+    observed = relation_id_for(
+        HostileText("member_of"),
+        HostileText(source_id),
+        HostileText(target_id),
+        {"confidence": "high"},
+    )
+    expected = relation_id_for(
+        "member_of",
+        source_id,
+        target_id,
+        {"confidence": "high"},
+    )
+    assert observed == expected
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
