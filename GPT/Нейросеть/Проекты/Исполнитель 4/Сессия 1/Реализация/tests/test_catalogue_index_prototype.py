@@ -26,6 +26,100 @@ def digest_for(number: int) -> str:
     return "sha256:" + hashlib.sha256(f"synthetic-catalogue-entry:{number}".encode()).hexdigest()
 
 
+def test_catalogue_digest_public_inputs_normalize_hostile_string_subclasses() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    class HostileDigest(str):
+        def __len__(self):
+            raise AssertionError("caller-defined digest length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined digest stringification must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined digest hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined digest equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined digest inequality must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined digest split must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller-defined digest slicing must not run")
+
+    digest = digest_for(5)
+    supplied = HostileDigest(digest)
+
+    assert catalogue_index_node_path(supplied) == (
+        INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1][:2]
+        + "/" + digest.split(":", 1)[1][2:] + ".json"
+    )
+
+    ordered = PersistentBPlusTree("ordered")
+    assert ordered.append(HostileDigest(digest)) is True
+    assert list(ordered.iter_items()) == [(0, digest)]
+    assert type(list(ordered.iter_items())[0][1]) is str
+
+    membership = PersistentBPlusTree("membership")
+    assert membership.insert(HostileDigest(digest), HostileDigest(digest)) is True
+    assert membership.get(HostileDigest(digest)) == digest
+
+    mapping = PersistentBPlusTree("mapping")
+    mapping_value = digest_for(10)
+    assert mapping.insert(HostileDigest(digest), HostileDigest(mapping_value)) is True
+    assert mapping.get(HostileDigest(digest)) == mapping_value
+
+    directly_loaded_ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(0, HostileDigest(digest))],
+    )
+    directly_loaded_membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(HostileDigest(digest), HostileDigest(digest))],
+    )
+    assert list(directly_loaded_ordered.iter_items()) == [(0, digest)]
+    assert list(directly_loaded_membership.iter_items()) == [(digest, digest)]
+
+    assert ordered.validate(HostileDigest(ordered.root.sha256)).count == 1
+    reachable = ordered.reachable_node_hashes([HostileDigest(ordered.root.sha256)])
+    assert ordered.root.sha256 in reachable
+
+    pair = CatalogueIndexPair(
+        PersistentBPlusTree("ordered"),
+        PersistentBPlusTree("membership"),
+    )
+    assert pair.append(HostileDigest(digest)) is True
+    assert pair.validate() == 1
+
+    built_ordered, built_membership, _root = build_catalogue_indexes(
+        [HostileDigest(digest), HostileDigest(digest_for(6))]
+    )
+    assert list(built_ordered.iter_items()) == [(0, digest), (1, digest_for(6))]
+    assert built_membership.get(HostileDigest(digest)) == digest
+
+    values, _ordered, _membership, _root_bytes, _port, reader = make_pinned_reader(20)
+    assert reader.contains(HostileDigest(values[5])) is True
+
+
+def test_catalogue_builder_rejects_duplicate_hostile_digest_text_after_normalization() -> None:
+    class HostileDigest(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined digest hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined digest equality must not run")
+
+    digest = digest_for(9)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="duplicate object SHA-256 references",
+    ):
+        build_catalogue_indexes([HostileDigest(digest), HostileDigest(digest)])
+
 def test_empty_and_single_entry_roots_are_bounded_and_well_formed() -> None:
     ordered, membership, root_bytes = build_catalogue_indexes([])
     root = json.loads(root_bytes)
