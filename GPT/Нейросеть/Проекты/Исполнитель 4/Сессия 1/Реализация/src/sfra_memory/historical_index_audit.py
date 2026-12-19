@@ -34,7 +34,9 @@ from .event_ledger import (
     EVENT_LEDGER_ROOT_PATH_PREFIX,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    event_id_key,
     event_ledger_root_path,
+    event_sequence_key,
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -48,6 +50,7 @@ from .facet_assignment_lineage import (
 from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
+    MEMORY_BRANCH,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
@@ -606,52 +609,69 @@ def _verify_current_root_anchors(
         request_budget=request_budget,
         network_backed=network_backed,
     )
+    catalogue: dict[str, Any] | None = None
     if catalogue_raw is not None:
         catalogue = _strict_json_object(catalogue_raw, "current candidate catalogue")
-        if catalogue.get("format") == "sfra.memory.catalogue.v2":
-            indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+        if (
+            type(catalogue.get("format")) is not str
+            or catalogue.get("format") != "sfra.memory.catalogue.v2"
+            or type(catalogue.get("schema_version")) is not int
+            or catalogue.get("schema_version") != 2
+            or type(catalogue.get("generation")) is not int
+            or catalogue.get("generation") < 0
+            or catalogue.get("branch") != MEMORY_BRANCH
+            or catalogue.get("root") != "memory/v1"
+        ):
+            raise HistoricalIndexAuditError(
+                "current candidate catalogue format, version or identity is unsupported or malformed"
+            )
+        indexes = catalogue.get("catalogue_indexes")
+        if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+            raise HistoricalIndexAuditError(
+                "current candidate catalogue does not reference all four family roots"
+            )
+        for family in CATALOGUE_FAMILIES:
+            pointer = indexes.get(family)
+            if not isinstance(pointer, Mapping) or set(pointer) != {
+                "count",
+                "path",
+                "sha256",
+            }:
                 raise HistoricalIndexAuditError(
-                    "current candidate catalogue does not reference all four family roots"
+                    f"current catalogue pointer for {family} is malformed"
                 )
-            for family in CATALOGUE_FAMILIES:
-                pointer = indexes.get(family)
-                if not isinstance(pointer, Mapping):
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} is malformed"
-                    )
-                digest = pointer.get("sha256")
-                path = pointer.get("path")
-                count = pointer.get("count")
-                if (
-                    not isinstance(digest, str)
-                    or not SHA256_REF_RE.fullmatch(digest)
-                    or type(count) is not int
-                    or count < 0
-                ):
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} has an invalid root digest"
-                    )
-                expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
-                if path != expected_prefix + digest.split(":", 1)[1] + ".json":
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} has a non-canonical root path"
-                    )
-                found = connection.execute(
-                    """
-                    SELECT item_count FROM root_files
-                    WHERE category = ? AND digest = ? AND path = ?
-                    """,
-                    (f"catalogue:{family}", digest, path),
-                ).fetchone()
-                if found is None:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root is absent from the retained root inventory"
-                    )
-                if found[0] != count:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root count disagrees with its immutable descriptor"
-                    )
+            digest = pointer.get("sha256")
+            path = pointer.get("path")
+            count = pointer.get("count")
+            if (
+                not isinstance(digest, str)
+                or not SHA256_REF_RE.fullmatch(digest)
+                or type(count) is not int
+                or count < 0
+            ):
+                raise HistoricalIndexAuditError(
+                    f"current catalogue pointer for {family} has an invalid root digest"
+                )
+            expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            if path != expected_prefix + digest.split(":", 1)[1] + ".json":
+                raise HistoricalIndexAuditError(
+                    f"current catalogue pointer for {family} has a non-canonical root path"
+                )
+            found = connection.execute(
+                """
+                SELECT item_count FROM root_files
+                WHERE category = ? AND digest = ? AND path = ?
+                """,
+                (f"catalogue:{family}", digest, path),
+            ).fetchone()
+            if found is None:
+                raise HistoricalIndexAuditError(
+                    f"current catalogue {family} root is absent from the retained root inventory"
+                )
+            if found[0] != count:
+                raise HistoricalIndexAuditError(
+                    f"current catalogue {family} root count disagrees with its immutable descriptor"
+                )
 
     event_head_raw = _read_exact(
         port,
@@ -667,8 +687,20 @@ def _verify_current_root_anchors(
         event_head = _strict_json_object(event_head_raw, "current EventLedger HEAD")
         root_sha = event_head.get("root_sha256")
         root_path = event_head.get("root_path")
+        required_event_head_fields = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
         if (
-            event_head.get("format") != "sfra.memory.event-ledger-head.v2"
+            set(event_head) != required_event_head_fields
+            or event_head.get("format") != "sfra.memory.event-ledger-head.v2"
             or type(event_head.get("schema_version")) is not int
             or event_head.get("schema_version") != 2
             or type(event_head.get("event_count")) is not int
@@ -680,6 +712,44 @@ def _verify_current_root_anchors(
             or root_path != event_ledger_root_path(root_sha)
         ):
             raise HistoricalIndexAuditError("current EventLedger HEAD root identity is malformed")
+        if event_head["event_count"] == 0:
+            if any(
+                event_head.get(field) is not None
+                for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+            ):
+                raise HistoricalIndexAuditError(
+                    "empty current EventLedger HEAD has non-empty tail metadata"
+                )
+        else:
+            previous_event_sha256 = event_head.get("previous_event_sha256")
+            if event_head["event_count"] == 1 and previous_event_sha256 is not None:
+                raise HistoricalIndexAuditError(
+                    "first current EventLedger event must have a null previous-event digest"
+                )
+            if event_head["event_count"] > 1 and previous_event_sha256 is None:
+                raise HistoricalIndexAuditError(
+                    "non-first current EventLedger event must have a previous-event digest"
+                )
+            if (
+                not isinstance(event_head.get("event_id_key"), str)
+                or not SHA256_REF_RE.fullmatch(event_head["event_id_key"])
+                or not isinstance(event_head.get("event_sha256"), str)
+                or not SHA256_REF_RE.fullmatch(event_head["event_sha256"])
+                or (
+                    previous_event_sha256 is not None
+                    and (
+                        not isinstance(previous_event_sha256, str)
+                        or not SHA256_REF_RE.fullmatch(previous_event_sha256)
+                    )
+                )
+                or (
+                    previous_event_sha256 is not None
+                    and previous_event_sha256 == event_head["event_sha256"]
+                )
+            ):
+                raise HistoricalIndexAuditError(
+                    "non-empty current EventLedger HEAD has invalid tail metadata"
+                )
         found = connection.execute(
             """
             SELECT item_count FROM root_files
@@ -695,6 +765,94 @@ def _verify_current_root_anchors(
             raise HistoricalIndexAuditError(
                 "current EventLedger event_count disagrees with its immutable root descriptor"
             )
+
+        if event_head["event_count"] > 0:
+            event_root_raw = _read_exact(
+                port,
+                commit_sha,
+                root_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=network_backed,
+            )
+            if (
+                event_root_raw is None
+                or content_digest(event_root_raw) != root_sha
+            ):
+                raise HistoricalIndexAuditError(
+                    "current EventLedger root descriptor cannot be read back by its exact digest"
+                )
+            node_port = _SQLiteNodePort(
+                connection,
+                commit_sha,
+                "event_ledger",
+                EVENT_NODE_PREFIXES,
+            )
+            try:
+                event_trees, indexed_event_count = _event_ledger_trees(
+                    node_port,
+                    commit_sha,
+                    event_root_raw,
+                )
+                ordered_tree, event_id_tree, event_digest_tree, _payload_chunk_tree = event_trees
+                tail_sequence = event_head["event_count"]
+                tail_digest = event_head["event_sha256"]
+                sequence_reference = event_sequence_key(tail_sequence)
+                if (
+                    indexed_event_count != tail_sequence
+                    or ordered_tree.get(tail_sequence - 1) != tail_digest
+                    or event_id_tree.get(event_head["event_id_key"]) != tail_digest
+                    or event_digest_tree.get(tail_digest) != sequence_reference
+                    or (
+                        tail_sequence > 1
+                        and ordered_tree.get(tail_sequence - 2) != previous_event_sha256
+                    )
+                ):
+                    raise HistoricalIndexAuditError(
+                        "current EventLedger HEAD tail does not match its immutable index roots"
+                    )
+            except HistoricalIndexAuditError:
+                raise
+            except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError):
+                raise HistoricalIndexAuditError(
+                    "current EventLedger HEAD cannot be reconciled with its immutable index roots"
+                ) from None
+
+    if catalogue is not None:
+        catalogue_event_head = catalogue.get("event_head")
+        event_count = 0 if event_head is None else event_head["event_count"]
+        if catalogue["generation"] != event_count:
+            raise HistoricalIndexAuditError(
+                "current catalogue generation disagrees with the current EventLedger event_count"
+            )
+        if event_count == 0:
+            if catalogue_event_head is not None:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head must be null for an empty EventLedger"
+                )
+        else:
+            if (
+                not isinstance(catalogue_event_head, Mapping)
+                or set(catalogue_event_head) != {"sequence", "event_id", "event_sha256"}
+                or type(catalogue_event_head.get("sequence")) is not int
+                or catalogue_event_head.get("sequence") != event_count
+                or not isinstance(catalogue_event_head.get("event_id"), str)
+                or not isinstance(catalogue_event_head.get("event_sha256"), str)
+                or catalogue_event_head.get("event_sha256") != event_head["event_sha256"]
+            ):
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head does not match the current EventLedger HEAD"
+                )
+            try:
+                expected_event_id_key = event_id_key(catalogue_event_head["event_id"])
+            except EventLedgerIndexError:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head event_id is invalid"
+                ) from None
+            if expected_event_id_key != event_head["event_id_key"]:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head does not match the current EventLedger HEAD"
+                )
 
     lineage_head_raw = _read_exact(
         port,
