@@ -956,8 +956,14 @@ def make_persisted_index_port(
             leaf_capacity=16,
             fanout=8,
         )
-        ordered._height_metadata_enabled = False
-        membership._height_metadata_enabled = False
+        for tree in (ordered, membership):
+            tree._height_metadata_enabled = False
+            tree.nodes.clear()
+            tree.refs.clear()
+            tree.created_nodes.clear()
+            tree._transaction_created = None
+            tree.root = tree._store_leaf([])
+            tree._maximum_height_cache = (tree.root, 0)
         for digest in values:
             ordered.append(digest)
             membership.insert(digest, digest)
