@@ -392,14 +392,20 @@ def test_entity_registry_preflights_oversized_string_subclasses_before_copy() ->
             return self.value
 
     def peak_for(call) -> int:
-        tracemalloc.start()
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+        baseline, _peak = tracemalloc.get_traced_memory()
         try:
             with pytest.raises(EntityRegistryValidationError):
                 call()
             _current, peak = tracemalloc.get_traced_memory()
-            return peak
+            return max(0, peak - baseline)
         finally:
-            tracemalloc.stop()
+            if not was_tracing:
+                tracemalloc.stop()
 
     # Keys must be rejected before str.__str__ creates a full builtin copy.
     key_peak = peak_for(
