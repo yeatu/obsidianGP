@@ -433,7 +433,10 @@ class PersistentBPlusTree:
             actual_count = len(entries)
         else:
             children_json = value["children"]
-            if not isinstance(children_json, list) or not 2 <= len(children_json) <= self.fanout:
+            if (
+                not isinstance(children_json, list)
+                or not max(1, (self.fanout + 1) // 2) <= len(children_json) <= self.fanout
+            ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
             total = 0
             minimum: int | str | None = None
@@ -958,7 +961,7 @@ class PersistentBPlusTree:
                 children_json = node.get("children")
                 if (
                     not isinstance(children_json, list)
-                    or not 2 <= len(children_json) <= self.fanout
+                    or not max(1, (self.fanout + 1) // 2) <= len(children_json) <= self.fanout
                 ):
                     raise CatalogueIndexError("index internal fanout is invalid")
                 if is_root and len(children_json) < 2:
@@ -1528,7 +1531,10 @@ class PersistentCatalogueIndexReader:
             actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
         else:
             children = node["children"]
-            if not isinstance(children, list) or not 2 <= len(children) <= self.fanout:
+            if (
+                not isinstance(children, list)
+                or not max(1, (self.fanout + 1) // 2) <= len(children) <= self.fanout
+            ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
             child_refs = [self._parse_ref(child, "child") for child in children]
             total = 0
