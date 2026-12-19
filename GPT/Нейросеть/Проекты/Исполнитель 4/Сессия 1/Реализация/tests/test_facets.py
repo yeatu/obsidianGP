@@ -1375,6 +1375,43 @@ def test_normalize_facet_as_of_normalizes_offset_and_microsecond_precision():
     ) == "2026-12-10T00:00:00.123456Z"
 
 
+def test_facet_datetime_rejects_oversized_string_before_builtin_copy() -> None:
+    import tracemalloc
+
+    from sfra_memory.facet_engine import validate_assignment_validity_window
+
+    class OversizedText(str):
+        def __str__(self):
+            raise AssertionError("caller-defined date-time string conversion must not run")
+
+    oversized = OversizedText("2" * 4_000_000)
+    candidate_assignment = assignment()
+    candidate_assignment["valid_from"] = oversized
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            FacetValidationError,
+            match="timezone-aware RFC3339 date-time within the configured length limit",
+        ):
+            normalize_facet_as_of(oversized)
+        with pytest.raises(
+            FacetValidationError,
+            match="timezone-aware RFC3339 date-time within the configured length limit",
+        ):
+            validate_assignment_validity_window(candidate_assignment)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
 def test_single_cardinality_allows_distinct_values_only_in_non_overlapping_validity_windows():
     value = taxonomy()
     value["facets"][0]["cardinality"] = "one"
