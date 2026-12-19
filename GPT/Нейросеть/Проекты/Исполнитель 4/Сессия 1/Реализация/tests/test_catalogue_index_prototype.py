@@ -1558,3 +1558,49 @@ def test_persisted_catalogue_reader_rejects_excessive_page_and_membership_depth(
         # the deliberately right-skewed membership path.
         reader.contains(sorted(values)[-1])
     assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
+
+
+@pytest.mark.parametrize("kind", ["ordered", "membership"])
+def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    monkeypatch.setattr(catalogue_module, "MAX_INDEX_TREE_HEIGHT", 1)
+    values = [digest_for(number) for number in range(3)]
+
+    if kind == "ordered":
+        at_limit = PersistentBPlusTree.bulk_load(
+            "ordered",
+            [(0, values[0]), (1, values[1])],
+            leaf_capacity=1,
+            fanout=2,
+        )
+        assert at_limit.height == 1
+        with pytest.raises(CatalogueIndexError, match="configured height limit"):
+            PersistentBPlusTree.bulk_load(
+                "ordered",
+                [(0, values[0]), (1, values[1]), (2, values[2])],
+                leaf_capacity=1,
+                fanout=2,
+            )
+    else:
+        at_limit = PersistentBPlusTree.bulk_load(
+            "membership",
+            [(values[0], values[0]), (values[1], values[1])],
+            leaf_capacity=1,
+            fanout=2,
+        )
+        assert at_limit.height == 1
+        with pytest.raises(CatalogueIndexError, match="configured height limit"):
+            PersistentBPlusTree.bulk_load(
+                "membership",
+                [
+                    (values[0], values[0]),
+                    (values[1], values[1]),
+                    (values[2], values[2]),
+                ],
+                leaf_capacity=1,
+                fanout=2,
+            )
