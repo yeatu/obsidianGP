@@ -267,7 +267,7 @@ def test_v3_direct_append_rejects_nested_builtin_graph_mutation_before_commit() 
     original_snapshots = len(port.snapshots)
 
     with pytest.raises(
-        ValueError,
+        MemoryStoreError,
         match="record mapping changed during JSON normalization",
     ):
         MemoryStore(port).append_record_v3(
