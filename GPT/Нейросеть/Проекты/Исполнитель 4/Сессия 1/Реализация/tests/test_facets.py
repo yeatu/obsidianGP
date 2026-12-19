@@ -3375,3 +3375,110 @@ def test_public_taxonomy_validation_and_assignment_use_one_builtin_snapshot(
 
     assert SwitchingTaxonomy.facets_reads == 1
 
+
+
+def test_taxonomy_continuity_uses_one_bounded_snapshot_for_each_revision() -> None:
+    from collections.abc import Mapping
+
+    previous = taxonomy(status="active")
+    previous["version"] = 1
+    current = taxonomy(status="review")
+    current["version"] = 2
+    previous_sha = "sha256:" + "1" * 64
+    current_sha = "sha256:" + "2" * 64
+    current["parent_taxonomy"] = {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "sha256": previous_sha,
+    }
+    previous_facets = previous["facets"]
+    current_facets = current["facets"]
+    poisoned_previous = [{**previous_facets[0], "value_type": "unsupported"}]
+    poisoned_current = [{**current_facets[0], "value_type": "unsupported"}]
+
+    class SwitchingTaxonomy(Mapping):
+        def __init__(self, backing, poisoned):
+            self.backing = backing
+            self.poisoned = poisoned
+            self.facets_reads = 0
+
+        def __iter__(self):
+            return iter(self.backing)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            if key == "facets":
+                self.facets_reads += 1
+                return (
+                    self.backing["facets"]
+                    if self.facets_reads == 1
+                    else self.poisoned
+                )
+            return self.backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run after snapshotting")
+
+    previous_input = SwitchingTaxonomy(previous, poisoned_previous)
+    current_input = SwitchingTaxonomy(current, poisoned_current)
+    validate_facet_taxonomy_continuity(
+        previous_input,
+        current_input,
+        previous_sha256=previous_sha,
+        current_sha256=current_sha,
+        facet_id="subject",
+        assignment_value="person",
+    )
+    assert previous_input.facets_reads == 1
+    assert current_input.facets_reads == 1
+
+
+def test_taxonomy_snapshot_preserves_and_bounds_parent_descriptor() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.facet_engine as facet_engine
+
+    class ParentDescriptor(Mapping):
+        def __iter__(self):
+            yield "taxonomy_id"
+            yield "version"
+            yield "sha256"
+
+        def __len__(self):
+            raise AssertionError("parent Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return {
+                "taxonomy_id": "demo",
+                "version": 1,
+                "sha256": "sha256:" + "1" * 64,
+            }[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("parent Mapping.get must not run")
+
+    supplied = taxonomy(status="review")
+    supplied["version"] = 2
+    supplied["parent_taxonomy"] = ParentDescriptor()
+    copied = facet_engine._snapshot_and_validate_taxonomy(supplied)
+    assert copied["parent_taxonomy"] == {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "sha256": "sha256:" + "1" * 64,
+    }
+
+    class ExtraParentField(ParentDescriptor):
+        def __iter__(self):
+            yield from super().__iter__()
+            yield "unreviewed"
+
+        def __getitem__(self, key):
+            if key == "unreviewed":
+                return True
+            return super().__getitem__(key)
+
+    supplied["parent_taxonomy"] = ExtraParentField()
+    with pytest.raises(FacetValidationError, match="unsupported field"):
+        facet_engine._snapshot_and_validate_taxonomy(supplied)
+
