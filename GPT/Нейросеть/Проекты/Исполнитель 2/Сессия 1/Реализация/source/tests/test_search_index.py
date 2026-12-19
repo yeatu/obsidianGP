@@ -1700,3 +1700,53 @@ def test_empty_node_metadata_alias_candidates_are_bounded_and_deterministic(inde
     assert [item["node_id"] for item in first] == [
         item["node_id"] for item in second
     ]
+
+
+@pytest.mark.parametrize("separator", [" ", "  ", "\t", "\n", "\u00a0"])
+def test_project_task_status_intent_rejects_negated_requirement_cues_across_whitespace(index, separator):
+    index.import_nodes([
+        node(
+            "negated_need_whitespace",
+            "synthetic/open-questions/negated-need.md",
+            f"Не{separator}нужно продумать отдельный механизм: решение уже принято.",
+        ),
+        node(
+            "negated_requirement_whitespace",
+            "synthetic/open-questions/negated-requirement.md",
+            f"Не{separator}требует отдельного решения: вопрос закрыт.",
+        ),
+        node(
+            "negated_future_whitespace",
+            "synthetic/open-questions/negated-future.md",
+            f"Не{separator}предстоит отдельно определить эту возможность.",
+        ),
+    ])
+
+    assert results(index, "Какие задачи проекта имеют текущий статус?") == []
+
+
+def test_project_task_status_intent_keeps_later_positive_cue_after_negated_phrase(index):
+    index.import_nodes([
+        node(
+            "negative_then_positive_open_question",
+            "synthetic/open-questions/negative-then-positive.md",
+            "Не\nнужно продумывать общий механизм. Нужно определить отдельный параметр.",
+        )
+    ])
+
+    found = results(index, "Какие задачи проекта имеют текущий статус?")
+    assert [item["node_id"] for item in found] == ["negative_then_positive_open_question"]
+
+
+def test_project_task_status_intent_keeps_explicit_unresolved_state_cues(index):
+    index.import_nodes([
+        node(
+            "explicit_unresolved_state",
+            "synthetic/open-questions/unresolved-state.md",
+            "Пока не решено, каким образом безопасно перемещать объект через портал.",
+            heading=["Открытый вопрос", "Перемещение"],
+        )
+    ])
+
+    found = results(index, "Какие задачи проекта имеют текущий статус?")
+    assert [item["node_id"] for item in found] == ["explicit_unresolved_state"]
