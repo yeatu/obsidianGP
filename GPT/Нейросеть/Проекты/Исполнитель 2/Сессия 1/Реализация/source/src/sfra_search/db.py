@@ -1392,7 +1392,7 @@ class SFRAIndex:
                     "предстоит", "требуется", "необходимо",
                 }
 
-                for version_id, item in list(candidates.items()):
+                for item in candidates.values():
                     if "open_question_intent_cue" in item["reasons"]:
                         continue
                     row = item["row"]
@@ -1417,7 +1417,7 @@ class SFRAIndex:
                         )
                         for index in completed_at
                     ):
-                        del candidates[version_id]
+                        item["_suppress_open_task_result"] = True
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not
@@ -1693,6 +1693,8 @@ class SFRAIndex:
             query_tokens = tokenize(query)
             query_fold = " ".join(query_tokens)
             for item in candidates.values():
+                if item.get("_suppress_open_task_result"):
+                    continue
                 row = item["row"]
                 title = " ".join(tokenize(row["title_original"]))
                 heading = " ".join(tokenize(row["heading_original"]))
@@ -1710,6 +1712,8 @@ class SFRAIndex:
 
             results = []
             for item in candidates.values():
+                if item.get("_suppress_open_task_result"):
+                    continue
                 row = item["row"]
                 tier = min(item["tiers"] or [6])
                 result = self._row_to_result(row, "ranked_search", query=query)
