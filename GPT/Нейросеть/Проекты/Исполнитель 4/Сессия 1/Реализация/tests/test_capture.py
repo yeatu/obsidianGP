@@ -1343,7 +1343,7 @@ def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_c
 
 
 
-def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_any_item(
+def test_preview_batch_preflights_aggregate_payload_limit_before_hashing_any_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sfra_memory.capture as capture_module
@@ -1368,7 +1368,8 @@ def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_any_item(
     with pytest.raises(CaptureError, match="aggregate payload size limit"):
         capture_module.preview_computation_artifact_batch(artifacts)
 
-    # The complete bounded batch is preflighted before any preview/hash callback.
+    # The complete batch is snapshotted and its aggregate byte budget is
+    # proven before any request is previewed or any payload is hashed.
     assert visited == []
 
 
@@ -1647,3 +1648,463 @@ def test_preview_artifact_batch_snapshots_pairs_during_custom_sequence_iteration
 
     with pytest.raises(CaptureError, match="artifact batch item changed during preview"):
         preview_computation_artifact_batch(MutatingSequence())
+
+def test_bounded_capture_json_rejects_mutated_nested_builtin_dict() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    supplied = [MutatingMapping(), nested]
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            supplied,
+            label="nested_builtin_graph",
+            maximum_bytes=1024,
+        )
+
+
+def test_bounded_capture_json_rejects_custom_sequence_mutating_prior_builtin_item() -> None:
+    from collections.abc import Sequence
+    import sfra_memory.capture as capture_module
+
+    nested = {"state": "original"}
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("caller-defined Sequence.__len__ must not run")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return nested
+            if index == 1:
+                return "next"
+            raise IndexError
+
+        def __iter__(self):
+            yield nested
+            nested["state"] = "changed"
+            yield "next"
+
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            MutatingSequence(),
+            label="custom_sequence",
+            maximum_bytes=1024,
+        )
+
+
+def test_bounded_capture_json_rejects_mutated_child_from_custom_parent_mapping() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    class ParentMapping(Mapping):
+        def __len__(self) -> int:
+            return 2
+
+        def __iter__(self):
+            yield "a"
+            yield "b"
+
+        def __getitem__(self, key):
+            return nested if key == "a" else MutatingMapping()
+
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            ParentMapping(),
+            label="custom_parent_mapping",
+            maximum_bytes=1024,
+        )
+
+
+def test_e2_retrieval_result_rejects_failed_integrity():
+    report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
+    with pytest.raises(CaptureError, match="integrity"):
+        build_e2_retrieval_result_request(
+            request_id="capture-e2-result-bad", search_report=report,
+            source_binding=_source_binding(), producer_version="0.1.0",
+        )
+
+
+def test_b1_context_pack_adapter_requires_validation_and_emits_node_refs():
+    pack = {
+        "schema_version": "sfra.context_pack.v1", "status": "complete", "query": "synthetic query",
+        "Included": [{"node_id": "node-included", "content_hash": "sha256:" + "1" * 64}],
+        "Deferred": [{"node_id": "node-deferred", "content_hash": "sha256:" + "2" * 64}],
+        "Known": [{"node_id": "node-known", "content_hash": "sha256:" + "3" * 64}],
+        "Version Changes": [{
+            "node_id": "node-version", "known_hash": "sha256:" + "4" * 64,
+            "current_hash": "sha256:" + "5" * 64,
+        }],
+    }
+    validated = []
+
+    def validator(value):
+        validated.append(value)
+        assert value["schema_version"] == "sfra.context_pack.v1"
+
+    request = build_b1_context_pack_request(
+        request_id="capture-b1-001", context_pack=pack,
+        source_binding=_source_binding(), producer_version="1.0.0",
+        validate_context_pack=validator,
+    )
+    assert validated == [pack]
+    assert request["record"]["artifact_kind"] == "b1_context_pack"
+    assert {item["role"] for item in request["record"]["node_refs"]} == {
+        "included", "deferred", "known", "version_known", "version_current",
+    }
+
+
+def test_b1_context_pack_adapter_rejects_validator_mutation() -> None:
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "status": "complete",
+        "query": "synthetic query",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+    }
+    validated = []
+
+    def mutating_validator(value):
+        validated.append(value)
+        value["query"] = "changed after validation"
+
+    with pytest.raises(
+        CaptureError,
+        match="B1 Context Pack changed during producer validation",
+    ):
+        build_b1_context_pack_request(
+            request_id="capture-b1-mutating-validator",
+            context_pack=pack,
+            source_binding=_source_binding(),
+            producer_version="1.0.0",
+            validate_context_pack=mutating_validator,
+        )
+
+    assert len(validated) == 1
+    assert pack["query"] == "synthetic query"
+
+
+def test_b1_context_pack_adapter_rejects_missing_validator():
+    with pytest.raises(CaptureError, match="validator"):
+        build_b1_context_pack_request(
+            request_id="capture-b1-no-validator",
+            context_pack={"schema_version": "sfra.context_pack.v1"},
+            source_binding=_source_binding(), producer_version="1.0.0",
+            validate_context_pack=None,
+        )
+import hashlib
+import json
+
+from sfra_memory.capture import (
+    CaptureError,
+    build_computation_artifact_request,
+    preview_computation_artifact,
+    write_computation_artifact_to_inbox,
+)
+
+
+def _binding():
+    return {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+        "snapshot_id": "sha256:" + "b" * 64,
+    }
+
+
+def test_preview_reports_identity_and_provenance_but_not_payload_contents():
+    payload = b'{"raw_text":"synthetic private fixture text"}'
+    request = build_computation_artifact_request(
+        request_id="preview-test-001",
+        artifact_kind="retrieval_result",
+        source_binding=_binding(),
+        producer={"component": "E2", "version": "0.1.0"},
+        payload_bytes=payload,
+        media_type="application/json",
+        created_at="2026-12-09T17:30:00Z",
+    )
+
+    report = preview_computation_artifact(request, payload)
+
+    assert report["format"] == "sfra.memory.capture-preview.v1"
+    assert report["request_id"] == "preview-test-001"
+    assert report["artifact_kind"] == "retrieval_result"
+    assert report["source_binding"]["snapshot_id"] == "sha256:" + "b" * 64
+    assert report["payload"]["sha256"] == "sha256:" + hashlib.sha256(payload).hexdigest()
+    assert report["payload"]["byte_size"] == len(payload)
+    assert report["write_performed"] is False
+    assert report["inbox_modified"] is False
+    assert report["network_accessed"] is False
+    encoded = json.dumps(report)
+    assert "synthetic private fixture text" not in encoded
+    assert "raw_text" not in encoded
+
+
+def test_preview_rejects_payload_digest_mismatch():
+    payload = b"original bytes"
+    request = build_computation_artifact_request(
+        request_id="preview-mismatch",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="payload bytes"):
+        preview_computation_artifact(request, b"tampered bytes")
+
+
+def test_preview_bounds_request_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_REQUEST_BYTES", 32)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "bounded-preview",
+        "record_kind": "computation_artifact",
+        "actor_type": "assistant",
+        "actor_id": "assistant",
+        "created_at": "2026-12-14T00:00:00Z",
+        "target_type": "artifact",
+        "record": {"large": "x" * 128},
+        "payload_ref": {
+            "path": "payloads/" + "a" * 64 + ".bin",
+            "sha256": "sha256:" + "a" * 64,
+            "byte_size": 1,
+            "media_type": "application/octet-stream",
+        },
+    }
+
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module.preview_computation_artifact(request, b"x")
+
+
+def test_preview_rejects_high_confidence_secret_material():
+    payload = b"-----BEGIN PRIVATE KEY-----"
+    request = build_computation_artifact_request(
+        request_id="preview-secret",
+        artifact_kind="other",
+        source_binding=_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="validation"):
+        preview_computation_artifact(request, payload)
+
+
+def test_batch_preview_is_deterministic_and_redacts_all_payloads():
+    payload1 = b'{"raw_text":"synthetic first source"}'
+    payload2 = b'{"raw_text":"synthetic second source"}'
+    request1 = build_computation_artifact_request(
+        request_id="batch-preview-1",
+        artifact_kind="e2_search_index",
+        source_binding=_source_binding(),
+        producer={"component": "E2", "version": "0.1.0"},
+        payload_bytes=payload1,
+        media_type="application/json",
+        created_at="2026-12-09T17:45:00Z",
+    )
+    request2 = build_computation_artifact_request(
+        request_id="batch-preview-2",
+        artifact_kind="b1_context_pack",
+        source_binding=_source_binding(),
+        producer={"component": "B1", "version": "1.0.0"},
+        payload_bytes=payload2,
+        media_type="application/json",
+        created_at="2026-12-09T17:45:00Z",
+    )
+
+    report = preview_computation_artifact_batch([
+        (request1, payload1),
+        (request2, payload2),
+    ])
+    repeated = preview_computation_artifact_batch([
+        (request1, payload1),
+        (request2, payload2),
+    ])
+
+    assert report["batch_sha256"] == repeated["batch_sha256"]
+    assert report["artifact_count"] == 2
+    assert report["total_payload_bytes"] == len(payload1) + len(payload2)
+    assert report["artifact_kind_counts"] == {
+        "b1_context_pack": 1,
+        "e2_search_index": 1,
+    }
+    assert report["write_performed"] is False
+    encoded = json.dumps(report)
+    assert "synthetic first source" not in encoded
+    assert "synthetic second source" not in encoded
+    assert "__synthetic__" not in encoded
+
+
+def test_batch_preview_rejects_duplicate_request_ids():
+    payload = b"same payload"
+    request = build_computation_artifact_request(
+        request_id="batch-duplicate",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="duplicate request IDs"):
+        preview_computation_artifact_batch([
+            (request, payload),
+            (request, payload),
+        ])
+
+
+def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
+    valid_payload = b"valid"
+    valid_request = build_computation_artifact_request(
+        request_id="batch-valid",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=valid_payload,
+        media_type="application/octet-stream",
+    )
+    invalid_payload = b"original"
+    invalid_request = build_computation_artifact_request(
+        request_id="batch-invalid",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=invalid_payload,
+        media_type="application/octet-stream",
+    )
+    with pytest.raises(CaptureError, match="payload bytes"):
+        preview_computation_artifact_batch([
+            (valid_request, valid_payload),
+            (invalid_request, b"tampered"),
+        ])
+
+
+def test_bounded_capture_json_caps_builtin_graph_revalidation_after_callback_growth() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_JSON_ITEMS", 128)
+    earlier: dict[str, object] = {"already_read": "before"}
+
+    class Mutator(Mapping):
+        verification_baseline = 0
+
+        def __iter__(self):
+            yield "nested"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier.update({f"extra-{index}": "value" for index in range(4096)})
+            tracemalloc.reset_peak()
+            self.verification_baseline = tracemalloc.get_traced_memory()[0]
+            return "value"
+
+    mutator = Mutator()
+    supplied = {
+        "a_previously_copied": earlier,
+        "z_later_callback": mutator,
+    }
+    tracing_before = tracemalloc.is_tracing()
+    if not tracing_before:
+        tracemalloc.start()
+    try:
+        with pytest.raises(CaptureError, match="mapping changed during JSON normalization"):
+            capture_module._bounded_capture_json(
+                supplied,
+                label="capture mapping growth regression",
+                maximum_bytes=4096,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - mutator.verification_baseline < 1_000_000
+    finally:
+        if not tracing_before:
+            tracemalloc.stop()
+        monkeypatch.undo()
+
+@pytest.mark.parametrize("container_kind", ["list", "tuple"])
+def test_capture_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+) -> None:
+    import tracemalloc
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_JSON_ITEMS", 128)
+    # Construct the caller-owned input before tracing. The test measures only
+    # temporary allocations made by the preflight when it rejects the input.
+    large_list = [None] * 300_000
+    oversized = large_list if container_kind == "list" else tuple(large_list)
+    del large_list
+    supplied = {"nested": oversized}
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        with pytest.raises(
+            CaptureError,
+            match="configured JSON item-count limit",
+        ):
+            capture_module._bounded_capture_json(
+                supplied,
+                label="oversized builtin sequence preflight",
+                maximum_bytes=4096,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - baseline < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
