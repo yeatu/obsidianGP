@@ -1345,3 +1345,58 @@ def test_historical_walk_rejects_child_blob_with_forged_height() -> None:
         )
     connection.close()
 
+
+
+def test_historical_tree_walk_preserves_height_when_old_root_becomes_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = PersistentBPlusTree(
+        "ordered",
+        leaf_capacity=2,
+        fanout=3,
+        height_metadata_enabled=True,
+    )
+    first_left = first._store_leaf([(0, "sha256:" + "0" * 64)])
+    first_right = first._store_leaf([(1, "sha256:" + "1" * 64)])
+    first.root = first._store_internal(
+        [first_left, first_right],
+        is_root=True,
+    )
+    shared_root = first.root
+    shared_root_raw = first.nodes[shared_root.sha256]
+
+    connection = _new_historical_walk_connection()
+    try:
+        _run_historical_tree_walk(
+            first,
+            monkeypatch=monkeypatch,
+            connection=connection,
+        )
+
+        second = PersistentBPlusTree(
+            "ordered",
+            leaf_capacity=2,
+            fanout=3,
+            height_metadata_enabled=True,
+        )
+        # The old immutable root becomes a non-root child after the next root
+        # split. Its authenticated height is part of the descriptor identity
+        # and must survive the historical walk's SQLite deduplication path.
+        second.nodes[shared_root.sha256] = shared_root_raw
+        second.refs[shared_root.sha256] = shared_root
+        sibling = second._store_internal([
+            second._store_leaf([(2, "sha256:" + "2" * 64)]),
+            second._store_leaf([(3, "sha256:" + "3" * 64)]),
+        ])
+        second.root = second._store_internal(
+            [shared_root, sibling],
+            is_root=True,
+        )
+
+        _run_historical_tree_walk(
+            second,
+            monkeypatch=monkeypatch,
+            connection=connection,
+        )
+    finally:
+        connection.close()
