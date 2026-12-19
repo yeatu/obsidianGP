@@ -242,7 +242,7 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
         "- name: Set up Python before manual source checkout", verify_code
     )
     install = workflow.index(
-        "- name: Install accepted SFRA runtime packages before manual source checkout",
+        "- name: Install pinned SFRA runtime packages before manual source checkout",
         setup,
     )
     gq_gate = workflow.index(
