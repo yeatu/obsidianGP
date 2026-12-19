@@ -128,3 +128,18 @@ def test_rejection_deep_json_is_normalized_to_inbox_plan_error(tmp_path):
         match="JSON decoding limits",
     ):
         build_inbox_plan(root)
+
+
+
+def test_plan_rejects_inbox_tree_entry_overflow(tmp_path):
+    root = _make_root(tmp_path, ["one"])
+    payloads = root / "payloads"
+    for index in range(10_001):
+        digest = f"{index:064x}"
+        (payloads / f"{digest}.bin").touch()
+
+    with pytest.raises(
+        InboxPlanError,
+        match="tree entry count exceeds",
+    ):
+        build_inbox_plan(root)
