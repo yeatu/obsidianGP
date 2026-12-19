@@ -226,9 +226,27 @@ def _validate_taxonomy_and_build_index(
     return facets, children_by_parent
 
 
+def _snapshot_and_validate_taxonomy(
+    taxonomy: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return one bounded builtin taxonomy snapshot after validating that exact copy."""
+    try:
+        normalized = _snapshot_facet_query_taxonomy(taxonomy)
+    except FacetValidationError:
+        raise
+    except ValueError as exc:
+        raise FacetValidationError(str(exc)) from None
+    except Exception:
+        raise FacetValidationError(
+            "taxonomy could not be snapshotted safely"
+        ) from None
+    _validate_taxonomy_and_build_index(normalized)
+    return normalized
+
+
 def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
     """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies."""
-    _validate_taxonomy_and_build_index(taxonomy)
+    _snapshot_and_validate_taxonomy(taxonomy)
 
 
 def validate_taxonomy_activation_preserves_review_snapshot(
@@ -531,7 +549,9 @@ def validate_facet_assignment(
     if type(allow_proposal_continuation) is not bool:
         raise FacetValidationError("proposal-continuation marker must be boolean")
     assignment = _mapping(assignment, "assignment")
-    validate_taxonomy(taxonomy)
+    # Keep every later status/facet/value lookup on the exact builtin copy
+    # that passed taxonomy validation. Never return to the caller's Mapping.
+    taxonomy = _snapshot_and_validate_taxonomy(taxonomy)
     if taxonomy.get("status") == "retired":
         raise FacetValidationError("retired taxonomies cannot receive new assignments")
 
