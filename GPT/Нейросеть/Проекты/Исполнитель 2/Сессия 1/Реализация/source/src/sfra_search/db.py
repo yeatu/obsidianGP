@@ -31,6 +31,9 @@ _OPEN_QUESTION_CUE_INDEX_TERMS = (
     "проверка",
     "открытый",
 )
+_MAX_OPEN_QUESTION_INTENT_CANDIDATES = 64
+_MIN_OPEN_QUESTION_INTENT_CANDIDATES = 8
+
 _OPEN_QUESTION_CUE_PATTERNS = (
     re.compile(
         r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
@@ -1361,17 +1364,39 @@ class SFRAIndex:
                 and query_lemmas.intersection(task_intent_lemmas)
                 and query_lemmas.intersection(status_intent_lemmas)
             ):
-                open_question_rows: dict[int, sqlite3.Row] = {}
-                for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS:
-                    cue_query = build_morph_fts_query(cue_term, self.morphology)
-                    for cue_row in fetch_fts_rows(cue_query):
-                        open_question_rows.setdefault(
-                            int(cue_row["version_id"]),
-                            cue_row,
-                        )
+                cue_queries = list(dict.fromkeys(
+                    cue_query
+                    for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS
+                    if (cue_query := build_morph_fts_query(cue_term, self.morphology))
+                ))
+                if cue_queries:
+                    cue_match_query = " OR ".join(
+                        f"({cue_query})" for cue_query in cue_queries
+                    )
+                    active_document_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM documents WHERE state='active'"
+                        ).fetchone()[0]
+                    )
+                    cue_candidate_limit = min(
+                        _MAX_OPEN_QUESTION_INTENT_CANDIDATES,
+                        max(
+                            _MIN_OPEN_QUESTION_INTENT_CANDIDATES,
+                            active_document_count // 12 + _MIN_OPEN_QUESTION_INTENT_CANDIDATES,
+                        ),
+                    )
+                    # Query the combined cue vocabulary once and cap rows in SQL
+                    # before Python builds a candidate map or applies regexes.
+                    cue_rows = conn.execute(
+                        f"{fts_sql} ORDER BY bm25_rank ASC, "
+                        "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                        (cue_match_query, cue_candidate_limit),
+                    ).fetchall()
+                else:
+                    cue_rows = []
 
                 matched_open_rows: list[sqlite3.Row] = []
-                for cue_row in open_question_rows.values():
+                for cue_row in cue_rows:
                     cue_text = " ".join(
                         str(cue_row[field] or "")
                         for field in ("title_original", "heading_original", "raw_text")
