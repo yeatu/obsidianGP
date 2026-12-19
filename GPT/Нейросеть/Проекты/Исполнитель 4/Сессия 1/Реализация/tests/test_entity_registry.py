@@ -545,6 +545,33 @@ def test_entity_record_snapshot_rejects_excessive_json_depth_before_hashing() ->
         validate_entity_record(record)
 
 
+def test_build_entity_registry_snapshots_list_subclasses_with_builtin_accessors() -> None:
+    from sfra_memory.entity_registry import build_entity_registry
+
+    class HostileRecordList(list):
+        def __iter__(self):
+            raise AssertionError("caller list iterator override must not run")
+
+        def __len__(self):
+            raise AssertionError("caller list length override must not run")
+
+        def __getitem__(self, index):
+            raise AssertionError("caller list index override must not run")
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/hostile-sequence",
+        "Synthetic Sequence Person",
+    )
+    registry = build_entity_registry(HostileRecordList([record]))
+    entity_id = record["body"]["entity"]["entity_id"]
+
+    assert list(registry["entities"]) == [entity_id]
+    assert registry["entities"][entity_id]["record_id"] == record["record_id"]
+    assert registry["relations"] == {}
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
