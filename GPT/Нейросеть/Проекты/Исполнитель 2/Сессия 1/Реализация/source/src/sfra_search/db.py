@@ -36,18 +36,18 @@ _MIN_OPEN_QUESTION_INTENT_CANDIDATES = 8
 
 _OPEN_QUESTION_CUE_PATTERNS = (
     re.compile(
-        r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
+        r"\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
         r"определ\w*|уточн\w*|провер\w*)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<!не )\b(?:ещ[её]\s+)?треб(?:ует|уют)\s+"
+        r"\b(?:ещ[её]\s+)?треб(?:ует|уют)\s+"
         r"(?:отдельн\w+\s+)?(?:решени\w+|определени\w+|"
         r"уточнени\w+|проверки)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<!не )\bпредстоит\s+(?:отдельно\s+)?"
+        r"\bпредстоит\s+(?:отдельно\s+)?"
         r"(?:определить|уточнить|решить)\b",
         re.IGNORECASE,
     ),
@@ -62,6 +62,21 @@ _OPEN_QUESTION_CUE_PATTERNS = (
     ),
     re.compile(r"\bоткрыт\w+\s+вопрос\w+\b", re.IGNORECASE),
 )
+
+
+def _has_open_question_cue(text: str) -> bool:
+    """Match an explicit open-question cue without treating negated obligations as open work."""
+    for index, pattern in enumerate(_OPEN_QUESTION_CUE_PATTERNS):
+        for match in pattern.finditer(text):
+            # The first three patterns are positive obligation formulations. Their
+            # immediate negation may contain arbitrary Unicode whitespace, including
+            # Markdown line breaks; the remaining patterns explicitly encode an
+            # unresolved state such as "пока не решено" and must remain positive.
+            if index < 3 and re.search(r"\\bне\\s*$", text[:match.start()], re.IGNORECASE):
+                continue
+            return True
+    return False
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1401,7 +1416,7 @@ class SFRAIndex:
                         str(cue_row[field] or "")
                         for field in ("title_original", "heading_original", "raw_text")
                     )
-                    if any(pattern.search(cue_text) for pattern in _OPEN_QUESTION_CUE_PATTERNS):
+                    if _has_open_question_cue(cue_text):
                         matched_open_rows.append(cue_row)
 
                 # If both the aggregate document root and focused sections carry
