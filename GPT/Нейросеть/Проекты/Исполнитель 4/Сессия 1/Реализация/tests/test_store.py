@@ -3306,3 +3306,91 @@ def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> 
             match="JSON nesting exceeds the configured streaming depth limit",
         ):
             list(_iter_canonical_json_bytes(rejected))
+
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_preflight_builtin_dict_size_before_graph_snapshot(
+    writer_version: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    record = sample_interaction()
+    record["untrusted_metadata"] = {
+        f"field-{index}": "value"
+        for index in range(129)
+    }
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="configured JSON item-count limit"):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-preflight-builtin-dict-size",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-19T00:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+def test_record_writers_bound_final_verification_after_nested_dict_growth(
+    writer_version: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    nested: dict[str, object] = {"already-copied": "value"}
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            nested.update({
+                f"late-{index}": "value"
+                for index in range(4096)
+            })
+            return "mutated"
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = {
+        "a_nested": nested,
+        "z_later_mapping": Mutator(),
+    }
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="record mapping changed during JSON normalization"):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-bounded-final-dict-verification",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-19T00:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
