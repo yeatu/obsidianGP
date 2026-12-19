@@ -1022,6 +1022,7 @@ def _snapshot_effective_facet_assignments(
 
     snapshot: list[Mapping[str, Any]] = []
     mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
+    nested_mapping_size_guards: list[tuple[dict[str, Any], int, int]] = []
 
     def preserve_builtin_mapping_guard(item: Any, index: int) -> None:
         if not isinstance(item, dict):
@@ -1029,7 +1030,31 @@ def _snapshot_effective_facet_assignments(
         label = f"facet assignments[{index}]"
         if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
             raise ValueError(f"{label} exceeds the configured field-count limit")
-        mapping_guards.append((item, tuple(dict.items(item)), index))
+        entries = tuple(dict.items(item))
+        mapping_guards.append((item, entries, index))
+        # The assignment normalizer reads two bounded nested builtin mappings
+        # after the Sequence has been enumerated: taxonomy identity and an
+        # optional structured interval value. Preserve their original contents
+        # now, so a later Sequence.__getitem__ cannot mutate them before the
+        # first assignment is normalized. Large unrequested values are not
+        # copied; a size-only guard ensures they cannot become a smaller,
+        # newly-valid interval between yield and normalization.
+        for key, nested in entries:
+            if not isinstance(key, str):
+                continue
+            canonical_key = str.__str__(key)
+            if canonical_key == "taxonomy" and isinstance(nested, dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= 3:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index))
+            elif canonical_key == "value" and isinstance(nested, dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= 2:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index)))
 
     def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
         # Capture every builtin assignment dict before reading any custom
@@ -1052,6 +1077,11 @@ def _snapshot_effective_facet_assignments(
             label = f"facet assignments[{index}]"
             if not _facet_builtin_dict_matches_snapshot(original, expected_entries):
                 raise ValueError(f"{label} mapping changed during snapshot")
+        for original, expected_size, index in nested_mapping_size_guards:
+            if dict.__len__(original) != expected_size:
+                raise ValueError(
+                    f"facet assignments[{index}] mapping changed during snapshot"
+                )
 
     # Builtin lists are mutable and may be changed by a custom Mapping while
     # one of its assignment fields is being read. Use builtin accessors to
