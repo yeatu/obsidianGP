@@ -2071,4 +2071,40 @@ def test_bounded_capture_json_caps_builtin_graph_revalidation_after_callback_gro
             tracemalloc.stop()
         monkeypatch.undo()
 
+@pytest.mark.parametrize("container_kind", ["list", "tuple"])
+def test_capture_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+) -> None:
+    import tracemalloc
+    import sfra_memory.capture as capture_module
 
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_JSON_ITEMS", 128)
+    # Construct the caller-owned input before tracing. The test measures only
+    # temporary allocations made by the preflight when it rejects the input.
+    large_list = [None] * 300_000
+    oversized = large_list if container_kind == "list" else tuple(large_list)
+    del large_list
+    supplied = {"nested": oversized}
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        with pytest.raises(
+            CaptureError,
+            match="configured JSON item-count limit",
+        ):
+            capture_module._bounded_capture_json(
+                supplied,
+                label="oversized builtin sequence preflight",
+                maximum_bytes=4096,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - baseline < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
