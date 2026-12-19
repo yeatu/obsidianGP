@@ -2136,7 +2136,8 @@ def test_record_writers_reject_duplicate_serialized_additional_object_keys(write
         else:
             MemoryStore(port).append_record_v2(**arguments)
 
-    assert additional.read_keys == [first]
+    assert additional.read_keys == [path_text]
+    assert type(additional.read_keys[0]) is str
     assert port.head == original_head
     assert port.commits == 0
 
@@ -2341,7 +2342,7 @@ def test_v1_v2_artifact_helpers_bound_nested_metadata_before_value_lookup(
     assert len(port.snapshots) == 1
 
 
-def test_store_bounded_mapping_copies_reject_string_subclass_keys_before_lookup() -> None:
+def test_store_bounded_mapping_copies_lookup_custom_values_with_builtin_keys() -> None:
     from collections.abc import Mapping
     import sfra_memory.store as store_module
 
@@ -2352,9 +2353,13 @@ def test_store_bounded_mapping_copies_reject_string_subclass_keys_before_lookup(
         def __eq__(self, other):
             raise AssertionError("string-subclass equality override must not run")
 
+        def __ne__(self, other):
+            raise AssertionError("string-subclass inequality override must not run")
+
     class HostileMapping(Mapping):
-        def __init__(self) -> None:
-            self.key = HostileStringKey("synthetic")
+        def __init__(self, key_text: str, value) -> None:
+            self.key = HostileStringKey(key_text)
+            self.value = value
             self.lookups = []
 
         def __iter__(self):
@@ -2364,30 +2369,35 @@ def test_store_bounded_mapping_copies_reject_string_subclass_keys_before_lookup(
             return 1
 
         def __getitem__(self, key):
+            assert type(key) is str, "custom Mapping lookup must receive a builtin key"
+            assert key == str.__str__(self.key)
             self.lookups.append(key)
-            raise AssertionError("custom Mapping lookup must not receive a string subclass")
+            return self.value
 
-    top_level = HostileMapping()
-    with pytest.raises(ValueError, match="contains a non-string or duplicate key"):
-        store_module._copy_bounded_write_mapping(
-            top_level,
-            label="synthetic top-level mapping",
-        )
-    assert top_level.lookups == []
+    top_level = HostileMapping("synthetic", "value")
+    assert store_module._copy_bounded_write_mapping(
+        top_level,
+        label="synthetic top-level mapping",
+    ) == {"synthetic": "value"}
+    assert top_level.lookups == ["synthetic"]
+    assert type(top_level.lookups[0]) is str
 
-    nested = HostileMapping()
-    with pytest.raises(ValueError, match="contains a non-string or duplicate key"):
-        store_module._copy_bounded_json_value(
-            {"metadata": nested},
-            label="synthetic nested JSON",
-        )
-    assert nested.lookups == []
+    nested = HostileMapping("nested", "value")
+    assert store_module._copy_bounded_json_value(
+        {"metadata": nested},
+        label="synthetic nested JSON",
+    ) == {"metadata": {"nested": "value"}}
+    assert nested.lookups == ["nested"]
+    assert type(nested.lookups[0]) is str
 
-    additional = HostileMapping()
-    with pytest.raises(ValueError, match="contains a non-string or duplicate key"):
-        store_module._copy_bounded_additional_objects(additional)
-    assert additional.lookups == []
+    path_text = "memory/v1/interactions/chunks/synthetic.bin"
+    additional = HostileMapping(path_text, b"synthetic-payload")
+    normalized = store_module._copy_bounded_additional_objects(additional)
+    assert normalized == {path_text: b"synthetic-payload"}
+    assert additional.lookups == [path_text]
+    assert type(additional.lookups[0]) is str
 
+def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
 
 def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
     import sfra_memory.store as store_module
