@@ -284,3 +284,215 @@ def test_payload_chunk_inventory_path_parser_rejects_noncanonical_paths(
     with pytest.raises(PayloadChunkPathError):
         parse_payload_chunk_inventory_path(path, namespace=namespace)
 
+def test_payload_chunk_path_apis_normalize_hostile_string_subclasses_to_builtin_text() -> None:
+    class HostileText(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined string hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined string inequality must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller-defined string slicing must not run")
+
+    digest = "sha256:" + "ab" + "c" * 62
+    canonical = payload_chunk_path(
+        "interactions",
+        digest,
+        SHA256_PREFIX_2_V1,
+    )
+
+    assert payload_chunk_path(
+        HostileText("interactions"),
+        HostileText(digest),
+        HostileText(SHA256_PREFIX_2_V1),
+    ) == canonical
+    assert validate_payload_chunk_path(
+        HostileText(canonical),
+        namespace=HostileText("interactions"),
+        digest=HostileText(digest),
+        path_scheme=HostileText(SHA256_PREFIX_2_V1),
+    ) == canonical
+    assert parse_payload_chunk_inventory_path(
+        HostileText(canonical),
+        namespace=HostileText("interactions"),
+    ) == (digest, SHA256_PREFIX_2_V1, 0xAB)
+
+
+def test_payload_chunk_location_json_normalizes_hostile_string_before_encode() -> None:
+    class HostileJSON(str):
+        def __len__(self):
+            raise AssertionError("caller-defined JSON length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined JSON conversion must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined JSON encode must not run")
+
+    digest = "sha256:" + "ab" + "c" * 62
+    value = build_payload_chunk_location_value(
+        "interactions",
+        digest,
+        SHA256_PREFIX_2_V1,
+    )
+    parsed = parse_payload_chunk_location_value(
+        HostileJSON(value),
+        namespace="interactions",
+        digest=digest,
+    )
+    assert parsed.path == payload_chunk_path(
+        "interactions",
+        digest,
+        SHA256_PREFIX_2_V1,
+    )
+
+
+def test_payload_chunk_location_dataclass_subclass_bypasses_attribute_hooks() -> None:
+    digest = "sha256:" + "34" + "d" * 62
+    path = payload_chunk_path("artifacts", digest, FLAT_SHA256_V1)
+
+    class HostileLocation(PayloadChunkLocation):
+        def __getattribute__(self, name):
+            if name in {"namespace", "sha256", "path_scheme", "path"}:
+                raise AssertionError("caller-defined location attribute access must not run")
+            return super().__getattribute__(name)
+
+    location = HostileLocation(
+        namespace="artifacts",
+        sha256=digest,
+        path_scheme=FLAT_SHA256_V1,
+        path=path,
+    )
+    encoded = location.as_value()
+    parsed = parse_payload_chunk_location_value(
+        encoded,
+        namespace="artifacts",
+        digest=digest,
+    )
+    assert parsed.path == path
+
+
+def test_payload_chunk_location_json_rejects_empty_text_before_parse() -> None:
+    with pytest.raises(PayloadChunkPathError, match="empty or oversized"):
+        parse_payload_chunk_location_value(
+            "",
+            namespace="interactions",
+            digest="sha256:" + "ab" + "c" * 62,
+        )
+
+
+def test_payload_chunk_location_json_preflights_utf8_bytes_before_encoding() -> None:
+    oversized_utf8 = "\u20ac" * 1_500
+    with pytest.raises(PayloadChunkPathError, match="empty or oversized"):
+        parse_payload_chunk_location_value(
+            oversized_utf8,
+            namespace="interactions",
+            digest="sha256:" + "ab" + "c" * 62,
+        )
+
+    class OversizedJSON(str):
+        def __str__(self):
+            raise AssertionError("caller-defined JSON conversion must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined JSON encode must not run")
+
+    huge = OversizedJSON("x" * 4_000_000)
+    with pytest.raises(PayloadChunkPathError, match="empty or oversized"):
+        parse_payload_chunk_location_value(
+            huge,
+            namespace="interactions",
+            digest="sha256:" + "ab" + "c" * 62,
+        )
+
+
+@pytest.mark.parametrize(
+    ("function", "args"),
+    [
+        (
+            payload_chunk_path,
+            ("interactions", "sha256:" + "a" * 4_000_000, FLAT_SHA256_V1),
+        ),
+        (
+            payload_chunk_path,
+            ("x" * 4_000_000, "sha256:" + "a" * 64, FLAT_SHA256_V1),
+        ),
+        (
+            validate_payload_chunk_path,
+            ("x" * 4_000_000, "interactions", "sha256:" + "a" * 64, FLAT_SHA256_V1),
+        ),
+    ],
+)
+def test_payload_chunk_path_apis_reject_oversized_strings_before_conversion(
+    function,
+    args,
+) -> None:
+    class OversizedText(str):
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+    prepared = tuple(
+        OversizedText(value) if isinstance(value, str) and len(value) > 128 else value
+        for value in args
+    )
+    with pytest.raises(PayloadChunkPathError):
+        if function is validate_payload_chunk_path:
+            path, namespace, digest, scheme = prepared
+            function(
+                path,
+                namespace=namespace,
+                digest=digest,
+                path_scheme=scheme,
+            )
+        else:
+            function(*prepared)
+
+
+def test_payload_chunk_shard_inventory_normalizes_iterator_failures() -> None:
+    class BrokenInventory:
+        def __iter__(self):
+            raise RuntimeError("hostile inventory iterator setup")
+
+    class BrokenNext:
+        def __iter__(self):
+            def values():
+                yield payload_chunk_path(
+                    "interactions",
+                    "sha256:" + "ab" + "c" * 62,
+                    SHA256_PREFIX_2_V1,
+                )
+                raise RuntimeError("hostile inventory iterator next")
+            return values()
+
+    with pytest.raises(PayloadChunkPathError, match="could not be enumerated safely"):
+        count_payload_chunk_shards(BrokenInventory(), namespace="interactions")
+    with pytest.raises(PayloadChunkPathError, match="could not be enumerated safely"):
+        count_payload_chunk_shards(BrokenNext(), namespace="interactions")
+
+
+def test_payload_chunk_shard_inventory_rejects_oversized_path_before_prefix_scan() -> None:
+    class OversizedPath(str):
+        def __str__(self):
+            raise AssertionError("caller-defined path conversion must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    path = OversizedPath("memory/v1/interactions/chunks/sha256/" + "a" * 4_000_000)
+    with pytest.raises(PayloadChunkPathError, match="length limit"):
+        count_payload_chunk_shards([path], namespace="interactions")
+
+
