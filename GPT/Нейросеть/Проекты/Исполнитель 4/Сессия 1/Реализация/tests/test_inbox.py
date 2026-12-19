@@ -201,3 +201,44 @@ def test_rejection_oversized_integer_json_token_is_normalized(tmp_path):
             build_inbox_plan(root)
     finally:
         sys.set_int_max_str_digits(previous_limit)
+
+
+def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    path.write_bytes(b" " * (inbox_module._MAX_REJECTION_BYTES + 1024))
+
+    original_fstat = os.fstat
+    original_read = os.read
+    read_sizes: list[int] = []
+
+    class StaleSmallStat:
+        def __init__(self, value):
+            self._value = value
+            self.st_size = 1
+
+        def __getattr__(self, name):
+            return getattr(self._value, name)
+
+    def stale_fstat(descriptor):
+        return StaleSmallStat(original_fstat(descriptor))
+
+    def observe_bounded_read(descriptor, size):
+        read_sizes.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(inbox_module.os, "fstat", stale_fstat)
+    monkeypatch.setattr(inbox_module.os, "read", observe_bounded_read)
+
+    with pytest.raises(InboxPlanError, match="size is outside the configured limit"):
+        build_inbox_plan(root)
+
+    assert read_sizes
+    assert max(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
