@@ -36,6 +36,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source
+            GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/tools
             .github/workflows/sfra-search-synthetic-tests.yml
           sparse-checkout-cone-mode: true
 
