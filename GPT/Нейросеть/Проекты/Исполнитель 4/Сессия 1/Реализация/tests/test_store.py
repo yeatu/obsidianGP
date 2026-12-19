@@ -1333,6 +1333,13 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     )
     assert result.sequence == 1
     assert len(port.snapshots) == 2
+    assert len(port.budgeted_reads) >= 4
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    api_budget = next(iter(api_budgets.values()))
+    assert api_budget.used == len(port.budgeted_reads)
 
 
 @pytest.mark.parametrize(
