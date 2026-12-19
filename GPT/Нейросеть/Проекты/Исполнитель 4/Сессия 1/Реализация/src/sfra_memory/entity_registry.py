@@ -169,6 +169,88 @@ def _snapshot_registry_json_value(
     item_count = 0
     active_containers: set[int] = set()
     container_snapshots: list[tuple[str, Any, Any]] = []
+    preflighted_builtin_ids: set[int] = set()
+    preflight_builtin_items = 0
+
+    def preflight_builtin_graph(item: Any, depth: int) -> None:
+        """Capture reachable builtin dict/list descendants before custom callbacks."""
+        nonlocal preflight_builtin_items
+        pending = [(item, depth)]
+        while pending:
+            current, current_depth = pending.pop()
+            if current_depth >= _MAX_REGISTRY_JSON_DEPTH:
+                continue
+            if not isinstance(current, (dict, list, tuple)):
+                # Caller-defined Mapping/Sequence objects remain opaque until
+                # their public accessor returns a concrete value.
+                continue
+            identity = id(current)
+            if identity in preflighted_builtin_ids:
+                continue
+            preflighted_builtin_ids.add(identity)
+
+            if isinstance(current, dict):
+                expected_size = dict.__len__(current)
+                if expected_size > _MAX_REGISTRY_JSON_ITEMS - preflight_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                entries: list[tuple[Any, Any]] = []
+                try:
+                    iterator = iter(dict.items(current))
+                    while True:
+                        try:
+                            entry = next(iterator)
+                        except StopIteration:
+                            break
+                        if len(entries) >= expected_size:
+                            raise EntityRegistryValidationError(
+                                f"{label} mapping changed during JSON snapshot"
+                            )
+                        entries.append(entry)
+                except RuntimeError:
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during JSON snapshot"
+                    ) from None
+                if not _registry_mapping_matches_snapshot(current, entries):
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during JSON snapshot"
+                    )
+                preflight_builtin_items += expected_size
+                container_snapshots.append(("mapping", current, entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in entries
+                )
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - preflight_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                if not _registry_list_matches_snapshot(current, children):
+                    raise EntityRegistryValidationError(
+                        f"{label} array changed during JSON snapshot"
+                    )
+                preflight_builtin_items += size
+                container_snapshots.append(("list", current, children))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - preflight_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    tuple.__getitem__(current, index)
+                    for index in range(size)
+                )
+                preflight_builtin_items += size
+                pending.extend((child, current_depth + 1) for child in children)
 
     def charge(amount: int) -> None:
         nonlocal total_bytes
@@ -286,6 +368,10 @@ def _snapshot_registry_json_value(
                                 f"{label} exceeds the configured JSON item-count limit"
                             )
                         child = item[canonical_key]
+                    # If a custom Mapping returned a builtin subtree, capture
+                    # its descendants before the next custom lookup can mutate
+                    # them. The root builtin graph was already pre-scanned.
+                    preflight_builtin_graph(child, depth + 1)
                     original_signature.append((key, child))
                     copied[canonical_key] = snapshot(child, depth + 1)
                     member_index += 1
@@ -295,7 +381,8 @@ def _snapshot_registry_json_value(
                         raise EntityRegistryValidationError(
                             f"{label} mapping changed during normalization"
                         )
-                    container_snapshots.append(("mapping", item, original_signature))
+                    if id(item) not in preflighted_builtin_ids:
+                        container_snapshots.append(("mapping", item, original_signature))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -334,7 +421,8 @@ def _snapshot_registry_json_value(
                     raise EntityRegistryValidationError(
                         f"{label} array changed during normalization"
                     )
-                container_snapshots.append(("list", item, original_items))
+                if id(item) not in preflighted_builtin_ids:
+                    container_snapshots.append(("list", item, original_items))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -375,6 +463,7 @@ def _snapshot_registry_json_value(
         )
 
     try:
+        preflight_builtin_graph(value, 0)
         normalized = snapshot(value, 0)
         if _snapshot_guards is None:
             _verify_registry_snapshot_guards(container_snapshots, label)
