@@ -1556,6 +1556,8 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
     def copy_int(value: Any, label: str) -> int:
         if type(value) is not int:
             raise ValueError(f"{label} must be an integer")
+        if int.bit_length(value) > 32:
+            raise ValueError(f"{label} exceeds the configured integer range")
         return int.__int__(value)
 
     def mapping_fields(
@@ -1681,10 +1683,11 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 raise ValueError(f"{label} exceeds the configured item-count limit")
             original_items = tuple(list.__getitem__(value, i) for i in range(size))
             list_guards.append((value, original_items))
-            return [
-                copy_value(item, index, value_index)
-                for value_index, item in enumerate(original_items)
-            ]
+            result: list[dict[str, Any]] = []
+            for value_index, item in enumerate(original_items):
+                charge_item(label)
+                result.append(copy_value(item, index, value_index))
+            return result
         finally:
             active.remove(identity)
 
@@ -1731,7 +1734,11 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 raise ValueError("taxonomy facets exceed the configured item-count limit")
             original_items = tuple(list.__getitem__(value, index) for index in range(size))
             list_guards.append((value, original_items))
-            return [copy_facet(item, index) for index, item in enumerate(original_items)]
+            result: list[dict[str, Any]] = []
+            for index, item in enumerate(original_items):
+                charge_item("taxonomy facets")
+                result.append(copy_facet(item, index))
+            return result
         finally:
             active.remove(identity)
 
