@@ -1490,3 +1490,91 @@ def test_audit_profile_rejects_oversized_phase_tuple_before_set_construction() -
     )
     with pytest.raises(AuditContractError, match="exceeds the supported phase count"):
         AuditProfile(required_phases=too_many_phases)
+
+
+@pytest.mark.parametrize("entrypoint", ["build", "validate"])
+def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
+    entrypoint: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class OuterPhaseCounts(Mapping):
+        def __init__(self):
+            self.value = None
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("events",))
+
+        def __len__(self):
+            raise AssertionError("outer phase-count length must not be trusted")
+
+        def __getitem__(self, key):
+            assert key == "events"
+            self.lookups += 1
+            return self.value
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("outer phase-count get must not be called")
+
+        def items(self):
+            raise AssertionError("outer phase-count items must not be called")
+
+    outer = OuterPhaseCounts()
+
+    class MutatingMetrics(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            raise AssertionError("metric Mapping length must not be trusted")
+
+        def __getitem__(self, key):
+            assert key == "records"
+            self.lookups += 1
+            # The first metric read happens after the outer phase mapping has
+            # been snapshotted. Replace the nested value before the outer
+            # post-callback identity check.
+            if self.lookups == 1:
+                outer.value = {"records": 99}
+            return 3
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("metric Mapping get must not be called")
+
+        def items(self):
+            raise AssertionError("metric Mapping items must not be called")
+
+    metrics = MutatingMetrics()
+    outer.value = metrics
+
+    if entrypoint == "build":
+        with pytest.raises(
+            AuditContractError,
+            match="phase_counts changed during snapshot",
+        ):
+            build_audit_report(
+                AuditProfile(),
+                make_snapshot(),
+                completed_phases=("events",),
+                phase_counts=outer,
+            )
+    else:
+        report = build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": {"records": 3}},
+        )
+        report["phase_counters"] = outer
+        with pytest.raises(
+            AuditContractError,
+            match="report phase_counters changed during snapshot",
+        ):
+            validate_audit_report(report)
+
+    assert outer.lookups == 2
+    assert metrics.lookups == 2
