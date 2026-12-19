@@ -1028,6 +1028,23 @@ def test_historical_audit_requires_current_event_head_tail_to_match_immutable_in
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
+def test_historical_audit_requires_event_head_predecessor_to_match_ordered_index() -> None:
+    events = [
+        ("event-a", "sha256:" + "a" * 64),
+        ("event-b", "sha256:" + "b" * 64),
+    ]
+    port = populated_fixture(events)
+    head = json.loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    head["previous_event_sha256"] = "sha256:" + "f" * 64
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current EventLedger HEAD tail does not match its immutable index roots",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
 def test_historical_audit_requires_null_catalogue_event_head_for_empty_ledger() -> None:
     port = populated_fixture()
     catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"

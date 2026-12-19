@@ -803,6 +803,10 @@ def _verify_current_root_anchors(
                     or ordered_tree.get(tail_sequence - 1) != tail_digest
                     or event_id_tree.get(event_head["event_id_key"]) != tail_digest
                     or event_digest_tree.get(tail_digest) != sequence_reference
+                    or (
+                        tail_sequence > 1
+                        and ordered_tree.get(tail_sequence - 2) != previous_event_sha256
+                    )
                 ):
                     raise HistoricalIndexAuditError(
                         "current EventLedger HEAD tail does not match its immutable index roots"
