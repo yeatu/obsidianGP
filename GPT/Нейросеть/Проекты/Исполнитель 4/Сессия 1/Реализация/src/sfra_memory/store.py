@@ -372,6 +372,40 @@ def _copy_bounded_json_value(
             raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         lower_bound_bytes += amount
 
+    def mapping_matches_snapshot(
+        original: dict[str, Any],
+        expected_entries: list[tuple[str, Any]],
+    ) -> bool:
+        """Verify a dict snapshot without enumerating beyond its bounded size."""
+        expected_count = len(expected_entries)
+        if dict.__len__(original) != expected_count:
+            return False
+        current_by_identity: dict[int, tuple[str, Any]] = {}
+        try:
+            iterator = iter(dict.items(original))
+            while True:
+                try:
+                    key, child = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_by_identity) >= expected_count:
+                    return False
+                current_by_identity[id(key)] = (key, child)
+        except RuntimeError:
+            # CPython invalidates dict iterators when the mapping size changes.
+            return False
+        if (
+            dict.__len__(original) != expected_count
+            or len(current_by_identity) != expected_count
+        ):
+            return False
+        return all(
+            id(key) in current_by_identity
+            and current_by_identity[id(key)][0] is key
+            and current_by_identity[id(key)][1] is child
+            for key, child in expected_entries
+        )
+
     def copy_item(item: Any, depth: int) -> Any:
         nonlocal item_count, content_bytes
         if item is None:
@@ -459,24 +493,10 @@ def _copy_bounded_json_value(
                     copied[canonical_key] = copy_item(child, depth + 1)
                     member_index += 1
 
-                if is_builtin_dict:
-                    current_by_identity = {
-                        id(key): (key, child)
-                        for key, child in dict.items(item)
-                    }
-                    if (
-                        dict.__len__(item) != len(expected_entries)
-                        or len(current_by_identity) != len(expected_entries)
-                        or any(
-                            id(key) not in current_by_identity
-                            or current_by_identity[id(key)][0] is not key
-                            or current_by_identity[id(key)][1] is not child
-                            for key, child in expected_entries
-                        )
-                    ):
-                        raise ValueError(
-                            f"{label} mapping changed during JSON normalization"
-                        )
+                if is_builtin_dict and not mapping_matches_snapshot(item, expected_entries):
+                    raise ValueError(
+                        f"{label} mapping changed during JSON normalization"
+                    )
                     # Keep the guard alive until the complete recursive copy
                     # finishes. A later custom Mapping may mutate this dict
                     # after its own local traversal has already returned.
@@ -557,20 +577,7 @@ def _copy_bounded_json_value(
         # bounded identity snapshots for every builtin dict/list and validate
         # all of them only after the entire recursive normalization completes.
         for original, expected_entries in mapping_snapshot_guards:
-            current_by_identity = {
-                id(key): (key, child)
-                for key, child in dict.items(original)
-            }
-            if (
-                dict.__len__(original) != len(expected_entries)
-                or len(current_by_identity) != len(expected_entries)
-                or any(
-                    id(key) not in current_by_identity
-                    or current_by_identity[id(key)][0] is not key
-                    or current_by_identity[id(key)][1] is not child
-                    for key, child in expected_entries
-                )
-            ):
+            if not mapping_matches_snapshot(original, expected_entries):
                 raise ValueError(
                     f"{label} mapping changed during JSON normalization"
                 )
