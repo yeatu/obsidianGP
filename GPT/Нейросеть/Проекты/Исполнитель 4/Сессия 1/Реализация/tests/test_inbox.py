@@ -285,11 +285,10 @@ def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
     same_inode = False
 
     def mutate_after_first_read(descriptor, size):
-        nonlocal mutated
+        nonlocal mutated, same_inode
         read_sizes.append(size)
         chunk = original_read(descriptor, size)
         if chunk and not mutated:
-            nonlocal same_inode
             mutated = True
             path.write_bytes(mutated_bytes)
             current = path.stat()
