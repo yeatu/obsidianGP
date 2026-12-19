@@ -181,6 +181,13 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     allowed_directories = {"requests", "payloads", "rejections"}
     tree_entries: list[Path] = []
     for path in root.rglob("*"):
+        # The v1 layout has exactly two relative components at most:
+        # one allowlisted directory and one file. Reject deeper paths as soon
+        # as they are yielded, before recursively walking their descendants.
+        if len(path.relative_to(root).parts) > 2:
+            raise InboxPlanError(
+                "inbox tree exceeds the configured directory-depth limit of 2"
+            )
         if len(tree_entries) >= _MAX_INBOX_TREE_ENTRIES:
             raise InboxPlanError(
                 "inbox tree entry count exceeds the bounded per-run limit of "
