@@ -696,6 +696,64 @@ def test_alias_candidates_applies_item_budget_per_entity_record(monkeypatch) -> 
     assert matches[0]["record_id"] == first["record_id"]
 
 
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_alias_entity_map_revalidates_earlier_records_after_later_mapping_callbacks(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import alias_candidates
+
+    first = _entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/alias-cross-record-{container_kind}-first",
+        "Synthetic First Entity",
+        [{"value": "First Alias", "kind": "alternate"}],
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/alias-cross-record-{container_kind}-second",
+        "Synthetic Second Entity",
+    )
+    first_id = first["body"]["entity"]["entity_id"]
+    second_id = second["body"]["entity"]["entity_id"]
+
+    class MutatingEntityMap(Mapping):
+        def __iter__(self):
+            yield first_id
+            yield second_id
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            if key == second_id:
+                if container_kind == "mapping":
+                    first["body"]["entity"]["preferred_label"] = "Mutated First Entity"
+                else:
+                    first["body"]["entity"]["aliases"].append(
+                        {"value": "Late Alias", "kind": "alternate"}
+                    )
+            if key == first_id:
+                return first
+            if key == second_id:
+                return second
+            raise KeyError(key)
+
+    expected_message = (
+        "mapping changed during normalization"
+        if container_kind == "mapping"
+        else "array changed during normalization"
+    )
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        alias_candidates(
+            MutatingEntityMap(),
+            "Synthetic First Entity",
+        )
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
