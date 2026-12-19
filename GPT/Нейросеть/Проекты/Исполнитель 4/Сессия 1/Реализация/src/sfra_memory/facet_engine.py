@@ -939,17 +939,20 @@ def _snapshot_effective_facet_assignments(
     snapshot: list[Mapping[str, Any]] = []
     mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
 
+    def preserve_builtin_mapping_guard(item: Any, index: int) -> None:
+        if not isinstance(item, dict):
+            return
+        label = f"facet assignments[{index}]"
+        if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+            raise ValueError(f"{label} exceeds the configured field-count limit")
+        mapping_guards.append((item, tuple(dict.items(item)), index))
+
     def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
         # Capture every builtin assignment dict before reading any custom
         # Mapping field. An earlier custom Mapping can execute caller code and
         # mutate a later assignment dict before its own normalizer begins.
         for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
-            label = f"facet assignments[{index}]"
-            if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
-                raise ValueError(f"{label} exceeds the configured field-count limit")
-            mapping_guards.append((item, tuple(dict.items(item)), index))
+            preserve_builtin_mapping_guard(item, index)
 
     def snapshot_item(item: Any, index: int) -> None:
         if not isinstance(item, Mapping):
@@ -1059,8 +1062,10 @@ def _snapshot_effective_facet_assignments(
         if len(original_items) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
         original_items.append(item)
+        # Capture immediately, before the next custom Sequence iterator step
+        # can mutate a previously yielded builtin assignment dictionary.
+        preserve_builtin_mapping_guard(item, len(original_items) - 1)
 
-    preserve_builtin_mapping_guards(original_items)
     for index, item in enumerate(original_items):
         snapshot_item(item, index)
     verify_mapping_guards()

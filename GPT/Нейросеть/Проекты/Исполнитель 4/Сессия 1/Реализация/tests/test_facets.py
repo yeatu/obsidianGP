@@ -434,6 +434,37 @@ def test_effective_facet_assignments_guards_later_dicts_before_custom_mapping_re
         _snapshot_effective_facet_assignments(supplied)
 
 
+def test_effective_facet_assignments_guards_builtin_dict_before_next_custom_sequence_step() -> None:
+    from collections.abc import Sequence
+    from sfra_memory.facet_engine import _snapshot_effective_facet_assignments
+
+    first = assignment(state="confirmed")
+    second = assignment(state="confirmed")
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not run")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return first
+            if index == 1:
+                return second
+            raise IndexError
+
+        def __iter__(self):
+            yield first
+            # This code runs when the caller requests the next iterator item.
+            first["state"] = "rejected"
+            yield second
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] mapping changed during snapshot",
+    ):
+        _snapshot_effective_facet_assignments(MutatingSequence())
+
+
 def test_effective_facet_assignments_snapshots_custom_sequence_once_without_len() -> None:
     from collections.abc import Sequence
 
