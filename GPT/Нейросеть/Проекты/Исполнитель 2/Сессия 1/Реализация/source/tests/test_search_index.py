@@ -8,6 +8,13 @@ from pathlib import Path
 import pytest
 
 from sfra_search import SFRAIndex, ImportValidationError, calculate_content_hash
+from sfra_search.normalize import (
+    MAX_SEARCH_ENTITY_CHARS,
+    MAX_SEARCH_ENTITY_NAMES,
+    MAX_SEARCH_QUERY_CHARS,
+    MAX_SEARCH_QUERY_TERMS,
+    MAX_SEARCH_RESULTS,
+)
 
 
 def node(node_id: str, path: str, text: str, line: int = 1, heading=None):
@@ -1796,3 +1803,196 @@ def test_task_status_intent_preserves_open_tasks_and_excludes_completed_decoys(i
     assert unfinished["relevance"]["tier"] == 6
 
 
+
+
+
+def test_search_rejects_oversized_query_before_opening_database(index, monkeypatch) -> None:
+    def unexpected_connect():
+        raise AssertionError("query validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="character search limit"):
+        index.search("x" * (MAX_SEARCH_QUERY_CHARS + 1))
+
+
+def test_search_bounds_entity_iterable_consumption_before_database_access(index, monkeypatch) -> None:
+    consumed: list[int] = []
+
+    def too_many_entities():
+        for number in range(MAX_SEARCH_ENTITY_NAMES + 100):
+            consumed.append(number)
+            yield f"Entity {number}"
+
+    def unexpected_connect():
+        raise AssertionError("entity validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="name search limit"):
+        index.search("query", entities=too_many_entities())
+
+    assert len(consumed) == MAX_SEARCH_ENTITY_NAMES + 1
+
+
+@pytest.mark.parametrize(
+    "entities",
+    [
+        "one entity",
+        b"one entity",
+        bytearray(b"one entity"),
+        [""],
+        [" "],
+        ["x" * (MAX_SEARCH_ENTITY_CHARS + 1)],
+        [object()],
+    ],
+)
+def test_search_rejects_invalid_entity_filter_shapes_before_database_access(
+    index,
+    monkeypatch,
+    entities,
+) -> None:
+    def unexpected_connect():
+        raise AssertionError("entity validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises((TypeError, ValueError)):
+        index.search("query", entities=entities)
+
+
+
+@pytest.mark.parametrize("limit", [True, 1.5, "20", None, object()])
+def test_search_rejects_non_builtin_limit_before_opening_database(index, monkeypatch, limit) -> None:
+    def unexpected_connect():
+        raise AssertionError("limit validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(TypeError, match="built-in integer"):
+        index.search("query", limit=limit)
+
+
+def test_search_clamps_builtin_limit_to_supported_result_range() -> None:
+    from sfra_search.normalize import validate_search_limit
+
+    assert validate_search_limit(-10) == 1
+    assert validate_search_limit(1) == 1
+    assert validate_search_limit(20) == 20
+    assert validate_search_limit(MAX_SEARCH_RESULTS + 1) == MAX_SEARCH_RESULTS
+
+
+def test_search_limit_rejects_int_subclasses_without_calling_custom_conversion() -> None:
+    from sfra_search.normalize import validate_search_limit
+
+    class HostileInt(int):
+        def __int__(self):
+            raise AssertionError("custom __int__ must never be invoked")
+
+    with pytest.raises(TypeError, match="built-in integer"):
+        validate_search_limit(HostileInt(20))
+
+
+def test_search_rejects_str_subclass_query_before_opening_database(index, monkeypatch) -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("custom __len__ must never be invoked")
+
+        def strip(self):
+            raise AssertionError("custom strip must never be invoked")
+
+    def unexpected_connect():
+        raise AssertionError("query validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(TypeError, match="built-in string"):
+        index.search(HostileString("query"))
+
+
+
+@pytest.mark.parametrize("limit", [True, 1.5, "20", None])
+def test_search_entity_rejects_non_builtin_limit_before_opening_database(index, monkeypatch, limit) -> None:
+    def unexpected_connect():
+        raise AssertionError("entity limit validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(TypeError, match="built-in integer"):
+        index.search_entity("Генрих Фауст", limit=limit)
+
+
+
+def test_search_rejects_too_many_unique_terms_before_opening_database(index, monkeypatch) -> None:
+    query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS + 1))
+
+    def unexpected_connect():
+        raise AssertionError("query term validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="term search limit"):
+        index.search(query)
+
+
+def test_search_accepts_query_at_exact_unique_term_limit(index, monkeypatch) -> None:
+    from sfra_search.normalize import validate_search_request
+
+    query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS))
+    assert validate_search_request(query) == []
+
+
+def test_search_normalizes_entity_iterator_setup_failure_before_database_access(
+    index,
+    monkeypatch,
+) -> None:
+    class BrokenIterable:
+        def __iter__(self):
+            raise RuntimeError("untrusted iterator setup detail")
+
+    def unexpected_connect():
+        raise AssertionError("entity iterator setup must fail before SQLite access")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="entities could not be enumerated safely") as exc:
+        index.search("query", entities=BrokenIterable())
+
+    assert "untrusted iterator setup detail" not in str(exc.value)
+
+
+def test_search_normalizes_entity_iterator_traversal_failure_before_database_access(
+    index,
+    monkeypatch,
+) -> None:
+    class BrokenIterator:
+        def __init__(self) -> None:
+            self.read_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.read_count += 1
+            if self.read_count == 1:
+                return "Valid Entity"
+            raise RuntimeError("untrusted iterator traversal detail")
+
+    supplied = BrokenIterator()
+
+    def unexpected_connect():
+        raise AssertionError("entity iterator traversal must fail before SQLite access")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="entity iterable could not be consumed safely") as exc:
+        index.search("query", entities=supplied)
+
+    assert supplied.read_count == 2
+    assert "untrusted iterator traversal detail" not in str(exc.value)
+
+
+
+def test_search_preflights_entity_name_length_before_blank_whitespace_check():
+    from sfra_search.normalize import (
+        MAX_SEARCH_ENTITY_CHARS,
+        validate_search_request,
+    )
+
+    oversized_whitespace = " " * (MAX_SEARCH_ENTITY_CHARS + 1)
+    with pytest.raises(
+        ValueError,
+        match="entity name exceeds the .*character search limit",
+    ):
+        validate_search_request("query", entities=[oversized_whitespace])
