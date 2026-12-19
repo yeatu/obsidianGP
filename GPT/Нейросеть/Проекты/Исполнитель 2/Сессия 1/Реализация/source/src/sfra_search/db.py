@@ -1107,39 +1107,49 @@ class SFRAIndex:
                                 and str(row["node_type"]).casefold() != "document"
                             ]
 
-                            def explicitly_related(left: sqlite3.Row, right: sqlite3.Row) -> bool:
-                                if left["source_path"] != right["source_path"]:
-                                    return False
-                                if left["version_id"] == right["version_id"]:
-                                    return True
-                                if left["node_id"] == right["parent_node_id"]:
-                                    return True
-                                if right["node_id"] == left["parent_node_id"]:
-                                    return True
-                                if (
-                                    left["parent_node_id"] is not None
-                                    and left["parent_node_id"] == right["parent_node_id"]
-                                ):
-                                    return True
-                                left_heading = left["heading_path_json"]
-                                right_heading = right["heading_path_json"]
-                                return (
-                                    bool(left_heading)
-                                    and left_heading != "[]"
-                                    and left_heading == right_heading
-                                )
+                            # Build explicit structural groups in linear time:
+                            # parent/child, shared parent, and shared non-empty heading.
+                            rows_by_node_id: dict[tuple[str, str], set[int]] = {}
+                            rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
+                            rows_by_heading: dict[tuple[str, str], set[int]] = {}
+                            for row in structural_rows:
+                                source_path = str(row["source_path"])
+                                version_id = int(row["version_id"])
+                                rows_by_node_id.setdefault(
+                                    (source_path, str(row["node_id"])), set()
+                                ).add(version_id)
+                                parent_id = row["parent_node_id"]
+                                if parent_id is not None:
+                                    rows_by_parent_id.setdefault(
+                                        (source_path, str(parent_id)), set()
+                                    ).add(version_id)
+                                heading_path = str(row["heading_path_json"])
+                                if heading_path and heading_path != "[]":
+                                    rows_by_heading.setdefault(
+                                        (source_path, heading_path), set()
+                                    ).add(version_id)
 
-                            # Replace a broad document-root AND hit only when a
-                            # group of at least two independently qualifying,
-                            # explicitly related structural nodes exists in the
-                            # same source document. Otherwise retain the root.
                             preferred_structural_ids: set[int] = set()
                             for candidate in structural_rows:
-                                related = {
-                                    int(other["version_id"])
-                                    for other in structural_rows
-                                    if explicitly_related(candidate, other)
-                                }
+                                source_path = str(candidate["source_path"])
+                                candidate_id = int(candidate["version_id"])
+                                related = {candidate_id}
+                                parent_id = candidate["parent_node_id"]
+                                if parent_id is not None:
+                                    parent_key = (source_path, str(parent_id))
+                                    related.update(rows_by_node_id.get(parent_key, set()))
+                                    related.update(rows_by_parent_id.get(parent_key, set()))
+                                related.update(
+                                    rows_by_parent_id.get(
+                                        (source_path, str(candidate["node_id"])),
+                                        set(),
+                                    )
+                                )
+                                heading_path = str(candidate["heading_path_json"])
+                                if heading_path and heading_path != "[]":
+                                    related.update(
+                                        rows_by_heading.get((source_path, heading_path), set())
+                                    )
                                 if len(related) >= 2:
                                     preferred_structural_ids.update(related)
 
@@ -1148,6 +1158,16 @@ class SFRAIndex:
                                 for row in structural_rows
                                 if int(row["version_id"]) in preferred_structural_ids
                                 and row["source_path"] in document_paths
+                            }
+                            # Do not let an unrelated qualifying group in another
+                            # document expand the candidate set for a masked root.
+                            preferred_structural_ids = {
+                                int(row["version_id"])
+                                for row in structural_rows
+                                if (
+                                    int(row["version_id"]) in preferred_structural_ids
+                                    and row["source_path"] in preferred_paths
+                                )
                             }
                             if preferred_paths:
                                 masked_document_ids = {
