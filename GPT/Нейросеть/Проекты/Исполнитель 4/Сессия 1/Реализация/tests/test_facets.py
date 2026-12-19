@@ -2028,16 +2028,23 @@ def test_facet_filter_reads_custom_candidate_with_builtin_field_key() -> None:
     candidate_assignment = assignment(state="confirmed")
 
     class CandidateMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = []
+
         def __iter__(self):
+            yield "id"
             yield "facet_assignments"
+            yield "unused"
 
         def __len__(self):
             raise AssertionError("caller-defined candidate __len__ must not run")
 
         def __getitem__(self, key):
             assert type(key) is str
-            assert key == "facet_assignments"
-            return [candidate_assignment]
+            self.lookups.append(key)
+            if key == "facet_assignments":
+                return [candidate_assignment]
+            raise AssertionError("unused candidate fields must not be retrieved")
 
         def get(self, *_args, **_kwargs):
             raise AssertionError("caller-defined candidate get must not run")
@@ -2046,6 +2053,7 @@ def test_facet_filter_reads_custom_candidate_with_builtin_field_key() -> None:
     result = filter_candidates_by_facets([candidate], [])
     assert len(result) == 1
     assert result[0] is candidate
+    assert candidate.lookups == ["facet_assignments"]
 
 
 def test_facet_filter_snapshots_assignment_facet_and_value_as_builtin_strings() -> None:
@@ -2217,4 +2225,4 @@ def test_facet_filter_bounds_custom_candidate_mapping_fields_before_lookup(
         filter_candidates_by_facets([candidate], [])
 
     assert candidate.iterated == ["field-0", "field-1", "field-2"]
-    assert candidate.looked_up == ["field-0", "field-1"]
+    assert candidate.looked_up == []
