@@ -55,6 +55,7 @@ _MAX_REGISTRY_JSON_DEPTH = 64
 _MAX_REGISTRY_JSON_ITEMS = 50_000
 _MAX_REGISTRY_RECORD_BYTES = 512 * 1024
 _MAX_REGISTRY_INPUT_RECORDS = 50_000
+_MAX_REGISTRY_INPUT_ITEMS = 250_000
 _MAX_REGISTRY_INPUT_BYTES = 20 * 1024 * 1024
 
 
@@ -166,7 +167,7 @@ def _capture_registry_builtin_graph(
 
         if isinstance(current, dict):
             size = dict.__len__(current)
-            if size > _MAX_REGISTRY_JSON_ITEMS - item_budget[0]:
+            if size > _MAX_REGISTRY_INPUT_ITEMS - item_budget[0]:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured JSON item-count limit"
                 )
@@ -256,6 +257,7 @@ def _snapshot_registry_json_value(
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
     _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
     _preflighted_builtin_ids: set[int] | None = None,
+    _preflighted_builtin_item_budget: list[int] | None = None,
 ) -> tuple[Any, int]:
     """Snapshot untrusted JSON-like values into builtin containers/scalars under hard bounds."""
     if type(maximum_bytes) is not int or maximum_bytes < 0:
@@ -269,11 +271,19 @@ def _snapshot_registry_json_value(
         if _preflighted_builtin_ids is not None
         else set()
     )
-    guarded_builtin_items = 0
+    guarded_builtin_items = (
+        _preflighted_builtin_item_budget
+        if _preflighted_builtin_item_budget is not None
+        else [0]
+    )
+    guarded_builtin_item_limit = (
+        _MAX_REGISTRY_INPUT_ITEMS
+        if _preflighted_builtin_item_budget is not None
+        else _MAX_REGISTRY_JSON_ITEMS
+    )
 
     def capture_builtin_graph(item: Any, depth: int) -> None:
         """Capture reachable builtin containers before caller Mapping callbacks."""
-        nonlocal guarded_builtin_items
         pending = [(item, depth)]
         while pending:
             current, current_depth = pending.pop()
@@ -290,7 +300,7 @@ def _snapshot_registry_json_value(
 
             if isinstance(current, dict):
                 size = dict.__len__(current)
-                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                if size > guarded_builtin_item_limit - guarded_builtin_items[0]:
                     raise EntityRegistryValidationError(
                         f"{label} exceeds the configured JSON item-count limit"
                     )
@@ -319,7 +329,7 @@ def _snapshot_registry_json_value(
                     raise EntityRegistryValidationError(
                         f"{label} mapping changed during normalization"
                     )
-                guarded_builtin_items += size
+                guarded_builtin_items[0] += size
                 container_snapshots.append(("mapping", current, entries))
                 pending.extend(
                     (child, current_depth + 1)
@@ -591,6 +601,7 @@ def _snapshot_registry_record(
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
     _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
     _preflighted_builtin_ids: set[int] | None = None,
+    _preflighted_builtin_item_budget: list[int] | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not isinstance(record, Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
@@ -600,6 +611,7 @@ def _snapshot_registry_record(
         maximum_bytes=maximum_bytes,
         _snapshot_guards=_snapshot_guards,
         _preflighted_builtin_ids=_preflighted_builtin_ids,
+        _preflighted_builtin_item_budget=_preflighted_builtin_item_budget,
     )
     if type(normalized) is not dict:
         raise EntityRegistryValidationError(f"{label} must be a JSON object")
@@ -688,6 +700,7 @@ def _snapshot_registry_record_sequence(
                 maximum_bytes=min(_MAX_REGISTRY_RECORD_BYTES, remaining),
                 _snapshot_guards=snapshot_guards,
                 _preflighted_builtin_ids=preflighted_builtin_ids,
+                _preflighted_builtin_item_budget=preflight_item_budget,
             )
             aggregate_bytes += byte_size
             copied.append(normalized)
