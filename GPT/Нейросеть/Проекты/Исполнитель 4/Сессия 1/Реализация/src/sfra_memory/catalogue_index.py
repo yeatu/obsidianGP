@@ -33,6 +33,7 @@ LEGACY_INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
 MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
+_MAX_CURSOR_TOKEN_CHARS = 512
 
 
 class CatalogueIndexError(ValueError):
@@ -1044,7 +1045,10 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
             "schema_version": 2,
         }
     )
-    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    if len(token) > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
+    return token
 
 
 def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
@@ -1065,6 +1069,11 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
         raise CatalogueIndexError("expected cursor root SHA is invalid")
     if not token:
         raise CatalogueIndexError("cursor token is empty")
+    # The encoded cursor has a small fixed schema. Reject oversized input
+    # before base64 decoding or JSON parsing to keep transient memory bounded.
+    if len(token) > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
