@@ -19,6 +19,7 @@ PAYLOAD_CHUNK_LOCATION_FORMAT = "sfra.memory.payload-chunk-location.v1"
 FLAT_SHA256_V1 = "flat-sha256-v1"
 SHA256_PREFIX_2_V1 = "sha256-prefix-2-v1"
 PAYLOAD_CHUNK_NAMESPACES = frozenset({"interactions", "artifacts"})
+MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS = max(map(len, PAYLOAD_CHUNK_NAMESPACES))
 MAX_FILES_PER_PREFIX_SHARD = 20_000
 SHARD_COUNT = 256
 
@@ -31,9 +32,18 @@ class PayloadChunkPathError(ValueError):
     """A payload-chunk namespace, digest, path or location descriptor is invalid."""
 
 
-def _validate_namespace(namespace: str) -> None:
-    if not isinstance(namespace, str) or namespace not in PAYLOAD_CHUNK_NAMESPACES:
+def _validate_namespace(namespace: str) -> str:
+    if (
+        not isinstance(namespace, str)
+        or str.__len__(namespace) > MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS
+    ):
         raise PayloadChunkPathError("payload chunk namespace must be interactions or artifacts")
+    # Normalize subclasses only after the size preflight. Set membership and
+    # every later path operation must use a builtin string, not caller hooks.
+    namespace = str.__str__(namespace)
+    if namespace not in PAYLOAD_CHUNK_NAMESPACES:
+        raise PayloadChunkPathError("payload chunk namespace must be interactions or artifacts")
+    return namespace
 
 
 def _digest_hex(digest: str) -> str:
@@ -47,7 +57,7 @@ def _digest_hex(digest: str) -> str:
 
 def payload_chunk_path(namespace: str, digest: str, path_scheme: str) -> str:
     """Derive the one canonical exact path for a namespace/digest/scheme tuple."""
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
     hex_digest = _digest_hex(digest)
     if path_scheme == FLAT_SHA256_V1:
         return f"memory/v1/{namespace}/chunks/{hex_digest}.bin"
@@ -82,7 +92,7 @@ def parse_payload_chunk_inventory_path(
     Returns the content digest, explicit path scheme and (for sharded paths)
     the fixed 0-255 shard index. Flat legacy paths have no shard index.
     """
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
     prefix = f"memory/v1/{namespace}/chunks/"
     if not isinstance(path, str) or not path.startswith(prefix):
         raise PayloadChunkPathError("payload chunk inventory path is outside its namespace")
@@ -127,9 +137,11 @@ class PayloadChunkLocation:
     path: str
 
     def __post_init__(self) -> None:
+        namespace = _validate_namespace(self.namespace)
+        object.__setattr__(self, "namespace", namespace)
         validate_payload_chunk_path(
             self.path,
-            namespace=self.namespace,
+            namespace=namespace,
             digest=self.sha256,
             path_scheme=self.path_scheme,
         )
@@ -172,7 +184,7 @@ def parse_payload_chunk_location_value(
     digest: str,
 ) -> PayloadChunkLocation:
     """Parse a canonical location value and bind it to its external B+ map key."""
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
     _digest_hex(digest)
     if not isinstance(value, str) or not value:
         raise PayloadChunkPathError("payload chunk location value is empty or oversized")
@@ -218,7 +230,7 @@ def count_payload_chunk_shards(
     path set and fails immediately when any prefix shard exceeds its caller-side
     file limit.
     """
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
     if (
         type(max_files_per_shard) is not int
         or not 1 <= max_files_per_shard <= MAX_FILES_PER_PREFIX_SHARD
