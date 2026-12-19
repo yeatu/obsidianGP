@@ -2341,6 +2341,54 @@ def test_v1_v2_artifact_helpers_bound_nested_metadata_before_value_lookup(
     assert len(port.snapshots) == 1
 
 
+def test_store_bounded_mapping_copies_reject_string_subclass_keys_before_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class HostileStringKey(str):
+        def __hash__(self):
+            raise AssertionError("string-subclass hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("string-subclass equality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self) -> None:
+            self.key = HostileStringKey("synthetic")
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            raise AssertionError("custom Mapping lookup must not receive a string subclass")
+
+    top_level = HostileMapping()
+    with pytest.raises(ValueError, match="contains a non-string or duplicate key"):
+        store_module._copy_bounded_write_mapping(
+            top_level,
+            label="synthetic top-level mapping",
+        )
+    assert top_level.lookups == []
+
+    nested = HostileMapping()
+    with pytest.raises(ValueError, match="contains a non-string or duplicate key"):
+        store_module._copy_bounded_json_value(
+            {"metadata": nested},
+            label="synthetic nested JSON",
+        )
+    assert nested.lookups == []
+
+    additional = HostileMapping()
+    with pytest.raises(ValueError, match="contains a non-string or duplicate key"):
+        store_module._copy_bounded_additional_objects(additional)
+    assert additional.lookups == []
+
+
 def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
     import sfra_memory.store as store_module
 
