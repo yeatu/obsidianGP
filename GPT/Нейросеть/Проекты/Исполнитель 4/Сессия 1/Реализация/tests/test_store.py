@@ -3073,3 +3073,169 @@ def test_record_writers_bound_revalidation_after_nested_mapping_growth(
 
     assert port.head == original_head
     assert port.commits == 0
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_record_writers_reject_deep_mutation_of_revisited_json_containers(
+    writer_version: str,
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                shared["value"] = "after"
+                return "mutation completed"
+
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                shared_list[0] = "after"
+                return "mutation completed"
+
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    parent = {
+        "first": shared if container_kind == "mapping" else shared_list,
+        "mutator": Mutator(),
+        "second": shared if container_kind == "mapping" else shared_list,
+    }
+    record = sample_interaction()
+    record["untrusted_metadata"] = parent
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match=expected_message):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-deep-torn-json-snapshot-{container_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-11T12:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_store_bounded_mapping_copies_lookup_custom_values_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class HostileStringKey(str):
+        def __hash__(self):
+            raise AssertionError("string-subclass hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("string-subclass equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("string-subclass inequality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, key_text: str, value) -> None:
+            self.key = HostileStringKey(key_text)
+            self.value = value
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str, "custom Mapping lookup must receive a builtin key"
+            assert key == str.__str__(self.key)
+            self.lookups.append(key)
+            return self.value
+
+    top_level = HostileMapping("synthetic", "value")
+    assert store_module._copy_bounded_write_mapping(
+        top_level,
+        label="synthetic top-level mapping",
+    ) == {"synthetic": "value"}
+    assert top_level.lookups == ["synthetic"]
+    assert type(top_level.lookups[0]) is str
+
+    nested = HostileMapping("nested", "value")
+    assert store_module._copy_bounded_json_value(
+        {"metadata": nested},
+        label="synthetic nested JSON",
+    ) == {"metadata": {"nested": "value"}}
+    assert nested.lookups == ["nested"]
+    assert type(nested.lookups[0]) is str
+
+    path_text = "memory/v1/interactions/chunks/synthetic.bin"
+    additional = HostileMapping(path_text, b"synthetic-payload")
+    normalized = store_module._copy_bounded_additional_objects(additional)
+    assert normalized == {path_text: b"synthetic-payload"}
+    assert additional.lookups == [path_text]
+    assert type(additional.lookups[0]) is str
+
+
+def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> None:
+    from sfra_memory.store import (
+        _MAX_WRITE_JSON_DEPTH,
+        _copy_bounded_json_value,
+        _iter_canonical_json_bytes,
+    )
+
+    wrappers = (
+        ("mapping", lambda child: {"value": child}, {}),
+        ("list", lambda child: [child], []),
+        ("tuple", lambda child: (child,), ()),
+    )
+    for kind, wrap, empty in wrappers:
+        # The streaming serializer accepts 64 container levels (depth 0..63)
+        # and a scalar at depth 64. Preflight must accept the same shape.
+        accepted: object = "leaf"
+        for _ in range(_MAX_WRITE_JSON_DEPTH):
+            accepted = wrap(accepted)
+        normalized = _copy_bounded_json_value(
+            accepted,
+            label=f"{kind} depth-boundary value",
+        )
+        encoded = b"".join(_iter_canonical_json_bytes(normalized))
+        assert encoded
+
+        # Add a 65th container at depth 64. Even an empty deepest container
+        # must be rejected by both preflight and the streaming serializer.
+        rejected: object = empty
+        for _ in range(_MAX_WRITE_JSON_DEPTH):
+            rejected = wrap(rejected)
+        with pytest.raises(ValueError, match="configured JSON nesting limit"):
+            _copy_bounded_json_value(
+                rejected,
+                label=f"{kind} over-depth value",
+            )
+        with pytest.raises(
+            ValueError,
+            match="JSON nesting exceeds the configured streaming depth limit",
+        ):
+            list(_iter_canonical_json_bytes(rejected))
