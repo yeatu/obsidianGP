@@ -193,12 +193,12 @@ def validate_search_request(
             )
         if type(name) is not str:
             raise TypeError("each entity name must be a built-in string")
-        if not name.strip():
-            raise ValueError("entity names must be non-empty")
         if len(name) > MAX_SEARCH_ENTITY_CHARS:
             raise ValueError(
                 f"entity name exceeds the {MAX_SEARCH_ENTITY_CHARS}-character search limit"
             )
+        if not name.strip():
+            raise ValueError("entity names must be non-empty")
         names.append(name)
     return names
 
