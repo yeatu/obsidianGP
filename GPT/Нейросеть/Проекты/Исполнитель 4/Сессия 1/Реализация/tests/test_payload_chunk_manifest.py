@@ -721,3 +721,76 @@ def test_manifest_verifier_rejects_hostile_strings_in_forged_dataclasses_before_
             forged_parts,
             read_part=lambda _part: pytest.fail("forged scheme must fail before reads"),
         )
+
+
+
+def test_manifest_parser_rejects_str_subclasses_with_valid_underlying_values() -> None:
+    raw = v1_manifest()
+    raw["media_type"] = _SpoofedEqualityString(INTERACTION_MEDIA)
+    with pytest.raises(PayloadChunkManifestError, match="invalid or outside"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    raw = v1_manifest()
+    raw["sha256"] = _SpoofedEqualityString(raw["sha256"])
+    with pytest.raises(PayloadChunkManifestError, match="invalid or outside"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    raw = v1_manifest()
+    raw["parts"] = [dict(raw["parts"][0])]
+    raw["parts"][0]["path"] = _SpoofedEqualityString(raw["parts"][0]["path"])
+    with pytest.raises(PayloadChunkManifestError, match="digest, path or byte size"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    raw = v1_manifest()
+    raw["parts"] = [dict(raw["parts"][0])]
+    raw["parts"][0]["sha256"] = _SpoofedEqualityString(raw["parts"][0]["sha256"])
+    with pytest.raises(PayloadChunkManifestError, match="digest, path or byte size"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+
+def test_manifest_verifier_rejects_valid_looking_string_subclasses_before_reads() -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"verified metadata"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+
+    for field in ("namespace", "media_type", "sha256"):
+        values = {
+            "version": parsed.version,
+            "namespace": parsed.namespace,
+            "media_type": parsed.media_type,
+            "sha256": parsed.sha256,
+            "byte_size": parsed.byte_size,
+            "parts": parsed.parts,
+        }
+        values[field] = _SpoofedEqualityString(values[field])
+        forged = type(parsed)(**values)
+        with pytest.raises(PayloadChunkManifestError, match="metadata is malformed"):
+            verify_payload_chunk_manifest(
+                forged,
+                read_part=lambda _part: pytest.fail("untrusted string metadata must fail before reads"),
+            )
+
+    original = parsed.parts[0]
+    for field in ("path", "sha256"):
+        values = {
+            "path": original.path,
+            "sha256": original.sha256,
+            "byte_size": original.byte_size,
+            "path_scheme": original.path_scheme,
+        }
+        values[field] = _SpoofedEqualityString(values[field])
+        forged_part = PayloadChunkManifestPart(**values)
+        forged = type(parsed)(
+            version=parsed.version,
+            namespace=parsed.namespace,
+            media_type=parsed.media_type,
+            sha256=parsed.sha256,
+            byte_size=parsed.byte_size,
+            parts=(forged_part,),
+        )
+        with pytest.raises(PayloadChunkManifestError, match="part metadata is malformed"):
+            verify_payload_chunk_manifest(
+                forged,
+                read_part=lambda _part: pytest.fail("untrusted part metadata must fail before reads"),
+            )
