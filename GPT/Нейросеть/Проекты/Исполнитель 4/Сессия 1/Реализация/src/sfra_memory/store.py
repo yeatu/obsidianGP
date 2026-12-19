@@ -359,6 +359,11 @@ def _copy_bounded_json_value(
     content_bytes = 0
     lower_bound_bytes = 0
     active: set[int] = set()
+    # Local guards catch mutations while a container is being traversed.
+    # Retain those same bounded snapshots until the entire deep copy finishes:
+    # a later sibling Mapping can execute caller code that mutates a nested
+    # container whose local traversal has already completed.
+    container_guards: list[tuple[str, Any, Any]] = []
 
     def charge(amount: int) -> None:
         nonlocal lower_bound_bytes
@@ -417,6 +422,7 @@ def _copy_bounded_json_value(
             # caller code and mutate an already-visited parent field; checking
             # the parent after traversal prevents a torn, mixed-time copy.
             expected_entries: list[tuple[str, Any]] = []
+            container_guards.append(("mapping", item, expected_entries))
             charge(2)
             try:
                 if isinstance(item, dict):
@@ -486,6 +492,7 @@ def _copy_bounded_json_value(
                 size = list.__len__(item)
                 result = []
                 expected_items: list[Any] = []
+                container_guards.append(("list", item, expected_items))
                 charge(2)
                 for index in range(size):
                     if list.__len__(item) != size:
@@ -534,7 +541,40 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} contains a value that is not JSON-compatible")
 
     try:
-        return copy_item(value, 0)
+        normalized = copy_item(value, 0)
+        # Revalidate every builtin mutable container after all descendants and
+        # siblings have been read. This catches a custom Mapping that mutates
+        # an already-copied nested dict/list after that child's local guard
+        # has run, while retaining the same item/depth/byte bounds.
+        for container_kind, container, expected in container_guards:
+            if container_kind == "mapping":
+                current_by_identity = {
+                    id(key): (key, child)
+                    for key, child in dict.items(container)
+                }
+                if (
+                    dict.__len__(container) != len(expected)
+                    or len(current_by_identity) != len(expected)
+                    or any(
+                        id(key) not in current_by_identity
+                        or current_by_identity[id(key)][0] is not key
+                        or current_by_identity[id(key)][1] is not child
+                        for key, child in expected
+                    )
+                ):
+                    raise ValueError(f"{label} mapping changed during JSON normalization")
+            else:
+                if (
+                    list.__len__(container) != len(expected)
+                    or any(
+                        list.__getitem__(container, index) is not child
+                        for index, child in enumerate(expected)
+                    )
+                ):
+                    raise ValueError(
+                        f"{label} array changed size or contents during JSON normalization"
+                    )
+        return normalized
     except ValueError:
         raise
     except Exception:
