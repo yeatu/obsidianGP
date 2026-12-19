@@ -472,10 +472,38 @@ def _validate_audit_counter(value: object, *, label: str) -> int:
     return value
 
 
+def _verify_deferred_builtin_metric_guards(
+    guards: list[
+        tuple[dict[str, int], tuple[tuple[str, int], ...], str]
+    ],
+) -> None:
+    """Revalidate builtin metric dictionaries after all phase callbacks finish."""
+    for original, expected_entries, label in guards:
+        current_entries = tuple(dict.items(original))
+        if (
+            dict.__len__(original) != len(expected_entries)
+            or len(current_entries) != len(expected_entries)
+        ):
+            raise AuditContractError(f"{label} changed during snapshot")
+        for (expected_key, expected_value), (current_key, current_value) in zip(
+            expected_entries,
+            current_entries,
+        ):
+            if (
+                current_key is not expected_key
+                or type(current_value) is not int
+                or current_value != expected_value
+            ):
+                raise AuditContractError(f"{label} changed during snapshot")
+
+
 def _snapshot_phase_metric_mapping(
     raw_counts: object,
     *,
     phase: str,
+    deferred_builtin_guards: list[
+        tuple[dict[str, int], tuple[tuple[str, int], ...], str]
+    ] | None = None,
 ) -> dict[str, int]:
     label = f"phase_counts.{phase}"
     if not isinstance(raw_counts, Mapping):
@@ -514,6 +542,12 @@ def _snapshot_phase_metric_mapping(
                 raise AuditContractError(f"{label} changed during snapshot") from None
             if type(current) is not int or current != original:
                 raise AuditContractError(f"{label} changed during snapshot")
+        if deferred_builtin_guards is not None:
+            # Keep the original metric dictionary under guard until all phase
+            # Mapping callbacks have completed.
+            deferred_builtin_guards.append(
+                (raw_counts, tuple(original_values.items()), label)
+            )
         return metrics
 
     keys = _bounded_mapping_keys(
@@ -615,10 +649,14 @@ def _snapshot_audit_phase_counts(
             ) from None
 
     normalized: dict[str, dict[str, int]] = {}
+    deferred_builtin_guards: list[
+        tuple[dict[str, int], tuple[tuple[str, int], ...], str]
+    ] = []
     for phase, raw_counts in raw_by_phase.items():
         normalized[phase] = _snapshot_phase_metric_mapping(
             raw_counts,
             phase=phase,
+            deferred_builtin_guards=deferred_builtin_guards,
         )
 
     if isinstance(phase_counts, dict):
@@ -630,6 +668,7 @@ def _snapshot_audit_phase_counts(
             if current is not original:
                 raise AuditContractError("phase_counts changed during snapshot")
 
+    _verify_deferred_builtin_metric_guards(deferred_builtin_guards)
     return normalized
 
 
@@ -796,6 +835,9 @@ def _snapshot_report_phase_counters(
         ) from None
 
     normalized: dict[str, dict[str, int] | None] = {}
+    deferred_builtin_guards: list[
+        tuple[dict[str, int], tuple[tuple[str, int], ...], str]
+    ] = []
     completed_set = set(completed)
     for phase in SUPPORTED_AUDIT_PHASES:
         values = raw_values[phase]
@@ -813,7 +855,9 @@ def _snapshot_report_phase_counters(
         normalized[phase] = _snapshot_phase_metric_mapping(
             values,
             phase=f"report phase_counters.{phase}",
+            deferred_builtin_guards=deferred_builtin_guards,
         )
+    _verify_deferred_builtin_metric_guards(deferred_builtin_guards)
     return normalized
 
 
