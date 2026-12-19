@@ -665,6 +665,60 @@ def test_manifest_verifier_accepts_hostile_bytes_subclass_without_length_hook() 
     assert result.verified_parts == 1
 
 
+@pytest.mark.parametrize(
+    "field",
+    ["media_type", "sha256", "part_sha256", "part_path", "path_scheme"],
+)
+def test_manifest_verifier_rejects_oversized_scalar_metadata_before_reader(
+    field: str,
+) -> None:
+    oversized = "x" * 4_000_000
+    part_path = payload_chunk_path(
+        "artifacts",
+        digest("34"),
+        SHA256_PREFIX_2_V1,
+    )
+    part_sha = digest("34")
+    path_scheme = SHA256_PREFIX_2_V1
+    media_type = "application/octet-stream"
+    total_sha = digest("ee")
+
+    if field == "media_type":
+        media_type = oversized
+    elif field == "sha256":
+        total_sha = "sha256:" + oversized
+    elif field == "part_sha256":
+        part_sha = "sha256:" + oversized
+    elif field == "part_path":
+        part_path = oversized
+    else:
+        path_scheme = oversized
+
+    manifest = PayloadChunkManifest(
+        version=2,
+        namespace="artifacts",
+        media_type=media_type,
+        sha256=total_sha,
+        byte_size=5,
+        parts=(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=part_sha,
+                byte_size=5,
+                path_scheme=path_scheme,
+            ),
+        ),
+    )
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="parsed payload manifest metadata is malformed|parsed payload manifest part metadata is malformed",
+    ):
+        verify_payload_chunk_manifest(
+            manifest,
+            read_part=lambda _part: pytest.fail("oversized metadata must fail before reading payload bytes"),
+        )
+
+
 def test_manifest_verifier_reuses_validated_parts_without_round_trip_parse(monkeypatch) -> None:
     raw, content_by_path = _payload_manifest_with_bytes([
         ("interactions", FLAT_SHA256_V1, b"first chunk"),
