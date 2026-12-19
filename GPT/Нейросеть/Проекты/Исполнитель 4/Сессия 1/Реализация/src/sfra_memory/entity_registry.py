@@ -155,6 +155,99 @@ def _verify_registry_snapshot_guards(
             )
 
 
+class _RegistryBuiltinGraphSnapshot:
+    """Capture bounded builtin-container identities before caller callbacks run."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self._seen: set[int] = set()
+        self._item_count = 0
+
+    def capture(
+        self,
+        value: Any,
+        depth: int = 0,
+    ) -> list[tuple[str, Any, Any]]:
+        captured: list[tuple[str, Any, Any]] = []
+        pending = [(value, depth)]
+        while pending:
+            current, current_depth = pending.pop()
+            if current_depth >= _MAX_REGISTRY_JSON_DEPTH:
+                continue
+            if not isinstance(current, (dict, list, tuple)):
+                # Caller-defined Mapping/Sequence objects remain opaque until
+                # their public accessor returns a concrete value.
+                continue
+            identity = id(current)
+            if identity in self._seen:
+                continue
+            self._seen.add(identity)
+
+            if isinstance(current, dict):
+                expected_size = dict.__len__(current)
+                if expected_size > _MAX_REGISTRY_JSON_ITEMS - self._item_count:
+                    raise EntityRegistryValidationError(
+                        f"{self.label} exceeds the configured JSON item-count limit"
+                    )
+                entries: list[tuple[Any, Any]] = []
+                try:
+                    iterator = iter(dict.items(current))
+                    while True:
+                        try:
+                            entry = next(iterator)
+                        except StopIteration:
+                            break
+                        if len(entries) >= expected_size:
+                            raise EntityRegistryValidationError(
+                                f"{self.label} mapping changed during JSON snapshot"
+                            )
+                        entries.append(entry)
+                except RuntimeError:
+                    raise EntityRegistryValidationError(
+                        f"{self.label} mapping changed during JSON snapshot"
+                    ) from None
+                if not _registry_mapping_matches_snapshot(current, entries):
+                    raise EntityRegistryValidationError(
+                        f"{self.label} mapping changed during JSON snapshot"
+                    )
+                self._item_count += expected_size
+                captured.append(("mapping", current, entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in entries
+                )
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - self._item_count:
+                    raise EntityRegistryValidationError(
+                        f"{self.label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                if not _registry_list_matches_snapshot(current, list(children)):
+                    raise EntityRegistryValidationError(
+                        f"{self.label} array changed during JSON snapshot"
+                    )
+                self._item_count += size
+                captured.append(("list", current, list(children)))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current)
+                if size > _MAX_REGISTRY_JSON_ITEMS - self._item_count:
+                    raise EntityRegistryValidationError(
+                        f"{self.label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    tuple.__getitem__(current, index)
+                    for index in range(size)
+                )
+                self._item_count += size
+                pending.extend((child, current_depth + 1) for child in children)
+        return captured
+
+
 def _snapshot_registry_json_value(
     value: Any,
     *,
@@ -169,88 +262,7 @@ def _snapshot_registry_json_value(
     item_count = 0
     active_containers: set[int] = set()
     container_snapshots: list[tuple[str, Any, Any]] = []
-    preflighted_builtin_ids: set[int] = set()
-    preflight_builtin_items = 0
-
-    def preflight_builtin_graph(item: Any, depth: int) -> None:
-        """Capture reachable builtin dict/list descendants before custom callbacks."""
-        nonlocal preflight_builtin_items
-        pending = [(item, depth)]
-        while pending:
-            current, current_depth = pending.pop()
-            if current_depth >= _MAX_REGISTRY_JSON_DEPTH:
-                continue
-            if not isinstance(current, (dict, list, tuple)):
-                # Caller-defined Mapping/Sequence objects remain opaque until
-                # their public accessor returns a concrete value.
-                continue
-            identity = id(current)
-            if identity in preflighted_builtin_ids:
-                continue
-            preflighted_builtin_ids.add(identity)
-
-            if isinstance(current, dict):
-                expected_size = dict.__len__(current)
-                if expected_size > _MAX_REGISTRY_JSON_ITEMS - preflight_builtin_items:
-                    raise EntityRegistryValidationError(
-                        f"{label} exceeds the configured JSON item-count limit"
-                    )
-                entries: list[tuple[Any, Any]] = []
-                try:
-                    iterator = iter(dict.items(current))
-                    while True:
-                        try:
-                            entry = next(iterator)
-                        except StopIteration:
-                            break
-                        if len(entries) >= expected_size:
-                            raise EntityRegistryValidationError(
-                                f"{label} mapping changed during JSON snapshot"
-                            )
-                        entries.append(entry)
-                except RuntimeError:
-                    raise EntityRegistryValidationError(
-                        f"{label} mapping changed during JSON snapshot"
-                    ) from None
-                if not _registry_mapping_matches_snapshot(current, entries):
-                    raise EntityRegistryValidationError(
-                        f"{label} mapping changed during JSON snapshot"
-                    )
-                preflight_builtin_items += expected_size
-                container_snapshots.append(("mapping", current, entries))
-                pending.extend(
-                    (child, current_depth + 1)
-                    for _key, child in entries
-                )
-            elif isinstance(current, list):
-                size = list.__len__(current)
-                if size > _MAX_REGISTRY_JSON_ITEMS - preflight_builtin_items:
-                    raise EntityRegistryValidationError(
-                        f"{label} exceeds the configured JSON item-count limit"
-                    )
-                children = tuple(
-                    list.__getitem__(current, index)
-                    for index in range(size)
-                )
-                if not _registry_list_matches_snapshot(current, children):
-                    raise EntityRegistryValidationError(
-                        f"{label} array changed during JSON snapshot"
-                    )
-                preflight_builtin_items += size
-                container_snapshots.append(("list", current, children))
-                pending.extend((child, current_depth + 1) for child in children)
-            else:
-                size = tuple.__len__(current)
-                if size > _MAX_REGISTRY_JSON_ITEMS - preflight_builtin_items:
-                    raise EntityRegistryValidationError(
-                        f"{label} exceeds the configured JSON item-count limit"
-                    )
-                children = tuple(
-                    tuple.__getitem__(current, index)
-                    for index in range(size)
-                )
-                preflight_builtin_items += size
-                pending.extend((child, current_depth + 1) for child in children)
+    builtin_graph = _RegistryBuiltinGraphSnapshot(label)
 
     def charge(amount: int) -> None:
         nonlocal total_bytes
@@ -376,7 +388,9 @@ def _snapshot_registry_json_value(
                     # If a custom Mapping returned a builtin subtree, capture
                     # its descendants before the next custom lookup can mutate
                     # them. The root builtin graph was already pre-scanned.
-                    preflight_builtin_graph(child, depth + 1)
+                    container_snapshots.extend(
+                        builtin_graph.capture(child, depth + 1)
+                    )
                     original_signature.append((key, child))
                     copied[canonical_key] = snapshot(child, depth + 1)
                     member_index += 1
@@ -468,7 +482,7 @@ def _snapshot_registry_json_value(
         )
 
     try:
-        preflight_builtin_graph(value, 0)
+        container_snapshots.extend(builtin_graph.capture(value, 0))
         normalized = snapshot(value, 0)
         if _snapshot_guards is None:
             _verify_registry_snapshot_guards(container_snapshots, label)
@@ -522,8 +536,10 @@ def _snapshot_registry_record_sequence(
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured record-count limit"
                 )
-            original_items = [list.__getitem__(records, index) for index in range(size)]
-            iterator = iter(original_items)
+            original_items = [
+                list.__getitem__(records, index)
+                for index in range(size)
+            ]
             builtin_kind = "list"
         elif isinstance(records, tuple):
             size = tuple.__len__(records)
@@ -531,13 +547,40 @@ def _snapshot_registry_record_sequence(
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured record-count limit"
                 )
-            iterator = (tuple.__getitem__(records, index) for index in range(size))
+            original_items = [
+                tuple.__getitem__(records, index)
+                for index in range(size)
+            ]
             builtin_kind = "tuple"
-            original_items = []
         else:
-            iterator = iter(records)
-            builtin_kind = "custom"
+            # Materialize only the bounded sequence of record references in
+            # one pass before invoking any record Mapping callbacks.
             original_items = []
+            try:
+                iterator = iter(records)
+                while True:
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        break
+                    if len(original_items) >= _MAX_REGISTRY_INPUT_RECORDS:
+                        raise EntityRegistryValidationError(
+                            f"{label} exceeds the configured record-count limit"
+                        )
+                    original_items.append(item)
+            except EntityRegistryValidationError:
+                raise
+            except Exception:
+                raise EntityRegistryValidationError(
+                    f"{label} could not be enumerated safely"
+                ) from None
+            builtin_kind = "custom"
+        # Capture every builtin record subtree before any custom record
+        # Mapping can execute user code and mutate a later sibling record.
+        snapshot_guards.extend(
+            _RegistryBuiltinGraphSnapshot(label).capture(original_items)
+        )
+        iterator = iter(original_items)
 
         for item in iterator:
             if len(copied) >= _MAX_REGISTRY_INPUT_RECORDS:
