@@ -33,6 +33,7 @@ LEGACY_INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
 MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
+# Hard cap for every index root-to-leaf traversal (64 edges, leaf included).
 MAX_INDEX_TREE_HEIGHT = 64
 _MAX_CURSOR_TOKEN_CHARS = 512
 
