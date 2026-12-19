@@ -857,7 +857,8 @@ _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
-    "assignment_id", "supersedes", "state", "valid_from", "valid_until",
+    "assignment_id", "supersedes", "state", "facet_id",
+    "valid_from", "valid_until",
 })
 
 
@@ -916,6 +917,12 @@ def _snapshot_effective_facet_assignment(
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
             if isinstance(item_value, str):
                 item_value = str.__str__(item_value)
+            if canonical_key == "facet_id" and not item_value:
+                raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+        elif canonical_key == "value" and isinstance(item_value, str):
+            # A string-valued facet is compared with normalized query scalars.
+            # Do not let a caller-owned str subclass run __eq__ during matching.
+            item_value = str.__str__(item_value)
         copied[canonical_key] = item_value
 
     guard = (
@@ -1453,7 +1460,7 @@ def filter_candidates_by_facets(
         raw = candidate.get("facet_assignments", [])
         if not isinstance(raw, list):
             raise ValueError("candidate facet_assignments must be a list")
-        assignments = [item for item in raw if isinstance(item, Mapping)]
+        assignments = _snapshot_effective_facet_assignments(raw)
         checks = [matches(assignments, item) for item in required]
         include = all(checks) if mode == "all" else (any(checks) if checks else True)
         if not required:
