@@ -696,6 +696,7 @@ class PersistentBPlusTree:
             skip = 0
             if remaining <= 0:
                 return
+    @classmethod
     def bulk_load(
         cls,
         kind: str,
