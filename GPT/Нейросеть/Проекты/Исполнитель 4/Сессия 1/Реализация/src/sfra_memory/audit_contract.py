@@ -867,10 +867,239 @@ def _snapshot_report_phase_counters(
     return normalized
 
 
-def validate_audit_report(report: Mapping[str, Any]) -> None:
-    """Reject incomplete, inconsistent, or extended report envelopes."""
-    if not isinstance(report, Mapping):
-        raise AuditContractError("report must be a mapping")
+def _snapshot_audit_report_mapping(
+    value: object,
+    *,
+    label: str,
+    allowed_keys: set[str],
+    required_keys: set[str],
+    mapping_guards: list[tuple[str, object, tuple[tuple[str, Any], ...], set[str]]],
+) -> dict[str, Any]:
+    """Copy one strict report Mapping without trusting caller get/items/len."""
+    if not isinstance(value, Mapping):
+        raise AuditContractError(f"{label} must be a mapping")
+
+    def validate_key(key: object) -> None:
+        if type(key) is not str or key not in allowed_keys:
+            raise AuditContractError(f"{label} contains an unsupported field")
+
+    keys = _bounded_mapping_keys(
+        value,
+        label=label,
+        maximum_items=len(allowed_keys),
+        key_validator=validate_key,
+    )
+    if not required_keys.issubset(set(keys)):
+        raise AuditContractError(f"{label} is missing required fields")
+
+    if isinstance(value, dict):
+        expected_size = dict.__len__(value)
+        entries = tuple(dict.items(value))
+        if expected_size != len(keys) or len(entries) != len(keys):
+            raise AuditContractError(f"{label} changed during snapshot")
+        copied = {key: item for key, item in entries}
+        mapping_guards.append(("dict", value, entries, allowed_keys))
+        return copied
+
+    entries_list: list[tuple[str, Any]] = []
+    copied: dict[str, Any] = {}
+    try:
+        for key in keys:
+            item = value[key]
+            entries_list.append((key, item))
+            copied[key] = item
+    except Exception:
+        raise AuditContractError(f"{label} could not be snapshotted safely") from None
+    mapping_guards.append(("mapping", value, tuple(entries_list), allowed_keys))
+    return copied
+
+
+def _snapshot_audit_report_string_list(
+    value: object,
+    *,
+    label: str,
+    list_guards: list[tuple[list[Any], tuple[Any, ...]]],
+) -> list[str]:
+    """Copy one report phase array using builtin list storage only."""
+    if type(value) is not list:
+        raise AuditContractError(f"{label} must be an array")
+    size = list.__len__(value)
+    if size > len(SUPPORTED_AUDIT_PHASES):
+        raise AuditContractError(f"{label} exceeds the supported phase count")
+    items = tuple(list.__getitem__(value, index) for index in range(size))
+    if any(type(item) is not str for item in items):
+        raise AuditContractError(f"{label} contains a non-string value")
+    list_guards.append((value, items))
+    return list(items)
+
+
+def _verify_audit_report_snapshot_guards(
+    mapping_guards: list[tuple[str, object, tuple[tuple[str, Any], ...], set[str]]],
+    list_guards: list[tuple[list[Any], tuple[Any, ...]]],
+) -> None:
+    """Revalidate custom Mapping callbacks first, then builtin containers last."""
+    # A custom Mapping lookup can mutate an earlier builtin report/profile/list
+    # after its local snapshot completed. Run every caller-controlled lookup
+    # before the final builtin identity pass.
+    for kind, original, entries, allowed_keys in mapping_guards:
+        if kind != "mapping":
+            continue
+        def validate_key(key: object) -> None:
+            if type(key) is not str or key not in allowed_keys:
+                raise AuditContractError("report Mapping changed during snapshot")
+        keys = _bounded_mapping_keys(
+            original,
+            label="report Mapping",
+            maximum_items=len(allowed_keys),
+            key_validator=validate_key,
+        )
+        expected_keys = {key for key, _item in entries}
+        if set(keys) != expected_keys or len(keys) != len(entries):
+            raise AuditContractError("report Mapping changed during snapshot")
+        try:
+            for key, expected in entries:
+                if original[key] is not expected:
+                    raise AuditContractError("report Mapping changed during snapshot")
+        except AuditContractError:
+            raise
+        except Exception:
+            raise AuditContractError("report Mapping changed during snapshot") from None
+
+    for kind, original, entries, _allowed_keys in mapping_guards:
+        if kind != "dict":
+            continue
+        if dict.__len__(original) != len(entries):
+            raise AuditContractError("report Mapping changed during snapshot")
+        for key, expected in entries:
+            try:
+                current = dict.__getitem__(original, key)
+            except Exception:
+                raise AuditContractError("report Mapping changed during snapshot") from None
+            if current is not expected:
+                raise AuditContractError("report Mapping changed during snapshot")
+
+    for original, expected_items in list_guards:
+        if (
+            list.__len__(original) != len(expected_items)
+            or any(
+                list.__getitem__(original, index) is not item
+                for index, item in enumerate(expected_items)
+            )
+        ):
+            raise AuditContractError("report array changed during snapshot")
+
+
+def _snapshot_audit_report_envelope(
+    report: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Create one bounded builtin snapshot of the complete public report envelope."""
+    report_keys = {
+        "audit_profile",
+        "auditor_contract",
+        "audit_profile_sha256",
+        "completion_status",
+        "format",
+        "phase_counters",
+        "phase_coverage",
+        "schema_version",
+        "snapshot",
+    }
+    profile_keys = {
+        "auditor_contract",
+        "format",
+        "max_event_pages_per_invocation",
+        "max_event_work_pages_per_invocation",
+        "max_items_per_invocation",
+        "max_response_bytes",
+        "max_tree_entries",
+        "page_size",
+        "path_traversal_contract",
+        "required_phases",
+        "schema_version",
+        "supported_phases",
+    }
+    phase_profile_keys = profile_keys | {"max_phase_items_per_invocation"}
+    coverage_keys = {"completed", "incomplete", "not_requested", "required"}
+    snapshot_keys = {
+        "catalogue_descriptor_sha256",
+        "catalogue_family_root_sha256",
+        "event_head_sha256",
+        "event_root_sha256",
+        "facet_assignment_lineage_head_sha256",
+        "facet_assignment_lineage_root_sha256",
+        "memory_commit_sha",
+        "repository",
+    }
+    mapping_guards: list[
+        tuple[str, object, tuple[tuple[str, Any], ...], set[str]]
+    ] = []
+    list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+
+    normalized_report = _snapshot_audit_report_mapping(
+        report,
+        label="report",
+        allowed_keys=report_keys,
+        required_keys=report_keys,
+        mapping_guards=mapping_guards,
+    )
+    profile = _snapshot_audit_report_mapping(
+        normalized_report["audit_profile"],
+        label="report audit_profile",
+        allowed_keys=phase_profile_keys,
+        required_keys=profile_keys,
+        mapping_guards=mapping_guards,
+    )
+    profile["required_phases"] = _snapshot_audit_report_string_list(
+        profile.get("required_phases"),
+        label="report audit_profile.required_phases",
+        list_guards=list_guards,
+    )
+    profile["supported_phases"] = _snapshot_audit_report_string_list(
+        profile.get("supported_phases"),
+        label="report audit_profile.supported_phases",
+        list_guards=list_guards,
+    )
+
+    coverage = _snapshot_audit_report_mapping(
+        normalized_report["phase_coverage"],
+        label="report phase_coverage",
+        allowed_keys=coverage_keys,
+        required_keys=coverage_keys,
+        mapping_guards=mapping_guards,
+    )
+    for phase_field in ("completed", "incomplete", "not_requested", "required"):
+        coverage[phase_field] = _snapshot_audit_report_string_list(
+            coverage[phase_field],
+            label=f"report phase_coverage.{phase_field}",
+            list_guards=list_guards,
+        )
+
+    snapshot = _snapshot_audit_report_mapping(
+        normalized_report["snapshot"],
+        label="report snapshot",
+        allowed_keys=snapshot_keys,
+        required_keys=snapshot_keys,
+        mapping_guards=mapping_guards,
+    )
+
+    completed = tuple(coverage["completed"])
+    counters = _snapshot_report_phase_counters(
+        normalized_report["phase_counters"],
+        completed=completed,
+    )
+    normalized_report["audit_profile"] = profile
+    normalized_report["phase_coverage"] = coverage
+    normalized_report["phase_counters"] = counters
+    normalized_report["snapshot"] = snapshot
+
+    _verify_audit_report_snapshot_guards(mapping_guards, list_guards)
+    return normalized_report
+
+
+def _validate_audit_report_snapshot(report: dict[str, Any]) -> None:
+    """Validate an already snapshotted strict builtin report envelope."""
+    if type(report) is not dict:
+        raise AuditContractError("report snapshot must be a builtin mapping")
     required_report_keys = {
         "audit_profile",
         "auditor_contract",
@@ -999,10 +1228,9 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     if report["completion_status"] != expected_status:
         raise AuditContractError("report completion_status disagrees with phase coverage")
 
-    counters = _snapshot_report_phase_counters(
-        report.get("phase_counters"),
-        completed=completed,
-    )
+    counters = report["phase_counters"]
+    if type(counters) is not dict:
+        raise AuditContractError("report phase_counters snapshot is invalid")
 
     snapshot = report.get("snapshot")
     snapshot_keys = {
@@ -1024,10 +1252,17 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     _validate_profile_snapshot_binding(report_profile, parsed_snapshot)
 
 
+def validate_audit_report(report: Mapping[str, Any]) -> None:
+    """Reject incomplete, inconsistent, or extended report envelopes."""
+    snapshot = _snapshot_audit_report_envelope(report)
+    _validate_audit_report_snapshot(snapshot)
+
+
 def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
-    """Validate and return canonical report JSON for persistence or digesting."""
-    validate_audit_report(report)
+    """Validate and return one canonical builtin report snapshot for persistence."""
+    snapshot = _snapshot_audit_report_envelope(report)
+    _validate_audit_report_snapshot(snapshot)
     try:
-        return canonical_json_bytes(report)
+        return canonical_json_bytes(snapshot)
     except (TypeError, ValueError) as exc:
         raise AuditContractError("report cannot be serialized as canonical JSON") from exc
