@@ -96,6 +96,9 @@ def _bounded_capture_json(
 
     active: set[int] = set()
     item_count = 0
+    # Keep bounded shallow identities for mutable builtin containers. Later
+    # custom Mapping lookups can mutate values that were already normalized.
+    container_snapshots: list[tuple[str, Any, list[Any]]] = []
 
     def copy_value(item: Any, depth: int, remaining_bytes: int) -> tuple[Any, int]:
         nonlocal item_count
@@ -176,6 +179,7 @@ def _bounded_capture_json(
                     ) from None
 
                 pairs: list[tuple[str, int, Any, bool]] = []
+                expected_entries: list[tuple[Any, Any]] = []
                 seen: set[str] = set()
                 key_total = 2
                 if key_total > remaining_bytes:
@@ -199,6 +203,7 @@ def _bounded_capture_json(
                         )
                     if is_builtin_dict:
                         key, child = entry
+                        expected_entries.append((key, child))
                     else:
                         key, child = entry, None
                     if not isinstance(key, str):
@@ -228,6 +233,8 @@ def _bounded_capture_json(
                         not is_builtin_dict,
                     ))
 
+                if is_builtin_dict:
+                    container_snapshots.append(("mapping", item, expected_entries))
                 pairs.sort(key=lambda pair: pair[0])
                 total = key_total
                 copied: dict[str, Any] = {}
@@ -271,12 +278,19 @@ def _bounded_capture_json(
                 if total > remaining_bytes:
                     raise CaptureError(f"{label} exceeds the configured JSON byte limit")
                 copied: list[Any] = []
+                expected_items = (
+                    [list.__getitem__(item, index) for index in range(size)]
+                    if is_list
+                    else []
+                )
+                if is_list:
+                    container_snapshots.append(("list", item, expected_items))
                 for index in range(size):
                     item_count += 1
                     if index:
                         total += 1
                     child = (
-                        list.__getitem__(item, index)
+                        expected_items[index]
                         if is_list
                         else tuple.__getitem__(item, index)
                     )
@@ -345,6 +359,41 @@ def _bounded_capture_json(
         raise CaptureError(f"{label} contains a value that is not JSON-compatible")
 
     normalized, measured_bytes = copy_value(value, 0, maximum_bytes)
+    # Callbacks in later custom mappings can mutate earlier builtin dict/list
+    # objects in place. Validate every shallow snapshot only after the full
+    # recursive copy so such mixed-time inputs fail closed.
+    for container_kind, original, expected in container_snapshots:
+        if container_kind == "mapping":
+            expected_entries = expected
+            current_by_identity = {
+                id(key): (key, child)
+                for key, child in dict.items(original)
+            }
+            if (
+                dict.__len__(original) != len(expected_entries)
+                or len(current_by_identity) != len(expected_entries)
+                or any(
+                    id(key) not in current_by_identity
+                    or current_by_identity[id(key)][0] is not key
+                    or current_by_identity[id(key)][1] is not child
+                    for key, child in expected_entries
+                )
+            ):
+                raise CaptureError(
+                    f"{label} mapping changed during JSON normalization"
+                )
+        else:
+            expected_items = expected
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise CaptureError(
+                    f"{label} array changed size or contents during JSON normalization"
+                )
     try:
         payload = canonical_json_bytes(normalized)
     except (TypeError, ValueError, RecursionError, UnicodeError):
