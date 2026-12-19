@@ -887,8 +887,11 @@ def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
     """Return one facet and all descendants using the taxonomy's parent links."""
-    validate_taxonomy(taxonomy)
-    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
+    # Use the same bounded builtin projection as the query batch path. Do not
+    # validate caller-owned mappings and then re-read their facets sequence.
+    query_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
+    validate_taxonomy(query_taxonomy)
+    facets = {item["facet_id"]: item for item in query_taxonomy["facets"]}
     children_by_parent = _facet_children_by_parent(facets)
     return _facet_descendants_from_index(
         facets,
