@@ -406,6 +406,35 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     ]
     assert membership.get(values[count // 2]) == values[count // 2]
 
+    # One append to the million-entry immutable roots must path-copy only the
+    # affected leaf-to-root paths. It must not rebuild either complete tree.
+    index = CatalogueIndexPair(ordered, membership)
+    old_root = json.loads(index.root_descriptor())
+    ordered_height = ordered.height
+    membership_height = membership.height
+    ordered_nodes_before = set(ordered.created_nodes)
+    membership_nodes_before = set(membership.created_nodes)
+    next_digest = digest_for(count)
+
+    assert index.append(next_digest) is True
+
+    ordered_delta = set(ordered.created_nodes) - ordered_nodes_before
+    membership_delta = set(membership.created_nodes) - membership_nodes_before
+    # Each level can create the replacement node and, only on split, one
+    # sibling; the root can add at most one new root on a propagated split.
+    assert len(ordered_delta) <= 2 * ordered_height + 1
+    assert len(membership_delta) <= 2 * membership_height + 1
+    assert len(ordered_delta) < 10
+    assert len(membership_delta) < 10
+
+    new_root_bytes = index.root_descriptor()
+    new_root = json.loads(new_root_bytes)
+    assert new_root["record_count"] == count + 1
+    assert len(new_root_bytes) < 64 * 1024
+    assert ordered.page(count, 1) == [(count, next_digest)]
+    assert membership.get(next_digest) == next_digest
+    assert old_root["record_count"] == count
+
 
 
 def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions() -> None:
