@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -100,3 +101,103 @@ def test_plan_rejects_unexpected_paths_and_symlinks(tmp_path):
     (root / "requests" / "linked.json").symlink_to(target)
     with pytest.raises(InboxPlanError, match="symlink"):
         build_inbox_plan(root)
+
+
+
+def test_rejection_schema_version_rejects_boolean_one(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", schema_version=True)
+
+    with pytest.raises(InboxPlanError, match="unsupported"):
+        build_inbox_plan(root)
+
+
+def test_rejection_deep_json_is_normalized_to_inbox_plan_error(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    raw = path.read_text(encoding="utf-8")
+    nested = "[" * 1_500 + "0" + "]" * 1_500
+    raw = raw.replace(
+        '"request_id": ',
+        '"nested": ' + nested + ', "request_id": ',
+    )
+    path.write_text(raw, encoding="utf-8")
+
+    assert path.stat().st_size <= 4096
+    with pytest.raises(
+        InboxPlanError,
+        match="JSON decoding limits",
+    ):
+        build_inbox_plan(root)
+
+
+def test_plan_rejects_inbox_tree_entry_overflow(tmp_path, monkeypatch):
+    root = _make_root(tmp_path, ["one"])
+    payload = root / "payloads" / f"{'a' * 64}.bin"
+    payload.touch()
+    original_rglob = type(root).rglob
+
+    def repeated_payload_entries(self, pattern):
+        if self == root and pattern == "*":
+            return (payload for _ in range(10_001))
+        return original_rglob(self, pattern)
+
+    monkeypatch.setattr(type(root), "rglob", repeated_payload_entries)
+    with pytest.raises(
+        InboxPlanError,
+        match="tree entry count exceeds",
+    ):
+        build_inbox_plan(root)
+
+
+@pytest.mark.parametrize("reason_code", [[], {}, True, None])
+def test_rejection_reason_code_rejects_non_string_json_values(tmp_path, reason_code):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", reason_code=reason_code)
+
+    with pytest.raises(InboxPlanError, match="reason_code is unsupported"):
+        build_inbox_plan(root)
+
+
+
+def test_plan_validates_bounded_tree_in_deterministic_path_order(tmp_path, monkeypatch):
+    root = _make_root(tmp_path, ["one"])
+    unexpected_directory = root / "a-unexpected"
+    unexpected_directory.mkdir()
+    unexpected_file = root / "z-unexpected.txt"
+    unexpected_file.touch()
+    original_rglob = type(root).rglob
+
+    def reverse_tree_entries(self, pattern):
+        if self == root and pattern == "*":
+            return iter([unexpected_file, unexpected_directory])
+        return original_rglob(self, pattern)
+
+    monkeypatch.setattr(type(root), "rglob", reverse_tree_entries)
+    with pytest.raises(InboxPlanError, match="unexpected directory"):
+        build_inbox_plan(root)
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="Python does not expose the integer-string conversion limit",
+)
+def test_rejection_oversized_integer_json_token_is_normalized(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    raw = path.read_text(encoding="utf-8")
+    oversized_integer = "9" * 700
+    raw = raw.replace(
+        '"request_id": "bad",',
+        '"oversized": ' + oversized_integer + ', "request_id": "bad",',
+    )
+    path.write_text(raw, encoding="utf-8")
+    assert path.stat().st_size <= 4096
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        with pytest.raises(InboxPlanError, match="JSON decoding limits"):
+            build_inbox_plan(root)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
