@@ -1089,11 +1089,13 @@ class SFRAIndex:
                         and left["parent_node_id"] == right["parent_node_id"]
                     ):
                         return True
-                    # E1 can emit several top-level structural sections under one
-                    # explicit Markdown heading without parent IDs. Treat only a
-                    # shared, non-empty heading path in the same source document
-                    # as an explicit group; empty headings and different sections
-                    # remain isolated.
+                    # Repeated headings in different parent branches do
+                    # not establish a shared structural group. The preceding
+                    # checks already admitted direct parent/child and shared
+                    # non-null-parent sibling relationships; this fallback is
+                    # reserved for top-level sections with the same heading.
+                    if left["parent_node_id"] != right["parent_node_id"]:
+                        return False
                     left_heading = left["heading_path_json"]
                     right_heading = right["heading_path_json"]
                     return (
