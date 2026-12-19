@@ -942,8 +942,8 @@ def _snapshot_effective_facet_assignment(
             taxonomy_id = str.__str__(taxonomy_id)
             if not taxonomy_id:
                 raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
-            if type(version) is not int:
-                raise ValueError(f"{label}.taxonomy.version must be an integer")
+            if type(version) is not int or version < 1:
+                raise ValueError(f"{label}.taxonomy.version must be a positive integer")
             item_value["taxonomy_id"] = taxonomy_id
             if "taxonomy_sha256" in item_value:
                 digest = item_value["taxonomy_sha256"]
