@@ -2186,11 +2186,12 @@ def test_facet_filter_snapshots_dict_subclass_candidate_keys_before_lookup() -> 
 def test_facet_filter_bounds_custom_candidate_mapping_fields_before_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from collections.abc import Mapping
     import sfra_memory.facet_engine as facet_engine
 
     monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_CANDIDATE_FIELDS", 2)
 
-    class OversizedCandidate:
+    class OversizedCandidate(Mapping):
         def __init__(self) -> None:
             self.iterated = []
             self.looked_up = []
