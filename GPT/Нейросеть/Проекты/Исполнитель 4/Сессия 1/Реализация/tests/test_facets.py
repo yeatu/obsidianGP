@@ -352,6 +352,30 @@ def test_facet_value_filter_bounds_large_candidate_value_only_when_requested() -
         )
 
 
+def test_facet_only_filter_leaves_large_integer_values_opaque() -> None:
+    class HostileLargeInteger(int):
+        def __int__(self):
+            raise AssertionError("unrequested integer conversion must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("unrequested integer equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("unrequested integer inequality must not run")
+
+    candidate = {
+        "id": "large-integer-value-not-requested",
+        "facet_assignments": [
+            assignment(value=HostileLargeInteger(1 << 32_000_000)),
+        ],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+    ) == [candidate]
+
+
 def test_facet_filter_rejects_oversized_control_set_string_before_copy() -> None:
     class OversizedText(str):
         def __str__(self):
