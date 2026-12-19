@@ -1070,6 +1070,109 @@ def test_audit_report_rejects_custom_metric_mapping_mutation_during_snapshot() -
         )
 
 
+def test_audit_report_validator_bounds_phase_counter_mappings() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": 3}},
+    )
+    source = dict(report["phase_counters"])
+
+    class HostileMetricMapping(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            raise AssertionError("metric __len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return 3
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("metric get must not be called")
+
+        def items(self):
+            raise AssertionError("metric items must not be called")
+
+    metric_mapping = HostileMetricMapping()
+    source["events"] = metric_mapping
+
+    class HostilePhaseCounterEnvelope(Mapping):
+        def __init__(self, values):
+            self.values = values
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(SUPPORTED_AUDIT_PHASES)
+
+        def __len__(self):
+            raise AssertionError("phase counter __len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return self.values[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("phase counter get must not be called")
+
+        def items(self):
+            raise AssertionError("phase counter items must not be called")
+
+    outer = HostilePhaseCounterEnvelope(source)
+    report["phase_counters"] = outer
+
+    validate_audit_report(report)
+
+    assert outer.lookups == 2 * len(SUPPORTED_AUDIT_PHASES)
+    assert metric_mapping.lookups == 2
+
+
+def test_audit_report_validator_rejects_unbounded_phase_counter_mapping() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+    )
+
+    class ExcessPhaseCounters(Mapping):
+        def __init__(self):
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for phase in (*SUPPORTED_AUDIT_PHASES, "unexpected"):
+                self.reads += 1
+                yield phase
+
+        def __len__(self):
+            raise AssertionError("phase counter __len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("values must not be read after overflow is proven")
+
+    counters = ExcessPhaseCounters()
+    report["phase_counters"] = counters
+    with pytest.raises(
+        AuditContractError,
+        match="report phase_counters exceeds the configured item-count limit",
+    ):
+        validate_audit_report(report)
+    assert counters.reads == len(SUPPORTED_AUDIT_PHASES) + 1
+    assert counters.lookups == 0
+
+
 def test_audit_report_rejects_hostile_mapping_keys_and_list_subclasses() -> None:
     from collections.abc import Mapping
 
