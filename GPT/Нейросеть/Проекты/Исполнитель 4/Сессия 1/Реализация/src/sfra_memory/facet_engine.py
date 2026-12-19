@@ -1825,11 +1825,16 @@ def filter_candidates_by_facets(
         )
 
     query_taxonomy: dict[str, Any] | None = None
-    if include_descendants:
+    has_facet_queries = bool(required or exclude)
+    if include_descendants and has_facet_queries:
         if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
         query_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
-    elif taxonomy is not None and taxonomy_compatible is None:
+    elif (
+        has_facet_queries
+        and taxonomy is not None
+        and taxonomy_compatible is None
+    ):
         # Exact identity fallback needs only two fields. Do not retain or call
         # methods on the caller-owned Mapping.
         query_taxonomy = _snapshot_facet_query_taxonomy_identity(taxonomy)
