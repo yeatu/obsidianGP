@@ -482,8 +482,12 @@ def _snapshot_registry_record_sequence(
 
 def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
     if isinstance(value, str):
-        # Normalize subclasses before strip/length/iteration so their overrides
-        # cannot change validation behavior.
+        # Check the underlying string size before allocating a builtin copy.
+        # The descriptor bypasses caller-defined __len__ implementations.
+        if str.__len__(value) > max_length:
+            raise EntityRegistryValidationError(
+                f"{label} must be a bounded, trimmed string"
+            )
         value = str.__str__(value)
     if (
         not isinstance(value, str)
@@ -500,6 +504,8 @@ def normalize_alias(value: str) -> str:
     """Normalize display aliases for lookup only; never use this as entity identity."""
     if not isinstance(value, str):
         raise EntityRegistryValidationError("alias value must be a string")
+    if str.__len__(value) > 512:
+        raise EntityRegistryValidationError("alias value exceeds the configured 512-character limit")
     value = str.__str__(value)
     normalized = unicodedata.normalize("NFKC", value)
     return " ".join(normalized.split()).casefold()
@@ -638,7 +644,7 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                     "relation qualifier keys must be bounded strings"
                 )
             canonical_key = _required_text(
-                str.__str__(key),
+                key,
                 "relation qualifier key",
                 max_length=64,
             )
@@ -650,6 +656,10 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                 # The custom Mapping sees only the normalized builtin key.
                 item_value = value[canonical_key]
             if isinstance(item_value, str):
+                if str.__len__(item_value) > 512:
+                    raise EntityRegistryValidationError(
+                        "relation qualifier text is outside the allowed bounds"
+                    )
                 item_value = str.__str__(item_value)
             elif isinstance(item_value, int) and type(item_value) is not bool:
                 item_value = int.__int__(item_value)
@@ -1038,8 +1048,10 @@ def alias_candidates(
             return None
         if not isinstance(value, str):
             raise EntityRegistryValidationError(f"{label} must be a string")
+        if str.__len__(value) > maximum_length:
+            raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
         normalized = str.__str__(value)
-        if len(normalized) > maximum_length or any(ord(char) < 32 for char in normalized):
+        if any(ord(char) < 32 for char in normalized):
             raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
         return normalized
 
