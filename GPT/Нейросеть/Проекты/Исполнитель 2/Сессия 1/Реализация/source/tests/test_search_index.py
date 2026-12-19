@@ -1513,3 +1513,118 @@ def test_partial_fallback_does_not_combine_duplicate_heading_paths_across_parent
     # Both terms are individually retrievable, but equal heading text under
     # different parent branches is not evidence that the sections are related.
     assert results(index, "поста температура") == []
+
+
+
+def test_project_task_status_intent_retrieves_open_question_cues_without_assigning_status(index):
+    source_path = "synthetic/open-questions/project.md"
+    targets = [
+        node(
+            "open_policy",
+            source_path,
+            "Нужно ответить, каким образом магическая аристократия может перехватывать сферы влияния.",
+            line=1,
+            heading=["Открытый вопрос", "Политика"],
+        ),
+        node(
+            "open_student_trial",
+            source_path,
+            "Остаётся определить, сохраняются ли после пробуждения приобретённые привычки и практические навыки. Также не решено, какой объём учебных знаний остаётся доступен.",
+            line=3,
+            heading=["Испытание", "Состояние учеников"],
+        ),
+        node(
+            "open_space_tattoos",
+            source_path,
+            "Нужно продумать, насколько пространственные татуировки доступны и какие ограничения по количеству и нагрузке действуют.",
+            line=5,
+            heading=["Пространственная магия", "Доступность"],
+        ),
+        node(
+            "open_ritual_inventory",
+            source_path,
+            "Нужно составить перечень магических и ритуальных объектов Великобритании после реформы.",
+            line=7,
+            heading=["История", "Объекты Великобритании"],
+        ),
+        node(
+            "open_magic_limits",
+            source_path,
+            "Для нескольких дисциплин предстоит определить возможности и ограничения. Безопасное воздействие на чужую цель и механика извлечения воды пока не определены.",
+            line=9,
+            heading=["Система магии", "Открытые ограничения"],
+        ),
+    ]
+    decoys = [
+        node(
+            "completed_task_decoy",
+            "synthetic/open-questions/completed.md",
+            "Работа выполнена, решение принято, проект завершён.",
+            heading=["Завершённые дела"],
+        ),
+        node(
+            "generic_need_decoy",
+            "synthetic/open-questions/generic.md",
+            "Нужно посетить занятие, соблюдать правила и обновить список литературы.",
+            heading=["Обычные инструкции"],
+        ),
+        node(
+            "negated_need_decoy",
+            "synthetic/open-questions/negated.md",
+            "Не нужно продумывать отдельный механизм: решение уже принято.",
+            heading=["Утверждённое решение"],
+        ),
+    ]
+    index.import_nodes([*targets, *decoys])
+
+    found = results(
+        index,
+        "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+    )
+    found_by_id = {item["node_id"]: item for item in found}
+    expected = {item["node_id"] for item in targets}
+    forbidden = {item["node_id"] for item in decoys}
+
+    assert expected <= set(found_by_id)
+    assert forbidden.isdisjoint(found_by_id)
+    for node_id in expected:
+        assert "project_task_open_question_cue" in found_by_id[node_id]["match_reasons"]
+        assert "status" not in found_by_id[node_id]
+        assert "task_status" not in found_by_id[node_id]
+
+
+def test_project_task_open_question_channel_requires_both_task_and_status_intent(index):
+    index.import_nodes([
+        node(
+            "open_question_without_task_status_intent",
+            "synthetic/open-questions/no-intent.md",
+            "Нужно определить способ безопасного перемещения через портал.",
+        )
+    ])
+
+    assert results(index, "текущий статус") == []
+    assert results(index, "как распределены проектные задачи") == []
+
+
+
+def test_open_question_candidate_discovery_is_bounded_before_result_projection(index):
+    index.import_nodes([
+        node(
+            f"open_question_{number:02d}",
+            f"synthetic/open-question-candidates/{number:02d}.md",
+            f"Нужно определить отдельный параметр ритуала номер {number}.",
+            heading=["Открытый вопрос"],
+        )
+        for number in range(12)
+    ])
+
+    query = "Какие задачи проекта имеют текущий статус?"
+    first = index.search(query, limit=200)["results"]
+    second = index.search(query, limit=200)["results"]
+
+    # Twelve active documents produce a nine-row cue-candidate allowance:
+    # max(8, floor(12 / 12) + 8). The Python candidate set must not expand it.
+    assert len(first) == 9
+    assert [item["node_id"] for item in first] == [
+        item["node_id"] for item in second
+    ]
