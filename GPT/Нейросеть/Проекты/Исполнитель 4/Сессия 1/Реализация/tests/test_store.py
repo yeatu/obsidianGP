@@ -3196,6 +3196,8 @@ def test_record_writers_reject_nested_builtin_graph_mutation(
     assert len(port.snapshots) == 1
 
 
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
 def test_record_writers_reject_deep_mutation_of_revisited_json_containers(
     writer_version: str,
     container_kind: str,
