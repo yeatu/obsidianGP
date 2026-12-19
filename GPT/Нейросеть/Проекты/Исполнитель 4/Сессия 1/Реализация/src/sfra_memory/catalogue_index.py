@@ -452,7 +452,7 @@ class PersistentBPlusTree:
         value: str,
         *,
         depth: int = 0,
-    ) -> list[NodeRef]:
+    ) -> tuple[list[NodeRef], int]:
         if depth > MAX_INDEX_TREE_HEIGHT:
             raise CatalogueIndexError("index tree exceeds the configured height limit")
         node = self._load(ref)
@@ -463,14 +463,17 @@ class PersistentBPlusTree:
             if at < len(entries) and keys[at] == key:
                 existing_value = entries[at] if self.kind == "membership" else entries[at][1]
                 if existing_value == value:
-                    return [ref]  # exact replay is idempotent
+                    return [ref], depth  # exact replay is idempotent
                 raise CatalogueIndexError("a catalogue index key cannot map to two values")
             item = key if self.kind == "membership" else [key, value]
             updated = entries[:at] + [item] + entries[at:]
             if len(updated) <= self.leaf_capacity:
-                return [self._store_leaf(updated)]
+                return [self._store_leaf(updated)], depth
             middle = len(updated) // 2
-            return [self._store_leaf(updated[:middle]), self._store_leaf(updated[middle:])]
+            return [
+                self._store_leaf(updated[:middle]),
+                self._store_leaf(updated[middle:]),
+            ], depth
 
         children = [
             NodeRef(item["sha256"], item["min"], item["max"], item["count"])
@@ -480,15 +483,20 @@ class PersistentBPlusTree:
         at = bisect.bisect_left(maxima, key)
         if at == len(children):
             at -= 1
-        replacement = self._insert(children[at], key, value, depth=depth + 1)
+        replacement, leaf_depth = self._insert(
+            children[at],
+            key,
+            value,
+            depth=depth + 1,
+        )
         updated_children = children[:at] + replacement + children[at + 1:]
         if len(updated_children) <= self.fanout:
-            return [self._store_internal(updated_children)]
+            return [self._store_internal(updated_children)], leaf_depth
         middle = len(updated_children) // 2
         return [
             self._store_internal(updated_children[:middle]),
             self._store_internal(updated_children[middle:]),
-        ]
+        ], leaf_depth
 
     def append(self, value: str) -> bool:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
@@ -498,8 +506,15 @@ class PersistentBPlusTree:
         return self.insert(self.root.count, value)
 
     def _planned_root(self, key: int | str, value: str) -> NodeRef:
-        result = self._insert(self.root, key, value)
-        return result[0] if len(result) == 1 else self._store_internal(result)
+        result, leaf_depth = self._insert(self.root, key, value)
+        if len(result) == 1:
+            return result[0]
+        # Splitting the old root adds one edge to the insertion path. Use the
+        # actual descent depth, not the leftmost-path height property: an
+        # adversarial but locally consistent tree may be highly unbalanced.
+        if leaf_depth >= MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
+        return self._store_internal(result)
 
     def insert(self, key: int | str, value: str) -> bool:
         """Insert one key/value pair; return False for an exact replay."""
@@ -521,9 +536,22 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("mapping index keys must be SHA-256 references")
             _validate_ref(key)
             _validate_ref(value)
+        transaction_started = self._transaction_created is None
+        if transaction_started:
+            self._begin_transaction()
         before = self.root.sha256
-        self.root = self._planned_root(key, value)
-        return self.root.sha256 != before
+        try:
+            updated_root = self._planned_root(key, value)
+            self.root = updated_root
+            changed = self.root.sha256 != before
+            if transaction_started:
+                self._finish_transaction()
+            return changed
+        except Exception:
+            if transaction_started:
+                self._rollback_transaction()
+                self._finish_transaction()
+            raise
 
     def get(self, key: int | str) -> str | None:
         if self.kind == "ordered":
