@@ -3007,3 +3007,91 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
 
     assert descendants == frozenset(f"facet-{index}" for index in range(count))
     assert CountingFacet.parent_reads == count
+
+
+def test_taxonomy_validation_normalizes_hostile_string_mapping_and_list_subclasses() -> None:
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined string equality must not run")
+
+        def __ne__(self, _other):
+            raise AssertionError("caller-defined string inequality must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined string hashing must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+        def strip(self, *args, **kwargs):
+            raise AssertionError("caller-defined string strip must not run")
+
+    class HostileDict(dict):
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined Mapping.get must not run")
+
+    class HostileList(list):
+        def __iter__(self):
+            raise AssertionError("caller-defined list iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined list length must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller-defined list indexing must not run")
+
+    value = taxonomy()
+    value["format"] = HostileString(value["format"])
+    value["taxonomy_id"] = HostileString(value["taxonomy_id"])
+    value["status"] = HostileString(value["status"])
+
+    hostile_facets = []
+    for raw_facet in value["facets"]:
+        facet = HostileDict(raw_facet)
+        for field in (
+            "facet_id",
+            "parent_id",
+            "label",
+            "definition",
+            "kind",
+            "value_type",
+            "cardinality",
+        ):
+            if isinstance(facet.get(field), str):
+                facet[field] = HostileString(dict.__getitem__(facet, field))
+        facet["applies_to"] = HostileList(
+            HostileString(scope) for scope in dict.__getitem__(facet, "applies_to")
+        )
+        facet["values"] = HostileList(
+            HostileDict({
+                "value_id": HostileString(dict.__getitem__(item, "value_id")),
+            })
+            for item in dict.__getitem__(facet, "values")
+        )
+        hostile_facets.append(facet)
+
+    hostile = HostileDict(value)
+    hostile["facets"] = HostileList(hostile_facets)
+
+    validate_taxonomy(hostile)
+    assert facet_descendants(
+        hostile,
+        HostileString("subject"),
+    ) == frozenset({"subject", "subject.person"})
+
+    candidate = {
+        "id": "hostile-taxonomy-candidate",
+        "facet_assignments": [
+            assignment(
+                state="confirmed",
+                facet_id="subject.person",
+                value="wizard",
+            ),
+        ],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+        taxonomy=hostile,
+        include_descendants=True,
+    ) == [candidate]
