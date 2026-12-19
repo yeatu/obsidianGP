@@ -1462,3 +1462,55 @@ def test_capture_mapping_preflights_multibyte_string_value_before_copy(
             media_type="application/octet-stream",
             created_at="2026-12-14T00:00:00Z",
         )
+
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_bounded_capture_json_rejects_late_in_place_mutation_of_copied_containers(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    if container_kind == "mapping":
+        earlier: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier["already_read"] = "after"
+                return "value"
+
+        expected_message = "mapping changed during JSON normalization"
+    else:
+        earlier_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier_list[0] = "after"
+                return "value"
+
+        earlier = earlier_list
+        expected_message = "array changed size or contents during JSON normalization"
+
+    supplied = {
+        "a_previously_copied": earlier,
+        "z_later_callback": Mutator(),
+    }
+    with pytest.raises(CaptureError, match=expected_message):
+        capture_module._bounded_capture_json(
+            supplied,
+            label="capture snapshot regression",
+            maximum_bytes=4096,
+        )
