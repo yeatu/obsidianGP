@@ -248,6 +248,7 @@ def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
     tmp_path,
     monkeypatch,
 ) -> None:
+    from pathlib import Path
     import sfra_memory.inbox as inbox_module
 
     root = tmp_path / "inbox"
