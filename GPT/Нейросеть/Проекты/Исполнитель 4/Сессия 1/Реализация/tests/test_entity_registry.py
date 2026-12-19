@@ -911,6 +911,41 @@ def test_alias_candidates_rejects_oversized_query_and_filter_before_copy() -> No
         alias_candidates({}, "synthetic", entity_type=oversized)
 
 
+def test_relation_qualifier_mapping_rejects_oversized_integer_before_copy() -> None:
+    import tracemalloc
+
+    class HostileInteger(int):
+        def __int__(self):
+            raise AssertionError("caller-defined integer conversion must not run")
+
+    # Allocate the caller-owned value before starting tracing.
+    oversized = HostileInteger(1 << 32_000_000)
+    qualifiers = {"numeric": oversized}
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="relation qualifier integer is outside the allowed bounds",
+        ):
+            relation_id_for(
+                "member_of",
+                "ent:" + "a" * 64,
+                "ent:" + "b" * 64,
+                qualifiers,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
