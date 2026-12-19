@@ -1076,6 +1076,7 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
             "schema_version",
         }
         or value.get("format") != FORMAT_CURSOR
+        or type(value.get("schema_version")) is not int
         or value.get("schema_version") != 2
         or value.get("memory_commit_sha") != expected_commit_sha
         or value.get("root_sha256") != expected_root_sha
