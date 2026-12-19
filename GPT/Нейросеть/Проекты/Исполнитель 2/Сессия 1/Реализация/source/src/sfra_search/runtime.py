@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .db import SFRAIndex, load_entity_config
+from .normalize import validate_search_limit, validate_search_request
 from .structural import load_current_nodes
 
 
@@ -54,9 +55,8 @@ def search_structural_database(
     Search hits preserve Executor 1's `node_id` and `content_hash` so a later
     component can address the original node in the structural database.
     """
-    entities_to_search = list(entities or [])
-    if not isinstance(query, str):
-        raise TypeError("query must be a string")
+    entities_to_search = validate_search_request(query, entities)
+    limit = validate_search_limit(limit)
     if not query.strip() and not entities_to_search:
         raise ValueError("query or at least one entity name must be provided")
     nodes, source_summary = load_current_nodes(source_database)
