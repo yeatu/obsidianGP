@@ -645,17 +645,6 @@ def _snapshot_audit_phase_counts(
         try:
             for phase in keys:
                 raw_by_phase[phase] = phase_counts[phase]
-            final_keys = _bounded_mapping_keys(
-                phase_counts,
-                label="phase_counts",
-                maximum_items=len(completed),
-                key_validator=validate_phase_key,
-            )
-            if final_keys != keys:
-                raise AuditContractError("phase_counts changed during snapshot")
-            for phase, original in raw_by_phase.items():
-                if phase_counts[phase] is not original:
-                    raise AuditContractError("phase_counts changed during snapshot")
         except AuditContractError:
             raise
         except Exception:
@@ -670,7 +659,13 @@ def _snapshot_audit_phase_counts(
             phase=phase,
         )
 
+    # Nested metric Mapping callbacks run while normalizing each phase and
+    # can mutate the outer phase-count envelope. Revalidate only after those
+    # callbacks have completed, so each outer value is read exactly twice:
+    # once into the detached snapshot and once for the final identity check.
     if isinstance(phase_counts, dict):
+        if dict.__len__(phase_counts) != expected_size:
+            raise AuditContractError("phase_counts changed during snapshot")
         for phase, original in raw_by_phase.items():
             try:
                 current = dict.__getitem__(phase_counts, phase)
@@ -678,6 +673,33 @@ def _snapshot_audit_phase_counts(
                 raise AuditContractError("phase_counts changed during snapshot") from None
             if current is not original:
                 raise AuditContractError("phase_counts changed during snapshot")
+    else:
+        try:
+            final_keys = _bounded_mapping_keys(
+                phase_counts,
+                label="phase_counts",
+                maximum_items=len(completed),
+                key_validator=validate_phase_key,
+            )
+            if final_keys != keys:
+                raise AuditContractError("phase_counts changed during snapshot")
+            for phase, original in raw_by_phase.items():
+                if phase_counts[phase] is not original:
+                    raise AuditContractError("phase_counts changed during snapshot")
+            final_keys = _bounded_mapping_keys(
+                phase_counts,
+                label="phase_counts",
+                maximum_items=len(completed),
+                key_validator=validate_phase_key,
+            )
+            if final_keys != keys:
+                raise AuditContractError("phase_counts changed during snapshot")
+        except AuditContractError:
+            raise
+        except Exception:
+            raise AuditContractError(
+                "phase_counts could not be revalidated safely"
+            ) from None
 
     return normalized
 
@@ -817,26 +839,6 @@ def _snapshot_report_phase_counters(
                 if isinstance(counters, dict)
                 else counters[phase]
             )
-        final_keys = _bounded_mapping_keys(
-            counters,
-            label="report phase_counters",
-            maximum_items=len(SUPPORTED_AUDIT_PHASES),
-            key_validator=validate_key,
-        )
-        if set(final_keys) != supported:
-            raise AuditContractError(
-                "report phase_counters changed during snapshot"
-            )
-        for phase, original in raw_values.items():
-            current = (
-                dict.__getitem__(counters, phase)
-                if isinstance(counters, dict)
-                else counters[phase]
-            )
-            if current is not original:
-                raise AuditContractError(
-                    "report phase_counters changed during snapshot"
-                )
     except AuditContractError:
         raise
     except Exception:
@@ -863,6 +865,46 @@ def _snapshot_report_phase_counters(
             values,
             phase=f"report phase_counters.{phase}",
         )
+
+    # Nested metric mappings may mutate the outer phase-counter envelope.
+    # Revalidate once after every nested callback has completed.
+    try:
+        final_keys = _bounded_mapping_keys(
+            counters,
+            label="report phase_counters",
+            maximum_items=len(SUPPORTED_AUDIT_PHASES),
+            key_validator=validate_key,
+        )
+        if set(final_keys) != supported:
+            raise AuditContractError(
+                "report phase_counters changed during snapshot"
+            )
+        for phase, original in raw_values.items():
+            current = (
+                dict.__getitem__(counters, phase)
+                if isinstance(counters, dict)
+                else counters[phase]
+            )
+            if current is not original:
+                raise AuditContractError(
+                    "report phase_counters changed during snapshot"
+                )
+        final_keys = _bounded_mapping_keys(
+            counters,
+            label="report phase_counters",
+            maximum_items=len(SUPPORTED_AUDIT_PHASES),
+            key_validator=validate_key,
+        )
+        if set(final_keys) != supported:
+            raise AuditContractError(
+                "report phase_counters changed during snapshot"
+            )
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            "report phase_counters could not be revalidated safely"
+        ) from None
     return normalized
 
 
@@ -883,6 +925,13 @@ def _snapshot_fixed_audit_mapping(
     for key_set in allowed_key_sets:
         allowed_keys.update(key_set)
     maximum_items = max(len(key_set) for key_set in allowed_key_sets)
+    # Builtin dict length is trustworthy and constant-time. Preserve the
+    # public strict-schema error for a wrong-sized builtin object instead of
+    # surfacing the generic enumeration ceiling used for arbitrary Mappings.
+    if isinstance(value, dict):
+        expected_lengths = {len(key_set) for key_set in allowed_key_sets}
+        if dict.__len__(value) not in expected_lengths:
+            raise AuditContractError(invalid_message)
 
     def validate_key(key: object) -> None:
         if type(key) is not str or key not in allowed_keys:
