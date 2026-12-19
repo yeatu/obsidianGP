@@ -256,6 +256,18 @@ def test_canonical_json_bounds_string_work_before_unicode_normalization(
             tracemalloc.stop()
 
 
+def test_canonical_json_bounds_large_object_keys_before_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 1024)
+    oversized_key = "x" * (1024 * 1024)
+
+    with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+        canonical_json_bytes({oversized_key: None})
+
+
 def test_canonical_json_preflights_large_integer_before_builtin_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
