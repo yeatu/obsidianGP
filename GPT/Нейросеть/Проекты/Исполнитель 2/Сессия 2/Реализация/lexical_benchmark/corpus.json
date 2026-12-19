@@ -1,6 +1,6 @@
 {
-  "benchmark_version": "1.5.0",
-  "description": "Synthetic-only, deterministic Russian lexical search corpus. Version 1.5.0 gates unresolved design-question and explicitly in-progress task-status discovery, with matching completed-task, generic-instruction and negation controls.",
+  "benchmark_version": "1.6.0",
+  "description": "Synthetic-only, deterministic Russian lexical search corpus. Version 1.6.0 gates unresolved design-question and explicitly in-progress task-status discovery while excluding completed tasks with both direct and descriptive wording.",
   "documents": [
     {
       "node_id": "bench_morph_target",
@@ -243,6 +243,16 @@
         "Текущая работа"
       ],
       "raw_text": "Задача не выполнена, текущий статус: в работе."
+    },
+    {
+      "node_id": "bench_open_task_completed_descriptor_decoy",
+      "source_path": "synthetic/open-questions/completed-descriptor.md",
+      "node_type": "section",
+      "heading_path": [
+        "Завершённые работы",
+        "Подготовка пилота"
+      ],
+      "raw_text": "Задача по подготовке пилота полностью выполнена. Дополнительных действий не требуется."
     }
   ],
   "cases": [
@@ -402,7 +412,8 @@
       "forbidden_node_ids": [
         "bench_open_task_completed_decoy",
         "bench_open_task_generic_need_decoy",
-        "bench_open_task_negated_need_decoy"
+        "bench_open_task_negated_need_decoy",
+        "bench_open_task_completed_descriptor_decoy"
       ]
     }
   ]
