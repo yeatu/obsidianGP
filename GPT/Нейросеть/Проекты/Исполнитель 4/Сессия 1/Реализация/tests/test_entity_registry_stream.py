@@ -519,3 +519,67 @@ def test_stream_auditor_snapshots_custom_mapping_before_non_registry_skip() -> N
     assert record.lookup_keys == list(record.values)
     assert audit.entity_revision_count == 0
     assert audit.relation_revision_count == 0
+
+
+
+def test_relation_revision_requires_one_complete_linear_history():
+    entity_a = entity_record("relation-history-a", "A")
+    entity_b = entity_record("relation-history-b", "B")
+    source_id = entity_a["body"]["entity"]["entity_id"]
+    target_id = entity_b["body"]["entity"]["entity_id"]
+
+    root = relation_record(source_id, target_id, label="Root")
+    child = relation_record(
+        source_id,
+        target_id,
+        label="Child",
+        supersedes=root["record_id"],
+    )
+    fork = relation_record(
+        source_id,
+        target_id,
+        label="Fork",
+        supersedes=root["record_id"],
+    )
+    forked = EntityRegistryStreamAudit()
+    for item in (entity_a, entity_b, root, child, fork):
+        forked.add_knowledge_record(item)
+    with pytest.raises(EntityRegistryStreamAuditError, match="fork"):
+        forked.validate()
+
+    missing = relation_record(
+        source_id,
+        target_id,
+        label="Missing predecessor",
+        supersedes="sha256:" + "f" * 64,
+    )
+    missing_predecessor = EntityRegistryStreamAudit()
+    for item in (entity_a, entity_b, missing):
+        missing_predecessor.add_knowledge_record(item)
+    with pytest.raises(EntityRegistryStreamAuditError, match="predecessor is missing"):
+        missing_predecessor.validate()
+
+    root_a = relation_record(source_id, target_id, label="Independent root A")
+    root_b = relation_record(source_id, target_id, label="Independent root B")
+    multiple_roots = EntityRegistryStreamAudit()
+    for item in (entity_a, entity_b, root_a, root_b):
+        multiple_roots.add_knowledge_record(item)
+    with pytest.raises(EntityRegistryStreamAuditError, match="exactly one root"):
+        multiple_roots.validate()
+
+
+
+def test_relation_revision_limit_matches_authoritative_v1(monkeypatch):
+    entity_a = entity_record("relation-limit-a", "A")
+    entity_b = entity_record("relation-limit-b", "B")
+    source_id = entity_a["body"]["entity"]["entity_id"]
+    target_id = entity_b["body"]["entity"]["entity_id"]
+    first = relation_record(source_id, target_id, label="First")
+    second = relation_record(source_id, target_id, label="Second")
+
+    monkeypatch.setattr(stream_audit, "_MAX_RELATIONS", 1)
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(first)
+    with pytest.raises(EntityRegistryStreamAuditError, match="relation revision count exceeds"):
+        audit.add_knowledge_record(second)
+    assert audit.relation_revision_count == 1
