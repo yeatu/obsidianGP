@@ -127,7 +127,10 @@ class PersistentBPlusTree:
         *,
         leaf_capacity: int = 256,
         fanout: int = 128,
+        height_metadata_enabled: bool = False,
     ) -> None:
+        if type(height_metadata_enabled) is not bool:
+            raise ValueError("height_metadata_enabled must be a boolean")
         if kind not in {"ordered", "membership", "mapping"}:
             raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
         if type(leaf_capacity) is not int or leaf_capacity < 2:
@@ -149,7 +152,10 @@ class PersistentBPlusTree:
         self._read_node_path_sharded = True
         self._read_path_streaming = False
         self._read_tree_get_budget: Any | None = None
-        self._height_metadata_enabled = True
+        # Height metadata is opt-in because EventLedger and Lineage have
+        # separate versioned root contracts. Catalogue v3 enables it explicitly;
+        # generic B+ trees remain byte-compatible with their existing consumers.
+        self._height_metadata_enabled = height_metadata_enabled
         self.root = self._store_leaf([])
         self._maximum_height_cache: tuple[NodeRef, int] | None = (self.root, 0)
 
@@ -956,9 +962,15 @@ class PersistentBPlusTree:
         *,
         leaf_capacity: int = 256,
         fanout: int = 128,
+        height_metadata_enabled: bool = False,
     ) -> "PersistentBPlusTree":
         """Build a balanced tree from strictly increasing keys in linear time."""
-        tree = cls(kind, leaf_capacity=leaf_capacity, fanout=fanout)
+        tree = cls(
+            kind,
+            leaf_capacity=leaf_capacity,
+            fanout=fanout,
+            height_metadata_enabled=height_metadata_enabled,
+        )
         initial_root_sha = tree.root.sha256
         leaves: list[NodeRef] = []
         chunk: list[tuple[int | str, str]] = []
@@ -1395,12 +1407,14 @@ def build_catalogue_indexes(
         ((sequence, digest) for sequence, digest in enumerate(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
+        height_metadata_enabled=True,
     )
     membership = PersistentBPlusTree.bulk_load(
         "membership",
         ((digest, digest) for digest in sorted(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
+        height_metadata_enabled=True,
     )
     index = CatalogueIndexPair(ordered, membership)
     return ordered, membership, index.root_descriptor()

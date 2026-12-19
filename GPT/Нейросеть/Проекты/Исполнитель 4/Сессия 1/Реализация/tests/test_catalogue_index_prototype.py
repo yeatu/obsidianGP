@@ -2172,3 +2172,19 @@ def test_v3_catalogue_nodes_and_root_commit_authenticated_subtree_heights() -> N
         (sequence, values[sequence]) for sequence in range(30, 37)
     ]
     assert reader.contains(values[18]) is True
+
+def test_generic_bplus_tree_defaults_to_legacy_v2_node_format() -> None:
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(0, digest_for(0)), (1, digest_for(1)), (2, digest_for(2))],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert tree.root.height is None
+    assert root_node["format"] == "sfra.memory.catalogue-index-node.v2"
+    assert root_node["schema_version"] == 2
+    assert "height" not in root_node
+    assert all("height" not in child for child in root_node["children"])
+
+
