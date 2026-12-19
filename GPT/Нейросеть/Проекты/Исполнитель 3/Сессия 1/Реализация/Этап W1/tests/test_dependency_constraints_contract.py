@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+from importlib.metadata import version
+from pathlib import Path
+import re
+import tomllib
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
+
+def _repo_root() -> Path:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / ".github" / "workflows").is_dir():
+            return parent
+    raise AssertionError("repository root with .github/workflows was not found")
+
+
+def _parse_pins(path: Path) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(
+            r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.!+_-]*)",
+            line,
+        )
+        assert match is not None, f"constraint is not an exact version pin: {line!r}"
+        name = canonicalize_name(match.group(1))
+        assert name not in pins, f"duplicate constraint for {name}"
+        pins[name] = match.group(2)
+    return pins
+
+
+def _requirement_file_lines(path: Path) -> list[str]:
+    requirements: list[str] = []
+    visited: set[Path] = set()
+
+    def visit(current: Path) -> None:
+        resolved = current.resolve()
+        assert resolved not in visited, f"recursive requirements include: {resolved}"
+        visited.add(resolved)
+        for raw_line in current.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("-r "):
+                visit(current.parent / line[3:].strip())
+            else:
+                requirements.append(line)
+
+    visit(path)
+    return requirements
+
+
+def test_worker_runtime_constraints_pin_every_resolved_dependency() -> None:
+    root = _repo_root()
+    w1 = (
+        root
+        / "GPT"
+        / "Нейросеть"
+        / "Проекты"
+        / "Исполнитель 3"
+        / "Сессия 1"
+        / "Реализация"
+        / "Этап W1"
+    )
+    pins = _parse_pins(w1 / "requirements-w1.constraints.txt")
+    expected = {
+        "attrs": "26.1.0",
+        "certifi": "2026.11.20",
+        "charset-normalizer": "3.5.3",
+        "click": "8.5.1",
+        "cloudpickle": "3.1.3",
+        "dawg2-python": "0.9.0",
+        "defusedxml": "0.7.1",
+        "idna": "3.22",
+        "iniconfig": "2.3.1",
+        "joblib": "1.6.0",
+        "jsonschema": "4.26.0",
+        "jsonschema-specifications": "2025.9.1",
+        "markdown-it-py": "4.4.0",
+        "mdurl": "0.1.2",
+        "nltk": "3.10.4",
+        "packaging": "26.4",
+        "pip": "26.3.1",
+        "pluggy": "1.7.0",
+        "pygments": "2.21.0",
+        "pymorphy3": "2.0.6",
+        "pymorphy3-dicts-ru": "2.4.417150.4580142",
+        "pytest": "9.2.0",
+        "referencing": "0.37.0",
+        "regex": "2026.12.19",
+        "requests": "2.34.2",
+        "rpds-py": "2026.9.1",
+        "tiktoken": "0.14.0",
+        "tqdm": "4.70.2",
+        "typing-extensions": "4.16.0",
+        "urllib3": "2.8.1",
+    }
+    assert pins == expected
+
+    # Assert installed versions as well as file contents. A resolver regression
+    # must fail the test instead of silently consuming an unconstrained package.
+    for package, expected_version in expected.items():
+        assert version(package) == expected_version, package
+
+
+def test_worker_constraints_cover_all_declared_runtime_and_build_requirements() -> None:
+    root = _repo_root()
+    w1 = (
+        root
+        / "GPT"
+        / "Нейросеть"
+        / "Проекты"
+        / "Исполнитель 3"
+        / "Сессия 1"
+        / "Реализация"
+        / "Этап W1"
+    )
+    runtime_pins = _parse_pins(w1 / "requirements-w1.constraints.txt")
+    build_pins = _parse_pins(w1 / "build-w1.constraints.txt")
+
+    package_specs = [
+        (
+            root
+            / "GPT"
+            / "Нейросеть"
+            / "Проекты"
+            / "Исполнитель 1"
+            / "Сессия 1"
+            / "Реализация"
+            / "pyproject.toml",
+            ("dependencies",),
+        ),
+        (
+            root
+            / "GPT"
+            / "Нейросеть"
+            / "Проекты"
+            / "Исполнитель 3"
+            / "Сессия 1"
+            / "Реализация"
+            / "Этап Б1"
+            / "pyproject.toml",
+            ("dependencies", "test"),
+        ),
+        (
+            root
+            / "GPT"
+            / "Нейросеть"
+            / "Проекты"
+            / "Исполнитель 3"
+            / "Сессия 1"
+            / "Реализация"
+            / "Этап В1"
+            / "pyproject.toml",
+            ("dependencies", "test"),
+        ),
+        (
+            root
+            / "GPT"
+            / "Нейросеть"
+            / "Проекты"
+            / "Исполнитель 2"
+            / "Сессия 1"
+            / "Реализация"
+            / "source"
+            / "pyproject.toml",
+            ("dependencies",),
+        ),
+        (
+            root
+            / "GPT"
+            / "Нейросеть"
+            / "Проекты"
+            / "Исполнитель 3"
+            / "Сессия 1"
+            / "Реализация"
+            / "Этап В2.2"
+            / "pyproject.toml",
+            ("dependencies", "test"),
+        ),
+        (w1 / "pyproject.toml", ("dependencies", "test")),
+    ]
+
+    required_runtime: set[str] = set()
+    required_build: set[str] = set()
+    for path, groups in package_specs:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        build = data.get("build-system", {})
+        for raw in build.get("requires", []):
+            required_build.add(canonicalize_name(Requirement(raw).name))
+
+        project = data.get("project", {})
+        for raw in project.get("dependencies", []):
+            required_runtime.add(canonicalize_name(Requirement(raw).name))
+        optional = project.get("optional-dependencies", {})
+        for group in groups:
+            if group == "dependencies":
+                continue
+            for raw in optional.get(group, []):
+                required_runtime.add(canonicalize_name(Requirement(raw).name))
+
+    e1_requirements = (
+        root
+        / "GPT"
+        / "Нейросеть"
+        / "Проекты"
+        / "Исполнитель 1"
+        / "Сессия 1"
+        / "Реализация"
+        / "requirements-dev.txt"
+    )
+    for raw in _requirement_file_lines(e1_requirements):
+        required_runtime.add(canonicalize_name(Requirement(raw).name))
+
+    assert required_runtime <= set(runtime_pins)
+    assert required_build <= set(build_pins)
+    assert build_pins == {"setuptools": "84.2.1", "wheel": "0.48.0"}
+
+
+def test_production_worker_uses_separate_runtime_and_build_constraints() -> None:
+    root = _repo_root()
+    workflow = (
+        root / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
+    ).read_text(encoding="utf-8")
+
+    assert 'python-version: "3.11.18"' in workflow
+    assert 'python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"' in workflow
+    assert (
+        "PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/"
+        "Исполнитель 3/Сессия 1/Реализация/Этап W1/requirements-w1.constraints.txt"
+    ) in workflow
+    assert (
+        "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/"
+        "Исполнитель 3/Сессия 1/Реализация/Этап W1/build-w1.constraints.txt"
+    ) in workflow
+    assert "python -m pip check" in workflow
+    assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in workflow
