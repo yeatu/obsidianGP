@@ -801,6 +801,39 @@ def test_bounded_capture_json_rejects_mutated_nested_builtin_dict() -> None:
         )
 
 
+def test_bounded_capture_json_rejects_custom_sequence_mutating_prior_builtin_item() -> None:
+    from collections.abc import Sequence
+    import sfra_memory.capture as capture_module
+
+    nested = {"state": "original"}
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("caller-defined Sequence.__len__ must not run")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return nested
+            if index == 1:
+                return "next"
+            raise IndexError
+
+        def __iter__(self):
+            yield nested
+            nested["state"] = "changed"
+            yield "next"
+
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            MutatingSequence(),
+            label="custom_sequence",
+            maximum_bytes=1024,
+        )
+
+
 def test_bounded_capture_json_rejects_mutated_child_from_custom_parent_mapping() -> None:
     from collections.abc import Mapping
     import sfra_memory.capture as capture_module
