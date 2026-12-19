@@ -411,6 +411,12 @@ def _copy_bounded_json_value(
             current, current_depth = pending.pop()
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
+            if current_depth >= _MAX_WRITE_JSON_DEPTH and isinstance(
+                current, (dict, list, tuple)
+            ):
+                raise ValueError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             if not isinstance(current, (dict, list, tuple)):
                 # Custom Mapping/Sequence objects stay opaque until the normal
                 # bounded copy obtains values through their public contract.
@@ -520,6 +526,14 @@ def _copy_bounded_json_value(
     def copy_item(item: Any, depth: int) -> Any:
         nonlocal item_count, content_bytes
         if depth > _MAX_WRITE_JSON_DEPTH:
+            raise ValueError(f"{label} exceeds the configured JSON nesting limit")
+        if depth >= _MAX_WRITE_JSON_DEPTH and (
+            isinstance(item, Mapping)
+            or (
+                isinstance(item, Sequence)
+                and not isinstance(item, (str, bytes, bytearray))
+            )
+        ):
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
         capture_builtin_graph(item, depth)
         if item is None:
