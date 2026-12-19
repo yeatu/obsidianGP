@@ -143,3 +143,12 @@ def test_plan_rejects_inbox_tree_entry_overflow(tmp_path):
         match="tree entry count exceeds",
     ):
         build_inbox_plan(root)
+
+
+@pytest.mark.parametrize("reason_code", [[], {}, True, None])
+def test_rejection_reason_code_rejects_non_string_json_values(tmp_path, reason_code):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", reason_code=reason_code)
+
+    with pytest.raises(InboxPlanError, match="reason_code is unsupported"):
+        build_inbox_plan(root)
