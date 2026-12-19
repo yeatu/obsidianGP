@@ -1351,3 +1351,153 @@ def test_registry_json_snapshot_bounds_revalidation_after_callback_growth(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_registry_record_sequence_preflights_later_builtin_graph_before_first_mapping_callback(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import _snapshot_registry_record_sequence
+
+    if container_kind == "mapping":
+        nested: object = {"state": "original"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self) -> int:
+                return 1
+
+            def __getitem__(self, key):
+                nested["state"] = "mutated"
+                return "captured"
+
+        expected_message = "mapping changed during normalization"
+    else:
+        nested_list: list[object] = ["original"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self) -> int:
+                return 1
+
+            def __getitem__(self, key):
+                nested_list[0] = "mutated"
+                return "captured"
+
+        nested = nested_list
+        expected_message = "array changed during normalization"
+
+    records = [
+        {"a_callback": Mutator()},
+        {"z_nested": nested},
+    ]
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        _snapshot_registry_record_sequence(
+            records,
+            label="synthetic cross-record graph preflight",
+        )
+
+
+def test_relation_qualifier_mapping_rejects_oversized_integer_before_copy() -> None:
+    import tracemalloc
+
+    class HostileInteger(int):
+        def __int__(self):
+            raise AssertionError("caller-defined integer conversion must not run")
+
+    # Allocate the caller-owned input before tracing; only validation-time
+    # allocations are measured.
+    oversized = HostileInteger(1 << 32_000_000)
+    qualifiers = {"numeric": oversized}
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="relation qualifier integer is outside the allowed bounds",
+        ):
+            relation_id_for(
+                "member_of",
+                "ent:" + "a" * 64,
+                "ent:" + "b" * 64,
+                qualifiers,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_registry_json_snapshot_preflights_exact_utf8_bytes_before_string_copy() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import _snapshot_registry_json_value
+
+    class HostileUnicode(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined string iteration must not run")
+
+    # 300,000 Euro signs occupy 900 KB as UTF-8 but only 300,000 codepoints.
+    # This passes a character-count preflight and must be rejected by the
+    # exact UTF-8 counter before str.__str__ allocates a normalized copy.
+    oversized = HostileUnicode("€" * 300_000)
+
+    class OversizedKeyMapping(Mapping):
+        def __iter__(self):
+            yield oversized
+
+        def __len__(self):
+            raise AssertionError("caller Mapping length override must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("oversized key must be rejected before lookup")
+
+    def peak_delta(call) -> int:
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+        baseline, _ = tracemalloc.get_traced_memory()
+        try:
+            with pytest.raises(
+                EntityRegistryValidationError,
+                match="canonical JSON byte limit",
+            ):
+                call()
+            _current, peak = tracemalloc.get_traced_memory()
+            return max(0, peak - baseline)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    key_peak = peak_delta(
+        lambda: _snapshot_registry_json_value(
+            OversizedKeyMapping(),
+            label="oversized UTF-8 key",
+            maximum_bytes=512 * 1024,
+        )
+    )
+    assert key_peak < 1_000_000
+
+    value_peak = peak_delta(
+        lambda: _snapshot_registry_json_value(
+            {"value": oversized},
+            label="oversized UTF-8 value",
+            maximum_bytes=512 * 1024,
+        )
+    )
+    assert value_peak < 1_000_000
