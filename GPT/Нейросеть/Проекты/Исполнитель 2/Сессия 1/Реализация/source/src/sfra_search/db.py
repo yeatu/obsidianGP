@@ -16,6 +16,23 @@ from .normalize import Morphology, alias_key, build_fts_query, build_morph_fts_q
 
 SCHEMA_VERSION = 2
 
+# A narrowly-scoped discovery channel for broad requests about project task
+# status. These phrases signal an unresolved design question, not a workflow
+# state, owner, due date or proof that implementation is underway.
+_OPEN_QUESTION_CUE_PHRASES = (
+    "нужно",
+    "предстоит",
+    "остается",
+    "не решено",
+    "не определено",
+    "не определены",
+    "не выбран",
+    "не выбрано",
+    "требует уточнения",
+    "требуют уточнения",
+)
+_MAX_OPEN_QUESTION_INTENT_CANDIDATES = 64
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -1293,6 +1310,66 @@ class SFRAIndex:
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
             if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
+
+            # The normal lexical channels search the user's actual terms. For
+            # the explicit project-task/status intent, also surface bounded
+            # sections whose wording signals an unresolved design question.
+            # This is discovery evidence only: it never assigns workflow status.
+            normalized_intent_terms = {
+                self.morphology.normalize_word(term)
+                for term in _non_numeric_query_tokens(query)
+                if term
+            }
+            is_project_task_status_query = (
+                "задача" in normalized_intent_terms
+                and "проект" in normalized_intent_terms
+                and "статус" in normalized_intent_terms
+            )
+            if (
+                is_project_task_status_query
+                and not has_numeric_query
+                and not entities
+                and not identity_anchor_selected[0]
+            ):
+                cue_queries = list(dict.fromkeys(
+                    cue_query
+                    for phrase in _OPEN_QUESTION_CUE_PHRASES
+                    if (cue_query := build_morph_fts_query(
+                        phrase,
+                        self.morphology,
+                    ))
+                ))
+                if cue_queries:
+                    cue_match_query = " OR ".join(
+                        f"({cue_query})" for cue_query in cue_queries
+                    )
+                    active_document_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM documents WHERE state='active'"
+                        ).fetchone()[0]
+                    )
+                    # At least eight slots keep small projects discoverable;
+                    # larger indexes grow slowly and never materialize an
+                    # unbounded set of generic "needs work" matches.
+                    cue_candidate_limit = min(
+                        _MAX_OPEN_QUESTION_INTENT_CANDIDATES,
+                        max(8, active_document_count // 12 + 8),
+                    )
+                    cue_rows = conn.execute(
+                        f"{fts_sql} ORDER BY bm25_rank ASC, "
+                        "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                        (cue_match_query, cue_candidate_limit),
+                    ).fetchall()
+                    cue_rows = [
+                        row for row in cue_rows
+                        if str(row["node_type"]).casefold() != "document"
+                    ]
+                    collect_fts(
+                        cue_match_query,
+                        "open_question_intent_cue",
+                        6,
+                        rows=cue_rows,
+                    )
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not
