@@ -942,10 +942,9 @@ def alias_candidates(
     scope: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Return every entity matching a label/alias; never collapse ambiguous matches."""
-    normalized_entities = _snapshot_registry_entity_mapping(
-        entities,
-        label="Entity Registry alias lookup mapping",
-    )
+    normalized_query = normalize_alias(query)
+    if not normalized_query:
+        raise EntityRegistryValidationError("entity lookup query is empty")
 
     def normalize_filter(value: str | None, label: str, maximum_length: int) -> str | None:
         if value is None:
@@ -963,9 +962,11 @@ def alias_candidates(
     scope = normalize_filter(scope, "entity alias scope filter", 256)
     if language is not None:
         language = language.lower()
-    normalized_query = normalize_alias(query)
-    if not normalized_query:
-        raise EntityRegistryValidationError("entity lookup query is empty")
+
+    normalized_entities = _snapshot_registry_entity_mapping(
+        entities,
+        label="Entity Registry alias lookup mapping",
+    )
     selected: list[Mapping[str, Any]] = []
     for entity_id in sorted(normalized_entities):
         record = normalized_entities[entity_id]
