@@ -465,7 +465,7 @@ def test_cursor_normalizes_canonical_json_failures_to_catalogue_index_error() ->
     )
 
     value = {
-        "extension": "e\\u0301",
+        "extension": "é",
         "format": FORMAT_CURSOR,
         "memory_commit_sha": "a" * 40,
         "next_sequence": 7,
