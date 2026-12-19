@@ -912,6 +912,10 @@ def _snapshot_effective_facet_assignment(
             except Exception:
                 raise ValueError(f"{label} mapping lookup failed safely") from None
         if canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS:
+            if canonical_key == "facet_id" and (
+                not isinstance(item_value, str) or not item_value
+            ):
+                raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
             if item_value is not None and not isinstance(item_value, str):
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
             if isinstance(item_value, str):
