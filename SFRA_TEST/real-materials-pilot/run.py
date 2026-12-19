@@ -1135,12 +1135,12 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
             raise PilotFailure("Markdown reader returned a non-text document")
         markdown_text = str.__str__(markdown_text)
         line_separators = (
-            markdown_text.count("\\n")
-            + markdown_text.count("\\r")
-            - markdown_text.count("\\r\\n")
+            markdown_text.count("\n")
+            + markdown_text.count("\r")
+            - markdown_text.count("\r\n")
         )
         line_count = line_separators + (
-            1 if markdown_text and not markdown_text.endswith(("\\n", "\\r")) else 0
+            1 if markdown_text and not markdown_text.endswith(("\n", "\r")) else 0
         )
         if line_count > _MAX_MARKDOWN_LINES_PER_DOCUMENT:
             raise PilotFailure(
