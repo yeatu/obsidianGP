@@ -25,30 +25,95 @@ SHARD_COUNT = 256
 _SHA256_REF_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _SHARDED_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{62})[.]bin$")
 _FLAT_RELATIVE_PATH_RE = re.compile(r"^([0-9a-f]{64})[.]bin$")
+_MAX_NAMESPACE_CHARS = 11
+_SHA256_REFERENCE_CHARS = 71
+_MAX_PAYLOAD_CHUNK_PATH_CHARS = 128
+_MAX_PATH_SCHEME_CHARS = 32
+_MAX_LOCATION_JSON_BYTES = 4096
 
 
 class PayloadChunkPathError(ValueError):
     """A payload-chunk namespace, digest, path or location descriptor is invalid."""
 
 
-def _validate_namespace(namespace: str) -> None:
-    if not isinstance(namespace, str) or namespace not in PAYLOAD_CHUNK_NAMESPACES:
+def _snapshot_bounded_text(value: object, label: str, maximum_chars: int) -> str:
+    """Copy a caller string only after a builtin length check."""
+    if not isinstance(value, str):
+        raise PayloadChunkPathError(f"{label} must be a bounded string")
+    if str.__len__(value) > maximum_chars:
+        raise PayloadChunkPathError(f"{label} exceeds the configured length limit")
+    normalized = str.__str__(value)
+    if type(normalized) is not str:
+        raise PayloadChunkPathError(f"{label} must be a bounded string")
+    return normalized
+
+
+def _snapshot_bounded_utf8_text(value: object, label: str, maximum_bytes: int) -> str:
+    """Preflight UTF-8 size before encoding or copying an untrusted string."""
+    if not isinstance(value, str):
+        raise PayloadChunkPathError(f"{label} must be bounded UTF-8 text")
+    if str.__len__(value) > maximum_bytes:
+        raise PayloadChunkPathError(f"{label} is empty or oversized")
+    observed_bytes = 0
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise PayloadChunkPathError(f"{label} is not valid UTF-8 text")
+        if codepoint <= 0x7F:
+            width = 1
+        elif codepoint <= 0x7FF:
+            width = 2
+        elif codepoint <= 0xFFFF:
+            width = 3
+        else:
+            width = 4
+        observed_bytes += width
+        if observed_bytes > maximum_bytes:
+            raise PayloadChunkPathError(f"{label} is empty or oversized")
+    return str.__str__(value)
+
+
+def _validate_namespace(namespace: str) -> str:
+    normalized = _snapshot_bounded_text(
+        namespace,
+        "payload chunk namespace",
+        _MAX_NAMESPACE_CHARS,
+    )
+    if normalized not in PAYLOAD_CHUNK_NAMESPACES:
         raise PayloadChunkPathError("payload chunk namespace must be interactions or artifacts")
+    return normalized
 
 
 def _digest_hex(digest: str) -> str:
-    if not isinstance(digest, str):
-        raise PayloadChunkPathError("payload chunk digest must be a sha256 reference")
-    match = _SHA256_REF_RE.fullmatch(digest)
+    normalized = _snapshot_bounded_text(
+        digest,
+        "payload chunk digest",
+        _SHA256_REFERENCE_CHARS,
+    )
+    if str.__len__(normalized) != _SHA256_REFERENCE_CHARS:
+        raise PayloadChunkPathError("payload chunk digest must be lowercase sha256:<64 hex>")
+    match = _SHA256_REF_RE.fullmatch(normalized)
     if match is None:
         raise PayloadChunkPathError("payload chunk digest must be lowercase sha256:<64 hex>")
     return match.group(1)
 
 
+def _validate_path_scheme(path_scheme: str) -> str:
+    normalized = _snapshot_bounded_text(
+        path_scheme,
+        "payload chunk path scheme",
+        _MAX_PATH_SCHEME_CHARS,
+    )
+    if normalized not in {FLAT_SHA256_V1, SHA256_PREFIX_2_V1}:
+        raise PayloadChunkPathError("payload chunk path scheme is unsupported")
+    return normalized
+
+
 def payload_chunk_path(namespace: str, digest: str, path_scheme: str) -> str:
     """Derive the one canonical exact path for a namespace/digest/scheme tuple."""
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
     hex_digest = _digest_hex(digest)
+    path_scheme = _validate_path_scheme(path_scheme)
     if path_scheme == FLAT_SHA256_V1:
         return f"memory/v1/{namespace}/chunks/{hex_digest}.bin"
     if path_scheme == SHA256_PREFIX_2_V1:
@@ -67,8 +132,9 @@ def validate_payload_chunk_path(
     path_scheme: str,
 ) -> str:
     """Validate and return a canonical path without accepting path aliases."""
+    path = _snapshot_bounded_text(path, "payload chunk path", _MAX_PAYLOAD_CHUNK_PATH_CHARS)
     expected = payload_chunk_path(namespace, digest, path_scheme)
-    if not isinstance(path, str) or path != expected:
+    if path != expected:
         raise PayloadChunkPathError("payload chunk path is not canonical for its namespace/digest/scheme")
     return expected
 
@@ -82,9 +148,14 @@ def parse_payload_chunk_inventory_path(
     Returns the content digest, explicit path scheme and (for sharded paths)
     the fixed 0-255 shard index. Flat legacy paths have no shard index.
     """
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
+    path = _snapshot_bounded_text(
+        path,
+        "payload chunk inventory path",
+        _MAX_PAYLOAD_CHUNK_PATH_CHARS,
+    )
     prefix = f"memory/v1/{namespace}/chunks/"
-    if not isinstance(path, str) or not path.startswith(prefix):
+    if not path.startswith(prefix):
         raise PayloadChunkPathError("payload chunk inventory path is outside its namespace")
 
     relative = path[len(prefix):]
