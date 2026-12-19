@@ -589,12 +589,19 @@ def _snapshot_audit_phase_counts(
         if dict.__len__(phase_counts) != expected_size or len(raw_by_phase) != expected_size:
             raise AuditContractError("phase_counts changed during snapshot")
     else:
-        keys = _bounded_mapping_keys(
-            phase_counts,
-            label="phase_counts",
-            maximum_items=len(completed),
-            key_validator=validate_phase_key,
-        )
+        try:
+            keys = _bounded_mapping_keys(
+                phase_counts,
+                label="phase_counts",
+                maximum_items=len(completed),
+                key_validator=validate_phase_key,
+            )
+        except AuditContractError as exc:
+            if str(exc) == "phase_counts exceeds the configured item-count limit":
+                raise AuditContractError(
+                    "phase_counts exceeds the completed phase count"
+                ) from None
+            raise
         raw_by_phase = {}
         try:
             for phase in keys:
