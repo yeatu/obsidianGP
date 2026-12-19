@@ -325,6 +325,33 @@ def test_facet_only_filter_does_not_copy_or_compare_unrequested_large_values() -
     ) == [candidate]
 
 
+def test_facet_value_filter_bounds_large_candidate_value_only_when_requested() -> None:
+    class HostileLargeValue(str):
+        def __str__(self):
+            raise AssertionError("caller-defined candidate value conversion must not run")
+
+    candidate = {
+        "id": "large-value-requested",
+        "facet_assignments": [
+            assignment(value=HostileLargeValue("x" * 4_000_000)),
+        ],
+    }
+
+    # A facet-only query must leave the unrequested value opaque.
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+    ) == [candidate]
+
+    # Once the query compares this value, the bounded scalar normalizer rejects
+    # it before making a builtin string copy or invoking caller conversion.
+    with pytest.raises(ValueError, match="configured scalar length limit"):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": "person"}],
+        )
+
+
 def test_facet_filter_rejects_oversized_control_set_string_before_copy() -> None:
     class OversizedText(str):
         def __str__(self):
@@ -2840,64 +2867,45 @@ def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callbac
         filter_candidates_by_facets([], [], include_descendants=HostileFlag())
 
 
-def test_facet_filter_validates_taxonomy_once_and_precomputes_descendants_per_query(
-    monkeypatch,
+@pytest.mark.parametrize("nested_field", ["taxonomy", "value"])
+def test_effective_facet_assignments_rejects_nested_builtin_mapping_mutation_by_sequence_iterator(
+    nested_field: str,
 ) -> None:
-    import sfra_memory.facet_engine as facet_engine
+    from collections.abc import Sequence
 
-    original_validate = facet_engine._validate_taxonomy_and_build_index
-    original_descendants = facet_engine._facet_descendants_from_index
-    validations = 0
-    calls: list[str] = []
-
-    def counted_validate(taxonomy_value):
-        nonlocal validations
-        validations += 1
-        return original_validate(taxonomy_value)
-
-    def counted_descendants(facets, children_by_parent, facet_id, *, include_self=True):
-        calls.append(facet_id)
-        return original_descendants(
-            facets,
-            children_by_parent,
-            facet_id,
-            include_self=include_self,
-        )
-
-    monkeypatch.setattr(
-        facet_engine,
-        "_validate_taxonomy_and_build_index",
-        counted_validate,
-    )
-    monkeypatch.setattr(
-        facet_engine,
-        "_facet_descendants_from_index",
-        counted_descendants,
-    )
-    candidates = [
-        {
-            "id": f"candidate-{index}",
-            "facet_assignments": [
-                assignment(
-                    state="confirmed",
-                    value="person",
-                ),
-            ],
+    first = assignment()
+    if nested_field == "taxonomy":
+        nested = first["taxonomy"]
+    else:
+        nested = {
+            "start": "2026-12-01T00:00:00Z",
+            "end": "2026-12-10T00:00:00Z",
         }
-        for index in range(12)
-    ]
+        first["value"] = nested
 
-    result = filter_candidates_by_facets(
-        candidates,
-        [{"facet_id": "subject"}],
-        exclude=[{"facet_id": "subject", "value": "wizard"}],
-        taxonomy=taxonomy(),
-        include_descendants=True,
-    )
+    second = assignment(state="proposed")
 
-    assert result == candidates
-    assert validations == 1
-    assert calls == ["subject", "subject"]
+    class MutatingSequence(Sequence):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, index: int):
+            if index == 0:
+                return first
+            if index == 1:
+                # The next Sequence item changes a nested builtin Mapping in
+                # the first yielded assignment before normalization starts.
+                nested["version" if nested_field == "taxonomy" else "start"] = (
+                    2 if nested_field == "taxonomy" else "2026-12-02T00:00:00Z"
+                )
+                return second
+            raise IndexError
+
+    with pytest.raises(
+        ValueError,
+        match=r"facet assignments\[0\] mapping changed during snapshot",
+    ):
+        effective_facet_assignments(MutatingSequence())
 
 
 @pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
@@ -2926,102 +2934,6 @@ def test_facet_filter_rejects_non_finite_candidate_assignment_values(non_finite)
             [candidate],
             [{"facet_id": "subject"}],
         )
-
-
-@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
-def test_validate_facet_assignment_rejects_non_finite_numeric_values(non_finite) -> None:
-    numeric_taxonomy = taxonomy()
-    numeric_taxonomy["facets"][0]["value_type"] = "number"
-    candidate = assignment(value=non_finite)
-
-    with pytest.raises(
-        FacetValidationError,
-        match="facet value must be a finite number",
-    ):
-        validate_facet_assignment(candidate, numeric_taxonomy)
-
-
-def test_validate_facet_assignment_normalizes_float_subclass_without_hooks() -> None:
-    class HostileFloat(float):
-        def __float__(self):
-            raise AssertionError("caller-defined float conversion must not run")
-
-        def __eq__(self, _other):
-            raise AssertionError("caller-defined float equality must not run")
-
-        def __ne__(self, _other):
-            raise AssertionError("caller-defined float inequality must not run")
-
-        __hash__ = float.__hash__
-
-    numeric_taxonomy = taxonomy()
-    numeric_taxonomy["facets"][0]["value_type"] = "number"
-    numeric_taxonomy["facets"][0]["cardinality"] = "one"
-    candidate = assignment(state="confirmed", value=HostileFloat(7.5))
-    previous = assignment(state="confirmed", value=7.5)
-    previous["assignment_id"] = "sha256:" + "b" * 64
-
-    validate_facet_assignment(
-        candidate,
-        numeric_taxonomy,
-        existing_assignments=[previous],
-    )
-
-
-def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypatch) -> None:
-    import sfra_memory.facet_engine as facet_engine
-    from collections.abc import Mapping
-
-    count = 1_000
-
-    class CountingFacet(Mapping):
-        parent_reads = 0
-
-        def __init__(self, index: int) -> None:
-            self.data = {
-                "facet_id": f"facet-{index}",
-                "parent_id": None if index == 0 else f"facet-{index - 1}",
-                "label": f"Facet {index}",
-                "definition": f"Synthetic facet {index}.",
-                "kind": "classification",
-                "value_type": "string",
-                "cardinality": "many",
-                "applies_to": ["node"],
-                "values": [],
-            }
-
-        def __iter__(self):
-            return iter(self.data)
-
-        def __len__(self):
-            return len(self.data)
-
-        def __getitem__(self, key):
-            return self.data[key]
-
-        def get(self, key, default=None):
-            if key == "parent_id":
-                type(self).parent_reads += 1
-            return self.data.get(key, default)
-
-    # Place children before their parents, the adversarial order that forces
-    # the former repeated-scan algorithm to revisit each parent link per level.
-    facets = [CountingFacet(index) for index in reversed(range(count))]
-
-    descendants = facet_engine.facet_descendants(
-        {
-            "format": "sfra.facet-taxonomy.v1",
-            "schema_version": 1,
-            "taxonomy_id": "linear-chain",
-            "version": 1,
-            "status": "active",
-            "facets": facets,
-        },
-        "facet-0",
-    )
-
-    assert descendants == frozenset(f"facet-{index}" for index in range(count))
-    assert CountingFacet.parent_reads == count
 
 
 def test_filter_query_taxonomy_identity_uses_builtin_snapshot_for_custom_mapping():
@@ -3163,6 +3075,205 @@ def test_filter_query_taxonomy_rejects_unbounded_custom_mapping_before_lookup():
             taxonomy=OversizedTaxonomy(),
         )
 
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_validate_facet_assignment_rejects_non_finite_numeric_values(non_finite) -> None:
+    numeric_taxonomy = taxonomy()
+    numeric_taxonomy["facets"][0]["value_type"] = "number"
+    candidate = assignment(value=non_finite)
+
+    with pytest.raises(
+        FacetValidationError,
+        match="facet value must be a finite number",
+    ):
+        validate_facet_assignment(candidate, numeric_taxonomy)
+
+
+def test_validate_facet_assignment_normalizes_float_subclass_without_hooks() -> None:
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined float conversion must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined float equality must not run")
+
+        def __ne__(self, _other):
+            raise AssertionError("caller-defined float inequality must not run")
+
+        __hash__ = float.__hash__
+
+    numeric_taxonomy = taxonomy()
+    numeric_taxonomy["facets"][0]["value_type"] = "number"
+    numeric_taxonomy["facets"][0]["cardinality"] = "one"
+    candidate = assignment(state="confirmed", value=HostileFloat(7.5))
+    previous = assignment(state="confirmed", value=7.5)
+    previous["assignment_id"] = "sha256:" + "b" * 64
+
+    validate_facet_assignment(
+        candidate,
+        numeric_taxonomy,
+        existing_assignments=[previous],
+    )
+
+
+def test_facet_filter_validates_taxonomy_once_and_precomputes_descendants_per_query(
+    monkeypatch,
+) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    original_validate = facet_engine._validate_taxonomy_and_build_index
+    original_descendants = facet_engine._facet_descendants_from_index
+    validations = 0
+    calls: list[str] = []
+
+    def counted_validate(taxonomy_value):
+        nonlocal validations
+        validations += 1
+        return original_validate(taxonomy_value)
+
+    def counted_descendants(facets, children_by_parent, facet_id, *, include_self=True):
+        calls.append(facet_id)
+        return original_descendants(
+            facets,
+            children_by_parent,
+            facet_id,
+            include_self=include_self,
+        )
+
+    monkeypatch.setattr(
+        facet_engine,
+        "_validate_taxonomy_and_build_index",
+        counted_validate,
+    )
+    monkeypatch.setattr(
+        facet_engine,
+        "_facet_descendants_from_index",
+        counted_descendants,
+    )
+    candidates = [
+        {
+            "id": f"candidate-{index}",
+            "facet_assignments": [
+                assignment(
+                    state="confirmed",
+                    value="person",
+                ),
+            ],
+        }
+        for index in range(12)
+    ]
+
+    result = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject"}],
+        exclude=[{"facet_id": "subject", "value": "wizard"}],
+        taxonomy=taxonomy(),
+        include_descendants=True,
+    )
+
+    assert result == candidates
+    assert validations == 1
+    assert calls == ["subject", "subject"]
+
+
+def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypatch) -> None:
+    import sfra_memory.facet_engine as facet_engine
+    from collections.abc import Mapping
+
+    count = 1_000
+
+    class CountingFacet(Mapping):
+        parent_reads = 0
+
+        def __init__(self, index: int) -> None:
+            self.data = {
+                "facet_id": f"facet-{index}",
+                "parent_id": None if index == 0 else f"facet-{index - 1}",
+                "label": f"Facet {index}",
+                "definition": f"Synthetic facet {index}.",
+                "kind": "classification",
+                "value_type": "string",
+                "cardinality": "many",
+                "applies_to": ["node"],
+                "values": [],
+            }
+
+        def __iter__(self):
+            return iter(self.data)
+
+        def __len__(self):
+            return len(self.data)
+
+        def __getitem__(self, key):
+            return self.data[key]
+
+        def get(self, key, default=None):
+            if key == "parent_id":
+                type(self).parent_reads += 1
+            return self.data.get(key, default)
+
+    # Place children before their parents, the adversarial order that forces
+    # the former repeated-scan algorithm to revisit each parent link per level.
+    facets = [CountingFacet(index) for index in reversed(range(count))]
+
+    descendants = facet_engine.facet_descendants(
+        {
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": "linear-chain",
+            "version": 1,
+            "status": "active",
+            "facets": facets,
+        },
+        "facet-0",
+    )
+
+    assert descendants == frozenset(f"facet-{index}" for index in range(count))
+    assert CountingFacet.parent_reads == count
+
+
+def test_public_facet_descendants_snapshots_custom_taxonomy_and_rejects_hostile_include_self() -> None:
+    from collections.abc import Mapping
+
+    raw = taxonomy()
+
+    class HostileFacetMapping(Mapping):
+        def __init__(self, value):
+            self.value = value
+
+        def __iter__(self):
+            return iter(self.value)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return self.value[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run")
+
+    hostile_taxonomy = HostileFacetMapping({
+        **raw,
+        "facets": [
+            HostileFacetMapping(item)
+            for item in raw["facets"]
+        ],
+    })
+    assert facet_descendants(hostile_taxonomy, "subject") == frozenset({
+        "subject",
+        "subject.person",
+        "subject.location",
+    })
+
+    class HostileFlag:
+        def __bool__(self):
+            raise AssertionError("include_self truthiness callback must not run")
+
+    with pytest.raises(FacetValidationError, match="include_self must be a boolean"):
+        facet_descendants(raw, "subject", include_self=HostileFlag())
+
+
 @pytest.mark.parametrize("entrypoint", ["filter", "descendants"])
 def test_taxonomy_facets_are_not_reread_after_validation(entrypoint: str) -> None:
     from collections.abc import Mapping
@@ -3211,4 +3322,3 @@ def test_taxonomy_facets_are_not_reread_after_validation(entrypoint: str) -> Non
         assert result == [candidate]
 
     assert SwitchingTaxonomy.facets_reads == 1
-

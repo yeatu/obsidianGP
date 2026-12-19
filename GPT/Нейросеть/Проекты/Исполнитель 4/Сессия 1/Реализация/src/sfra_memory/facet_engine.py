@@ -593,8 +593,8 @@ def validate_facet_assignment(
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise FacetValidationError("facet value must be a number")
         if isinstance(value, float):
-            value = float.__float__(value)
-            if not math.isfinite(value):
+            normalized_number = float.__float__(value)
+            if not math.isfinite(normalized_number):
                 raise FacetValidationError("facet value must be a finite number")
     elif value_type == "boolean" and type(value) is not bool:
         raise FacetValidationError("facet value must be boolean")
@@ -894,9 +894,12 @@ def _facet_descendants_from_index(
 
 
 def facet_descendants(
-    taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
+    taxonomy: Mapping[str, Any],
+    facet_id: str,
+    *,
+    include_self: bool = True,
 ) -> frozenset[str]:
-    """Return one facet and all descendants using a bounded taxonomy snapshot."""
+    """Return bounded taxonomy descendants from one validated observation."""
     if type(include_self) is not bool:
         raise FacetValidationError("include_self must be a boolean")
     try:
@@ -932,6 +935,8 @@ _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
 def _snapshot_effective_facet_assignment(
     value: Mapping[str, Any],
     index: int,
+    *,
+    normalize_values: bool = True,
 ) -> tuple[
     dict[str, Any],
     tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int] | None,
@@ -992,14 +997,19 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-        elif canonical_key == "value" and isinstance(item_value, (int, float)):
-            # Candidate assignment values enter the read path before optional
-            # value filters are applied. Normalize numeric subclasses and
-            # reject NaN/Infinity here so malformed stored data cannot bypass
-            # validation merely because the query filters by facet_id only.
+        elif canonical_key == "value" and (
+            normalize_values
+            or item_value is None
+            or type(item_value) is bool
+            or isinstance(item_value, (int, float))
+        ):
+            # Unrequested strings stay opaque for facet-only retrieval, while
+            # numeric/null/bool scalars still pass JSON scalar validation
+            # (including the finite-float and integer-size checks). Structured
+            # values are normalized only when the query compares them.
             item_value = _normalize_facet_filter_scalar(
                 item_value,
-                f"{label}.value",
+                f"{label} field 'value'",
             )
         elif canonical_key == "taxonomy":
             if not isinstance(item_value, Mapping):
@@ -1076,6 +1086,8 @@ def _facet_builtin_dict_matches_snapshot(
 
 def _snapshot_effective_facet_assignments(
     assignments: Any,
+    *,
+    normalize_values: bool = True,
 ) -> list[Mapping[str, Any]]:
     """Take one bounded snapshot of caller-owned assignment sequences."""
     if (
@@ -1086,6 +1098,7 @@ def _snapshot_effective_facet_assignments(
 
     snapshot: list[Mapping[str, Any]] = []
     mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
+    nested_mapping_size_guards: list[tuple[dict[str, Any], int, int]] = []
 
     def preserve_builtin_mapping_guard(item: Any, index: int) -> None:
         if not isinstance(item, dict):
@@ -1093,7 +1106,31 @@ def _snapshot_effective_facet_assignments(
         label = f"facet assignments[{index}]"
         if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
             raise ValueError(f"{label} exceeds the configured field-count limit")
-        mapping_guards.append((item, tuple(dict.items(item)), index))
+        entries = tuple(dict.items(item))
+        mapping_guards.append((item, entries, index))
+        # The assignment normalizer reads two bounded nested builtin mappings
+        # after the Sequence has been enumerated: taxonomy identity and an
+        # optional structured interval value. Preserve their original contents
+        # now, so a later Sequence.__getitem__ cannot mutate them before the
+        # first assignment is normalized. Large unrequested values are not
+        # copied; a size-only guard ensures they cannot become a smaller,
+        # newly-valid interval between yield and normalization.
+        for key, nested in entries:
+            if not isinstance(key, str):
+                continue
+            canonical_key = str.__str__(key)
+            if canonical_key == "taxonomy" and isinstance(nested, dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= 3:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index))
+            elif canonical_key == "value" and isinstance(nested, dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= 2:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index))
 
     def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
         # Capture every builtin assignment dict before reading any custom
@@ -1105,7 +1142,11 @@ def _snapshot_effective_facet_assignments(
     def snapshot_item(item: Any, index: int) -> None:
         if not isinstance(item, Mapping):
             raise ValueError("facet assignments must contain mapping objects")
-        normalized, _guard = _snapshot_effective_facet_assignment(item, index)
+        normalized, _guard = _snapshot_effective_facet_assignment(
+            item,
+            index,
+            normalize_values=normalize_values,
+        )
         snapshot.append(normalized)
 
     def verify_mapping_guards() -> None:
@@ -1116,6 +1157,11 @@ def _snapshot_effective_facet_assignments(
             label = f"facet assignments[{index}]"
             if not _facet_builtin_dict_matches_snapshot(original, expected_entries):
                 raise ValueError(f"{label} mapping changed during snapshot")
+        for original, expected_size, index in nested_mapping_size_guards:
+            if dict.__len__(original) != expected_size:
+                raise ValueError(
+                    f"facet assignments[{index}] mapping changed during snapshot"
+                )
 
     # Builtin lists are mutable and may be changed by a custom Mapping while
     # one of its assignment fields is being read. Use builtin accessors to
@@ -1479,6 +1525,7 @@ def _normalize_facet_filter_string_set(
     return frozenset(normalized)
 
 
+
 _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS = 64
 _MAX_FACET_QUERY_TAXONOMY_FACETS = 5_000
 _MAX_FACET_QUERY_TAXONOMY_VALUES = 5_000
@@ -1796,7 +1843,6 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         ):
             raise ValueError("taxonomy array changed during query snapshot")
     return result
-
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
@@ -1847,16 +1893,8 @@ def filter_candidates_by_facets(
             max_items=_MAX_FACET_QUERY_SET_ITEMS,
         )
 
-    def query_facet_id(query: Mapping[str, Any]) -> str:
-        query_facet = query.get("facet_id")
-        if not isinstance(query_facet, str) or not query_facet:
-            raise ValueError("each facet filter requires facet_id")
-        return query_facet
-
-    required_facet_ids = [query_facet_id(query) for query in required]
-    excluded_facet_ids = [query_facet_id(query) for query in exclude]
     query_taxonomy: dict[str, Any] | None = None
-    has_facet_queries = bool(required_facet_ids or excluded_facet_ids)
+    has_facet_queries = bool(required or exclude)
     if include_descendants and has_facet_queries:
         if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
@@ -1866,17 +1904,20 @@ def filter_candidates_by_facets(
         and taxonomy is not None
         and taxonomy_compatible is None
     ):
-        # The legacy identity fallback needs only the canonical taxonomy ID
-        # and version. Do not retain or call methods on the caller Mapping.
         query_taxonomy = _snapshot_facet_query_taxonomy_identity(taxonomy)
 
+    def query_facet_id(query: Mapping[str, Any]) -> str:
+        query_facet = query.get("facet_id")
+        if not isinstance(query_facet, str) or not query_facet:
+            raise ValueError("each facet filter requires facet_id")
+        return query_facet
+
+    required_facet_ids = [query_facet_id(query) for query in required]
+    excluded_facet_ids = [query_facet_id(query) for query in exclude]
     taxonomy_facets: dict[str, Mapping[str, Any]] | None = None
     taxonomy_children: dict[str, list[str]] | None = None
     if include_descendants and has_facet_queries:
         assert query_taxonomy is not None
-        # Validate and index the bounded builtin projection once for the
-        # complete query batch.
-        # Validate and index the exact same taxonomy observation once.
         taxonomy_facets, taxonomy_children = _validate_taxonomy_and_build_index(
             query_taxonomy
         )
@@ -1897,16 +1938,14 @@ def filter_candidates_by_facets(
         has_wanted_value = "value" in query
         return accepted_facets, has_wanted_value, query.get("value")
 
-    # Descendant sets are compiled per query, while taxonomy validation and
-    # reverse-index construction are shared by all required/excluded queries.
-    # Candidate traversal therefore performs no repeated taxonomy work.
+    # Compile descendant sets once before candidate traversal.
     prepared_required = [
-        prepare_query(query, query_facet)
-        for query, query_facet in zip(required, required_facet_ids)
+        prepare_query(query, facet_id)
+        for query, facet_id in zip(required, required_facet_ids)
     ]
     prepared_exclude = [
-        prepare_query(query, query_facet)
-        for query, query_facet in zip(exclude, excluded_facet_ids)
+        prepare_query(query, facet_id)
+        for query, facet_id in zip(exclude, excluded_facet_ids)
     ]
 
     def matches(
@@ -2069,7 +2108,14 @@ def filter_candidates_by_facets(
             raise ValueError(
                 "facet query exceeds the configured total assignment-count limit"
             )
-        assignments = _snapshot_effective_facet_assignments(raw)
+        # The filter only needs candidate values when the query explicitly
+        # asks for value comparison. Keep every unrequested value opaque here;
+        # the matching predicate applies the same bounded scalar normalizer
+        # immediately before comparing a selected value.
+        assignments = _snapshot_effective_facet_assignments(
+            raw,
+            normalize_values=False,
+        )
 
         if expected_entries is not None:
             # Nested assignment Mappings can execute caller code during the
