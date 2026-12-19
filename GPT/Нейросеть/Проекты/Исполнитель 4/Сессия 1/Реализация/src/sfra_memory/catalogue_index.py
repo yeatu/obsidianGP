@@ -1524,7 +1524,7 @@ class CatalogueIndexReadPort:
 
 
 class PersistentCatalogueIndexReader:
-    """Read bounded v2 catalogue pages from one immutable Git commit.
+    """Read bounded legacy-v2 and height-aware v3 catalogue pages from one Git commit.
 
     The root descriptor is supplied from the catalogue already read at
     commit_sha. Each requested tree node is fetched by its content digest from
@@ -1696,9 +1696,6 @@ class PersistentCatalogueIndexReader:
             "leaf",
             "schema_version",
         }
-        has_height = "height" in node
-        if has_height:
-            expected_fields.add("height")
         has_height = "height" in node
         if has_height:
             expected_fields.add("height")
