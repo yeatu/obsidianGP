@@ -397,6 +397,22 @@ def test_cursor_helpers_normalize_hostile_string_subclasses_before_string_operat
     ) == 256
 
 
+def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+
+    with pytest.raises(CatalogueIndexError, match="configured length limit"):
+        decode_cursor(
+            "A" * 513,
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    # A generated token must obey the same limit as externally supplied tokens.
+    with pytest.raises(CatalogueIndexError, match="configured length limit"):
+        encode_cursor(commit_sha, root_sha, 10 ** 600)
+
+
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
     commit_a = "a" * 40
     root_a = "sha256:" + "b" * 64
