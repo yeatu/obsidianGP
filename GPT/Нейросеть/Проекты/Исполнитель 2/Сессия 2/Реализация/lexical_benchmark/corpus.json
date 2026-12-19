@@ -1,6 +1,6 @@
 {
-  "benchmark_version": "1.1.0",
-  "description": "Synthetic-only Russian lexical search corpus. No Vault excerpts, private document names or real source paths. Version 1.1 adds a synthetic hierarchical retrieval-granularity diagnostic; the canonical E2→E3→B1 gold corpus is separate and unchanged.",
+  "benchmark_version": "1.2",
+  "description": "Synthetic-only, deterministic Russian lexical search corpus. No Vault excerpts, private document names or real source paths. Version 1.2 adds a non-gating diagnostic for broad project open-question/task-status intent; the canonical E2→E3→B1 gold corpus is separate.",
   "documents": [
     {
       "node_id": "bench_morph_target",
@@ -157,6 +157,56 @@
       "parent_node_id": null,
       "heading_path": [],
       "raw_text": "Изолированная система полномочий описана в единой самостоятельной записи."
+    },
+    {
+      "node_id": "bench_open_task_policy",
+      "source_path": "synthetic/open-questions/policy.md",
+      "node_type": "section",
+      "heading_path": [
+        "Открытый вопрос",
+        "Политика"
+      ],
+      "raw_text": "Нужно ответить, каким образом магическая аристократия может перехватывать сферы влияния. В заметке перечислены возможные стратегии, но конкретный вариант ещё не выбран."
+    },
+    {
+      "node_id": "bench_open_task_student_trial",
+      "source_path": "synthetic/open-questions/student-trial.md",
+      "node_type": "section",
+      "heading_path": [
+        "Испытание",
+        "Состояние учеников"
+      ],
+      "raw_text": "Остаётся определить, сохраняются ли после пробуждения приобретённые привычки, автоматические реакции и практические навыки. Также не решено, какой объём учебных знаний остаётся доступен и что именно знают участники о цели испытания."
+    },
+    {
+      "node_id": "bench_open_task_space_tattoos",
+      "source_path": "synthetic/open-questions/space-tattoos.md",
+      "node_type": "section",
+      "heading_path": [
+        "Пространственная магия",
+        "Доступность"
+      ],
+      "raw_text": "Нужно продумать, насколько пространственные татуировки доступны в государстве. Возможные ограничения связаны с иерархией школы, количеством размещаемых знаков и пределами нагрузки."
+    },
+    {
+      "node_id": "bench_open_task_ritual_inventory",
+      "source_path": "synthetic/open-questions/ritual-inventory.md",
+      "node_type": "section",
+      "heading_path": [
+        "История",
+        "Объекты Великобритании"
+      ],
+      "raw_text": "Нужно составить перечень магических и ритуальных объектов Великобритании после реформы. Состав и критерии включения в перечень ещё не определены."
+    },
+    {
+      "node_id": "bench_open_task_magic_limits",
+      "source_path": "synthetic/open-questions/magic-limits.md",
+      "node_type": "section",
+      "heading_path": [
+        "Система магии",
+        "Открытые ограничения"
+      ],
+      "raw_text": "Для нескольких дисциплин ещё предстоит определить возможности, ограничения, цену и условия применения. Требуют уточнения безопасное воздействие на чужую цель, пределы телекинеза и механика извлечения воды."
     }
   ],
   "cases": [
@@ -297,6 +347,21 @@
       "k": 1,
       "gate": true,
       "notes": "A single self-contained document remains a valid result when no focused child nodes exist."
+    },
+    {
+      "id": "open-design-task-status-intent-diagnostic",
+      "category": "project-task-discovery",
+      "query": "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+      "expected_node_ids": [
+        "bench_open_task_policy",
+        "bench_open_task_student_trial",
+        "bench_open_task_space_tattoos",
+        "bench_open_task_ritual_inventory",
+        "bench_open_task_magic_limits"
+      ],
+      "k": 10,
+      "gate": false,
+      "notes": "Synthetic-only diagnostic for the broad task/status intent. The target notes contain open design questions but deliberately carry no workflow status, assignee or due date; retrieval must not be interpreted as proof that any item is in progress or completed."
     }
   ]
 }
