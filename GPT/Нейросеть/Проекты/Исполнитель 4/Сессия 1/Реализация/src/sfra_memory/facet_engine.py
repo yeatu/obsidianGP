@@ -435,6 +435,10 @@ def validate_facet_taxonomy_continuity(
                 "assignment facet removed or changed a value; an owner-reviewed migration/reset is required"
             )
     if new_facet.get("value_type") == "controlled":
+        if type(assignment_value) is not str:
+            raise FacetValidationError(
+                "assignment controlled value must be a builtin string"
+            )
         old_value = next(
             (item for item in old_values if isinstance(item, Mapping) and item.get("value_id") == assignment_value),
             None,
