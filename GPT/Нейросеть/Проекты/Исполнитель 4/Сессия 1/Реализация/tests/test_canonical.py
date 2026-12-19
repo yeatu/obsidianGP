@@ -88,3 +88,92 @@ def test_logical_record_id_rejects_string_subclass_mapping_keys() -> None:
     }
     with pytest.raises(CanonicalizationError, match="record object keys"):
         logical_record_id(record, "record_id")
+
+
+def test_canonical_json_uses_builtin_dict_storage_not_overridden_items() -> None:
+    class SpoofedItemsDict(dict):
+        def items(self):
+            return [("label", "safe")]
+
+    value = SpoofedItemsDict({"label": "e\\u0301"})
+    with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
+        canonical_json_bytes(value)
+
+
+def test_canonical_json_uses_builtin_list_storage_not_overridden_iterator() -> None:
+    class SpoofedIteratorList(list):
+        def __iter__(self):
+            return iter(["safe"])
+
+    value = SpoofedIteratorList(["e\\u0301"])
+    with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
+        canonical_json_bytes(value)
+
+
+def test_canonical_json_encodes_the_validated_snapshot_not_a_later_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    source = {"label": "safe"}
+    original_dumps = canonical_module.json.dumps
+    encoded_values: list[object] = []
+
+    def mutate_source_then_encode(snapshot, **kwargs):
+        source["label"] = "e\\u0301"
+        encoded_values.append(snapshot)
+        return original_dumps(snapshot, **kwargs)
+
+    monkeypatch.setattr(canonical_module.json, "dumps", mutate_source_then_encode)
+
+    assert canonical_json_bytes(source) == b'{"label":"safe"}'
+    assert encoded_values[0] is not source
+    assert source["label"] == "e\\u0301"
+
+
+def test_canonical_json_snapshot_supports_tuple_and_container_subclasses() -> None:
+    class SubclassList(list):
+        def __iter__(self):
+            raise AssertionError("custom list iteration must not be used")
+
+    class SubclassDict(dict):
+        def items(self):
+            raise AssertionError("custom dict items must not be used")
+
+    value = SubclassDict({
+        "nested": SubclassList(["value", ("tuple-value",)]),
+    })
+    assert canonical_json_bytes(value) == (
+        b'{"nested":["value",["tuple-value"]]}'
+    )
+
+
+def test_canonical_json_rejects_custom_mapping_and_sequence_objects() -> None:
+    from collections.abc import Mapping, Sequence
+
+    class CustomMapping(Mapping):
+        def __iter__(self):
+            return iter(("value",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _key):
+            return "value"
+
+    class CustomSequence(Sequence):
+        def __iter__(self):
+            return iter(("value",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index == 0:
+                return "value"
+            raise IndexError
+
+    with pytest.raises(CanonicalizationError, match="built-in JSON object"):
+        canonical_json_bytes(CustomMapping())
+    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
+        canonical_json_bytes(CustomSequence())
