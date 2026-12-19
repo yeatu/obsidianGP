@@ -3075,7 +3075,10 @@ def test_record_writers_bound_revalidation_after_nested_mapping_growth(
     assert port.commits == 0
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
-@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+@pytest.mark.parametrize(
+    "mutation_kind",
+    ["builtin-list-child", "custom-parent"],
+)
 def test_record_writers_reject_nested_builtin_graph_mutation(
     writer_version: str,
     mutation_kind: str,
