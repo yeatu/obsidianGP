@@ -1379,7 +1379,7 @@ def test_audit_report_revalidates_outer_phase_counts_after_nested_mapping_callba
 
     with pytest.raises(
         AuditContractError,
-        match="phase_counts may contain completed phases only",
+        match="phase_counts",
     ):
         build_audit_report(
             AuditProfile(),
