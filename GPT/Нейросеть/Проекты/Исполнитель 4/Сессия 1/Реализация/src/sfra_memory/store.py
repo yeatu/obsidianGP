@@ -493,6 +493,7 @@ def _copy_bounded_json_value(
                     raise ValueError(
                         f"{label} mapping changed during JSON normalization"
                     )
+                if is_builtin_dict:
                     container_snapshots.append(("mapping", item, expected_entries))
             finally:
                 active.remove(identity)
