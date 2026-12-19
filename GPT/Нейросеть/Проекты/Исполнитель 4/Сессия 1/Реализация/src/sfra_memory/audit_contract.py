@@ -979,7 +979,9 @@ def _snapshot_fixed_audit_mapping(
     return snapshot
 
 
-def validate_audit_report(report: Mapping[str, Any]) -> None:
+def _snapshot_validated_audit_report(
+    report: Mapping[str, Any],
+) -> dict[str, Any]:
     """Reject incomplete, inconsistent, or extended report envelopes."""
     required_report_keys = frozenset({
         "audit_profile",
@@ -1139,11 +1141,6 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     if report["completion_status"] != expected_status:
         raise AuditContractError("report completion_status disagrees with phase coverage")
 
-    counters = _snapshot_report_phase_counters(
-        report.get("phase_counters"),
-        completed=completed,
-    )
-
     snapshot_keys = frozenset({
         "catalogue_descriptor_sha256",
         "catalogue_family_root_sha256",
@@ -1167,11 +1164,44 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         raise AuditContractError("report snapshot fields are malformed") from exc
     _validate_profile_snapshot_binding(report_profile, parsed_snapshot)
 
+    counters = _snapshot_report_phase_counters(
+        report.get("phase_counters"),
+        completed=completed,
+    )
+
+
+
+
+    # Return a detached canonical report snapshot. Nested callbacks may mutate
+    # their caller-owned containers after this point; serialization must use
+    # the exact profile, coverage, counters and snapshot validated above.
+    return {
+        "audit_profile": report_profile.to_payload(),
+        "auditor_contract": report_profile.auditor_contract,
+        "audit_profile_sha256": report_profile.sha256,
+        "completion_status": expected_status,
+        "format": AUDIT_REPORT_FORMAT,
+        "phase_counters": counters,
+        "phase_coverage": {
+            "completed": list(completed),
+            "incomplete": list(incomplete),
+            "not_requested": list(not_requested),
+            "required": list(required),
+        },
+        "schema_version": 1,
+        "snapshot": parsed_snapshot.to_payload(),
+    }
+
+
+def validate_audit_report(report: Mapping[str, Any]) -> None:
+    """Reject incomplete, inconsistent, or extended report envelopes."""
+    _snapshot_validated_audit_report(report)
+
 
 def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
     """Validate and return canonical report JSON for persistence or digesting."""
-    validate_audit_report(report)
+    normalized = _snapshot_validated_audit_report(report)
     try:
-        return canonical_json_bytes(report)
+        return canonical_json_bytes(normalized)
     except (TypeError, ValueError) as exc:
         raise AuditContractError("report cannot be serialized as canonical JSON") from exc
