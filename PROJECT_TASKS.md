@@ -8,36 +8,36 @@
 
 # SFRA — оперативная панель проекта
 
-## Current state override — 18 December 2026 (live exact refs supersede earlier snapshots)
+## Current state override — 19 December 2026 (live exact refs; replaces 18 December snapshot)
 
-**Current main:** `fda5901f613b1115156f649d5278577744513592`.
-**Scope:** SFRA core and durable-memory work only. The user's Gateway pause remains in force.
+**Current `main`:** `664524041db498ac5a9d4642c42f8145ca661184`.
+**Scope:** SFRA core and durable-memory work only. Gateway remains paused and is excluded from implementation, tests, docs and CI.
 
-### Read-only source acceptance and task-search coverage
+### Read-only source acceptance and task-search contract
 
-- **Real-materials read-only pilot, [PR #1224](https://github.com/yeatu/obsidianGP/pull/1224):** exact HEAD `de80babf7c537357f88c99fc66a6b619f8a261f9` against source `main` `fda5901f613b1115156f649d5278577744513592`; pilot #50253481836 passed. The run indexed 66/66 eligible Markdown files, 9,080 structural nodes with unique Node IDs, six Search-to-Read cases, and all 21 bullets in the Hogwarts open-work register. Temporary derived data was removed; the source tree remained unchanged. This is read-only acceptance, not production activation.
-- **Structured task-search scope, [PR #1253](https://github.com/yeatu/obsidianGP/pull/1253):** exact HEAD `6c68ed5ce094f9b46406e22522aa13d8586349d9`; E3 V2.2 tests #50251962917, W1 synthetic Issue round-trip #50251962929, and read-only pilot #50251962951 all passed. It documents explicit path exclusions and task-marker handling; it does not claim that Vault prose without an explicit status is a completed task.
+- **Real-materials read-only pilot, [PR #1224](https://github.com/yeatu/obsidianGP/pull/1224):** exact HEAD `f2486ffd34db8fcaa0c764436e80e82bbadb01b5` against source `main` `664524041db498ac5a9d4642c42f8145ca661184`; [pilot #50309843232](https://github.com/yeatu/obsidianGP/actions/runs/50309843232) **SUCCESS**. The full identity build indexed 66 Markdown documents and 9,080 structural nodes; two independent builds yielded 9,080 unique stable Node IDs, 44 base-address disambiguations and zero unresolved collisions. Structured exact-path exclusion was verified absent from candidates, B1 and W1; the harness issued no GitHub comments and left the source checkout clean. This is read-only acceptance, not W1 production activation.
+- **Source task inventory, [Issue #658](https://github.com/yeatu/obsidianGP/issues/658):** **CLOSED / completed**. All 66 Markdown files under `ГП/` were enumerated at the pinned source SHA; the one exact requested exclusion `ГП/Хоггвартс/Устройство Хогвартса.md` was excluded, and all 65 eligible files were fetched and inspected. No separate task register, roadmap, assignee/status matrix or dated backlog was found. Exact quotations for remaining open design questions and editorial notes are in [comment #7842332179](https://github.com/yeatu/obsidianGP/issues/658#issuecomment-7842332179). The pilot's 66-document identity build and the 65-file task inventory are different scopes: the pilot verifies identity over the full tree, while task inventory excludes the requested file.
+- **Structured SearchVault request contract, [PR #1253](https://github.com/yeatu/obsidianGP/pull/1253):** restacked on current `main` by a non-force two-parent merge. Exact HEAD `762f963781a8ba7fb0fcc0d0af2a759b43c9e343`; `main...HEAD` is 13 ahead / 0 behind with exactly five feature paths (two workflows, published schema, example and parser contract test). Read-only pilot [#50458811090](https://github.com/yeatu/obsidianGP/actions/runs/50458811090) **SUCCESS**; E3 [#50458811142](https://github.com/yeatu/obsidianGP/actions/runs/50458811142) and W1 synthetic [#50458814754](https://github.com/yeatu/obsidianGP/actions/runs/50458814754) were **IN PROGRESS** at this update. Earlier green runs on the prior SHA do not transfer. No new live Issue request or remote comment was issued.
 
-### Active candidate core stack
+### Active SFRA candidate implementation
 
-All rows below remain candidate/synthetic work. Exact-head status does not transfer between commits.
+All candidate V2/V3 and memory-write work remains synthetic-only. Exact-head status does not transfer between commits.
 
-| PR | Exact HEAD / dependency | Latest exact-head checks | State |
+| PR | Current exact HEAD / dependency | Exact-head checks | State |
 |---|---|---|---|
-| [#1255](https://github.com/yeatu/obsidianGP/pull/1255) Reader taxonomy compatibility boundary | `a742a8cd5b2066ba1bf656cb1de2aeb4292abe33` | Producer #50297473507: passed; Foundation #50297473508: in progress | Open, Draft |
-| [#1257](https://github.com/yeatu/obsidianGP/pull/1257) temporal validity and bounded V3 query state | `1ea3eec0812d0ac0670a61eacf0097cf2947d40a`, based on #1255 | Producer #50297608537: passed; Foundation #50297608649: in progress | Open, Draft |
-| [#1258](https://github.com/yeatu/obsidianGP/pull/1258) canonical builtin Mapping lookups for V3 | `da48fcbb58df63f61eb52d26b39760719f35dc8d`, based on #1257 | Producer #50297727699: passed; Foundation #50297727719: in progress | Open, Draft |
-| [#1260](https://github.com/yeatu/obsidianGP/pull/1260) RFC 3339 lowercase `t`/`z` parser conformance | `5e1768aae54069624f57280a284e932b98ea5f85`, based on #1257 | Producer #50298393821: passed; Foundation #50298393930: in progress | Open, Draft |
-| [#1207](https://github.com/yeatu/obsidianGP/pull/1207) bounded V1/V2 transcript chunking | `251b14775c0ee26e379f34d5ecce3300242eb905` | Foundation #50257390580: passed; Producer #50257390485: passed | Open, Draft; independent review pending |
-| [#1259](https://github.com/yeatu/obsidianGP/pull/1259) canonical builtin Mapping lookups for V1/V2 | `8321a5d1afc74255c9fffc93a975ec0a4f3219e3`, based on #1207 | Producer #50296597747: passed; Foundation #50296597767: in progress | Open, Draft |
-| [#1222](https://github.com/yeatu/obsidianGP/pull/1222) public Auditor 65k-event working-set bound | `55e4fa560282e408345fceba7e0c06a28f617828`, based on `main` | Producer #50257964714: passed; Foundation #50257965662: in progress | Open, Draft |
+| [#1268](https://github.com/yeatu/obsidianGP/pull/1268) V1 Auditor streaming Entity Registry | `7116302cda25520c2d00b2af81492676106802de`, now based on current `main` | Foundation [#50310088943](https://github.com/yeatu/obsidianGP/actions/runs/50310088943): 1,075 passed in 720.53s; Producer [#50310088825](https://github.com/yeatu/obsidianGP/actions/runs/50310088825): SUCCESS | Open, Draft; independent Auditor/Registry review pending |
+| [#1272](https://github.com/yeatu/obsidianGP/pull/1272) bounded high-level V1/V2/V3 transcript input | `c00c54d13f73706774cafc0f0879329923e29b82`, based on current `main` | Foundation [#50311999090](https://github.com/yeatu/obsidianGP/actions/runs/50311999090): 1,080 passed in 726.27s; Producer [#50311999193](https://github.com/yeatu/obsidianGP/actions/runs/50311999193): 2 passed | Open, Draft; independent Store review pending |
+| [#1273](https://github.com/yeatu/obsidianGP/pull/1273) bounded direct Store/artifact inputs | `1f3d89feb8d900f09900813e3dad03ada590b0f7`, stacked on #1272 | Foundation [#50315426164](https://github.com/yeatu/obsidianGP/actions/runs/50315426164): 1,094 passed in 644.85s; Producer [#50315426062](https://github.com/yeatu/obsidianGP/actions/runs/50315426062): 2 passed | Open, Draft; independent Store review pending |
+| [#1270](https://github.com/yeatu/obsidianGP/pull/1270) bounded effective facet assignment Sequence | `b5f76aafabd4333b4be4c2a4d2f2c66e9adb2cbd`, based on #1264 | Foundation [#50304889390](https://github.com/yeatu/obsidianGP/actions/runs/50304889390): SUCCESS; Producer [#50304889378](https://github.com/yeatu/obsidianGP/actions/runs/50304889378): SUCCESS | Open, Draft; child #1271 extends Mapping snapshot |
+| [#1271](https://github.com/yeatu/obsidianGP/pull/1271) bounded effective assignment Mapping snapshot | `01ba6f3843d4da5a399eec1b12a6ad4a007ed667`, stacked on #1270 | Producer [#50458785546](https://github.com/yeatu/obsidianGP/actions/runs/50458785546): SUCCESS; Foundation [#50458785556](https://github.com/yeatu/obsidianGP/actions/runs/50458785556): IN PROGRESS | Open, Draft; current run includes corrected hostile-string test fixture |
 
 ### Acceptance and production gates
 
-- Existing production v1 memory remains authoritative. These candidate branches do not authorize a live `sfra-memory` write, schema migration, taxonomy activation, W1 production activation, deployment, or a switch from v1.
-- The owner’s standing authorization in [Issue #436](https://github.com/yeatu/obsidianGP/issues/436) permits read-only access to `ГП/` for analysis and read-only acceptance. Never modify `ГП/`; keep derived SQLite/manifests/sidecars/snapshots in isolated temporary workspaces and remove them after testing.
-- Report Foundation, Producer Integration and real-materials pilot independently. A queued or in-progress run is not a pass, and a passed run on an older SHA is not evidence for a newer head.
-- Gateway remains paused by direct user instruction. No Gateway implementation, tests, documentation, CI or deployment work is in scope.
+- Existing production V1 memory remains authoritative. No live `sfra-memory` access/write, schema migration, taxonomy activation, deployment or switch from V1 is authorized by these candidate PRs.
+- Standing read-only `ГП/` source authorization is recorded in [Issue #436](https://github.com/yeatu/obsidianGP/issues/436). Never modify `ГП/`; derived SQLite/manifests/sidecars/snapshots must remain in isolated temporary workspaces and be removed after testing.
+- Report Foundation, Producer Integration and real-materials pilot independently. A queued/in-progress run is not a pass, and a passed run on an older SHA is not evidence for a newer head.
+- Production W1 activation and remote Issue/comment writes remain outside the current authorized scope. Gateway remains paused by direct user instruction.
+- Public contract and Auditor/Store boundaries still require independent review. The authenticated actor here is the PR author; author-side checks are not independent review.
 
 ## Current state override — 2026-12-14 (live GitHub state)
 
