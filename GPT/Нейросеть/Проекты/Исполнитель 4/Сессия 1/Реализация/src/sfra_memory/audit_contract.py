@@ -873,9 +873,11 @@ def _snapshot_audit_report_scalar(value: Any, *, label: str) -> Any:
     if value is None or type(value) is bool:
         return value
     if isinstance(value, str):
+        if type(value) is not str:
+            raise AuditContractError(f"{label} must be a built-in string")
         if str.__len__(value) > 512:
             raise AuditContractError(f"{label} exceeds the configured scalar length limit")
-        return str.__str__(value)
+        return value
     if isinstance(value, int):
         if int.bit_length(value) > 64:
             raise AuditContractError(f"{label} exceeds the configured integer range")
@@ -885,7 +887,7 @@ def _snapshot_audit_report_scalar(value: Any, *, label: str) -> Any:
         if not math.isfinite(normalized):
             raise AuditContractError(f"{label} must be a finite JSON number")
         return normalized
-    if isinstance(value, Mapping) or type(value) is list:
+    if isinstance(value, Mapping) or isinstance(value, list):
         # Nested objects/arrays are snapshotted by their schema-specific
         # envelope helpers after this mapping's key/value inventory is fixed.
         return value
@@ -908,13 +910,24 @@ def _snapshot_audit_report_mapping(
         if type(key) is not str or key not in allowed_keys:
             raise AuditContractError(f"{label} contains an unsupported field")
 
-    keys = _bounded_mapping_keys(
-        value,
-        label=label,
-        maximum_items=len(allowed_keys),
-        key_validator=validate_key,
-    )
+    try:
+        keys = _bounded_mapping_keys(
+            value,
+            label=label,
+            maximum_items=len(allowed_keys),
+            key_validator=validate_key,
+        )
+    except AuditContractError:
+        if label == "report":
+            raise AuditContractError(
+                "report fields do not match the strict v1 envelope"
+            ) from None
+        raise
     if not required_keys.issubset(set(keys)):
+        if label == "report":
+            raise AuditContractError(
+                "report fields do not match the strict v1 envelope"
+            )
         raise AuditContractError(f"{label} is missing required fields")
 
     if isinstance(value, dict):
@@ -962,6 +975,13 @@ def _snapshot_audit_report_string_list(
         raise AuditContractError(f"{label} exceeds the supported phase count")
     items = tuple(list.__getitem__(value, index) for index in range(size))
     if any(type(item) is not str for item in items):
+        if label.startswith("report audit_profile."):
+            if label.endswith("required_phases"):
+                raise AuditContractError("report audit_profile is invalid")
+            if label.endswith("supported_phases"):
+                raise AuditContractError(
+                    "report audit_profile supported_phases are unsupported"
+                )
         raise AuditContractError(f"{label} contains a non-string value")
     list_guards.append((value, items))
     return list(items)
