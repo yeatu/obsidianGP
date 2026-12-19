@@ -1578,3 +1578,29 @@ def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
 
     assert outer.lookups == 2
     assert metrics.lookups == 2
+
+
+def test_audit_builtin_phase_counts_rechecks_size_after_nested_callbacks() -> None:
+    raw_counts: dict[str, object] = {}
+
+    class MutatingMetrics:
+        def __iter__(self):
+            return iter(("records",))
+
+        def __getitem__(self, key):
+            assert key == "records"
+            raw_counts["unexpected"] = {"records": 1}
+            return 3
+
+    raw_counts["events"] = MutatingMetrics()
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts=raw_counts,
+        )
