@@ -1609,6 +1609,12 @@ def test_task_status_intent_keeps_open_questions_that_mention_completed_history(
             heading=["Завершённые задачи"],
         ),
         node(
+            "closed_task_with_descriptor",
+            "synthetic/open-questions/closed-descriptor.md",
+            "Задача по подготовке пилота полностью выполнена.",
+            heading=["Завершённые задачи"],
+        ),
+        node(
             "not_finished_task",
             "synthetic/open-questions/not-finished.md",
             "Задача не выполнена, текущий статус: в работе.",
@@ -1624,6 +1630,7 @@ def test_task_status_intent_keeps_open_questions_that_mention_completed_history(
 
     assert "open_question_with_completed_history" in found_ids
     assert "closed_task_matching_status_terms" not in found_ids
+    assert "closed_task_with_descriptor" not in found_ids
     assert "not_finished_task" in found_ids
     unfinished = next(
         item for item in found
