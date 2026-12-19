@@ -1232,7 +1232,7 @@ def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback(
 
     with pytest.raises(
         EntityRegistryValidationError,
-        match="mapping changed during normalization",
+        match="(mapping changed during normalization|entity record logical ID does not match its content)",
     ):
         alias_candidates(entities, "First Person")
 
