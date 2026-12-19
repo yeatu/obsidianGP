@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 
 
@@ -45,15 +47,68 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
+def _read_bounded_rejection_text(path: Path) -> str:
+    """Read one rejection record with a hard descriptor-level byte ceiling."""
     if path.is_symlink() or not path.is_file():
         raise InboxPlanError("rejection record must be a regular file")
-    size = path.stat().st_size
-    if size <= 0 or size > _MAX_REJECTION_BYTES:
-        raise InboxPlanError("rejection record size is outside the configured limit")
+
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
     try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        raise InboxPlanError("rejection record must be a regular file") from None
+
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise InboxPlanError("rejection record must be a regular file")
+        if opened.st_size <= 0 or opened.st_size > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+
+        # O_NOFOLLOW is not available on every supported platform. Confirm
+        # that the current path still names the same regular file we opened.
+        try:
+            named = path.lstat()
+        except OSError:
+            raise InboxPlanError("rejection record must be a regular file") from None
+        if (
+            stat.S_ISLNK(named.st_mode)
+            or not stat.S_ISREG(named.st_mode)
+            or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise InboxPlanError("rejection record must be a regular file")
+
+        raw = bytearray()
+        while len(raw) <= _MAX_REJECTION_BYTES:
+            remaining = (_MAX_REJECTION_BYTES + 1) - len(raw)
+            try:
+                chunk = os.read(descriptor, remaining)
+            except OSError:
+                raise InboxPlanError("rejection record could not be read safely") from None
+            if not chunk:
+                break
+            raw.extend(chunk)
+        if not raw or len(raw) > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+        try:
+            return bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
+    finally:
+        os.close(descriptor)
+
+
+def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
+    try:
+        raw = _read_bounded_rejection_text(path)
         value = json.loads(
-            path.read_text(encoding="utf-8"),
+            raw,
             object_pairs_hook=_reject_duplicate_pairs,
         )
     except InboxPlanError:
