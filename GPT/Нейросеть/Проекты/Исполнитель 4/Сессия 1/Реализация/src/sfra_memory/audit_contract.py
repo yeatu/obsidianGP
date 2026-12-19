@@ -84,13 +84,13 @@ class AuditContractError(ValueError):
 def _require_digest(value: object, label: str, *, nullable: bool = False) -> str | None:
     if value is None and nullable:
         return None
-    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+    if type(value) is not str or not _SHA256_RE.fullmatch(value):
         raise AuditContractError(f"{label} must be a lowercase sha256 reference")
     return value
 
 
 def _require_identifier(value: object, label: str) -> str:
-    if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+    if type(value) is not str or not _IDENTIFIER_RE.fullmatch(value):
         raise AuditContractError(f"{label} must be a stable lowercase identifier")
     return value
 
@@ -132,9 +132,9 @@ class AuditProfile:
 
     def __post_init__(self) -> None:
         phases = self.required_phases
-        if not isinstance(phases, tuple) or not phases:
+        if type(phases) is not tuple or not phases:
             raise AuditContractError("required_phases must be a non-empty ordered tuple")
-        if any(not isinstance(phase, str) for phase in phases):
+        if any(type(phase) is not str for phase in phases):
             raise AuditContractError("required_phases contains a non-string value")
         if len(set(phases)) != len(phases):
             raise AuditContractError("required_phases contains duplicate phases")
@@ -310,9 +310,9 @@ class AuditSnapshot:
     )
 
     def __post_init__(self) -> None:
-        if not isinstance(self.repository, str) or not _REPOSITORY_RE.fullmatch(self.repository):
+        if type(self.repository) is not str or not _REPOSITORY_RE.fullmatch(self.repository):
             raise AuditContractError("repository must use owner/name syntax")
-        if not isinstance(self.memory_commit_sha, str) or not _GIT_SHA_RE.fullmatch(
+        if type(self.memory_commit_sha) is not str or not _GIT_SHA_RE.fullmatch(
             self.memory_commit_sha
         ):
             raise AuditContractError("memory_commit_sha must be a lowercase 40-character Git SHA")
