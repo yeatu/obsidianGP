@@ -546,3 +546,14 @@ def test_one_shot_runtime_rejects_hostile_integer_limit_before_reading_source(tm
 
     with pytest.raises(TypeError, match="built-in integer"):
         search_structural_database(missing_source, "query", limit=HostileInt(20))
+
+
+
+def test_one_shot_runtime_rejects_too_many_query_terms_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.normalize import MAX_SEARCH_QUERY_TERMS
+    from sfra_search.runtime import search_structural_database
+
+    query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS + 1))
+    with pytest.raises(ValueError, match="term search limit"):
+        search_structural_database(missing_source, query)
