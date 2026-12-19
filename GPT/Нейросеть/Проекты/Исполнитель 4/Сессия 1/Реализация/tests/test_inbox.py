@@ -100,3 +100,43 @@ def test_plan_rejects_unexpected_paths_and_symlinks(tmp_path):
     (root / "requests" / "linked.json").symlink_to(target)
     with pytest.raises(InboxPlanError, match="symlink"):
         build_inbox_plan(root)
+
+
+@pytest.mark.parametrize("reason_code", [[], {}])
+def test_rejection_reason_code_rejects_unhashable_json_values(tmp_path, reason_code):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", reason_code=reason_code)
+
+    with pytest.raises(InboxPlanError, match="reason_code is unsupported"):
+        build_inbox_plan(root)
+
+
+def test_rejection_schema_version_rejects_boolean_one(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", schema_version=True)
+
+    with pytest.raises(InboxPlanError, match="unsupported inbox rejection format"):
+        build_inbox_plan(root)
+
+
+def test_plan_rejects_payload_inventory_over_limit(tmp_path):
+    root = _make_root(tmp_path, ["one"])
+    for value in range(501):
+        digest = f"{value:064x}"
+        (root / "payloads" / f"{digest}.bin").touch()
+
+    with pytest.raises(InboxPlanError, match="payload count exceeds"):
+        build_inbox_plan(root)
+
+
+def test_plan_bounds_total_tree_inventory_before_sorting(tmp_path):
+    root = _make_root(tmp_path, ["one"])
+    # The tree contains the request and three allowlisted directories already.
+    # Enumeration must stop at the fixed global ceiling instead of materializing
+    # an arbitrarily large directory listing for sorting.
+    for value in range(1501):
+        digest = f"{value:064x}"
+        (root / "payloads" / f"{digest}.bin").touch()
+
+    with pytest.raises(InboxPlanError, match="tree entry count exceeds"):
+        build_inbox_plan(root)
