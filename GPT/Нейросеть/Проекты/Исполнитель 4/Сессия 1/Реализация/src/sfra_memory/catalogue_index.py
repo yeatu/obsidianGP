@@ -122,8 +122,8 @@ class PersistentBPlusTree:
             raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
         if type(leaf_capacity) is not int or leaf_capacity < 2:
             raise ValueError("leaf_capacity must be an integer >= 2")
-        if type(fanout) is not int or fanout < 2:
-            raise ValueError("fanout must be an integer >= 2")
+        if type(fanout) is not int or fanout < 3:
+            raise ValueError("fanout must be an integer >= 3")
         self.kind = kind
         self.leaf_capacity = leaf_capacity
         self.fanout = fanout
@@ -196,7 +196,7 @@ class PersistentBPlusTree:
         )
 
     def _store_internal(self, children: Sequence[NodeRef]) -> NodeRef:
-        if not children or len(children) > self.fanout:
+        if not 2 <= len(children) <= self.fanout:
             raise CatalogueIndexError("internal node fanout is outside the configured bounds")
         for previous, current in zip(children, children[1:]):
             if previous.maximum >= current.minimum:
@@ -533,7 +533,7 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("persisted index node sharding flag is invalid")
         if type(read_path_streaming) is not bool:
             raise CatalogueIndexError("persisted index streaming-read flag is invalid")
-        if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 2:
+        if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 3:
             raise CatalogueIndexError("persisted index node bounds are invalid")
         tree.kind = kind
         tree.leaf_capacity = leaf_capacity
@@ -1375,7 +1375,7 @@ class PersistentCatalogueIndexReader:
             or type(root.get("schema_version")) is not int
             or root.get("schema_version") != 2
             or type(root.get("fanout")) is not int
-            or root["fanout"] < 2
+            or root["fanout"] < 3
             or type(root.get("leaf_capacity")) is not int
             or root["leaf_capacity"] < 2
             or type(root.get("max_page_entries")) is not int
