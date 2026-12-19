@@ -92,14 +92,20 @@ class NodeRef:
     minimum: int | str
     maximum: int | str
     count: int
+    # Authenticated relative height for candidate-v2 nodes. None identifies a
+    # legacy node that predates the height-metadata extension.
+    height: int | None = None
 
     def as_json(self) -> dict[str, Any]:
-        return {
+        value = {
             "count": self.count,
             "max": self.maximum,
             "min": self.minimum,
             "sha256": self.sha256,
         }
+        if self.height is not None:
+            value["height"] = self.height
+        return value
 
 
 class PersistentBPlusTree:
@@ -139,10 +145,19 @@ class PersistentBPlusTree:
         self._read_node_path_sharded = True
         self._read_path_streaming = False
         self._read_tree_get_budget: Any | None = None
+        self._height_metadata_enabled = True
         self.root = self._store_leaf([])
         self._maximum_height_cache: tuple[NodeRef, int] | None = (self.root, 0)
 
-    def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
+    def _store(
+        self,
+        payload: dict[str, Any],
+        minimum: int | str,
+        maximum: int | str,
+        count: int,
+        *,
+        height: int | None = None,
+    ) -> NodeRef:
         raw = canonical_json_bytes(payload)
         if len(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("serialized index node exceeds the Git blob size limit")
@@ -152,7 +167,7 @@ class PersistentBPlusTree:
             self.created_nodes[sha] = raw
             if self._transaction_created is not None:
                 self._transaction_created.append(sha)
-        ref = NodeRef(sha, minimum, maximum, count)
+        ref = NodeRef(sha, minimum, maximum, count, height)
         self.refs[sha] = ref
         return ref
 
@@ -182,17 +197,22 @@ class PersistentBPlusTree:
             maximum = normalized[-1] if self.kind == "membership" else normalized[-1][0]
         else:
             minimum = maximum = 0 if self.kind == "ordered" else ""
+        payload = {
+            "entries": normalized,
+            "format": FORMAT_NODE,
+            "kind": self.kind,
+            "leaf": True,
+            "schema_version": 2,
+        }
+        height = 0 if self._height_metadata_enabled else None
+        if height is not None:
+            payload["height"] = height
         return self._store(
-            {
-                "entries": normalized,
-                "format": FORMAT_NODE,
-                "kind": self.kind,
-                "leaf": True,
-                "schema_version": 2,
-            },
+            payload,
             minimum,
             maximum,
             len(normalized),
+            height=height,
         )
 
     def _store_internal(
@@ -207,17 +227,34 @@ class PersistentBPlusTree:
         for previous, current in zip(children, children[1:]):
             if previous.maximum >= current.minimum:
                 raise CatalogueIndexError("child key ranges overlap or are not strictly ordered")
+        height: int | None = None
+        payload = {
+            "children": [child.as_json() for child in children],
+            "format": FORMAT_NODE,
+            "kind": self.kind,
+            "leaf": False,
+            "schema_version": 2,
+        }
+        if self._height_metadata_enabled:
+            child_heights = [child.height for child in children]
+            if any(type(child_height) is not int for child_height in child_heights):
+                raise CatalogueIndexError(
+                    "height-aware index node cannot reference a legacy child without height metadata"
+                )
+            if any(child_height != child_heights[0] for child_height in child_heights[1:]):
+                raise CatalogueIndexError(
+                    "index internal node children do not have a uniform authenticated height"
+                )
+            height = child_heights[0] + 1
+            if height > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
+            payload["height"] = height
         return self._store(
-            {
-                "children": [child.as_json() for child in children],
-                "format": FORMAT_NODE,
-                "kind": self.kind,
-                "leaf": False,
-                "schema_version": 2,
-            },
+            payload,
             children[0].minimum,
             children[-1].maximum,
             sum(child.count for child in children),
+            height=height,
         )
 
 
@@ -235,6 +272,18 @@ class PersistentBPlusTree:
             return cached[1]
 
         root = self.root
+        if root.height is not None:
+            # New candidate-v2 roots authenticate the relative height in the
+            # root ref and root node bytes. _load checks all child-height
+            # declarations at this node; each child is checked against its own
+            # node bytes when a read or path-copy reaches it. Full Auditor
+            # traversal checks every edge before a snapshot is accepted.
+            self._load(root, is_root=True)
+            self._maximum_height_cache = (root, root.height)
+            return root.height
+
+        # Legacy roots have no authenticated height. Preserve their bounded
+        # full-tree scan rather than guessing from a single branch.
         pending: list[tuple[NodeRef, int]] = [(root, 0)]
         visited_nodes = 0
         maximum_depth = 0
@@ -272,6 +321,7 @@ class PersistentBPlusTree:
                                 child_data["min"],
                                 child_data["max"],
                                 child_data["count"],
+                                child_data.get("height"),
                             ),
                             depth + 1,
                         ))
@@ -399,8 +449,12 @@ class PersistentBPlusTree:
             "leaf",
             "schema_version",
         }
+        actual_fields = set(value)
+        has_height = "height" in value
+        if has_height:
+            expected_fields.add("height")
         if (
-            set(value) != expected_fields
+            actual_fields != expected_fields
             or value.get("format") != FORMAT_NODE
             or type(value.get("schema_version")) is not int
             or value.get("schema_version") != 2
@@ -409,7 +463,23 @@ class PersistentBPlusTree:
         ):
             raise CatalogueIndexError("index node envelope is malformed")
 
+        node_height = value.get("height") if has_height else None
+        if has_height:
+            if (
+                type(node_height) is not int
+                or not 0 <= node_height <= MAX_INDEX_TREE_HEIGHT
+                or (ref.height is not None and ref.height != node_height)
+            ):
+                raise CatalogueIndexError("index node authenticated height is invalid")
+            ref = NodeRef(ref.sha256, ref.minimum, ref.maximum, ref.count, node_height)
+            if ref.sha256 == self.root.sha256 and self.root.height is None:
+                self.root = ref
+        elif ref.height is not None:
+            raise CatalogueIndexError("index node is missing its parent-authenticated height")
+
         if is_leaf:
+            if has_height and node_height != 0:
+                raise CatalogueIndexError("index leaf authenticated height must be zero")
             entries = value["entries"]
             if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
                 raise CatalogueIndexError("index leaf entry count is invalid")
@@ -445,6 +515,8 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError("empty index leaf has a nonzero parent count")
             actual_count = len(entries)
         else:
+            if has_height and node_height < 1:
+                raise CatalogueIndexError("index internal node authenticated height is invalid")
             children_json = value["children"]
             minimum_children = 2 if is_root else (self.fanout + 1) // 2
             if (
@@ -457,17 +529,28 @@ class PersistentBPlusTree:
             previous_maximum: int | str | None = None
             maximum: int | str | None = None
             for item in children_json:
-                if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
+                expected_child_fields = {"count", "max", "min", "sha256"}
+                if has_height:
+                    expected_child_fields.add("height")
+                if not isinstance(item, dict) or set(item) != expected_child_fields:
                     raise CatalogueIndexError("index child descriptor is malformed")
                 child_sha = item["sha256"]
                 child_minimum = item["min"]
                 child_maximum = item["max"]
                 child_count = item["count"]
+                child_height = item.get("height")
                 if (
                     not isinstance(child_sha, str)
                     or not SHA256_REF_RE.fullmatch(child_sha)
                     or type(child_count) is not int
                     or child_count < 1
+                    or (
+                        has_height
+                        and (
+                            type(child_height) is not int
+                            or child_height != node_height - 1
+                        )
+                    )
                 ):
                     raise CatalogueIndexError("index child identity/count is invalid")
                 if self.kind == "ordered":
@@ -572,9 +655,13 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("API request budget requires a Tree GET budget")
         tree._read_api_request_budget = request_budget
         tree.root = root
+        tree._height_metadata_enabled = root.height is not None
         tree._maximum_height_cache = None
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root, is_root=True)
+        tree.root = tree.refs.get(root.sha256, root)
+        if tree.root.height is not None:
+            tree._maximum_height_cache = (tree.root, tree.root.height)
         return tree
 
     def _insert(
@@ -609,7 +696,13 @@ class PersistentBPlusTree:
             return [self._store_leaf(updated[:middle]), self._store_leaf(updated[middle:])]
 
         children = [
-            NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+            NodeRef(
+                item["sha256"],
+                item["min"],
+                item["max"],
+                item["count"],
+                item.get("height"),
+            )
             for item in node["children"]
         ]
         maxima = [child.maximum for child in children]
@@ -747,6 +840,7 @@ class PersistentBPlusTree:
                 child["min"],
                 child["max"],
                 child["count"],
+                child.get("height"),
             )
             depth += 1
     def iter_items(
@@ -779,7 +873,13 @@ class PersistentBPlusTree:
                 yield from entries
             else:
                 children = tuple(
-                    NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+                    NodeRef(
+                        item["sha256"],
+                        item["min"],
+                        item["max"],
+                        item["count"],
+                        item.get("height"),
+                    )
                     for item in node["children"]
                 )
                 if clear_cache_after_node:
@@ -821,7 +921,13 @@ class PersistentBPlusTree:
                 out.append((key, value))
             return
         for child_data in node["children"]:
-            child = NodeRef(child_data["sha256"], child_data["min"], child_data["max"], child_data["count"])
+            child = NodeRef(
+                child_data["sha256"],
+                child_data["min"],
+                child_data["max"],
+                child_data["count"],
+                child_data.get("height"),
+            )
             if skip >= child.count:
                 skip -= child.count
                 continue
@@ -914,6 +1020,9 @@ class PersistentBPlusTree:
 
     @property
     def height(self) -> int:
+        if self.root.height is not None:
+            self._load(self.root, is_root=True)
+            return self.root.height
         height = 0
         ref = self.root
         while True:
@@ -923,7 +1032,13 @@ class PersistentBPlusTree:
             if node["leaf"]:
                 return height
             first = node["children"][0]
-            ref = NodeRef(first["sha256"], first["min"], first["max"], first["count"])
+            ref = NodeRef(
+                first["sha256"],
+                first["min"],
+                first["max"],
+                first["count"],
+                first.get("height"),
+            )
             height += 1
     def validate(self, root_sha: str | None = None) -> NodeRef:
         """Verify hashes, node envelopes, ordering, ranges, fanout, and counts."""
@@ -978,7 +1093,13 @@ class PersistentBPlusTree:
                     if not is_root:
                         raise CatalogueIndexError("non-root index leaf is empty")
                     minimum = maximum = 0 if self.kind == "ordered" else ""
-                actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+                actual = NodeRef(
+                ref.sha256,
+                minimum,
+                maximum,
+                len(entries),
+                node.get("height"),
+            )
             else:
                 children_json = node.get("children")
                 minimum_children = 2 if is_root else (self.fanout + 1) // 2
@@ -990,9 +1111,18 @@ class PersistentBPlusTree:
                 children: list[NodeRef] = []
                 total = 0
                 for item in children_json:
-                    if not isinstance(item, dict) or set(item) != {"count", "max", "min", "sha256"}:
+                    expected_child_fields = {"count", "max", "min", "sha256"}
+                    if "height" in node:
+                        expected_child_fields.add("height")
+                    if not isinstance(item, dict) or set(item) != expected_child_fields:
                         raise CatalogueIndexError("index child descriptor is malformed")
-                    child = NodeRef(item.get("sha256"), item.get("min"), item.get("max"), item.get("count"))
+                    child = NodeRef(
+                        item.get("sha256"),
+                        item.get("min"),
+                        item.get("max"),
+                        item.get("count"),
+                        item.get("height"),
+                    )
                     if (
                         not isinstance(child.sha256, str)
                         or not SHA256_REF_RE.fullmatch(child.sha256)
@@ -1030,7 +1160,18 @@ class PersistentBPlusTree:
                     total += child.count
                 if not children:
                     raise CatalogueIndexError("index internal node has no children")
-                actual = NodeRef(ref.sha256, children[0].minimum, children[-1].maximum, total)
+                actual_height = (
+                    children[0].height + 1
+                    if children and children[0].height is not None
+                    else None
+                )
+                actual = NodeRef(
+                    ref.sha256,
+                    children[0].minimum,
+                    children[-1].maximum,
+                    total,
+                    actual_height,
+                )
             if actual != ref:
                 raise CatalogueIndexError("index node descriptor count/range mismatch")
             return actual
@@ -1440,16 +1581,32 @@ class PersistentCatalogueIndexReader:
 
     @staticmethod
     def _parse_ref(value: Any, label: str) -> NodeRef:
-        if not isinstance(value, dict) or set(value) != {"count", "max", "min", "sha256"}:
+        if not isinstance(value, dict) or set(value) not in (
+            {"count", "max", "min", "sha256"},
+            {"count", "height", "max", "min", "sha256"},
+        ):
             raise CatalogueIndexError(f"{label} descriptor is malformed")
-        ref = NodeRef(value["sha256"], value["min"], value["max"], value["count"])
+        ref = NodeRef(
+            value["sha256"],
+            value["min"],
+            value["max"],
+            value["count"],
+            value.get("height"),
+        )
         if (
             not isinstance(ref.sha256, str)
             or not SHA256_REF_RE.fullmatch(ref.sha256)
             or type(ref.count) is not int
             or ref.count < 0
+            or (
+                ref.height is not None
+                and (
+                    type(ref.height) is not int
+                    or not 0 <= ref.height <= MAX_INDEX_TREE_HEIGHT
+                )
+            )
         ):
-            raise CatalogueIndexError(f"{label} identity/count is invalid")
+            raise CatalogueIndexError(f"{label} identity/count/height is invalid")
         return ref
 
     def _read_node(self, ref: NodeRef, kind: str, *, is_root: bool = False) -> dict[str, Any]:
@@ -1508,6 +1665,9 @@ class PersistentCatalogueIndexReader:
             "leaf",
             "schema_version",
         }
+        has_height = "height" in node
+        if has_height:
+            expected_fields.add("height")
         if (
             set(node) != expected_fields
             or node.get("format") != FORMAT_NODE
@@ -1518,7 +1678,20 @@ class PersistentCatalogueIndexReader:
         ):
             raise CatalogueIndexError("index node envelope is malformed")
 
+        node_height = node.get("height") if has_height else None
+        if has_height:
+            if (
+                type(node_height) is not int
+                or not 0 <= node_height <= MAX_INDEX_TREE_HEIGHT
+                or (ref.height is not None and ref.height != node_height)
+            ):
+                raise CatalogueIndexError("index node authenticated height is invalid")
+        elif ref.height is not None:
+            raise CatalogueIndexError("index node is missing its parent-authenticated height")
+
         if leaf:
+            if has_height and node_height != 0:
+                raise CatalogueIndexError("index leaf authenticated height must be zero")
             entries = node["entries"]
             if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
                 raise CatalogueIndexError("index leaf entry count is invalid")
@@ -1551,6 +1724,8 @@ class PersistentCatalogueIndexReader:
                 minimum, maximum = ((0, 0) if kind == "ordered" else ("", ""))
             actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
         else:
+            if has_height and node_height < 1:
+                raise CatalogueIndexError("index internal node authenticated height is invalid")
             children = node["children"]
             minimum_children = 2 if is_root else (self.fanout + 1) // 2
             if (
@@ -1561,6 +1736,16 @@ class PersistentCatalogueIndexReader:
             child_refs = [self._parse_ref(child, "child") for child in children]
             total = 0
             for child in child_refs:
+                if (
+                    has_height
+                    and (
+                        type(child.height) is not int
+                        or child.height != node_height - 1
+                    )
+                ):
+                    raise CatalogueIndexError(
+                        "index child authenticated height disagrees with its parent"
+                    )
                 if child.count < 1:
                     raise CatalogueIndexError("index child count must be positive")
                 if kind == "ordered":
