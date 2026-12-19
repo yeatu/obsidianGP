@@ -323,6 +323,87 @@ def test_facet_filter_normalizes_control_strings_before_set_membership() -> None
     ) == [candidate]
 
 
+def test_facet_filter_normalizes_assignment_facet_id_before_set_membership() -> None:
+    class HostileControlString(str):
+        def __hash__(self):
+            raise AssertionError("assignment facet_id hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("assignment facet_id equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("assignment facet_id inequality must not run")
+
+    candidate_assignment = assignment()
+    candidate_assignment["facet_id"] = HostileControlString("subject")
+    candidate = {
+        "id": "normalized-assignment-facet-id",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+    ) == [candidate]
+
+
+def test_facet_filter_normalizes_string_assignment_values_before_comparison() -> None:
+    class HostileFacetValue(str):
+        def __eq__(self, other):
+            raise AssertionError("assignment facet value equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("assignment facet value inequality must not run")
+
+    candidate_assignment = assignment(value=HostileFacetValue("person"))
+    candidate = {
+        "id": "normalized-assignment-facet-value",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+    ) == [candidate]
+
+
+def test_facet_filter_uses_bounded_snapshot_for_candidate_assignment_lists() -> None:
+    candidate_assignment = assignment()
+
+    class HostileAssignmentList(list):
+        def __iter__(self):
+            raise AssertionError("caller-defined assignment list iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment list length must not run")
+
+        def __getitem__(self, index):
+            raise AssertionError("caller-defined assignment list indexing must not run")
+
+    candidate = {
+        "id": "builtin-assignment-list-snapshot",
+        "facet_assignments": HostileAssignmentList([candidate_assignment]),
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+    ) == [candidate]
+
+    malformed = {
+        "id": "malformed-assignment-list",
+        "facet_assignments": [candidate_assignment, "not-an-assignment"],
+    }
+    with pytest.raises(
+        ValueError,
+        match="facet assignments must contain mapping objects",
+    ):
+        filter_candidates_by_facets(
+            [malformed],
+            [{"facet_id": "subject"}],
+        )
+
+
 def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch) -> None:
     import sfra_memory.facet_engine as facet_engine
 
@@ -830,7 +911,8 @@ def test_filter_rejects_assignment_from_another_taxonomy_version():
             "facet_id": "subject",
             "value": "person",
             "state": "confirmed",
-            "taxonomy": {"taxonomy_id": "demo", "version": 0},
+            # Valid but different from taxonomy()'s active version 1.
+            "taxonomy": {"taxonomy_id": "demo", "version": 2},
         }],
     }]
     selected = filter_candidates_by_facets(
