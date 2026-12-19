@@ -3147,3 +3147,38 @@ def test_filter_query_taxonomy_rejects_unbounded_custom_mapping_before_lookup():
             taxonomy=OversizedTaxonomy(),
         )
 
+
+
+def test_facet_descendants_uses_single_bounded_taxonomy_snapshot() -> None:
+    from collections.abc import Mapping
+
+    backing = taxonomy()
+    valid_facets = backing["facets"]
+    poisoned_facets = [dict(valid_facets[0])]
+
+    class SwitchingTaxonomy(Mapping):
+        facets_reads = 0
+
+        def __iter__(self):
+            return iter(backing)
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            if key == "facets":
+                type(self).facets_reads += 1
+                return (
+                    valid_facets
+                    if type(self).facets_reads == 1
+                    else poisoned_facets
+                )
+            return backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping.get must not run")
+
+    result = facet_descendants(SwitchingTaxonomy(), "subject")
+    assert result == frozenset({"subject", "subject.person"})
+    assert SwitchingTaxonomy.facets_reads == 1
+
