@@ -1738,6 +1738,9 @@ class SFRAIndex:
                     )
                     if has_closed_task_status and not has_open_question_cue:
                         del candidates[version_id]
+                retained_versions = set(candidates)
+                focused_group_members.intersection_update(retained_versions)
+                focused_group_parents.intersection_update(retained_versions)
 
             # Add human-readable tier evidence, while keeping zones/notes neutral.
             query_tokens = tokenize(query)
