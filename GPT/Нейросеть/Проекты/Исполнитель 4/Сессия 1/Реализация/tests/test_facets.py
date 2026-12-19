@@ -2841,9 +2841,6 @@ def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callbac
 
 
 @pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
-
-
-@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
 def test_facet_filter_rejects_non_finite_query_values(non_finite) -> None:
     candidate = {
         "id": "finite-query-candidate",
