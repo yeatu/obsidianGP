@@ -555,6 +555,58 @@ def verify_payload_chunk_manifest(
     )
 
 
+def _snapshot_manifest_part_sequence(parts: object) -> list[Any]:
+    """Capture a bounded parts Sequence once without trusting its len or indexing."""
+    error_message = (
+        "payload manifest parts must be a non-empty sequence of validated part records"
+    )
+    if isinstance(parts, (str, bytes, bytearray)) or not isinstance(parts, Sequence):
+        raise PayloadChunkManifestError(error_message)
+
+    if isinstance(parts, list):
+        size = list.__len__(parts)
+        if size == 0:
+            raise PayloadChunkManifestError(error_message)
+        if size > MAX_PAYLOAD_MANIFEST_PARTS:
+            raise PayloadChunkManifestError(
+                "payload manifest exceeds the maximum part-count bound"
+            )
+        return [list.__getitem__(parts, index) for index in range(size)]
+
+    if isinstance(parts, tuple):
+        size = tuple.__len__(parts)
+        if size == 0:
+            raise PayloadChunkManifestError(error_message)
+        if size > MAX_PAYLOAD_MANIFEST_PARTS:
+            raise PayloadChunkManifestError(
+                "payload manifest exceeds the maximum part-count bound"
+            )
+        return [tuple.__getitem__(parts, index) for index in range(size)]
+
+    snapshot: list[Any] = []
+    try:
+        iterator = iter(parts)
+        while True:
+            try:
+                part = next(iterator)
+            except StopIteration:
+                break
+            if len(snapshot) >= MAX_PAYLOAD_MANIFEST_PARTS:
+                raise PayloadChunkManifestError(
+                    "payload manifest exceeds the maximum part-count bound"
+                )
+            snapshot.append(part)
+    except PayloadChunkManifestError:
+        raise
+    except Exception:
+        raise PayloadChunkManifestError(
+            "payload manifest parts could not be enumerated safely"
+        ) from None
+    if not snapshot:
+        raise PayloadChunkManifestError(error_message)
+    return snapshot
+
+
 def build_payload_chunk_manifest_v2(
     *,
     namespace: str,
@@ -571,29 +623,22 @@ def build_payload_chunk_manifest_v2(
         raise PayloadChunkManifestError("payload manifest media type and digest must be built-in strings")
     if expected_media_type is not None and type(expected_media_type) is not str:
         raise PayloadChunkManifestError("expected payload media type must be a built-in string")
-    if (
-        not isinstance(parts, Sequence)
-        or isinstance(parts, (str, bytes))
-    ):
-        raise PayloadChunkManifestError("payload manifest parts must be a non-empty sequence of validated part records")
-    part_count = len(parts)
-    if part_count == 0:
-        raise PayloadChunkManifestError("payload manifest parts must be a non-empty sequence of validated part records")
-    if part_count > MAX_PAYLOAD_MANIFEST_PARTS:
-        raise PayloadChunkManifestError(
-            "payload manifest exceeds the maximum part-count bound"
-        )
-    if any(not isinstance(part, PayloadChunkManifestPart) for part in parts):
-        raise PayloadChunkManifestError("payload manifest parts must be validated part records")
-    raw_parts = [
-        {
+    part_items = _snapshot_manifest_part_sequence(parts)
+    raw_parts: list[dict[str, Any]] = []
+    for part in part_items:
+        # The public dataclass is frozen and uses builtin fields. Reject
+        # subclasses so attribute access cannot execute caller properties
+        # or return different metadata during the detached copy.
+        if type(part) is not PayloadChunkManifestPart:
+            raise PayloadChunkManifestError(
+                "payload manifest parts must be validated part records"
+            )
+        raw_parts.append({
             "path": part.path,
             "sha256": part.sha256,
             "byte_size": part.byte_size,
             "path_scheme": part.path_scheme,
-        }
-        for part in parts
-    ]
+        })
     raw: dict[str, Any] = {
         "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
         "schema_version": 2,
