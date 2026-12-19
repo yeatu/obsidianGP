@@ -2319,6 +2319,56 @@ def test_taxonomy_activation_uses_full_review_metadata_snapshot() -> None:
         validate_taxonomy_activation_preserves_review_snapshot(reviewed, changed)
 
 
+def test_taxonomy_continuity_rejects_hostile_identity_strings_before_lookup() -> None:
+    previous = taxonomy(status="active")
+    previous["version"] = 1
+    current = taxonomy(status="review")
+    current["version"] = 2
+    previous_sha = "sha256:" + "1" * 64
+    current_sha = "sha256:" + "2" * 64
+    current["parent_taxonomy"] = {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "sha256": previous_sha,
+    }
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined identity hashing must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined identity equality must not run")
+
+        def __ne__(self, _other):
+            raise AssertionError("caller-defined identity inequality must not run")
+
+    with pytest.raises(
+        FacetValidationError,
+        match="assignment taxonomy continuity identity is invalid",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=HostileString(previous_sha),
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+    with pytest.raises(
+        FacetValidationError,
+        match="assignment taxonomy continuity identity is invalid",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id=HostileString("subject"),
+            assignment_value="person",
+        )
+
+
 def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_change():
     from sfra_memory.facet_engine import (
         FacetValidationError,
