@@ -1608,6 +1608,12 @@ def test_task_status_intent_keeps_open_questions_that_mention_completed_history(
             "Задача завершена, результат утверждён, текущий статус: выполнено.",
             heading=["Завершённые задачи"],
         ),
+        node(
+            "not_finished_task",
+            "synthetic/open-questions/not-finished.md",
+            "Задача не выполнена, текущий статус: в работе.",
+            heading=["Текущая работа"],
+        ),
     ])
 
     found = results(
@@ -1618,6 +1624,7 @@ def test_task_status_intent_keeps_open_questions_that_mention_completed_history(
 
     assert "open_question_with_completed_history" in found_ids
     assert "closed_task_matching_status_terms" not in found_ids
+    assert "not_finished_task" in found_ids
 
 
 def test_project_task_open_question_channel_requires_both_task_and_status_intent(index):
