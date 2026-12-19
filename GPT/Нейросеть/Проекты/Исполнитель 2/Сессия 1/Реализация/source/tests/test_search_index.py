@@ -12,6 +12,7 @@ from sfra_search.normalize import (
     MAX_SEARCH_ENTITY_CHARS,
     MAX_SEARCH_ENTITY_NAMES,
     MAX_SEARCH_QUERY_CHARS,
+    MAX_SEARCH_RESULTS,
 )
 
 
@@ -1854,3 +1855,42 @@ def test_search_rejects_invalid_entity_filter_shapes_before_database_access(
     monkeypatch.setattr(index, "_connect", unexpected_connect)
     with pytest.raises((TypeError, ValueError)):
         index.search("query", entities=entities)
+
+
+
+@pytest.mark.parametrize("limit", [True, 1.5, "20", None, object()])
+def test_search_rejects_non_builtin_limit_before_opening_database(index, monkeypatch, limit) -> None:
+    def unexpected_connect():
+        raise AssertionError("limit validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(TypeError, match="built-in integer"):
+        index.search("query", limit=limit)
+
+
+def test_search_clamps_builtin_limit_to_supported_result_range(index, monkeypatch) -> None:
+    calls: list[int] = []
+
+    class ResultProbe:
+        def search(self, query, entities=None, limit=20):
+            calls.append(limit)
+            return {"results": []}
+
+    # Exercise the shared contract independently of candidate-generation details.
+    from sfra_search.normalize import validate_search_limit
+
+    assert validate_search_limit(-10) == 1
+    assert validate_search_limit(1) == 1
+    assert validate_search_limit(20) == 20
+    assert validate_search_limit(MAX_SEARCH_RESULTS + 1) == MAX_SEARCH_RESULTS
+
+
+
+@pytest.mark.parametrize("limit", [True, 1.5, "20", None])
+def test_search_entity_rejects_non_builtin_limit_before_opening_database(index, monkeypatch, limit) -> None:
+    def unexpected_connect():
+        raise AssertionError("entity limit validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(TypeError, match="built-in integer"):
+        index.search_entity("Генрих Фауст", limit=limit)
