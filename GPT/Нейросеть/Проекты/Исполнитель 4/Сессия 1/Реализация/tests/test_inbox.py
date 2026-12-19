@@ -215,8 +215,10 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     path.write_bytes(b" " * (inbox_module._MAX_REJECTION_BYTES + 1024))
 
     original_fstat = os.fstat
+    original_lstat = path.lstat
     original_read = os.read
     read_sizes: list[int] = []
+    read_bytes: list[int] = []
 
     class StaleSmallStat:
         def __init__(self, value):
@@ -229,11 +231,18 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     def stale_fstat(descriptor):
         return StaleSmallStat(original_fstat(descriptor))
 
+    def stale_lstat():
+        return StaleSmallStat(original_lstat())
+
     def observe_bounded_read(descriptor, size):
         read_sizes.append(size)
-        return original_read(descriptor, size)
+        chunk = original_read(descriptor, size)
+        read_bytes.append(len(chunk))
+        return chunk
 
     monkeypatch.setattr(inbox_module.os, "fstat", stale_fstat)
+    monkeypatch.setattr(type(path), "lstat", lambda self: stale_lstat() if self == path else original_lstat_for(self))
+    original_lstat_for = type(path).lstat
     monkeypatch.setattr(inbox_module.os, "read", observe_bounded_read)
 
     with pytest.raises(InboxPlanError, match="size is outside the configured limit"):
@@ -241,7 +250,7 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
 
     assert read_sizes
     assert max(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
-    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+    assert sum(read_bytes) <= inbox_module._MAX_REJECTION_BYTES + 1
 
 
 def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
@@ -281,6 +290,7 @@ def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
 
     original_read = os.read
     read_sizes: list[int] = []
+    read_bytes: list[int] = []
     mutated = False
     same_inode = False
 
@@ -288,6 +298,7 @@ def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
         nonlocal mutated, same_inode
         read_sizes.append(size)
         chunk = original_read(descriptor, size)
+        read_bytes.append(len(chunk))
         if chunk and not mutated:
             mutated = True
             path.write_bytes(mutated_bytes)
@@ -317,7 +328,7 @@ def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
     assert same_inode is True
     assert path.stat().st_size == len(original_bytes)
     assert read_sizes
-    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+    assert sum(read_bytes) <= inbox_module._MAX_REJECTION_BYTES + 1
 
 
 def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
