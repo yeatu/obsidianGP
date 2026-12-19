@@ -29,10 +29,18 @@ _RFC3339_DATETIME_RE = re.compile(
 )
 
 
+_MAX_FACET_DATETIME_CHARS = 512
+
+
 def _parse_facet_datetime(value: Any, label: str) -> datetime:
-    """Parse one RFC3339 instant and normalize it to UTC."""
+    """Parse one bounded RFC3339 instant and normalize it to UTC."""
     if not isinstance(value, str):
         raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    # Bound the caller-owned string before a builtin copy or regex scan.
+    if str.__len__(value) > _MAX_FACET_DATETIME_CHARS:
+        raise FacetValidationError(
+            f"{label} must be a timezone-aware RFC3339 date-time within the configured length limit"
+        )
     # Treat a caller-owned str subclass as untrusted. All parsing, slicing and
     # suffix handling below must operate on an exact builtin string, never on
     # an override of __getitem__, endswith, replace or __str__.
@@ -856,6 +864,11 @@ def facet_descendants(
 _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
+_MAX_FACET_QUERY_SCALAR_CHARS = 512
+_MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS = 512
+# 10**512 is below 2**1701; larger bit lengths cannot fit the decimal digit cap.
+_MAX_FACET_QUERY_INTEGER_BIT_LENGTH = 1_701
+_MAX_FACET_QUERY_CANDIDATE_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
     "assignment_id", "supersedes", "state", "facet_id", "valid_from", "valid_until",
 })
@@ -896,11 +909,10 @@ def _snapshot_effective_facet_assignment(
             key, item_value = entry, None
         if not isinstance(key, str):
             raise ValueError(f"{label} contains a non-string key")
+        if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+            raise ValueError(f"{label} contains an invalid key")
         canonical_key = str.__str__(key)
-        if (
-            not canonical_key
-            or str.__len__(canonical_key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS
-        ):
+        if not canonical_key:
             raise ValueError(f"{label} contains an invalid key")
         if canonical_key in copied:
             raise ValueError(f"{label} contains duplicate canonical keys")
@@ -918,6 +930,10 @@ def _snapshot_effective_facet_assignment(
             elif item_value is not None and not isinstance(item_value, str):
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
             if isinstance(item_value, str):
+                if str.__len__(item_value) > _MAX_FACET_QUERY_SCALAR_CHARS:
+                    raise ValueError(
+                        f"{label} field {canonical_key!r} exceeds the configured length limit"
+                    )
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
@@ -947,6 +963,8 @@ def _snapshot_effective_facet_assignment(
             version = item_value["version"]
             if not isinstance(taxonomy_id, str):
                 raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
+            if str.__len__(taxonomy_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
+                raise ValueError(f"{label}.taxonomy.taxonomy_id exceeds the configured length limit")
             taxonomy_id = str.__str__(taxonomy_id)
             if not taxonomy_id:
                 raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
@@ -958,6 +976,8 @@ def _snapshot_effective_facet_assignment(
                 if digest is not None and not isinstance(digest, str):
                     raise ValueError(f"{label}.taxonomy.taxonomy_sha256 must be a string or null")
                 if isinstance(digest, str):
+                    if str.__len__(digest) > _MAX_FACET_QUERY_SCALAR_CHARS:
+                        raise ValueError(f"{label}.taxonomy.taxonomy_sha256 exceeds the configured length limit")
                     item_value["taxonomy_sha256"] = str.__str__(digest)
         copied[canonical_key] = item_value
 
@@ -1015,6 +1035,7 @@ def _snapshot_effective_facet_assignments(
 
     snapshot: list[Mapping[str, Any]] = []
     mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
+    nested_mapping_size_guards: list[tuple[dict[str, Any], int, int]] = []
 
     def preserve_builtin_mapping_guard(item: Any, index: int) -> None:
         if not isinstance(item, dict):
@@ -1022,7 +1043,31 @@ def _snapshot_effective_facet_assignments(
         label = f"facet assignments[{index}]"
         if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
             raise ValueError(f"{label} exceeds the configured field-count limit")
-        mapping_guards.append((item, tuple(dict.items(item)), index))
+        entries = tuple(dict.items(item))
+        mapping_guards.append((item, entries, index))
+        # The assignment normalizer reads two bounded nested builtin mappings
+        # after the Sequence has been enumerated: taxonomy identity and an
+        # optional structured interval value. Preserve their original contents
+        # now, so a later Sequence.__getitem__ cannot mutate them before the
+        # first assignment is normalized. Large unrequested values are not
+        # copied; a size-only guard ensures they cannot become a smaller,
+        # newly-valid interval between yield and normalization.
+        for key, nested in entries:
+            if not isinstance(key, str):
+                continue
+            canonical_key = str.__str__(key)
+            if canonical_key == "taxonomy" and isinstance(nested, dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= 3:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index))
+            elif canonical_key == "value" and isinstance(nested, dict):
+                nested_size = dict.__len__(nested)
+                if nested_size <= 2:
+                    mapping_guards.append((nested, tuple(dict.items(nested)), index))
+                else:
+                    nested_mapping_size_guards.append((nested, nested_size, index)))
 
     def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
         # Capture every builtin assignment dict before reading any custom
@@ -1045,6 +1090,11 @@ def _snapshot_effective_facet_assignments(
             label = f"facet assignments[{index}]"
             if not _facet_builtin_dict_matches_snapshot(original, expected_entries):
                 raise ValueError(f"{label} mapping changed during snapshot")
+        for original, expected_size, index in nested_mapping_size_guards:
+            if dict.__len__(original) != expected_size:
+                raise ValueError(
+                    f"facet assignments[{index}] mapping changed during snapshot"
+                )
 
     # Builtin lists are mutable and may be changed by a custom Mapping while
     # one of its assignment fields is being read. Use builtin accessors to
@@ -1251,6 +1301,8 @@ def _copy_facet_filter_mapping(
             key, item_value = entry, None
         if not isinstance(key, str):
             raise ValueError(f"{label} contains a non-string key")
+        if str.__len__(key) > max(len(item) for item in allowed_keys):
+            raise ValueError(f"{label} contains an unknown or duplicate key")
         canonical_key = str.__str__(key)
         if canonical_key not in allowed_keys or canonical_key in copied:
             raise ValueError(f"{label} contains an unknown or duplicate key")
@@ -1271,13 +1323,25 @@ def _copy_facet_filter_mapping(
 
 
 def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
-    """Convert supported query scalars to builtin immutable JSON values."""
+    """Convert bounded supported query scalars to builtin immutable JSON values."""
     if value is None or type(value) is bool:
         return value
     if isinstance(value, str):
+        if str.__len__(value) > _MAX_FACET_QUERY_SCALAR_CHARS:
+            raise ValueError(f"{label} exceeds the configured scalar length limit")
         return str.__str__(value)
     if isinstance(value, int):
-        return int.__int__(value)
+        bit_length = int.bit_length(value)
+        if bit_length > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
+            raise ValueError(f"{label} exceeds the configured integer digit limit")
+        # At most 1,701 bits can reach this point, so the builtin decimal
+        # conversion is small and safe. Check the exact digit count at the
+        # boundary rather than rejecting valid 512-digit values by estimate.
+        normalized = int.__int__(value)
+        decimal_text = int.__str__(normalized)
+        if len(decimal_text.lstrip("-")) > _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS:
+            raise ValueError(f"{label} exceeds the configured integer digit limit")
+        return normalized
     if isinstance(value, float):
         return float.__float__(value)
     raise ValueError(f"{label} must be a scalar facet value")
@@ -1308,7 +1372,7 @@ def _normalize_facet_filter_query(query: Any, label: str) -> dict[str, Any]:
     facet_id = copied["facet_id"]
     if not isinstance(facet_id, str):
         raise ValueError(f"{label}.facet_id must be a non-empty string")
-    facet_id = str.__str__(facet_id)
+    facet_id = _normalize_facet_filter_scalar(facet_id, f"{label}.facet_id")
     if not facet_id:
         raise ValueError(f"{label}.facet_id must be a non-empty string")
     copied["facet_id"] = facet_id
@@ -1382,6 +1446,8 @@ def _normalize_facet_filter_string_set(
             raise ValueError(f"{label} exceeds the configured item-count limit")
         if not isinstance(item, str):
             raise ValueError(f"{label} contains a non-string value")
+        if str.__len__(item) > _MAX_FACET_QUERY_SCALAR_CHARS:
+            raise ValueError(f"{label} contains an oversized string")
         canonical = str.__str__(item)
         if not canonical:
             raise ValueError(f"{label} contains an empty string")
@@ -1407,6 +1473,8 @@ def filter_candidates_by_facets(
     as_of_instant = _parse_facet_datetime(resolved_as_of, "as_of")
     if not isinstance(mode, str):
         raise ValueError("mode must be a string")
+    if str.__len__(mode) > 3:
+        raise ValueError("mode is outside the configured length limit")
     mode = str.__str__(mode)
     if mode not in ("all", "any"):
         raise ValueError("mode must be 'all' or 'any'")
@@ -1576,6 +1644,8 @@ def filter_candidates_by_facets(
                 key, item_value = entry, None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string field key")
+            if str.__len__(key) > _MAX_FACET_QUERY_CANDIDATE_KEY_CHARS:
+                raise ValueError(f"{label} contains an oversized field key")
             canonical_key = str.__str__(key)
             if not canonical_key or canonical_key in seen_fields:
                 raise ValueError(f"{label} contains an empty or duplicate canonical field key")
