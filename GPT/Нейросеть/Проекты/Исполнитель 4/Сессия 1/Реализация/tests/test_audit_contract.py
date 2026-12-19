@@ -1342,3 +1342,98 @@ def test_audit_report_validator_revalidates_earlier_builtin_metric_dicts_after_l
         match="report phase metric mapping changed during snapshot",
     ):
         validate_audit_report(report)
+
+
+
+
+def test_audit_report_metric_guard_uses_original_key_identity_without_hostile_equality() -> None:
+    from collections.abc import Mapping
+
+    class HostileMetricName(str):
+        equality_calls = 0
+
+        def __eq__(self, _other):
+            type(self).equality_calls += 1
+            raise AssertionError("caller-defined metric key equality must not run")
+
+        __hash__ = str.__hash__
+
+    earlier_metrics = {"records": 1}
+
+    class LaterMetricMapping(Mapping):
+        def __iter__(self):
+            yield "rows"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            del earlier_metrics["records"]
+            earlier_metrics[HostileMetricName("records")] = 1
+            return 5
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase metric mapping changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts={
+                "events": earlier_metrics,
+                "index_reconciliation": LaterMetricMapping(),
+            },
+        )
+
+    assert HostileMetricName.equality_calls == 0
+
+
+def test_audit_report_validator_metric_guard_uses_original_key_identity_without_hostile_equality() -> None:
+    from collections.abc import Mapping
+
+    class HostileMetricName(str):
+        equality_calls = 0
+
+        def __eq__(self, _other):
+            type(self).equality_calls += 1
+            raise AssertionError("caller-defined metric key equality must not run")
+
+        __hash__ = str.__hash__
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+        phase_counts={
+            "events": {"records": 1},
+            "index_reconciliation": {"rows": 1},
+        },
+    )
+    phase_counters = dict(report["phase_counters"])
+    earlier_metrics = phase_counters["events"]
+
+    class LaterMetricMapping(Mapping):
+        def __iter__(self):
+            yield "rows"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            del earlier_metrics["records"]
+            earlier_metrics[HostileMetricName("records")] = 1
+            return 5
+
+    phase_counters["index_reconciliation"] = LaterMetricMapping()
+    report["phase_counters"] = phase_counters
+
+    with pytest.raises(
+        AuditContractError,
+        match="report phase metric mapping changed during snapshot",
+    ):
+        validate_audit_report(report)
+
+    assert HostileMetricName.equality_calls == 0
