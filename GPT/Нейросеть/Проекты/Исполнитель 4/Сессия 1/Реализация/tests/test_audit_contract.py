@@ -1275,3 +1275,144 @@ def test_audit_report_validator_bounds_inner_metric_mapping_before_lookup() -> N
 
     assert metrics.reads == MAX_AUDIT_METRICS_PER_PHASE + 1
     assert metrics.lookups == 0
+
+
+def test_audit_report_fixed_envelopes_use_bounded_mapping_snapshots() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+        phase_counts={"events": {"event_count": 1}},
+    )
+
+    class HostileFixedMapping(Mapping):
+        def __init__(self, values):
+            self.values = values
+            self.iterations = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return iter(self.values)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return self.values[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not be used")
+
+        def items(self):
+            raise AssertionError("caller Mapping.items must not be used")
+
+    wrapped_profile = HostileFixedMapping(report["audit_profile"])
+    wrapped_coverage = HostileFixedMapping(report["phase_coverage"])
+    wrapped_snapshot = HostileFixedMapping(report["snapshot"])
+    wrapped_report = HostileFixedMapping({
+        **report,
+        "audit_profile": wrapped_profile,
+        "phase_coverage": wrapped_coverage,
+        "snapshot": wrapped_snapshot,
+    })
+
+    validate_audit_report(wrapped_report)
+
+    assert wrapped_report.lookups == 2 * len(report)
+    assert wrapped_profile.lookups == 2 * len(report["audit_profile"])
+    assert wrapped_coverage.lookups == 2 * len(report["phase_coverage"])
+    assert wrapped_snapshot.lookups == 2 * len(report["snapshot"])
+
+
+@pytest.mark.parametrize("target", ["report", "profile", "coverage", "snapshot"])
+def test_audit_report_rejects_unbounded_fixed_envelope_mappings_before_value_lookup(
+    target: str,
+) -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+    )
+    if target == "report":
+        values = report
+        label = "report"
+        field = None
+    elif target == "profile":
+        values = report["audit_profile"]
+        label = "report audit_profile"
+        field = "audit_profile"
+    elif target == "coverage":
+        values = report["phase_coverage"]
+        label = "report phase_coverage"
+        field = "phase_coverage"
+    else:
+        values = report["snapshot"]
+        label = "report snapshot"
+        field = "snapshot"
+
+    class ExcessMapping(Mapping):
+        def __init__(self, backing):
+            self.backing = backing
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for key in self.backing:
+                self.reads += 1
+                yield key
+            self.reads += 1
+            yield "unexpected-extra"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("values must not be read after overflow is proven")
+
+    hostile = ExcessMapping(values)
+    supplied = dict(report)
+    if field is None:
+        supplied = hostile
+    else:
+        supplied[field] = hostile
+
+    with pytest.raises(AuditContractError, match=f"{label} exceeds the configured item-count limit"):
+        validate_audit_report(supplied)
+
+    assert hostile.reads == len(values) + 1
+    assert hostile.lookups == 0
+
+
+def test_audit_report_rejects_hostile_string_subclass_in_fixed_envelope_keys() -> None:
+    from collections.abc import Mapping
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller string hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller string equality override must not run")
+
+        def __ne__(self, other):
+            return False
+
+    class HostileEnvelope(Mapping):
+        def __iter__(self):
+            yield HostileString("format")
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _key):
+            raise AssertionError("hostile envelope values must not be read")
+
+    with pytest.raises(AuditContractError, match="report fields do not match"):
+        validate_audit_report(HostileEnvelope())
