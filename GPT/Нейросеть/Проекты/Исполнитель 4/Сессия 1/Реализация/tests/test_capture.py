@@ -2024,24 +2024,6 @@ def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
         ])
 
 
-@pytest.mark.parametrize(
-    "manifest_raw",
-    [
-        pytest.param(
-            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
-            id="excessive-nesting",
-        ),
-        pytest.param(
-            b'{"value":' + b"9" * 5000 + b"}",
-            id="integer-string-limit",
-        ),
-        pytest.param(
-            b'{"format_version":1,"format_version":1}',
-            id="duplicate-json-key",
-        ),
-    ],
-)
-
 def test_bounded_capture_json_caps_builtin_graph_revalidation_after_callback_growth() -> None:
     import tracemalloc
     from collections.abc import Mapping
