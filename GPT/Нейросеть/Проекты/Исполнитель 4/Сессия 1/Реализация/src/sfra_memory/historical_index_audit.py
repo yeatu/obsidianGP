@@ -622,52 +622,52 @@ def _verify_current_root_anchors(
                 "current candidate catalogue format, version or identity is unsupported or malformed"
             )
         indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+        if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+            raise HistoricalIndexAuditError(
+                "current candidate catalogue does not reference all four family roots"
+            )
+        for family in CATALOGUE_FAMILIES:
+            pointer = indexes.get(family)
+            if not isinstance(pointer, Mapping) or set(pointer) != {
+                "count",
+                "path",
+                "sha256",
+            }:
                 raise HistoricalIndexAuditError(
-                    "current candidate catalogue does not reference all four family roots"
+                    f"current catalogue pointer for {family} is malformed"
                 )
-            for family in CATALOGUE_FAMILIES:
-                pointer = indexes.get(family)
-                if not isinstance(pointer, Mapping) or set(pointer) != {
-                    "count",
-                    "path",
-                    "sha256",
-                }:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} is malformed"
-                    )
-                digest = pointer.get("sha256")
-                path = pointer.get("path")
-                count = pointer.get("count")
-                if (
-                    not isinstance(digest, str)
-                    or not SHA256_REF_RE.fullmatch(digest)
-                    or type(count) is not int
-                    or count < 0
-                ):
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} has an invalid root digest"
-                    )
-                expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
-                if path != expected_prefix + digest.split(":", 1)[1] + ".json":
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} has a non-canonical root path"
-                    )
-                found = connection.execute(
-                    """
-                    SELECT item_count FROM root_files
-                    WHERE category = ? AND digest = ? AND path = ?
-                    """,
-                    (f"catalogue:{family}", digest, path),
-                ).fetchone()
-                if found is None:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root is absent from the retained root inventory"
-                    )
-                if found[0] != count:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root count disagrees with its immutable descriptor"
-                    )
+            digest = pointer.get("sha256")
+            path = pointer.get("path")
+            count = pointer.get("count")
+            if (
+                not isinstance(digest, str)
+                or not SHA256_REF_RE.fullmatch(digest)
+                or type(count) is not int
+                or count < 0
+            ):
+                raise HistoricalIndexAuditError(
+                    f"current catalogue pointer for {family} has an invalid root digest"
+                )
+            expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            if path != expected_prefix + digest.split(":", 1)[1] + ".json":
+                raise HistoricalIndexAuditError(
+                    f"current catalogue pointer for {family} has a non-canonical root path"
+                )
+            found = connection.execute(
+                """
+                SELECT item_count FROM root_files
+                WHERE category = ? AND digest = ? AND path = ?
+                """,
+                (f"catalogue:{family}", digest, path),
+            ).fetchone()
+            if found is None:
+                raise HistoricalIndexAuditError(
+                    f"current catalogue {family} root is absent from the retained root inventory"
+                )
+            if found[0] != count:
+                raise HistoricalIndexAuditError(
+                    f"current catalogue {family} root count disagrees with its immutable descriptor"
+                )
 
     event_head_raw = _read_exact(
         port,
