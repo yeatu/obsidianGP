@@ -544,6 +544,127 @@ def test_manifest_verifier_revalidates_public_dataclass_metadata_before_reads(
         )
 
 
+def test_manifest_verifier_snapshots_base_slots_before_reader_callbacks() -> None:
+    import hashlib
+
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"immutable-payload"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    original_part = parsed.parts[0]
+
+    class HostilePart(PayloadChunkManifestPart):
+        def __getattribute__(self, name):
+            if name in {"path", "sha256", "byte_size", "path_scheme"}:
+                raise AssertionError("caller part attribute override must not run")
+            return super().__getattribute__(name)
+
+    class HostileParts(tuple):
+        def __iter__(self):
+            raise AssertionError("caller parts tuple iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("caller parts tuple length override must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller parts tuple indexing override must not run")
+
+    class HostileManifest(type(parsed)):
+        def __getattribute__(self, name):
+            if name in {
+                "version", "namespace", "media_type", "sha256",
+                "byte_size", "parts",
+            }:
+                raise AssertionError("caller manifest attribute override must not run")
+            return super().__getattribute__(name)
+
+    hostile_part = HostilePart(
+        path=original_part.path,
+        sha256=original_part.sha256,
+        byte_size=original_part.byte_size,
+        path_scheme=original_part.path_scheme,
+    )
+    hostile_parts = HostileParts((hostile_part,))
+    hostile_manifest = HostileManifest(
+        version=parsed.version,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=hostile_parts,
+    )
+
+    observed_reader: list[tuple[type, str, str, int]] = []
+    observed_callback: list[tuple[type, str, str, int]] = []
+
+    def read_part(part: PayloadChunkManifestPart) -> bytes | None:
+        observed_reader.append((type(part), part.path, part.sha256, part.byte_size))
+        assert type(part) is PayloadChunkManifestPart
+        # The callback can mutate the caller-owned subclass after validation
+        # has captured base slots. The verifier must continue using its tuple.
+        object.__setattr__(hostile_part, "sha256", digest("ff"))
+        object.__setattr__(hostile_part, "byte_size", 1)
+        object.__setattr__(hostile_manifest, "sha256", digest("aa"))
+        object.__setattr__(hostile_manifest, "byte_size", 1)
+        object.__setattr__(hostile_manifest, "namespace", "interactions")
+        object.__setattr__(hostile_manifest, "parts", ())
+        return content_by_path[part.path]
+
+    def on_verified(part: PayloadChunkManifestPart, chunk: bytes) -> None:
+        observed_callback.append((type(part), part.path, part.sha256, part.byte_size))
+        assert chunk == b"immutable-payload"
+        # Mutating a descriptor supplied to this callback must not change the
+        # verifier's internal metadata or aggregate result.
+        object.__setattr__(part, "sha256", digest("aa"))
+        object.__setattr__(part, "byte_size", 2)
+
+    result = verify_payload_chunk_manifest(
+        hostile_manifest,
+        read_part=read_part,
+        on_verified_part=on_verified,
+    )
+
+    expected_digest = "sha256:" + hashlib.sha256(b"immutable-payload").hexdigest()
+    expected = (
+        PayloadChunkManifestPart,
+        original_part.path,
+        original_part.sha256,
+        original_part.byte_size,
+    )
+    assert observed_reader == [expected]
+    assert observed_callback == [expected]
+    assert result.sha256 == expected_digest
+    assert result.byte_size == len(b"immutable-payload")
+    assert result.verified_parts == 1
+    assert hostile_part.sha256 == digest("ff")
+    assert hostile_part.byte_size == 1
+    assert hostile_manifest.sha256 == digest("aa")
+    assert hostile_manifest.byte_size == 1
+    assert hostile_manifest.namespace == "interactions"
+    assert hostile_manifest.parts == ()
+
+
+def test_manifest_verifier_accepts_hostile_bytes_subclass_without_length_hook() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined bytes length override must not run")
+
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"payload"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    supplied = HostileBytes(b"payload")
+
+    result = verify_payload_chunk_manifest(
+        parsed,
+        read_part=lambda _part: supplied,
+    )
+
+    assert result.byte_size == len(b"payload")
+    assert result.sha256 == raw["sha256"]
+    assert result.verified_parts == 1
+
+
 def test_manifest_verifier_reuses_validated_parts_without_round_trip_parse(monkeypatch) -> None:
     raw, content_by_path = _payload_manifest_with_bytes([
         ("interactions", FLAT_SHA256_V1, b"first chunk"),
