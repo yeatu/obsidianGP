@@ -1209,21 +1209,26 @@ def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback(
         first["body"]["entity"]["entity_id"]: first,
         second_id: second,
     }
-    replacement = dict(second)
+    class MutatingRecord(Mapping):
+        def __init__(self) -> None:
+            self.mutated = False
 
-    class Mutator(Mapping):
         def __iter__(self):
-            yield "trigger"
+            return iter(first)
 
         def __len__(self):
-            return 1
+            return len(first)
 
         def __getitem__(self, key):
-            entities[second_id] = replacement
-            return "captured"
+            if not self.mutated:
+                self.mutated = True
+                second["body"]["entity"]["preferred_label"] = "Second Person Mutated"
+            return first[key]
 
-    first["body"]["metadata"] = Mutator()
-    first["record_id"] = logical_record_id(first, "record_id")
+    # The record itself remains valid JSON. The callback runs while its outer
+    # Mapping is copied and mutates a sibling builtin entity that was captured
+    # earlier by the recursive graph snapshot.
+    entities[first["body"]["entity"]["entity_id"]] = MutatingRecord()
 
     with pytest.raises(
         EntityRegistryValidationError,
