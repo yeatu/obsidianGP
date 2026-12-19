@@ -1491,8 +1491,10 @@ def filter_candidates_by_facets(
             iterator = iter(dict.items(candidate) if is_builtin_dict else candidate)
         except Exception:
             raise ValueError(f"{label} mapping could not be enumerated safely") from None
-        snapshot: dict[str, Any] = {}
+        seen_fields: set[str] = set()
         member_count = 0
+        has_facet_assignments = False
+        raw: Any = []
         while True:
             try:
                 entry = next(iterator)
@@ -1510,16 +1512,19 @@ def filter_candidates_by_facets(
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string field key")
             canonical_key = str.__str__(key)
-            if not canonical_key or canonical_key in snapshot:
+            if not canonical_key or canonical_key in seen_fields:
                 raise ValueError(f"{label} contains an empty or duplicate canonical field key")
-            if not is_builtin_dict:
-                try:
-                    item_value = candidate[canonical_key]
-                except Exception:
-                    raise ValueError(f"{label} mapping lookup failed safely") from None
-            snapshot[canonical_key] = item_value
+            seen_fields.add(canonical_key)
+            if canonical_key == "facet_assignments":
+                has_facet_assignments = True
+                if is_builtin_dict:
+                    raw = item_value
 
-        raw = snapshot.get("facet_assignments", [])
+        if has_facet_assignments and not is_builtin_dict:
+            try:
+                raw = candidate["facet_assignments"]
+            except Exception:
+                raise ValueError(f"{label} mapping lookup failed safely") from None
         if not isinstance(raw, list):
             raise ValueError("candidate facet_assignments must be a list")
         try:
