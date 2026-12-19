@@ -1579,32 +1579,25 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
 
 
 @pytest.mark.parametrize("kind", ["ordered", "membership"])
-def test_fanout_two_incremental_and_bulk_trees_validate_with_balanced_unary_nodes(
+def test_fanout_two_incremental_and_bulk_writers_reject_unsupported_order(
     kind: str,
 ) -> None:
     values = sorted(digest_for(number) for number in range(5))
-    if kind == "ordered":
-        incremental = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
-        for digest in values:
-            incremental.append(digest)
-        bulk_items = [(sequence, digest) for sequence, digest in enumerate(values)]
-    else:
-        incremental = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
-        for digest in values:
-            incremental.insert(digest, digest)
-        bulk_items = [(digest, digest) for digest in values]
-
-    # fanout=2 necessarily creates a one-child non-root internal branch when
-    # a three-child node splits. The tree remains balanced because all leaves
-    # retain the same depth; larger fanouts require ceil(fanout / 2) children.
-    incremental.validate()
-    bulk = PersistentBPlusTree.bulk_load(
-        kind,
-        bulk_items,
-        leaf_capacity=2,
-        fanout=2,
+    bulk_items = (
+        [(sequence, digest) for sequence, digest in enumerate(values)]
+        if kind == "ordered"
+        else [(digest, digest) for digest in values]
     )
-    bulk.validate()
+
+    with pytest.raises(ValueError, match="fanout must be an integer >= 3"):
+        PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
+    with pytest.raises(ValueError, match="fanout must be an integer >= 3"):
+        PersistentBPlusTree.bulk_load(
+            kind,
+            bulk_items,
+            leaf_capacity=2,
+            fanout=2,
+        )
 
 
 def test_catalogue_digest_public_inputs_normalize_hostile_string_subclasses() -> None:
