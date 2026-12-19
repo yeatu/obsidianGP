@@ -8,6 +8,7 @@ a phase that was not requested.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -867,6 +868,30 @@ def _snapshot_report_phase_counters(
     return normalized
 
 
+def _snapshot_audit_report_scalar(value: Any, *, label: str) -> Any:
+    """Normalize bounded report scalar values before validation comparisons."""
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        if str.__len__(value) > 512:
+            raise AuditContractError(f"{label} exceeds the configured scalar length limit")
+        return str.__str__(value)
+    if isinstance(value, int):
+        if int.bit_length(value) > 64:
+            raise AuditContractError(f"{label} exceeds the configured integer range")
+        return int.__int__(value)
+    if isinstance(value, float):
+        normalized = float.__float__(value)
+        if not math.isfinite(normalized):
+            raise AuditContractError(f"{label} must be a finite JSON number")
+        return normalized
+    if isinstance(value, Mapping) or type(value) is list:
+        # Nested objects/arrays are snapshotted by their schema-specific
+        # envelope helpers after this mapping's key/value inventory is fixed.
+        return value
+    raise AuditContractError(f"{label} contains a non-JSON scalar value")
+
+
 def _snapshot_audit_report_mapping(
     value: object,
     *,
@@ -897,7 +922,13 @@ def _snapshot_audit_report_mapping(
         entries = tuple(dict.items(value))
         if expected_size != len(keys) or len(entries) != len(keys):
             raise AuditContractError(f"{label} changed during snapshot")
-        copied = {key: item for key, item in entries}
+        copied = {
+            key: _snapshot_audit_report_scalar(
+                item,
+                label=f"{label}.{key}",
+            )
+            for key, item in entries
+        }
         mapping_guards.append(("dict", value, entries, allowed_keys))
         return copied
 
@@ -907,7 +938,10 @@ def _snapshot_audit_report_mapping(
         for key in keys:
             item = value[key]
             entries_list.append((key, item))
-            copied[key] = item
+            copied[key] = _snapshot_audit_report_scalar(
+                item,
+                label=f"{label}.{key}",
+            )
     except Exception:
         raise AuditContractError(f"{label} could not be snapshotted safely") from None
     mapping_guards.append(("mapping", value, tuple(entries_list), allowed_keys))
