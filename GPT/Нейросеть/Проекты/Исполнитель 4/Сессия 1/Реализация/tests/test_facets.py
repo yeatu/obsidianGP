@@ -830,7 +830,7 @@ def test_filter_rejects_assignment_from_another_taxonomy_version():
             "facet_id": "subject",
             "value": "person",
             "state": "confirmed",
-            "taxonomy": {"taxonomy_id": "demo", "version": 0},
+            "taxonomy": {"taxonomy_id": "demo", "version": 2},
         }],
     }]
     selected = filter_candidates_by_facets(
