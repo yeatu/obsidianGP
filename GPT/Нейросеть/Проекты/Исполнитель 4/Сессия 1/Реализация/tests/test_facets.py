@@ -1919,3 +1919,422 @@ def test_proposed_assignment_continuation_requires_explicit_capability() -> None
             taxonomy(),
             allow_proposal_continuation=1,  # type: ignore[arg-type]
         )
+
+
+def test_facet_filter_bounds_candidate_iterable_with_one_item_lookahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_CANDIDATES", 2)
+
+    class Candidates:
+        def __init__(self) -> None:
+            self.read = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.read += 1
+            if self.read > 3:
+                raise StopIteration
+            return {"id": self.read, "facet_assignments": []}
+
+        def __len__(self):
+            raise AssertionError("candidate __len__ must not be called")
+
+    supplied = Candidates()
+    with pytest.raises(ValueError, match="candidates exceeds the configured item-count limit"):
+        filter_candidates_by_facets(supplied, [])
+    assert supplied.read == 3
+
+
+def test_facet_filter_bounds_total_assignment_snapshot_before_next_mapping_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_EFFECTIVE_FACET_ASSIGNMENTS", 1)
+
+    class CountedAssignment(Mapping):
+        def __init__(self, value):
+            self.value = value
+            self.iterated = False
+            self.lookups = []
+
+        def __iter__(self):
+            self.iterated = True
+            return iter(self.value)
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment __len__ must not run")
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            return self.value[key]
+
+    first = CountedAssignment(assignment(state="confirmed"))
+    second = CountedAssignment(assignment(state="confirmed"))
+    candidates = [
+        {"id": "first", "facet_assignments": [first]},
+        {"id": "second", "facet_assignments": [second]},
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="facet query exceeds the configured total assignment-count limit",
+    ):
+        filter_candidates_by_facets(candidates, [])
+
+    assert first.iterated is True
+    assert second.iterated is False
+    assert second.lookups == []
+
+
+def test_facet_filter_rejects_non_mapping_assignment_items_instead_of_skipping() -> None:
+    candidate = {
+        "id": "malformed-assignments",
+        "facet_assignments": [assignment(state="confirmed"), "not-an-assignment"],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments must contain mapping objects",
+    ):
+        filter_candidates_by_facets([candidate], [])
+
+
+def test_facet_filter_bypasses_candidate_dict_get_override() -> None:
+    candidate_assignment = assignment(state="confirmed")
+
+    class HostileCandidate(dict):
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined candidate get must not run")
+
+    candidate = HostileCandidate({
+        "id": "builtin-candidate-lookup",
+        "facet_assignments": [candidate_assignment],
+    })
+    result = filter_candidates_by_facets([candidate], [])
+    assert len(result) == 1
+    assert result[0] is candidate
+
+
+def test_facet_filter_reads_custom_candidate_with_builtin_field_key() -> None:
+    from collections.abc import Mapping
+
+    candidate_assignment = assignment(state="confirmed")
+
+    class CandidateMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = []
+
+        def __iter__(self):
+            yield "id"
+            yield "facet_assignments"
+            yield "unused"
+
+        def __len__(self):
+            raise AssertionError("caller-defined candidate __len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            if key == "facet_assignments":
+                return [candidate_assignment]
+            raise AssertionError("unused candidate fields must not be retrieved")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined candidate get must not run")
+
+    candidate = CandidateMapping()
+    result = filter_candidates_by_facets([candidate], [])
+    assert len(result) == 1
+    assert result[0] is candidate
+    assert candidate.lookups == ["facet_assignments"]
+
+
+def test_facet_filter_snapshots_assignment_facet_and_value_as_builtin_strings() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined assignment string hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined assignment string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined assignment string inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined assignment stringification must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined assignment string truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment string length must not run")
+
+    candidate_assignment = assignment(
+        state="confirmed",
+        facet_id=HostileString("subject"),
+        value=HostileString("person"),
+    )
+    candidate = {
+        "id": "hostile-assignment-scalars",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=taxonomy(),
+    ) == [candidate]
+
+
+def test_facet_filter_snapshots_custom_assignment_taxonomy_mapping_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+
+    class HostileTaxonomyId(str):
+        def __bool__(self):
+            raise AssertionError("caller-defined taxonomy ID truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy ID length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined taxonomy ID stringification must not run")
+
+    backing = {
+        "taxonomy_id": HostileTaxonomyId("demo"),
+        "version": 1,
+        "taxonomy_sha256": None,
+    }
+
+    class TaxonomyMapping(Mapping):
+        def __iter__(self):
+            yield from backing
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            assert key in backing
+            return backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping get must not run")
+
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["taxonomy"] = TaxonomyMapping()
+    candidate = {
+        "id": "custom-taxonomy-mapping",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=taxonomy(),
+    ) == [candidate]
+
+
+@pytest.mark.parametrize("bad_facet_id", [None, "", 7])
+def test_facet_filter_rejects_missing_or_invalid_assignment_facet_identity(
+    bad_facet_id,
+) -> None:
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["facet_id"] = bad_facet_id
+    candidate = {
+        "id": "invalid-assignment-facet-id",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] field 'facet_id' must be a non-empty string",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject"}],
+            taxonomy=taxonomy(),
+        )
+
+
+def test_facet_filter_snapshots_dict_subclass_candidate_keys_before_lookup() -> None:
+    candidate_assignment = assignment(state="confirmed")
+
+    class HostileFieldKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined candidate key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined candidate key inequality must not run")
+
+    class HostileCandidate(dict):
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined candidate get must not run")
+
+    candidate = HostileCandidate()
+    dict.__setitem__(
+        candidate,
+        HostileFieldKey("facet_assignments"),
+        [candidate_assignment],
+    )
+
+    result = filter_candidates_by_facets([candidate], [])
+    assert len(result) == 1
+    assert result[0] is candidate
+
+
+def test_facet_filter_bounds_custom_candidate_mapping_fields_before_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_CANDIDATE_FIELDS", 2)
+
+    class OversizedCandidate(Mapping):
+        def __init__(self) -> None:
+            self.iterated = []
+            self.looked_up = []
+
+        def __iter__(self):
+            for index in range(10):
+                key = f"field-{index}"
+                self.iterated.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.looked_up.append(key)
+            return "synthetic"
+
+    candidate = OversizedCandidate()
+    with pytest.raises(
+        ValueError,
+        match="candidates\\[0\\] exceeds the configured field-count limit",
+    ):
+        filter_candidates_by_facets([candidate], [])
+
+    assert candidate.iterated == ["field-0", "field-1", "field-2"]
+    assert candidate.looked_up == []
+
+
+def test_facet_filter_rejects_duplicate_canonical_candidate_field_keys_before_lookup() -> None:
+    from collections.abc import Mapping
+
+    class AliasKey(str):
+        def __eq__(self, other):
+            raise AssertionError("caller-defined candidate key equality must not run")
+
+        __hash__ = str.__hash__
+
+    class DuplicateCandidate(Mapping):
+        def __init__(self) -> None:
+            self.lookups = []
+
+        def __iter__(self):
+            yield AliasKey("facet_assignments")
+            yield "facet_assignments"
+
+        def __len__(self):
+            raise AssertionError("caller-defined candidate length must not run")
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            raise AssertionError("duplicate candidate fields must be rejected before lookup")
+
+    candidate = DuplicateCandidate()
+    with pytest.raises(
+        ValueError,
+        match="candidates\\[0\\] contains an empty or duplicate canonical field key",
+    ):
+        filter_candidates_by_facets([candidate], [])
+    assert candidate.lookups == []
+
+@pytest.mark.parametrize("sequence_kind", ["list", "tuple", "custom"])
+def test_effective_facet_assignments_guards_later_dicts_before_custom_mapping_reads(
+    sequence_kind: str,
+) -> None:
+    from collections.abc import Mapping, Sequence
+    from sfra_memory.facet_engine import _snapshot_effective_facet_assignments
+
+    later_assignment = assignment(state="confirmed")
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "probe"
+
+        def __getitem__(self, key):
+            assert key == "probe"
+            later_assignment["state"] = "rejected"
+            return "captured"
+
+    first = MutatingMapping()
+    supplied_items = (first, later_assignment)
+    if sequence_kind == "list":
+        supplied = list(supplied_items)
+    elif sequence_kind == "tuple":
+        supplied = supplied_items
+    else:
+        class SinglePassSequence(Sequence):
+            def __len__(self):
+                raise AssertionError("custom Sequence.__len__ must not run")
+
+            def __getitem__(self, index):
+                if index >= len(supplied_items):
+                    raise IndexError
+                return supplied_items[index]
+
+            def __iter__(self):
+                return iter(supplied_items)
+
+        supplied = SinglePassSequence()
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[1\\] mapping changed during snapshot",
+    ):
+        _snapshot_effective_facet_assignments(supplied)
+
+
+def test_effective_facet_assignments_guards_builtin_dict_before_next_custom_sequence_step() -> None:
+    from collections.abc import Sequence
+    from sfra_memory.facet_engine import _snapshot_effective_facet_assignments
+
+    first = assignment(state="confirmed")
+    second = assignment(state="confirmed")
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not run")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return first
+            if index == 1:
+                return second
+            raise IndexError
+
+        def __iter__(self):
+            yield first
+            # This code runs when the caller requests the next iterator item.
+            first["state"] = "rejected"
+            yield second
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] mapping changed during snapshot",
+    ):
+        _snapshot_effective_facet_assignments(MutatingSequence())

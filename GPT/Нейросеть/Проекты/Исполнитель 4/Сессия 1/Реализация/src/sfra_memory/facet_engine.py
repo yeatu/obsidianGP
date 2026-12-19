@@ -857,7 +857,7 @@ _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
-    "assignment_id", "supersedes", "state", "valid_from", "valid_until",
+    "assignment_id", "supersedes", "state", "facet_id", "valid_from", "valid_until",
 })
 
 
@@ -912,10 +912,45 @@ def _snapshot_effective_facet_assignment(
             except Exception:
                 raise ValueError(f"{label} mapping lookup failed safely") from None
         if canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS:
-            if item_value is not None and not isinstance(item_value, str):
+            if canonical_key == "facet_id":
+                if not isinstance(item_value, str):
+                    raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+            elif item_value is not None and not isinstance(item_value, str):
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
             if isinstance(item_value, str):
                 item_value = str.__str__(item_value)
+            if canonical_key == "facet_id" and not item_value:
+                raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+        elif canonical_key == "value":
+            item_value = _normalize_facet_filter_value(
+                item_value,
+                f"{label}.value",
+            )
+        elif canonical_key == "taxonomy":
+            if not isinstance(item_value, Mapping):
+                raise ValueError(f"{label}.taxonomy must be an object")
+            item_value = _copy_facet_filter_mapping(
+                item_value,
+                label=f"{label}.taxonomy",
+                allowed_keys=frozenset({"taxonomy_id", "version", "taxonomy_sha256"}),
+                required_keys=frozenset({"taxonomy_id", "version"}),
+            )
+            taxonomy_id = item_value["taxonomy_id"]
+            version = item_value["version"]
+            if not isinstance(taxonomy_id, str):
+                raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
+            taxonomy_id = str.__str__(taxonomy_id)
+            if not taxonomy_id:
+                raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
+            if type(version) is not int:
+                raise ValueError(f"{label}.taxonomy.version must be an integer")
+            item_value["taxonomy_id"] = taxonomy_id
+            if "taxonomy_sha256" in item_value:
+                digest = item_value["taxonomy_sha256"]
+                if digest is not None and not isinstance(digest, str):
+                    raise ValueError(f"{label}.taxonomy.taxonomy_sha256 must be a string or null")
+                if isinstance(digest, str):
+                    item_value["taxonomy_sha256"] = str.__str__(digest)
         copied[canonical_key] = item_value
 
     guard = (
@@ -939,13 +974,26 @@ def _snapshot_effective_facet_assignments(
     snapshot: list[Mapping[str, Any]] = []
     mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
 
+    def preserve_builtin_mapping_guard(item: Any, index: int) -> None:
+        if not isinstance(item, dict):
+            return
+        label = f"facet assignments[{index}]"
+        if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+            raise ValueError(f"{label} exceeds the configured field-count limit")
+        mapping_guards.append((item, tuple(dict.items(item)), index))
+
+    def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
+        # Capture every builtin assignment dict before reading any custom
+        # Mapping field. An earlier custom Mapping can execute caller code and
+        # mutate a later assignment dict before its own normalizer begins.
+        for index, item in enumerate(items):
+            preserve_builtin_mapping_guard(item, index)
+
     def snapshot_item(item: Any, index: int) -> None:
         if not isinstance(item, Mapping):
             raise ValueError("facet assignments must contain mapping objects")
-        normalized, guard = _snapshot_effective_facet_assignment(item, index)
+        normalized, _guard = _snapshot_effective_facet_assignment(item, index)
         snapshot.append(normalized)
-        if guard is not None:
-            mapping_guards.append(guard)
 
     def verify_mapping_guards() -> None:
         # A later custom Mapping lookup can mutate an earlier assignment dict
@@ -988,8 +1036,9 @@ def _snapshot_effective_facet_assignments(
             for index in range(size):
                 if list.__len__(assignments) != size:
                     raise ValueError("facet assignments sequence changed during snapshot")
-                item = list.__getitem__(assignments, index)
-                original_items.append(item)
+                original_items.append(list.__getitem__(assignments, index))
+            preserve_builtin_mapping_guards(original_items)
+            for index, item in enumerate(original_items):
                 snapshot_item(item, index)
             if (
                 list.__len__(assignments) != size
@@ -1015,8 +1064,13 @@ def _snapshot_effective_facet_assignments(
             size = tuple.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
                 raise ValueError("facet assignments exceed the configured item-count limit")
-            for index in range(size):
-                snapshot_item(tuple.__getitem__(assignments, index), index)
+            original_items = [
+                tuple.__getitem__(assignments, index)
+                for index in range(size)
+            ]
+            preserve_builtin_mapping_guards(original_items)
+            for index, item in enumerate(original_items):
+                snapshot_item(item, index)
             verify_mapping_guards()
         except ValueError:
             raise
@@ -1031,6 +1085,7 @@ def _snapshot_effective_facet_assignments(
     except Exception:
         raise ValueError("facet assignments could not be enumerated safely") from None
 
+    original_items: list[Any] = []
     while True:
         try:
             item = next(iterator)
@@ -1039,9 +1094,15 @@ def _snapshot_effective_facet_assignments(
         except Exception:
             raise ValueError("facet assignments could not be enumerated safely") from None
 
-        if len(snapshot) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+        if len(original_items) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
-        snapshot_item(item, len(snapshot))
+        original_items.append(item)
+        # Capture immediately, before the next custom Sequence iterator step
+        # can mutate a previously yielded builtin assignment dictionary.
+        preserve_builtin_mapping_guard(item, len(original_items) - 1)
+
+    for index, item in enumerate(original_items):
+        snapshot_item(item, index)
     verify_mapping_guards()
     return snapshot
 
@@ -1129,6 +1190,8 @@ def effective_facet_assignments(
 
 
 _MAX_FACET_QUERY_FILTERS = 128
+_MAX_FACET_QUERY_CANDIDATES = 5_000
+_MAX_FACET_QUERY_CANDIDATE_FIELDS = 64
 
 
 def _copy_facet_filter_mapping(
@@ -1448,12 +1511,94 @@ def filter_candidates_by_facets(
             for item in assignments
         )
 
-    selected: list[Mapping[str, Any]] = []
-    for candidate in candidates:
-        raw = candidate.get("facet_assignments", [])
+    def candidate_assignments(candidate: Any, index: int, remaining: int) -> list[Mapping[str, Any]]:
+        label = f"candidates[{index}]"
+        if not isinstance(candidate, Mapping):
+            raise ValueError(f"{label} must be an object")
+        is_builtin_dict = isinstance(candidate, dict)
+        try:
+            iterator = iter(dict.items(candidate) if is_builtin_dict else candidate)
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
+        seen_fields: set[str] = set()
+        member_count = 0
+        has_facet_assignments = False
+        raw: Any = []
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise ValueError(f"{label} mapping could not be enumerated safely") from None
+            if member_count >= _MAX_FACET_QUERY_CANDIDATE_FIELDS:
+                raise ValueError(f"{label} exceeds the configured field-count limit")
+            member_count += 1
+            if is_builtin_dict:
+                key, item_value = entry
+            else:
+                key, item_value = entry, None
+            if not isinstance(key, str):
+                raise ValueError(f"{label} contains a non-string field key")
+            canonical_key = str.__str__(key)
+            if not canonical_key or canonical_key in seen_fields:
+                raise ValueError(f"{label} contains an empty or duplicate canonical field key")
+            seen_fields.add(canonical_key)
+            if canonical_key == "facet_assignments":
+                has_facet_assignments = True
+                if is_builtin_dict:
+                    raw = item_value
+
+        if has_facet_assignments and not is_builtin_dict:
+            try:
+                raw = candidate["facet_assignments"]
+            except Exception:
+                raise ValueError(f"{label} mapping lookup failed safely") from None
         if not isinstance(raw, list):
             raise ValueError("candidate facet_assignments must be a list")
-        assignments = [item for item in raw if isinstance(item, Mapping)]
+        try:
+            raw_count = list.__len__(raw)
+        except Exception:
+            raise ValueError(
+                f"candidates[{index}] facet_assignments could not be counted safely"
+            ) from None
+        if raw_count > remaining:
+            raise ValueError(
+                "facet query exceeds the configured total assignment-count limit"
+            )
+        return _snapshot_effective_facet_assignments(raw)
+
+    if (
+        isinstance(candidates, (str, bytes, bytearray))
+        or not isinstance(candidates, Iterable)
+    ):
+        raise ValueError("candidates must be an iterable of objects")
+    try:
+        candidate_iterator = iter(candidates)
+    except Exception:
+        raise ValueError("candidates could not be enumerated safely") from None
+
+    selected: list[Mapping[str, Any]] = []
+    candidate_count = 0
+    assignment_count = 0
+    while True:
+        try:
+            candidate = next(candidate_iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError("candidates could not be enumerated safely") from None
+
+        if candidate_count >= _MAX_FACET_QUERY_CANDIDATES:
+            raise ValueError("candidates exceeds the configured item-count limit")
+        candidate_index = candidate_count
+        candidate_count += 1
+        assignments = candidate_assignments(
+            candidate,
+            candidate_index,
+            _MAX_EFFECTIVE_FACET_ASSIGNMENTS - assignment_count,
+        )
+        assignment_count += len(assignments)
         checks = [matches(assignments, item) for item in required]
         include = all(checks) if mode == "all" else (any(checks) if checks else True)
         if not required:
