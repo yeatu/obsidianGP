@@ -371,6 +371,37 @@ def _copy_bounded_json_value(
             raise ValueError(f"{label} exceeds the configured JSON UTF-8 byte limit")
         lower_bound_bytes += amount
 
+    def mapping_matches_snapshot(
+        original: dict[Any, Any],
+        expected_entries: list[tuple[Any, Any]],
+    ) -> bool:
+        """Compare a dict snapshot without enumerating beyond its bounded size."""
+        expected_count = len(expected_entries)
+        if dict.__len__(original) != expected_count:
+            return False
+        current_by_identity: dict[int, tuple[Any, Any]] = {}
+        try:
+            iterator = iter(dict.items(original))
+            while True:
+                try:
+                    key, child = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_by_identity) >= expected_count:
+                    return False
+                current_by_identity[id(key)] = (key, child)
+        except RuntimeError:
+            # CPython invalidates dict iterators when its size changes.
+            return False
+        if dict.__len__(original) != expected_count or len(current_by_identity) != expected_count:
+            return False
+        return all(
+            id(key) in current_by_identity
+            and current_by_identity[id(key)][0] is key
+            and current_by_identity[id(key)][1] is child
+            for key, child in expected_entries
+        )
+
     def copy_item(item: Any, depth: int) -> Any:
         nonlocal item_count, content_bytes
         if depth > _MAX_WRITE_JSON_DEPTH:
@@ -458,24 +489,10 @@ def _copy_bounded_json_value(
                     copied[canonical_key] = copy_item(child, depth + 1)
                     member_index += 1
 
-                if is_builtin_dict:
-                    current_by_identity = {
-                        id(key): (key, child)
-                        for key, child in dict.items(item)
-                    }
-                    if (
-                        dict.__len__(item) != len(expected_entries)
-                        or len(current_by_identity) != len(expected_entries)
-                        or any(
-                            id(key) not in current_by_identity
-                            or current_by_identity[id(key)][0] is not key
-                            or current_by_identity[id(key)][1] is not child
-                            for key, child in expected_entries
-                        )
-                    ):
-                        raise ValueError(
-                            f"{label} mapping changed during JSON normalization"
-                        )
+                if is_builtin_dict and not mapping_matches_snapshot(item, expected_entries):
+                    raise ValueError(
+                        f"{label} mapping changed during JSON normalization"
+                    )
                     container_snapshots.append(("mapping", item, expected_entries))
             finally:
                 active.remove(identity)
@@ -546,20 +563,7 @@ def _copy_bounded_json_value(
         for container_kind, original, expected in container_snapshots:
             if container_kind == "mapping":
                 expected_entries = expected
-                current_by_identity = {
-                    id(key): (key, child)
-                    for key, child in dict.items(original)
-                }
-                if (
-                    dict.__len__(original) != len(expected_entries)
-                    or len(current_by_identity) != len(expected_entries)
-                    or any(
-                        id(key) not in current_by_identity
-                        or current_by_identity[id(key)][0] is not key
-                        or current_by_identity[id(key)][1] is not child
-                        for key, child in expected_entries
-                    )
-                ):
+                if not mapping_matches_snapshot(original, expected_entries):
                     raise ValueError(
                         f"{label} mapping changed during JSON normalization"
                     )
