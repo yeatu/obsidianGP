@@ -488,10 +488,23 @@ def test_historical_audit_reconciles_current_catalogue_pointer_count():
 
 def test_historical_audit_reconciles_event_ledger_head_count_with_immutable_root():
     port = populated_fixture()
+    event_id = "event-a"
+    event_sha = "sha256:" + "a" * 64
     head = __import__("json").loads(port.files[EVENT_LEDGER_HEAD_PATH])
     head["event_count"] = 1
     head["sequence"] = 1
+    head["event_id_key"] = event_id_key(event_id)
+    head["event_sha256"] = event_sha
     port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = __import__("json").loads(port.files[catalogue_path])
+    catalogue["event_head"] = {
+        "sequence": 1,
+        "event_id": event_id,
+        "event_sha256": event_sha,
+    }
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
 
     with pytest.raises(HistoricalIndexAuditError, match="EventLedger event_count disagrees"):
         audit_historical_index_nodes(port, PINNED_COMMIT)
