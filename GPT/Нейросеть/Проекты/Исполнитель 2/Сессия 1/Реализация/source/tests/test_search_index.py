@@ -1604,3 +1604,27 @@ def test_project_task_open_question_channel_requires_both_task_and_status_intent
 
     assert results(index, "текущий статус") == []
     assert results(index, "как распределены проектные задачи") == []
+
+
+
+def test_open_question_candidate_discovery_is_bounded_before_result_projection(index):
+    index.import_nodes([
+        node(
+            f"open_question_{number:02d}",
+            f"synthetic/open-question-candidates/{number:02d}.md",
+            f"Нужно определить отдельный параметр ритуала номер {number}.",
+            heading=["Открытый вопрос"],
+        )
+        for number in range(12)
+    ])
+
+    query = "Какие задачи проекта имеют текущий статус?"
+    first = index.search(query, limit=200)["results"]
+    second = index.search(query, limit=200)["results"]
+
+    # Twelve active documents produce a nine-row cue-candidate allowance:
+    # max(8, floor(12 / 12) + 8). The Python candidate set must not expand it.
+    assert len(first) == 9
+    assert [item["node_id"] for item in first] == [
+        item["node_id"] for item in second
+    ]
