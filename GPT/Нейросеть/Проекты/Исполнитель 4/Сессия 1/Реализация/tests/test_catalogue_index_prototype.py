@@ -492,38 +492,28 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     assert persisted_pair.ordered.created_nodes == {}
     assert persisted_pair.membership.created_nodes == {}
 
-    # Root hydration is complete. The append should load only the selected
-    # paths, not rebuild or visit the full million-entry indexes.
+    # A persisted root does not carry an authenticated maximum-height field.
+    # A root split therefore needs a full sibling scan before it can safely
+    # publish a deeper root. The immutable inventory has 10,101 nodes per tree,
+    # above the 8,192-node admission ceiling, so this path must fail closed.
     persisted_port.calls.clear()
-    assert persisted_pair.append(next_digest) is True
-    assert len(persisted_pair.ordered.created_nodes) == ordered_split_bound
-    assert len(persisted_pair.membership.created_nodes) == membership_split_bound
-    assert len(persisted_pair.ordered.created_nodes) == 7
-    assert len(persisted_pair.membership.created_nodes) == 7
-    # Root-split admission scans the complete immutable tree once so an
-    # untouched sibling cannot exceed the global height ceiling. The scan is
-    # read-only and bounded by the exact persisted inventory; path-copy writes
-    # must still remain limited to the seven nodes on each affected tree.
-    assert 0 < len(persisted_port.calls) <= len(persisted_files)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="configured structural node bound",
+    ):
+        persisted_pair.append(next_digest)
+    assert persisted_pair.ordered.root == old_ordered_root
+    assert persisted_pair.membership.root == old_membership_root
+    assert persisted_pair.created_nodes == {}
+    assert len(persisted_port.calls) <= (
+        MAX_INDEX_HEIGHT_SCAN_NODE_VISITS + 2 * MAX_INDEX_TREE_HEIGHT + 4
+    )
     assert {commit for commit, _path in persisted_port.calls} == {
         persisted_commit_sha
     }
 
-    persisted_new_root = persisted_pair.root_descriptor()
-    persisted_new_files = dict(persisted_files)
-    persisted_new_files.update(persisted_pair.created_node_paths)
-    reopened_new = CatalogueIndexPair.from_root_descriptor(
-        InMemoryPinnedReadPort(persisted_new_files),
-        "f" * 40,
-        persisted_new_root,
-    )
-    assert reopened_new.ordered.root.count == count + 1
-    assert reopened_new.membership.root.count == count + 1
-    assert reopened_new.ordered.page(count, 1) == [(count, next_digest)]
-    assert reopened_new.membership.get(next_digest) == next_digest
-
-    # The previous exact root remains independently readable and cannot see
-    # the appended digest after a new immutable root has been constructed.
+    # The exact prior persisted root remains independently readable and
+    # cannot contain the digest from the refused append.
     reopened_old = CatalogueIndexPair.from_root_descriptor(
         InMemoryPinnedReadPort(persisted_files),
         persisted_commit_sha,
