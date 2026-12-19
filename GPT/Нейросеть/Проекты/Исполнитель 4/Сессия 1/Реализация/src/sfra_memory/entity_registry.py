@@ -411,10 +411,13 @@ def _snapshot_registry_record_sequence(
     records: Sequence[Mapping[str, Any]],
     *,
     label: str,
+    maximum_bytes: int = _MAX_REGISTRY_INPUT_BYTES,
 ) -> list[dict[str, Any]]:
     """Copy a caller-owned record sequence under aggregate count and byte limits."""
     if not isinstance(records, Sequence) or isinstance(records, (str, bytes, bytearray)):
         raise EntityRegistryValidationError(f"{label} must be a bounded sequence")
+    if type(maximum_bytes) is not int or not 0 <= maximum_bytes <= _MAX_REGISTRY_INPUT_BYTES:
+        raise EntityRegistryValidationError(f"{label} aggregate byte limit is invalid")
     copied: list[dict[str, Any]] = []
     aggregate_bytes = 0
     snapshot_guards: list[tuple[str, Any, Any]] = []
@@ -447,7 +450,7 @@ def _snapshot_registry_record_sequence(
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured record-count limit"
                 )
-            remaining = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+            remaining = maximum_bytes - aggregate_bytes
             if remaining <= 0:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured aggregate JSON byte limit"
@@ -926,6 +929,132 @@ def build_entity_registry(
     return {"entities": latest_entities, "relations": latest_relations}
 
 
+def _snapshot_registry_entity_mapping(
+    entities: Mapping[str, Mapping[str, Any]],
+    *,
+    label: str,
+) -> dict[str, dict[str, Any]]:
+    """Snapshot an entity-ID map and its records under one aggregate bound."""
+    if not isinstance(entities, Mapping):
+        raise EntityRegistryValidationError(f"{label} must be a mapping")
+
+    canonical_keys: list[str] = []
+    seen_keys: set[str] = set()
+    raw_records: list[Any] = []
+    builtin_dict = isinstance(entities, dict)
+    expected_entries: list[tuple[Any, Any]] = []
+
+    try:
+        if builtin_dict:
+            actual_count = dict.__len__(entities)
+            if actual_count > _MAX_ENTITIES:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the entity count limit"
+                )
+            iterator = iter(dict.items(entities))
+        else:
+            iterator = iter(entities)
+
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise EntityRegistryValidationError(
+                    f"{label} could not be enumerated safely"
+                ) from None
+
+            if len(canonical_keys) >= _MAX_ENTITIES:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the entity count limit"
+                )
+            if builtin_dict:
+                key, record = entry
+            else:
+                key, record = entry, None
+            if not isinstance(key, str):
+                raise EntityRegistryValidationError(
+                    f"{label} contains a non-string entity ID key"
+                )
+            if str.__len__(key) > 68:
+                raise EntityRegistryValidationError(
+                    f"{label} contains an invalid entity ID key"
+                )
+            canonical_key = str.__str__(key)
+            if not _ENTITY_ID_RE.fullmatch(canonical_key):
+                raise EntityRegistryValidationError(
+                    f"{label} contains an invalid entity ID key"
+                )
+            if canonical_key in seen_keys:
+                raise EntityRegistryValidationError(
+                    f"{label} contains duplicate entity IDs after normalization"
+                )
+            seen_keys.add(canonical_key)
+            canonical_keys.append(canonical_key)
+            if builtin_dict:
+                raw_records.append(record)
+                expected_entries.append((key, record))
+
+        if not builtin_dict:
+            # Resolve all custom-Mapping values before normalizing any record.
+            # Later __getitem__ callbacks therefore cannot mutate an already
+            # normalized record; the bounded record sequence starts afterward.
+            for canonical_key in canonical_keys:
+                try:
+                    raw_records.append(entities[canonical_key])
+                except Exception:
+                    raise EntityRegistryValidationError(
+                        f"{label} record lookup failed safely"
+                    ) from None
+    except EntityRegistryValidationError:
+        raise
+    except Exception:
+        raise EntityRegistryValidationError(
+            f"{label} could not be enumerated safely"
+        ) from None
+
+    aggregate_bytes = 2
+    for index, key in enumerate(canonical_keys):
+        if index:
+            aggregate_bytes += 1
+        remaining = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+        if remaining <= 0:
+            raise EntityRegistryValidationError(
+                f"{label} exceeds the configured aggregate JSON byte limit"
+            )
+        aggregate_bytes += _registry_json_string_size(key, remaining, label)
+        aggregate_bytes += 1  # colon between the entity ID and its record value
+    remaining_record_bytes = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+    if remaining_record_bytes <= 0:
+        raise EntityRegistryValidationError(
+            f"{label} exceeds the configured aggregate JSON byte limit"
+        )
+
+    normalized_records = _snapshot_registry_record_sequence(
+        raw_records,
+        label=f"{label} records",
+        maximum_bytes=remaining_record_bytes,
+    )
+    if builtin_dict and not _registry_mapping_matches_snapshot(
+        entities,
+        expected_entries,
+    ):
+        raise EntityRegistryValidationError(
+            f"{label} mapping changed during normalization"
+        )
+
+    copied: dict[str, dict[str, Any]] = {}
+    for key, record in zip(canonical_keys, normalized_records):
+        descriptor = validate_entity_record(record)
+        if descriptor["entity_id"] != key:
+            raise EntityRegistryValidationError(
+                f"{label} entity ID key does not match its record identity"
+            )
+        copied[key] = record
+    return copied
+
+
 def alias_candidates(
     entities: Mapping[str, Mapping[str, Any]],
     query: str,
@@ -939,9 +1068,37 @@ def alias_candidates(
     normalized_query = normalize_alias(query)
     if not normalized_query:
         raise EntityRegistryValidationError("entity lookup query is empty")
+
+    def normalize_filter(
+        value: str | None,
+        label: str,
+        maximum_length: int,
+    ) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise EntityRegistryValidationError(f"{label} must be a string")
+        if str.__len__(value) > maximum_length:
+            raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
+        normalized = str.__str__(value)
+        if any(ord(char) < 32 for char in normalized):
+            raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
+        return normalized
+
+    entity_type = normalize_filter(entity_type, "entity type filter", 64)
+    namespace = normalize_filter(namespace, "entity namespace filter", 128)
+    language = normalize_filter(language, "entity alias language filter", 35)
+    scope = normalize_filter(scope, "entity alias scope filter", 256)
+    if language is not None:
+        language = language.lower()
+
+    normalized_entities = _snapshot_registry_entity_mapping(
+        entities,
+        label="Entity Registry alias lookup mapping",
+    )
     selected: list[Mapping[str, Any]] = []
-    for entity_id in sorted(entities):
-        record = entities[entity_id]
+    for entity_id in sorted(normalized_entities):
+        record = normalized_entities[entity_id]
         descriptor = record["body"]["entity"]
         if entity_type is not None and descriptor["entity_type"] != entity_type:
             continue
@@ -958,7 +1115,7 @@ def alias_candidates(
         for value, alias_language, alias_scope in candidates:
             if normalize_alias(value) != normalized_query:
                 continue
-            if language is not None and alias_language not in {"", language.lower()}:
+            if language is not None and alias_language not in {"", language}:
                 continue
             if scope is not None and alias_scope not in {"", scope}:
                 continue
