@@ -876,6 +876,70 @@ def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_p
     assert "cedar_decoy" not in by_id
 
 
+def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections(index):
+    source_path = "synthetic/entities/aylin-profile.md"
+    full_document = (
+        "# Карточка оператора\\n"
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
+        "В записях смены её иногда обозначают как «Лин В.».\\n"
+        "Основная специализация: оптические датчики и контроль дрейфа.\\n"
+    )
+    root = node(
+        "aylin_profile_root",
+        source_path,
+        full_document,
+    )
+    root["node_type"] = "document"
+
+    identity = node(
+        "aylin_identity",
+        source_path,
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
+        "В записях смены её иногда обозначают как «Лин В.».\\n",
+        line=2,
+        heading=["Карточка оператора"],
+    )
+    identity["parent_node_id"] = "aylin_profile_root"
+
+    specialty = node(
+        "aylin_specialty",
+        source_path,
+        "Основная специализация: оптические датчики и контроль дрейфа.\\n",
+        line=4,
+        heading=["Карточка оператора"],
+    )
+    specialty["parent_node_id"] = "aylin_identity"
+
+    noise = [
+        node(
+            f"neutral_{number}",
+            f"synthetic/neutral/{number}.md",
+            f"Нейтральная заметка номер {number} без дополнительных сведений.",
+        )
+        for number in range(40)
+    ]
+    index.import_nodes([root, identity, specialty, *noise])
+
+    found = {item["node_id"] for item in results(index, "Лин В. оптические датчики")}
+
+    assert {"aylin_identity", "aylin_specialty"} <= found
+    assert "aylin_profile_root" not in found
+
+
+def test_document_root_remains_when_no_multi_node_structural_group_qualifies(index):
+    root = node(
+        "single_document_root",
+        "synthetic/notes/single-document.md",
+        "Реформа полномочия доступны в 1944 году.",
+    )
+    root["node_type"] = "document"
+    index.import_nodes([root])
+
+    found = {item["node_id"] for item in results(index, "реформа полномочия 1944")}
+
+    assert found == {"single_document_root"}
+
+
 def test_partial_fallback_groups_root_sections_with_the_same_explicit_heading_path(index):
     launch = node(
         "launch_z9",
