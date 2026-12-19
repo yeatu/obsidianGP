@@ -128,11 +128,47 @@ def _registry_mapping_matches_snapshot(
     )
 
 
+_RegistryMappingSnapshots = list[
+    tuple[dict[Any, Any], list[tuple[Any, Any]]]
+]
+_RegistryListSnapshots = list[tuple[list[Any], list[Any]]]
+_RegistrySnapshotGuards = tuple[
+    _RegistryMappingSnapshots,
+    _RegistryListSnapshots,
+]
+
+
+def _verify_registry_snapshot_guards(
+    mapping_snapshots: _RegistryMappingSnapshots,
+    list_snapshots: _RegistryListSnapshots,
+    *,
+    label: str,
+) -> None:
+    """Verify all captured mutable JSON containers under their original bounds."""
+    for original, expected_entries in mapping_snapshots:
+        if not _registry_mapping_matches_snapshot(original, expected_entries):
+            raise EntityRegistryValidationError(
+                f"{label} mapping changed during normalization"
+            )
+    for original, expected_items in list_snapshots:
+        if (
+            list.__len__(original) != len(expected_items)
+            or any(
+                list.__getitem__(original, index) is not child
+                for index, child in enumerate(expected_items)
+            )
+        ):
+            raise EntityRegistryValidationError(
+                f"{label} array changed during normalization"
+            )
+
+
 def _snapshot_registry_json_value(
     value: Any,
     *,
     label: str,
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+    _snapshot_guards: _RegistrySnapshotGuards | None = None,
 ) -> tuple[Any, int]:
     """Snapshot untrusted JSON-like values into builtin containers/scalars under hard bounds."""
     if type(maximum_bytes) is not int or maximum_bytes < 0:
@@ -344,24 +380,17 @@ def _snapshot_registry_json_value(
 
     try:
         normalized = snapshot(value, 0)
-        # Revalidate every mutable builtin container after the entire recursive
-        # copy. Later custom Mapping callbacks may mutate earlier descendants.
-        for original, expected_entries in mapping_snapshots:
-            if not _registry_mapping_matches_snapshot(original, expected_entries):
-                raise EntityRegistryValidationError(
-                    f"{label} mapping changed during normalization"
-                )
-        for original, expected_items in list_snapshots:
-            if (
-                list.__len__(original) != len(expected_items)
-                or any(
-                    list.__getitem__(original, index) is not child
-                    for index, child in enumerate(expected_items)
-                )
-            ):
-                raise EntityRegistryValidationError(
-                    f"{label} array changed during normalization"
-                )
+        # Revalidate this tree after the complete recursive copy. A caller
+        # may also supply a sequence-wide collector so later records cannot
+        # mutate containers captured from earlier records unnoticed.
+        _verify_registry_snapshot_guards(
+            mapping_snapshots,
+            list_snapshots,
+            label=label,
+        )
+        if _snapshot_guards is not None:
+            _snapshot_guards[0].extend(mapping_snapshots)
+            _snapshot_guards[1].extend(list_snapshots)
     except EntityRegistryValidationError:
         raise
     except Exception:
@@ -374,6 +403,7 @@ def _snapshot_registry_record(
     *,
     label: str,
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+    _snapshot_guards: _RegistrySnapshotGuards | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not isinstance(record, Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
@@ -381,6 +411,7 @@ def _snapshot_registry_record(
         record,
         label=label,
         maximum_bytes=maximum_bytes,
+        _snapshot_guards=_snapshot_guards,
     )
     if type(normalized) is not dict:
         raise EntityRegistryValidationError(f"{label} must be a JSON object")
@@ -397,6 +428,9 @@ def _snapshot_registry_record_sequence(
         raise EntityRegistryValidationError(f"{label} must be a bounded sequence")
     copied: list[dict[str, Any]] = []
     aggregate_bytes = 0
+    # Retain shallow source-container snapshots across all records. A callback
+    # in a later record can mutate a nested builtin container in an earlier one.
+    snapshot_guards: _RegistrySnapshotGuards = ([], [])
     try:
         if isinstance(records, list):
             size = list.__len__(records)
@@ -435,6 +469,7 @@ def _snapshot_registry_record_sequence(
                 item,
                 label=f"{label} record",
                 maximum_bytes=min(_MAX_REGISTRY_RECORD_BYTES, remaining),
+                _snapshot_guards=snapshot_guards,
             )
             aggregate_bytes += byte_size
             copied.append(normalized)
@@ -449,6 +484,11 @@ def _snapshot_registry_record_sequence(
             raise EntityRegistryValidationError(f"{label} changed during normalization")
         if builtin_kind == "tuple" and tuple.__len__(records) != size:
             raise EntityRegistryValidationError(f"{label} changed during normalization")
+        _verify_registry_snapshot_guards(
+            snapshot_guards[0],
+            snapshot_guards[1],
+            label=label,
+        )
     except EntityRegistryValidationError:
         raise
     except Exception:
