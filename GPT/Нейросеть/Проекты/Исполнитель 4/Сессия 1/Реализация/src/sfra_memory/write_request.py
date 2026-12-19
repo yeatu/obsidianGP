@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -117,10 +119,53 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
     if not resolved.is_file():
         raise MemoryWriteRequestError("inbox input is not a regular file")
-    size = resolved.stat().st_size
-    if size <= 0 or size > max_bytes:
-        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
-    return resolved.read_bytes()
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        descriptor = os.open(resolved, flags)
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be opened safely") from None
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if before.st_size <= 0 or before.st_size > max_bytes:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while total_bytes <= max_bytes:
+            requested = min(64 * 1024, max_bytes + 1 - total_bytes)
+            chunk = os.read(descriptor, requested)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise MemoryWriteRequestError(
+                    "inbox input size is outside the configured limit"
+                )
+
+        after = os.fstat(descriptor)
+        if (
+            total_bytes <= 0
+            or total_bytes != after.st_size
+            or before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise MemoryWriteRequestError("inbox input changed while it was being read")
+        return b"".join(chunks)
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be read safely") from None
+    finally:
+        os.close(descriptor)
 
 
 def _schema() -> dict[str, Any]:
