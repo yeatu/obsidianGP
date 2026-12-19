@@ -379,12 +379,12 @@ def validate_facet_taxonomy_continuity(
     _validate_taxonomy_and_build_index(previous)
     _validate_taxonomy_and_build_index(current)
     if (
-        not isinstance(previous_sha256, str)
+        type(previous_sha256) is not str
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha256)
-        or not isinstance(current_sha256, str)
+        or type(current_sha256) is not str
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_sha256)
         or previous.get("taxonomy_id") != current.get("taxonomy_id")
-        or not isinstance(facet_id, str)
+        or type(facet_id) is not str
         or not facet_id
     ):
         raise FacetValidationError("assignment taxonomy continuity identity is invalid")
@@ -446,6 +446,10 @@ def validate_facet_taxonomy_continuity(
                 "assignment facet removed or changed a value; an owner-reviewed migration/reset is required"
             )
     if new_facet.get("value_type") == "controlled":
+        if type(assignment_value) is not str:
+            raise FacetValidationError(
+                "assignment controlled value must be a builtin string"
+            )
         old_value = next(
             (item for item in old_values if isinstance(item, Mapping) and item.get("value_id") == assignment_value),
             None,
