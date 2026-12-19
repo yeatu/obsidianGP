@@ -943,6 +943,15 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+        elif canonical_key == "value" and isinstance(item_value, (int, float)):
+            # Candidate assignment values enter the read path before optional
+            # value filters are applied. Normalize numeric subclasses and
+            # reject NaN/Infinity here so malformed stored data cannot bypass
+            # validation merely because the query filters by facet_id only.
+            item_value = _normalize_facet_filter_scalar(
+                item_value,
+                f"{label}.value",
+            )
         elif canonical_key == "taxonomy":
             if not isinstance(item_value, Mapping):
                 raise ValueError(f"{label}.taxonomy must be an object")
