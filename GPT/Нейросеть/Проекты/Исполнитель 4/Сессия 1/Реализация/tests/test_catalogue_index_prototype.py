@@ -1764,3 +1764,32 @@ def test_catalogue_index_validation_rejects_single_child_non_root_internal_nodes
         match="index internal fanout is invalid",
     ):
         tree.validate()
+
+
+def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    monkeypatch.setattr(
+        catalogue_module,
+        "MAX_INDEX_HEIGHT_SCAN_NODE_VISITS",
+        3,
+    )
+    values = [digest_for(number) for number in range(1_024)]
+    port, old_ordered, old_membership, old_root = make_persisted_index_port(values)
+    pair = CatalogueIndexPair.from_root_descriptor(port, "d" * 40, old_root)
+    port.calls.clear()
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="configured structural node bound",
+    ):
+        pair.append(digest_for(1_024))
+
+    assert pair.ordered.root == old_ordered.root
+    assert pair.membership.root == old_membership.root
+    assert pair.created_nodes == {}
+    # The insertion path may be loaded before the admission scan starts, but
+    # the complete scan itself cannot fetch an unbounded sibling set.
+    assert len(port.calls) <= 3 + MAX_INDEX_TREE_HEIGHT + 2
