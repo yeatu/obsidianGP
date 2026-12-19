@@ -999,6 +999,70 @@ def test_entity_registry_preflights_oversized_string_subclasses_before_copy() ->
     alias_peak = peak_for(lambda: registry_module.alias_candidates({}, oversized))
     assert alias_peak < 1_000_000
 
+def test_registry_record_snapshot_preflights_later_nested_builtin_mapping_before_callback() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "captured"
+
+    supplied = {
+        "a_callback": MutatingMapping(),
+        "z_nested": nested,
+    }
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        entity_module._snapshot_registry_record(
+            supplied,
+            label="synthetic nested registry snapshot",
+        )
+
+
+def test_registry_record_sequence_preflights_first_record_graph_before_later_callback() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    nested = {"state": "original"}
+
+    class MutatingLaterRecord(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "captured"
+
+    records = [
+        {"nested": nested},
+        MutatingLaterRecord(),
+    ]
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        entity_module._snapshot_registry_record_sequence(
+            records,
+            label="synthetic nested registry sequence",
+        )
+
+
 def test_alias_candidates_snapshots_hostile_entity_mapping_and_filter_strings() -> None:
     from collections.abc import Mapping
     from sfra_memory.entity_registry import alias_candidates, build_entity_registry
