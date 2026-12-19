@@ -31,6 +31,24 @@ _OPEN_QUESTION_CUE_INDEX_TERMS = (
     "проверка",
     "открытый",
 )
+_MAX_OPEN_QUESTION_INTENT_CANDIDATES = 64
+_CLOSED_TASK_STATUS_PATTERNS = (
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\s+(?:полностью\s+)?"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bстатус\s*[:—-]\s*"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\s+"
+        r"(?:задач[а-яё]*|работ[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+)
 _OPEN_QUESTION_CUE_PATTERNS = (
     re.compile(
         r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
@@ -868,6 +886,24 @@ class SFRAIndex:
             candidates: dict[int, dict[str, Any]] = {}
             identity_anchor_selected = [False]
             has_numeric_query = bool(extract_numbers(query))
+            normalized_intent_terms = {
+                self.morphology.normalize_word(term)
+                for term in _non_numeric_query_tokens(query)
+                if term
+            }
+            task_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_TASK_INTENT_TERMS
+            }
+            status_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_STATUS_INTENT_TERMS
+            }
+            is_project_task_status_query = (
+                not has_numeric_query
+                and bool(normalized_intent_terms.intersection(task_intent_lemmas))
+                and bool(normalized_intent_terms.intersection(status_intent_lemmas))
+            )
 
             fts_sql = """SELECT v.*, bm25(node_fts,8.0,2.0,6.0,1.0,6.0,4.0,1.0) AS bm25_rank
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
@@ -1344,34 +1380,34 @@ class SFRAIndex:
             # query's generic task/status vocabulary. This path is only enabled when
             # both task and status intent are explicit, and it admits only known
             # open-question formulations, never generic "need to do" instructions.
-            query_lemmas = {
-                self.morphology.normalize_word(term)
-                for term in _non_numeric_query_tokens(query)
-            }
-            task_intent_lemmas = {
-                self.morphology.normalize_word(term)
-                for term in _OPEN_TASK_INTENT_TERMS
-            }
-            status_intent_lemmas = {
-                self.morphology.normalize_word(term)
-                for term in _OPEN_STATUS_INTENT_TERMS
-            }
-            if (
-                not extract_numbers(query)
-                and query_lemmas.intersection(task_intent_lemmas)
-                and query_lemmas.intersection(status_intent_lemmas)
-            ):
-                open_question_rows: dict[int, sqlite3.Row] = {}
-                for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS:
-                    cue_query = build_morph_fts_query(cue_term, self.morphology)
-                    for cue_row in fetch_fts_rows(cue_query):
-                        open_question_rows.setdefault(
-                            int(cue_row["version_id"]),
-                            cue_row,
-                        )
+            if is_project_task_status_query:
+                cue_queries = list(dict.fromkeys(
+                    cue_query
+                    for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS
+                    if (cue_query := build_morph_fts_query(cue_term, self.morphology))
+                ))
+                cue_match_query = " OR ".join(
+                    f"({cue_query})" for cue_query in cue_queries
+                )
+                active_document_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM documents WHERE state='active'"
+                    ).fetchone()[0]
+                )
+                # At least eight slots keep small projects discoverable; larger
+                # indexes grow slowly and never materialize an unbounded cue set.
+                cue_candidate_limit = min(
+                    _MAX_OPEN_QUESTION_INTENT_CANDIDATES,
+                    max(8, active_document_count // 12 + 8),
+                )
+                open_question_rows = conn.execute(
+                    f"{fts_sql} ORDER BY bm25_rank ASC, "
+                    "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                    (cue_match_query, cue_candidate_limit),
+                ).fetchall() if cue_match_query else []
 
                 matched_open_rows: list[sqlite3.Row] = []
-                for cue_row in open_question_rows.values():
+                for cue_row in open_question_rows:
                     cue_text = " ".join(
                         str(cue_row[field] or "")
                         for field in ("title_original", "heading_original", "raw_text")
@@ -1679,6 +1715,29 @@ class SFRAIndex:
                     candidates[version_id]["reasons"].add("focused_structural_group")
                 for version_id in focused_group_parents:
                     candidates[version_id]["reasons"].add("broad_document_fallback")
+
+            # A task/status query is asking for unresolved work evidence. Do not
+            # let ordinary exact/morphology matches reintroduce a task that is
+            # explicitly marked complete. Keep mixed notes that also contain a
+            # genuine unresolved-design cue, since they may document both history
+            # and an outstanding question.
+            if is_project_task_status_query:
+                for version_id, item in list(candidates.items()):
+                    row = item["row"]
+                    candidate_text = " ".join(
+                        str(row[field] or "")
+                        for field in ("title_original", "heading_original", "raw_text")
+                    )
+                    has_open_question_cue = any(
+                        pattern.search(candidate_text)
+                        for pattern in _OPEN_QUESTION_CUE_PATTERNS
+                    )
+                    has_closed_task_status = any(
+                        pattern.search(candidate_text)
+                        for pattern in _CLOSED_TASK_STATUS_PATTERNS
+                    )
+                    if has_closed_task_status and not has_open_question_cue:
+                        del candidates[version_id]
 
             # Add human-readable tier evidence, while keeping zones/notes neutral.
             query_tokens = tokenize(query)
