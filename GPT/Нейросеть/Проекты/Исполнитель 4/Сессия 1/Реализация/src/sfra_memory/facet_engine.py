@@ -1385,6 +1385,8 @@ def filter_candidates_by_facets(
     mode = str.__str__(mode)
     if mode not in ("all", "any"):
         raise ValueError("mode must be 'all' or 'any'")
+    if type(include_descendants) is not bool:
+        raise ValueError("include_descendants must be a boolean")
     required = _normalize_facet_filter_queries(required, "required facet filters")
     exclude = _normalize_facet_filter_queries(exclude, "excluded facet filters")
     allowed_states = _normalize_facet_filter_string_set(
@@ -1521,6 +1523,7 @@ def filter_candidates_by_facets(
         except Exception:
             raise ValueError(f"{label} mapping could not be enumerated safely") from None
         seen_fields: set[str] = set()
+        expected_entries: list[tuple[Any, Any]] | None = [] if is_builtin_dict else None
         member_count = 0
         has_facet_assignments = False
         raw: Any = []
@@ -1536,6 +1539,8 @@ def filter_candidates_by_facets(
             member_count += 1
             if is_builtin_dict:
                 key, item_value = entry
+                assert expected_entries is not None
+                expected_entries.append((key, item_value))
             else:
                 key, item_value = entry, None
             if not isinstance(key, str):
@@ -1566,7 +1571,40 @@ def filter_candidates_by_facets(
             raise ValueError(
                 "facet query exceeds the configured total assignment-count limit"
             )
-        return _snapshot_effective_facet_assignments(raw)
+        assignments = _snapshot_effective_facet_assignments(raw)
+
+        if expected_entries is not None:
+            # Nested assignment Mappings can execute caller code during the
+            # copy and mutate the containing builtin candidate dict. The
+            # filter must not match using the captured assignment list and
+            # return a candidate whose envelope has since changed.
+            expected_count = len(expected_entries)
+            if dict.__len__(candidate) != expected_count:
+                raise ValueError(f"{label} mapping changed during facet assignment snapshot")
+            current_by_identity: dict[int, tuple[Any, Any]] = {}
+            try:
+                for key, item_value in dict.items(candidate):
+                    if len(current_by_identity) >= expected_count:
+                        raise ValueError(
+                            f"{label} mapping changed during facet assignment snapshot"
+                        )
+                    current_by_identity[id(key)] = (key, item_value)
+            except RuntimeError:
+                raise ValueError(
+                    f"{label} mapping changed during facet assignment snapshot"
+                ) from None
+            if (
+                dict.__len__(candidate) != expected_count
+                or len(current_by_identity) != expected_count
+                or any(
+                    id(key) not in current_by_identity
+                    or current_by_identity[id(key)][0] is not key
+                    or current_by_identity[id(key)][1] is not item_value
+                    for key, item_value in expected_entries
+                )
+            ):
+                raise ValueError(f"{label} mapping changed during facet assignment snapshot")
+        return assignments
 
     if (
         isinstance(candidates, (str, bytes, bytearray))
