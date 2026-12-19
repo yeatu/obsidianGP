@@ -5,7 +5,11 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.entity_registry import entity_id_for, relation_id_for
+from sfra_memory.entity_registry import (
+    EntityRegistryValidationError,
+    entity_id_for,
+    relation_id_for,
+)
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import MemorySchemaError, MemoryStore
 from sfra_memory.github_gitdata import BranchConflict
@@ -217,6 +221,357 @@ def _append(store, record, event_id, target_type):
     )
 
 
+def test_relation_id_uses_builtin_keys_and_values_for_custom_qualifier_mapping() -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("qualifier key hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("qualifier key equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("qualifier key inequality override must not run")
+
+    class HostileValue(str):
+        def __len__(self):
+            raise AssertionError("qualifier value length override must not run")
+
+        def __iter__(self):
+            raise AssertionError("qualifier value iteration override must not run")
+
+    class HostileQualifiers(Mapping):
+        def __init__(self) -> None:
+            self.key = HostileKey("confidence")
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            # Deliberately under-report: the bounded snapshot must count iteration.
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            assert key == "confidence"
+            self.lookups.append(key)
+            return HostileValue("high")
+
+    qualifiers = HostileQualifiers()
+    observed = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        qualifiers,
+    )
+    expected = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        {"confidence": "high"},
+    )
+
+    assert observed == expected
+    assert qualifiers.lookups == ["confidence"]
+    assert type(qualifiers.lookups[0]) is str
+
+
+def test_relation_id_bounds_actual_qualifier_iteration_not_mapping_length(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    monkeypatch.setattr(entity_module, "_MAX_QUALIFIERS", 2)
+
+    class UnderreportedQualifiers(Mapping):
+        def __init__(self) -> None:
+            self.lookups = []
+
+        def __iter__(self):
+            yield "first"
+            yield "second"
+            yield "third"
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            return "synthetic"
+
+    qualifiers = UnderreportedQualifiers()
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="relation qualifiers must be a bounded object",
+    ):
+        relation_id_for(
+            "member_of",
+            "ent:" + "a" * 64,
+            "ent:" + "b" * 64,
+            qualifiers,
+        )
+
+    assert qualifiers.lookups == ["first", "second"]
+
+
+def test_relation_id_normalizes_integer_and_float_subclass_qualifier_values() -> None:
+    from collections.abc import Mapping
+
+    class HostileInteger(int):
+        def __int__(self):
+            raise AssertionError("integer subclass conversion override must not run")
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("float subclass conversion override must not run")
+
+    class NumericQualifiers(Mapping):
+        def __iter__(self):
+            yield "count"
+            yield "weight"
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            if key == "count":
+                return HostileInteger(7)
+            if key == "weight":
+                return HostileFloat(1.25)
+            raise KeyError(key)
+
+    observed = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        NumericQualifiers(),
+    )
+    expected = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        {"count": 7, "weight": 1.25},
+    )
+    assert observed == expected
+
+
+def test_relation_id_normalizes_hostile_endpoint_string_subclasses() -> None:
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("endpoint string length override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("endpoint string equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("endpoint string inequality override must not run")
+
+    source_id = "ent:" + "a" * 64
+    target_id = "ent:" + "b" * 64
+    observed = relation_id_for(
+        HostileText("member_of"),
+        HostileText(source_id),
+        HostileText(target_id),
+        {"confidence": "high"},
+    )
+    expected = relation_id_for(
+        "member_of",
+        source_id,
+        target_id,
+        {"confidence": "high"},
+    )
+    assert observed == expected
+
+
+def test_entity_record_validator_snapshots_hostile_nested_mappings() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import validate_entity_record
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller key hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller key equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller key inequality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileKey(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/hostile-mapping",
+        "Synthetic Mapping Person",
+        [{"value": "Synthetic Alias", "kind": "alternate"}],
+    )
+    entity = dict(record["body"]["entity"])
+    entity["aliases"] = [HostileMapping(dict(entity["aliases"][0]))]
+    body = dict(record["body"])
+    body["entity"] = HostileMapping(entity)
+    hostile_record = HostileMapping({**record, "body": HostileMapping(body)})
+
+    validated = validate_entity_record(hostile_record)
+    assert type(validated) is dict
+    assert type(validated["aliases"][0]) is dict
+    assert validated["entity_id"] == record["body"]["entity"]["entity_id"]
+    assert hostile_record.lookups
+    assert all(type(key) is str for key in hostile_record.lookups)
+
+
+def test_relation_record_validator_snapshots_hostile_qualifier_mappings() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import validate_relation_record
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller key hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller key equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller key inequality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileKey(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    record = _relation_record(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        {"confidence": "high"},
+    )
+    relation = dict(record["body"]["relation"])
+    relation["qualifiers"] = HostileMapping(dict(relation["qualifiers"]))
+    body = dict(record["body"])
+    body["relation"] = HostileMapping(relation)
+    hostile_record = HostileMapping({**record, "body": HostileMapping(body)})
+
+    validated = validate_relation_record(hostile_record)
+    assert type(validated) is dict
+    assert type(validated["qualifiers"]) is dict
+    assert validated["relation_id"] == record["body"]["relation"]["relation_id"]
+    assert hostile_record.lookups
+    assert all(type(key) is str for key in hostile_record.lookups)
+
+
+def test_entity_record_snapshot_rejects_over_budget_mapping_before_extra_lookup(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    monkeypatch.setattr(entity_module, "_MAX_REGISTRY_JSON_ITEMS", 4)
+
+    class OversizedMapping(Mapping):
+        def __init__(self) -> None:
+            self.read_keys: list[str] = []
+
+        def __iter__(self):
+            yield "format"
+            yield "record_kind"
+            yield "record_id"
+            yield "body"
+            yield "overflow"
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            self.read_keys.append(key)
+            return "synthetic"
+
+    mapping = OversizedMapping()
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="JSON item-count limit",
+    ):
+        entity_module._snapshot_registry_record(
+            mapping,
+            label="synthetic record",
+        )
+    assert mapping.read_keys == ["format", "record_kind", "record_id"]
+
+
+def test_entity_record_snapshot_rejects_excessive_json_depth_before_hashing() -> None:
+    from sfra_memory.entity_registry import validate_entity_record
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/deep",
+        "Synthetic Deep Person",
+    )
+    nested: dict[str, object] = {"leaf": "synthetic"}
+    for _ in range(80):
+        nested = {"value": nested}
+    record["body"]["extra"] = nested
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="JSON nesting limit",
+    ):
+        validate_entity_record(record)
+
+
+def test_build_entity_registry_snapshots_list_subclasses_with_builtin_accessors() -> None:
+    from sfra_memory.entity_registry import build_entity_registry
+
+    class HostileRecordList(list):
+        def __iter__(self):
+            raise AssertionError("caller list iterator override must not run")
+
+        def __len__(self):
+            raise AssertionError("caller list length override must not run")
+
+        def __getitem__(self, index):
+            raise AssertionError("caller list index override must not run")
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/hostile-sequence",
+        "Synthetic Sequence Person",
+    )
+    registry = build_entity_registry(HostileRecordList([record]))
+    entity_id = record["body"]["entity"]["entity_id"]
+
+    assert list(registry["entities"]) == [entity_id]
+    assert registry["entities"][entity_id]["record_id"] == record["record_id"]
+    assert registry["relations"] == {}
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
@@ -372,3 +727,496 @@ def test_reader_rejects_orphaned_relation_in_exact_snapshot():
     }
     with pytest.raises(Exception, match="entity registry|relation link"):
         MemoryReader(port).list_entity_registry(commit_sha=port.head)
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_registry_record_snapshot_rechecks_nested_containers_after_later_mapping_callbacks(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                dict.__setitem__(shared, "value", "after")
+                return "mutation completed"
+
+        expected_message = "mapping changed during normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                list.__setitem__(shared_list, 0, "after")
+                return "mutation completed"
+
+        expected_message = "array changed during normalization"
+
+    supplied = {
+        "body": {
+            "first": shared if container_kind == "mapping" else shared_list,
+            "mutator": Mutator(),
+            "second": shared if container_kind == "mapping" else shared_list,
+        }
+    }
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        entity_module._snapshot_registry_record(
+            supplied,
+            label="synthetic torn registry record",
+        )
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_registry_record_sequence_rechecks_earlier_records_after_later_callbacks(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                dict.__setitem__(shared, "value", "after")
+                return "mutation completed"
+
+        expected_message = "mapping changed during normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                list.__setitem__(shared_list, 0, "after")
+                return "mutation completed"
+
+        expected_message = "array changed during normalization"
+
+    records = [
+        {
+            "first": shared if container_kind == "mapping" else shared_list,
+            "second": shared if container_kind == "mapping" else shared_list,
+        },
+        {"mutator": Mutator()},
+    ]
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        entity_module._snapshot_registry_record_sequence(
+            records,
+            label="synthetic registry record sequence",
+        )
+
+
+@pytest.mark.parametrize(
+    ("container_kind", "wrap", "empty"),
+    [
+        ("mapping", lambda child: {"value": child}, {}),
+        ("list", lambda child: [child], []),
+        ("tuple", lambda child: (child,), ()),
+    ],
+)
+def test_registry_json_snapshot_matches_store_container_depth_boundary(
+    container_kind: str,
+    wrap,
+    empty,
+) -> None:
+    import sfra_memory.entity_registry as entity_module
+
+    maximum_depth = entity_module._MAX_REGISTRY_JSON_DEPTH
+
+    accepted = "leaf"
+    for _ in range(maximum_depth):
+        accepted = wrap(accepted)
+
+    normalized, _byte_size = entity_module._snapshot_registry_json_value(
+        accepted,
+        label=f"synthetic {container_kind} depth boundary",
+    )
+    assert normalized is not None
+
+    # Start with an empty container at depth 0, then add 64 wrappers.
+    # This places another container at depth 64, which must be rejected.
+    rejected = empty
+    for _ in range(maximum_depth):
+        rejected = wrap(rejected)
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="JSON nesting limit",
+    ):
+        entity_module._snapshot_registry_json_value(
+            rejected,
+            label=f"synthetic {container_kind} over-depth boundary",
+        )
+
+
+def test_build_entity_registry_rejects_later_record_mutating_earlier_alias_snapshot() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import build_entity_registry
+
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/registry-sequence-snapshot-first",
+        "Synthetic First Person",
+        [{"value": "First Alias", "kind": "alternate"}],
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/registry-sequence-snapshot-second",
+        "Synthetic Second Person",
+    )
+    first_aliases = first["body"]["entity"]["aliases"]
+    second_backing = dict(second)
+
+    class MutatingSecondRecord(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("caller-defined record length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            if key == "body":
+                list.__setitem__(
+                    first_aliases,
+                    0,
+                    {"value": "Changed Alias", "kind": "alternate"},
+                )
+            return second_backing[key]
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="array changed during normalization",
+    ):
+        build_entity_registry([first, MutatingSecondRecord()])
+
+def test_entity_registry_preflights_oversized_string_subclasses_before_copy() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined string iterator must not run")
+
+        def strip(self, *args, **kwargs):
+            raise AssertionError("caller-defined string strip must not run")
+
+    # Allocate the caller-owned input before tracing: the regression measures
+    # only work performed by validation, not construction of its input.
+    oversized = HostileText("x" * 4_000_000)
+
+    class Qualifiers(Mapping):
+        def __init__(self, key: str, value: str) -> None:
+            self.key = key
+            self.value = value
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return self.value
+
+    def peak_for(call) -> int:
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+        baseline, _peak = tracemalloc.get_traced_memory()
+        try:
+            with pytest.raises(EntityRegistryValidationError):
+                call()
+            _current, peak = tracemalloc.get_traced_memory()
+            return max(0, peak - baseline)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    # Keys must be rejected before str.__str__ creates a full builtin copy.
+    key_peak = peak_for(
+        lambda: relation_id_for(
+            "member_of",
+            "ent:" + "a" * 64,
+            "ent:" + "b" * 64,
+            Qualifiers(oversized, "value"),
+        )
+    )
+    assert key_peak < 1_000_000
+
+    # Qualifier values have the same 512-character contract and must be
+    # size-checked before copying the supplied str subclass.
+    value_peak = peak_for(
+        lambda: relation_id_for(
+            "member_of",
+            "ent:" + "a" * 64,
+            "ent:" + "b" * 64,
+            Qualifiers("confidence", oversized),
+        )
+    )
+    assert value_peak < 1_000_000
+
+    # Alias queries also pass through the public normalizer; oversized user
+    # input is rejected before NFKC/case-fold creates another large string.
+    alias_peak = peak_for(lambda: registry_module.alias_candidates({}, oversized))
+    assert alias_peak < 1_000_000
+
+def test_alias_candidates_snapshots_hostile_entity_mapping_and_filter_strings() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import alias_candidates, build_entity_registry
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("alias lookup string hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("alias lookup string equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("alias lookup string inequality override must not run")
+
+        def lower(self):
+            raise AssertionError("alias language lower override must not run")
+
+    class HostileEntities(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileString(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/hostile-alias-map",
+        "Synthetic Person",
+        [{"value": "Synthetic Alias", "kind": "alternate", "language": "en"}],
+    )
+    registry = build_entity_registry([record])
+    hostile = HostileEntities(registry["entities"])
+    matches = alias_candidates(
+        hostile,
+        HostileString("Synthetic Alias"),
+        entity_type=HostileString("person"),
+        namespace=HostileString("sfra"),
+        language=HostileString("EN"),
+    )
+
+    assert len(matches) == 1
+    assert matches[0]["record_id"] == record["record_id"]
+    assert hostile.lookups
+    assert all(type(key) is str for key in hostile.lookups)
+
+
+def test_alias_candidates_rejects_entity_mapping_over_count_after_bounded_snapshot(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    monkeypatch.setattr(entity_module, "_MAX_ENTITIES", 1)
+    first = _entity_record("sfra", "person", "fixture/person/alias-limit-1", "First")
+    second = _entity_record("sfra", "person", "fixture/person/alias-limit-2", "Second")
+
+    class UnderreportedEntities(Mapping):
+        def __iter__(self):
+            yield first["body"]["entity"]["entity_id"]
+            yield second["body"]["entity"]["entity_id"]
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            if key == first["body"]["entity"]["entity_id"]:
+                return first
+            if key == second["body"]["entity"]["entity_id"]:
+                return second
+            raise KeyError(key)
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="entity count limit",
+    ):
+        entity_module.alias_candidates(
+            UnderreportedEntities(),
+            "First",
+        )
+
+
+def test_alias_candidates_applies_item_budget_per_entity_record(monkeypatch) -> None:
+    from sfra_memory.entity_registry import alias_candidates, build_entity_registry
+    import sfra_memory.entity_registry as entity_module
+
+    first_aliases = [
+        {"value": f"First Alias {index}", "kind": "alternate", "language": "en"}
+        for index in range(30)
+    ]
+    second_aliases = [
+        {"value": f"Second Alias {index}", "kind": "alternate", "language": "en"}
+        for index in range(30)
+    ]
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-budget-1",
+        "First Person",
+        first_aliases,
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-budget-2",
+        "Second Person",
+        second_aliases,
+    )
+    registry = build_entity_registry([first, second])
+    monkeypatch.setattr(entity_module, "_MAX_REGISTRY_JSON_ITEMS", 200)
+
+    matches = alias_candidates(registry["entities"], "First Alias 7")
+    assert len(matches) == 1
+    assert matches[0]["record_id"] == first["record_id"]
+
+
+
+def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import alias_candidates
+
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-map-torn-first",
+        "First Person",
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/alias-map-torn-second",
+        "Second Person",
+    )
+    second_id = second["body"]["entity"]["entity_id"]
+    entities = {
+        first["body"]["entity"]["entity_id"]: first,
+        second_id: second,
+    }
+    replacement = dict(second)
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            entities[second_id] = replacement
+            return "captured"
+
+    # Compute the content-addressed ID for the normalized JSON value first,
+    # then replace its container with a Mapping that snapshots to that value.
+    first["body"]["metadata"] = {"trigger": "captured"}
+    first["record_id"] = logical_record_id(first, "record_id")
+    first["body"]["metadata"] = Mutator()
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        alias_candidates(entities, "First Person")
+
+
+
+def test_registry_sequence_snapshot_revalidation_bounds_late_dict_growth_work() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    earlier: dict[str, object] = {"value": "before"}
+    verification_baseline: int | None = None
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            nonlocal verification_baseline
+            # This mutation is caller-owned input preparation. Reset the peak
+            # after it so the measurement covers only snapshot revalidation.
+            earlier.update(
+                {f"extra-{index}": "value" for index in range(30_000)}
+            )
+            tracemalloc.reset_peak()
+            verification_baseline, _ = tracemalloc.get_traced_memory()
+            return "mutation completed"
+
+    records = [
+        {"nested": earlier},
+        Mutator(),
+    ]
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="mapping changed during normalization",
+        ):
+            registry_module._snapshot_registry_record_sequence(
+                records,
+                label="bounded revalidation allocation regression",
+            )
+        assert verification_baseline is not None
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - verification_baseline < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
