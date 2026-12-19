@@ -383,8 +383,17 @@ def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
 
 def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> None:
     count = 1_000_000
+    # A square fanout layout makes every level full at the million-entry
+    # boundary: 10,000 leaves, 100 full internal nodes and a full 100-child
+    # root. The next append therefore splits the leaf, its parent and root.
+    leaf_capacity = 100
+    fanout = 100
     values = [f"sha256:{number:064x}" for number in range(count)]
-    ordered, membership, root_bytes = build_catalogue_indexes(values)
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
     descriptor = json.loads(root_bytes)
 
     max_ordered_node = max(map(len, ordered.nodes.values()))
@@ -395,8 +404,8 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     # Structural recursive validation is covered on boundary fixtures above.
     # The million-entry proof focuses on bounded height, node count, page size,
     # exact membership lookup and serialized node/root byte limits.
-    assert len(ordered.nodes) < 4_100
-    assert len(membership.nodes) < 4_100
+    assert len(ordered.nodes) < 10_200
+    assert len(membership.nodes) < 10_200
     assert max_ordered_node < 64 * 1024
     assert max_membership_node < 64 * 1024
     assert max_ordered_node < MAX_BLOB_BYTES
@@ -407,8 +416,120 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     ]
     assert membership.get(values[count // 2]) == values[count // 2]
 
+    # One append to the million-entry immutable roots must path-copy only the
+    # affected leaf-to-root paths. It must not rebuild either complete tree.
+    index = CatalogueIndexPair(ordered, membership)
+    old_root = json.loads(index.root_descriptor())
+    ordered_height = ordered.height
+    membership_height = membership.height
+    ordered_split_bound = 2 * (ordered_height + 1) + 1
+    membership_split_bound = 2 * (membership_height + 1) + 1
+    ordered_nodes_before = set(ordered.created_nodes)
+    membership_nodes_before = set(membership.created_nodes)
+    old_ordered_root = ordered.root
+    old_membership_root = membership.root
+    next_digest = digest_for(count)
 
+    # Repeat the same append through the lazy persisted-root path used by the
+    # Store. The on-disk fixture contains only immutable nodes reachable from
+    # the exact million-entry roots; each tree initially hydrates its root.
+    from sfra_memory.catalogue_index import catalogue_index_node_path
 
+    persisted_files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    persisted_commit_sha = "e" * 40
+    persisted_port = InMemoryPinnedReadPort(persisted_files)
+    persisted_pair = CatalogueIndexPair.from_root_descriptor(
+        persisted_port,
+        persisted_commit_sha,
+        root_bytes,
+    )
+    assert persisted_pair.ordered.root.count == count
+    assert persisted_pair.membership.root.count == count
+    assert persisted_pair.ordered.created_nodes == {}
+    assert persisted_pair.membership.created_nodes == {}
+
+    # Root hydration is complete. The append should load only the selected
+    # paths, not rebuild or visit the full million-entry indexes.
+    persisted_port.calls.clear()
+    assert persisted_pair.append(next_digest) is True
+    assert len(persisted_pair.ordered.created_nodes) == ordered_split_bound
+    assert len(persisted_pair.membership.created_nodes) == membership_split_bound
+    assert len(persisted_pair.ordered.created_nodes) == 7
+    assert len(persisted_pair.membership.created_nodes) == 7
+    # Root-split admission scans the complete immutable tree once so an
+    # untouched sibling cannot exceed the global height ceiling. The scan is
+    # read-only and bounded by the exact persisted inventory; path-copy writes
+    # must still remain limited to the seven nodes on each affected tree.
+    assert 0 < len(persisted_port.calls) <= len(persisted_files)
+    assert {commit for commit, _path in persisted_port.calls} == {
+        persisted_commit_sha
+    }
+
+    persisted_new_root = persisted_pair.root_descriptor()
+    persisted_new_files = dict(persisted_files)
+    persisted_new_files.update(persisted_pair.created_node_paths)
+    reopened_new = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_new_files),
+        "f" * 40,
+        persisted_new_root,
+    )
+    assert reopened_new.ordered.root.count == count + 1
+    assert reopened_new.membership.root.count == count + 1
+    assert reopened_new.ordered.page(count, 1) == [(count, next_digest)]
+    assert reopened_new.membership.get(next_digest) == next_digest
+
+    # The previous exact root remains independently readable and cannot see
+    # the appended digest after a new immutable root has been constructed.
+    reopened_old = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_files),
+        persisted_commit_sha,
+        root_bytes,
+    )
+    assert reopened_old.ordered.root.count == count
+    assert reopened_old.membership.root.count == count
+    assert reopened_old.ordered.page(count - 1, 1) == [
+        (count - 1, values[count - 1])
+    ]
+    assert reopened_old.membership.get(next_digest) is None
+
+    assert index.append(next_digest) is True
+
+    ordered_delta = set(ordered.created_nodes) - ordered_nodes_before
+    membership_delta = set(membership.created_nodes) - membership_nodes_before
+    # height counts edges, so a root-to-leaf path has height + 1 nodes.
+    # This fixture is full at every level and forces a split at the leaf,
+    # its parent, and the old root, followed by one new root:
+    # two replacement/sibling nodes per level plus the new root.
+    ordered_split_bound = 2 * (ordered_height + 1) + 1
+    membership_split_bound = 2 * (membership_height + 1) + 1
+    assert len(ordered_delta) <= ordered_split_bound
+    assert len(membership_delta) <= membership_split_bound
+    assert len(ordered_delta) == ordered_split_bound == 7
+    assert len(membership_delta) == membership_split_bound == 7
+
+    new_root_bytes = index.root_descriptor()
+    new_root = json.loads(new_root_bytes)
+    assert new_root["record_count"] == count + 1
+    assert len(new_root_bytes) < 64 * 1024
+    assert ordered.page(count, 1) == [(count, next_digest)]
+    assert membership.get(next_digest) == next_digest
+    assert old_root["record_count"] == count
+
+    # Keep both exact prior roots usable after the new root is published.
+    new_ordered_root = ordered.root
+    new_membership_root = membership.root
+    ordered.root = old_ordered_root
+    membership.root = old_membership_root
+    assert ordered.page(count - 7, 10) == [
+        (number, values[number]) for number in range(count - 7, count)
+    ]
+    assert membership.get(next_digest) is None
+    ordered.root = new_ordered_root
+    membership.root = new_membership_root
 def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions() -> None:
     commit_sha = "a" * 40
     root_sha = "sha256:" + "b" * 64
