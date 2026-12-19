@@ -620,6 +620,10 @@ def _snapshot_audit_phase_counts(
                 "phase_counts could not be snapshotted safely"
             ) from None
 
+    # Retain the exact key order observed during the initial outer snapshot.
+    # Nested caller-supplied metric mappings may call back into phase_counts.
+    keys = list(raw_by_phase)
+
     normalized: dict[str, dict[str, int]] = {}
     builtin_metric_snapshots: list[
         tuple[dict[str, int], dict[str, int]]
@@ -649,14 +653,41 @@ def _snapshot_audit_phase_counts(
                     "phase metric mapping changed during snapshot"
                 )
 
-    if isinstance(phase_counts, dict):
+    # Nested custom metric mappings can mutate the outer phase-count envelope
+    # after its initial key and value checks. Revalidate it after all callbacks.
+    try:
+        final_keys = _bounded_mapping_keys(
+            phase_counts,
+            label="phase_counts",
+            maximum_items=len(completed),
+            key_validator=validate_phase_key,
+            limit_error_message="phase_counts exceeds the completed phase count",
+        )
+        if final_keys != keys:
+            raise AuditContractError("phase_counts changed during snapshot")
         for phase, original in raw_by_phase.items():
-            try:
-                current = dict.__getitem__(phase_counts, phase)
-            except Exception:
-                raise AuditContractError("phase_counts changed during snapshot") from None
+            current = (
+                dict.__getitem__(phase_counts, phase)
+                if isinstance(phase_counts, dict)
+                else phase_counts[phase]
+            )
             if current is not original:
                 raise AuditContractError("phase_counts changed during snapshot")
+        final_keys = _bounded_mapping_keys(
+            phase_counts,
+            label="phase_counts",
+            maximum_items=len(completed),
+            key_validator=validate_phase_key,
+            limit_error_message="phase_counts exceeds the completed phase count",
+        )
+        if final_keys != keys:
+            raise AuditContractError("phase_counts changed during snapshot")
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            "phase_counts could not be revalidated safely"
+        ) from None
 
     return normalized
 
@@ -864,6 +895,46 @@ def _snapshot_report_phase_counters(
                 raise AuditContractError(
                     "report phase metric mapping changed during snapshot"
                 )
+
+    # Reading a nested custom metric Mapping can mutate the outer phase-counter
+    # envelope. Recheck both the complete supported key set and retained values.
+    try:
+        final_keys = _bounded_mapping_keys(
+            counters,
+            label="report phase_counters",
+            maximum_items=len(SUPPORTED_AUDIT_PHASES),
+            key_validator=validate_key,
+        )
+        if set(final_keys) != supported:
+            raise AuditContractError(
+                "report phase_counters changed during snapshot"
+            )
+        for phase, original in raw_values.items():
+            current = (
+                dict.__getitem__(counters, phase)
+                if isinstance(counters, dict)
+                else counters[phase]
+            )
+            if current is not original:
+                raise AuditContractError(
+                    "report phase_counters changed during snapshot"
+                )
+        final_keys = _bounded_mapping_keys(
+            counters,
+            label="report phase_counters",
+            maximum_items=len(SUPPORTED_AUDIT_PHASES),
+            key_validator=validate_key,
+        )
+        if set(final_keys) != supported:
+            raise AuditContractError(
+                "report phase_counters changed during snapshot"
+            )
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            "report phase_counters could not be revalidated safely"
+        ) from None
     return normalized
 
 
