@@ -1056,6 +1056,8 @@ def _facet_children_by_parent(
     children_by_parent: dict[str, list[str]] = {}
     for candidate_id, candidate in facets.items():
         parent_id = candidate.get("parent_id")
+        if isinstance(parent_id, str):
+            parent_id = str.__str__(parent_id)
         if parent_id is not None:
             children_by_parent.setdefault(parent_id, []).append(candidate_id)
     return children_by_parent
@@ -1089,7 +1091,10 @@ def facet_descendants(
 ) -> frozenset[str]:
     """Return one facet and all descendants using the taxonomy's parent links."""
     validate_taxonomy(taxonomy)
-    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
+    facets = {
+        str.__str__(item["facet_id"]): item
+        for item in taxonomy["facets"]
+    }
     children_by_parent = _facet_children_by_parent(facets)
     return _facet_descendants_from_index(
         facets,
@@ -1719,7 +1724,7 @@ def filter_candidates_by_facets(
         # Validate and index the taxonomy once for the complete query batch.
         validate_taxonomy(taxonomy)
         taxonomy_facets = {
-            item["facet_id"]: item
+            str.__str__(item["facet_id"]): item
             for item in taxonomy["facets"]
         }
         taxonomy_children = _facet_children_by_parent(taxonomy_facets)
