@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -50,17 +52,28 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _scan_sensitive_value(value: Any) -> None:
-    """Reject credential fields and high-confidence credential material."""
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
-                raise MemoryWriteRequestError("record contains a credential-like field")
-            _scan_sensitive_value(child)
-    elif isinstance(value, list):
-        for child in value:
-            _scan_sensitive_value(child)
-    elif isinstance(value, str) and _SECRET_TEXT_RE.search(value):
-        raise MemoryWriteRequestError("record contains high-confidence credential material")
+    """Reject credential material with a bounded-stack traversal of nested values."""
+    pending = [value]
+    visited_containers: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, Mapping):
+            identity = id(current)
+            if identity in visited_containers:
+                continue
+            visited_containers.add(identity)
+            for key, child in current.items():
+                if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
+                    raise MemoryWriteRequestError("record contains a credential-like field")
+                pending.append(child)
+        elif isinstance(current, list):
+            identity = id(current)
+            if identity in visited_containers:
+                continue
+            visited_containers.add(identity)
+            pending.extend(current)
+        elif isinstance(current, str) and _SECRET_TEXT_RE.search(current):
+            raise MemoryWriteRequestError("record contains high-confidence credential material")
 
 
 def _scan_sensitive_bytes(payload: bytes) -> None:
@@ -72,41 +85,284 @@ class MemoryWriteRequestError(ValueError):
     """An inbox write request is malformed, unauthenticated or unsafe."""
 
 
-def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
-    root_abs = root.absolute()
-    root_resolved = root.resolve(strict=True)
-    for parent in (root_abs, *root_abs.parents):
-        if parent.exists() and parent.is_symlink():
-            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
-    candidate = path if path.is_absolute() else Path.cwd() / path
+def _supports_open_dir_fd(os_module: Any = os) -> bool:
+    """Return whether fd-relative opens can reject symlinks at every path step."""
+    open_function = getattr(os_module, "open", None)
+    supported_dir_fd = getattr(os_module, "supports_dir_fd", ())
+    no_follow_flag = getattr(os_module, "O_NOFOLLOW", None)
+    directory_flag = getattr(os_module, "O_DIRECTORY", None)
+    non_blocking_flag = getattr(os_module, "O_NONBLOCK", None)
     try:
-        relative = candidate.absolute().relative_to(root_abs)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input is outside the configured root") from None
-    current = root_abs
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
-    resolved = current.resolve(strict=True)
-    try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
-    if not resolved.is_file():
-        raise MemoryWriteRequestError("inbox input is not a regular file")
-    size = resolved.stat().st_size
-    if size <= 0 or size > max_bytes:
-        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
-    return resolved.read_bytes()
+        supports_dir_fd = open_function in supported_dir_fd
+    except TypeError:
+        supports_dir_fd = False
+    return (
+        getattr(os_module, "name", None) == "posix"
+        and callable(open_function)
+        and supports_dir_fd
+        and isinstance(no_follow_flag, int)
+        and not isinstance(no_follow_flag, bool)
+        and no_follow_flag != 0
+        and isinstance(directory_flag, int)
+        and not isinstance(directory_flag, bool)
+        and directory_flag != 0
+        and isinstance(non_blocking_flag, int)
+        and not isinstance(non_blocking_flag, bool)
+        and non_blocking_flag != 0
+    )
 
+
+_SUPPORTS_OPEN_DIR_FD = _supports_open_dir_fd()
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
+
+
+def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
+    """Read a bounded regular file beneath root without path-swap races."""
+    if (
+        isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or max_bytes <= 0
+    ):
+        raise MemoryWriteRequestError("inbox input size limit is invalid")
+    # There is no safe path-based fallback. If fd-relative traversal and both
+    # no-follow flags are unavailable, fail before opening any file.
+    if not _SUPPORTS_OPEN_DIR_FD:
+        raise MemoryWriteRequestError(
+            "inbox input cannot be opened safely on this platform"
+        )
+
+    try:
+        # Inspect the supplied path parts before absolute() normalizes them.
+        # In particular, root/../root/file must not silently collapse into a
+        # benign-looking path before descriptor-relative traversal begins.
+        if ".." in root.parts:
+            raise MemoryWriteRequestError(
+                "inbox root path contains an unsafe component"
+            )
+        candidate = path if path.is_absolute() else Path.cwd() / path
+        if ".." in candidate.parts:
+            raise MemoryWriteRequestError(
+                "inbox input path contains an unsafe component"
+            )
+        root_abs = root.absolute()
+        for parent in (root_abs, *root_abs.parents):
+            if parent.is_symlink():
+                raise MemoryWriteRequestError(
+                    "inbox root path must not contain symlinks"
+                )
+        root_info = root_abs.stat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise MemoryWriteRequestError("inbox root is not a directory")
+        root_resolved = root.resolve(strict=True)
+        try:
+            relative = candidate.absolute().relative_to(root_abs)
+        except ValueError:
+            raise MemoryWriteRequestError(
+                "inbox input is outside the configured root"
+            ) from None
+        if not relative.parts or any(
+            component in {"", ".", ".."} for component in relative.parts
+        ):
+            raise MemoryWriteRequestError(
+                "inbox input path contains an unsafe component"
+            )
+
+        current = root_abs
+        expected_parent_directories = []
+        for part in relative.parts[:-1]:
+            current = current / part
+            info = current.lstat()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise MemoryWriteRequestError(
+                    "inbox input parent is not a regular directory"
+                )
+            expected_parent_directories.append(info)
+
+        current = current / relative.parts[-1]
+        expected_file = current.lstat()
+        if not stat.S_ISREG(expected_file.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        resolved = current.resolve(strict=True)
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            raise MemoryWriteRequestError(
+                "inbox input escaped its checked-out root"
+            ) from None
+        if not resolved.is_file():
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if not relative.parts:
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise MemoryWriteRequestError(
+            "inbox input could not be inspected safely"
+        ) from None
+
+    directory_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | os.O_DIRECTORY | os.O_NOFOLLOW
+    # O_NONBLOCK prevents a path swapped to a FIFO/device after preflight
+    # from hanging before fstat can reject the non-regular descriptor.
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | os.O_NOFOLLOW
+        | os.O_NONBLOCK
+    )
+    root_descriptor: int | None = None
+    owned_parent_descriptor: int | None = None
+    descriptor: int | None = None
+    try:
+        # Pin the filesystem root, then open each path component relative to
+        # its already-pinned parent. O_NOFOLLOW prevents symlink substitution.
+        root_descriptor = os.open(root_abs.anchor, directory_flags)
+        for part in root_abs.parts[1:]:
+            next_descriptor = os.open(
+                part, directory_flags, dir_fd=root_descriptor
+            )
+            os.close(root_descriptor)
+            root_descriptor = next_descriptor
+
+        opened_root = os.fstat(root_descriptor)
+        if (
+            not stat.S_ISDIR(opened_root.st_mode)
+            or (opened_root.st_dev, opened_root.st_ino)
+            != (root_info.st_dev, root_info.st_ino)
+        ):
+            raise MemoryWriteRequestError(
+                "inbox root changed after path preflight"
+            )
+
+        current_directory = root_descriptor
+        for part, expected_directory in zip(
+            relative.parts[:-1],
+            expected_parent_directories,
+            strict=True,
+        ):
+            next_descriptor = os.open(
+                part, directory_flags, dir_fd=current_directory
+            )
+            opened_directory = os.fstat(next_descriptor)
+            if (
+                not stat.S_ISDIR(opened_directory.st_mode)
+                or (opened_directory.st_dev, opened_directory.st_ino)
+                != (expected_directory.st_dev, expected_directory.st_ino)
+            ):
+                os.close(next_descriptor)
+                raise MemoryWriteRequestError(
+                    "inbox input parent changed after path preflight"
+                )
+            if owned_parent_descriptor is not None:
+                os.close(owned_parent_descriptor)
+            owned_parent_descriptor = next_descriptor
+            current_directory = next_descriptor
+
+        descriptor = os.open(
+            relative.parts[-1], file_flags, dir_fd=current_directory
+        )
+        before = os.fstat(descriptor)
+        expected_file_signature = (
+            expected_file.st_dev,
+            expected_file.st_ino,
+            expected_file.st_mode,
+            expected_file.st_size,
+            expected_file.st_mtime_ns,
+            expected_file.st_ctime_ns,
+        )
+        opened_file_signature = (
+            before.st_dev,
+            before.st_ino,
+            before.st_mode,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        if opened_file_signature != expected_file_signature:
+            raise MemoryWriteRequestError(
+                "inbox input changed after path preflight"
+            )
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError(
+                "inbox input is not a regular file"
+            )
+        if before.st_size <= 0 or before.st_size > max_bytes:
+            raise MemoryWriteRequestError(
+                "inbox input size is outside the configured limit"
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise MemoryWriteRequestError(
+                    "inbox input size is outside the configured limit"
+                )
+            chunks.append(chunk)
+
+        after = os.fstat(descriptor)
+        signature_before = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        signature_after = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        )
+        if not stat.S_ISREG(after.st_mode):
+            raise MemoryWriteRequestError(
+                "inbox input is not a regular file"
+            )
+        if signature_before != signature_after:
+            raise MemoryWriteRequestError(
+                "inbox input changed while being read"
+            )
+        if total <= 0 or total > max_bytes or total != after.st_size:
+            raise MemoryWriteRequestError(
+                "inbox input size is outside the configured limit"
+            )
+        return b"".join(chunks)
+    except MemoryWriteRequestError:
+        raise
+    except (OSError, ValueError):
+        raise MemoryWriteRequestError(
+            "inbox input could not be opened or read safely"
+        ) from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if owned_parent_descriptor is not None:
+            os.close(owned_parent_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
 
 def _schema() -> dict[str, Any]:
     schema_path = Path(__file__).with_name("schemas") / "write-request-v1.schema.json"
     try:
-        value = json.loads(schema_path.read_text(encoding="utf-8"))
+        value = json.loads(
+            schema_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_pairs,
+        )
         Draft202012Validator.check_schema(value)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        SchemaError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ):
         raise MemoryWriteRequestError("write request schema is missing or invalid") from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError("write request schema must be an object")
@@ -121,8 +377,10 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
         )
     except MemoryWriteRequestError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise MemoryWriteRequestError(f"{label} is not valid UTF-8 JSON") from None
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise MemoryWriteRequestError(
+            f"{label} is not valid UTF-8 JSON or exceeds parser bounds"
+        ) from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError(f"{label} must contain a JSON object")
     return value
@@ -258,9 +516,16 @@ def process_write_request(
             if payload_ref.get("media_type") != expected_media:
                 raise MemoryWriteRequestError("interaction transcript media type is invalid")
             try:
-                entries = json.loads(payload.decode("utf-8", errors="strict"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
+                entries = json.loads(
+                    payload.decode("utf-8", errors="strict"),
+                    object_pairs_hook=_reject_duplicate_pairs,
+                )
+            except MemoryWriteRequestError:
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+                raise MemoryWriteRequestError(
+                    "interaction transcript payload is not valid JSON or exceeds parser bounds"
+                ) from None
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryWriteRequestError("interaction transcript payload must be an array of entry objects")
             _scan_sensitive_value(entries)

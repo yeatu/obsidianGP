@@ -636,3 +636,77 @@ def test_auditor_verifies_chunked_computation_artifact_payload():
     assert report["events_verified"] == 1
     assert report["objects_verified"] == 1
     assert report["payload_chunks_verified"] == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_memory_auditor_json_object_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic auditor object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryAuditor._json_object(raw, "synthetic auditor object")
+
+
+def test_memory_auditor_json_object_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    import sfra_memory.auditor as auditor_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic Auditor canonical serialization overflow")
+
+    monkeypatch.setattr(auditor_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        MemoryAuditError,
+        match="synthetic auditor object cannot be represented as canonical JSON",
+    ):
+        MemoryAuditor._json_object(
+            b'{"value":1}',
+            "synthetic auditor object",
+            require_canonical=True,
+        )
+
+
+def test_memory_auditor_schema_loader_normalizes_recursive_schema_walker_failures(
+    monkeypatch,
+) -> None:
+    import sfra_memory.auditor as auditor_module
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic Auditor schema recursion overflow")
+
+    monkeypatch.setattr(
+        auditor_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    with pytest.raises(
+        MemoryAuditError,
+        match="interaction-record.schema.json is not a valid JSON Schema",
+    ):
+        MemoryAuditor(AuditPort())._load_schema(
+            INITIAL_HEAD,
+            "interaction-record.schema.json",
+        )
+
+
+def test_memory_auditor_record_validator_normalizes_recursive_schema_walker_failures() -> None:
+    class RecursiveValidator:
+        @staticmethod
+        def validate(_value):
+            raise RecursionError("synthetic record schema recursion overflow")
+
+    with pytest.raises(MemoryAuditError, match="synthetic record failed its versioned schema"):
+        MemoryAuditor._validate(RecursiveValidator(), {}, "synthetic record")

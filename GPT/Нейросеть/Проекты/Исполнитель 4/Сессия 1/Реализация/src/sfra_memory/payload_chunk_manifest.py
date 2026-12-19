@@ -315,7 +315,7 @@ def verify_payload_chunk_manifest(
     for part in manifest.parts:
         chunk = read_part(part)
         if (
-            not isinstance(chunk, bytes)
+            type(chunk) is not bytes
             or len(chunk) != part.byte_size
             or "sha256:" + hashlib.sha256(chunk).hexdigest() != part.sha256
         ):
