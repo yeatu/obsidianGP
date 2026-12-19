@@ -481,6 +481,11 @@ def _snapshot_registry_record_sequence(
 
 def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
     if isinstance(value, str):
+        # Reject oversized subclasses before allocating a builtin copy.
+        if str.__len__(value) > max_length:
+            raise EntityRegistryValidationError(
+                f"{label} must be a bounded, trimmed string"
+            )
         # Normalize subclasses before strip/length/iteration so their overrides
         # cannot change validation behavior.
         value = str.__str__(value)
@@ -496,9 +501,11 @@ def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
 
 
 def normalize_alias(value: str) -> str:
-    """Normalize display aliases for lookup only; never use this as entity identity."""
+    """Normalize bounded display aliases for lookup only; never use this as entity identity."""
     if not isinstance(value, str):
         raise EntityRegistryValidationError("alias value must be a string")
+    if str.__len__(value) > 512:
+        raise EntityRegistryValidationError("alias value must be a bounded string")
     value = str.__str__(value)
     normalized = unicodedata.normalize("NFKC", value)
     return " ".join(normalized.split()).casefold()
@@ -637,7 +644,7 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                     "relation qualifier keys must be bounded strings"
                 )
             canonical_key = _required_text(
-                str.__str__(key),
+                key,
                 "relation qualifier key",
                 max_length=64,
             )
@@ -649,6 +656,11 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                 # The custom Mapping sees only the normalized builtin key.
                 item_value = value[canonical_key]
             if isinstance(item_value, str):
+                # Qualifier values are bounded to 512 characters; reject before copying.
+                if str.__len__(item_value) > 512:
+                    raise EntityRegistryValidationError(
+                        "relation qualifier text is outside the allowed bounds"
+                    )
                 item_value = str.__str__(item_value)
             elif isinstance(item_value, int) and type(item_value) is not bool:
                 item_value = int.__int__(item_value)
