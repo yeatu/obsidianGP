@@ -1586,3 +1586,54 @@ def test_registry_custom_sequence_preflights_each_builtin_graph_before_next_yiel
             label="synthetic custom sequence graph",
         )
 
+
+
+
+def test_registry_sequence_snapshot_revalidation_bounds_late_dict_growth_work() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    earlier: dict[str, object] = {"value": "before"}
+    verification_baseline: int | None = None
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            nonlocal verification_baseline
+            # This mutation is caller-owned input preparation. Reset the peak
+            # after it so the measurement covers only snapshot revalidation.
+            earlier.update(
+                {f"extra-{index}": "value" for index in range(30_000)}
+            )
+            tracemalloc.reset_peak()
+            verification_baseline, _ = tracemalloc.get_traced_memory()
+            return "mutation completed"
+
+    records = [
+        {"nested": earlier},
+        Mutator(),
+    ]
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="mapping changed during normalization",
+        ):
+            registry_module._snapshot_registry_record_sequence(
+                records,
+                label="bounded revalidation allocation regression",
+            )
+        assert verification_baseline is not None
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - verification_baseline < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
