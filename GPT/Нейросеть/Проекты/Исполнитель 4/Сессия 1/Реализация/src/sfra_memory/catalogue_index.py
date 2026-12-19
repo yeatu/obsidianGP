@@ -903,6 +903,15 @@ class PersistentBPlusTree:
                     for item in node.get("children", [])
                 )
         return reachable
+
+
+class CatalogueIndexPair:
+    """Pair the ordered stream and unique membership index as one draft update.
+
+    The wrapper plans both immutable paths before publishing either new root,
+    mirroring the all-or-nothing catalogue/event commit boundary.
+    """
+
     def __init__(self, ordered: PersistentBPlusTree, membership: PersistentBPlusTree) -> None:
         if ordered.kind != "ordered" or membership.kind != "membership":
             raise CatalogueIndexError("catalogue index requires ordered and membership trees")
