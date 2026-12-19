@@ -22,6 +22,8 @@ _FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _MAX_SOURCE_TREE_ENTRIES = 500_000
 _MAX_MARKDOWN_DOCUMENTS = 100_000
 _MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
+_MAX_MARKDOWN_LINES_PER_DOCUMENT = 100_000
+_MAX_NODES_PER_DOCUMENT = 100_000
 _MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 
 
@@ -1128,15 +1130,51 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     disambiguated_nodes = 0
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
-        parsed = parse_markdown(
-            read_vault_markdown_file(vault_root, relative_path),
-            relative_path,
+        markdown_text = read_vault_markdown_file(vault_root, relative_path)
+        if not isinstance(markdown_text, str):
+            raise PilotFailure("Markdown reader returned a non-text document")
+        markdown_text = str.__str__(markdown_text)
+        line_separators = (
+            markdown_text.count("\\n")
+            + markdown_text.count("\\r")
+            - markdown_text.count("\\r\\n")
         )
-        nodes = list(parsed.iter_nodes())
+        line_count = line_separators + (
+            1 if markdown_text and not markdown_text.endswith(("\\n", "\\r")) else 0
+        )
+        if line_count > _MAX_MARKDOWN_LINES_PER_DOCUMENT:
+            raise PilotFailure(
+                "Markdown document exceeds the configured line-count limit: "
+                + relative_path
+            )
+        parsed = parse_markdown(markdown_text, relative_path)
+        # Bound one document independently of the corpus-wide limits before
+        # materializing its node list or any per-node identity maps.
+        nodes = []
+        try:
+            for node in parsed.iter_nodes():
+                if len(nodes) >= _MAX_NODES_PER_DOCUMENT:
+                    raise PilotFailure(
+                        "Markdown document exceeds the configured structural-node limit: "
+                        + relative_path
+                    )
+                nodes.append(node)
+        except PilotFailure:
+            raise
+        except Exception:
+            raise PilotFailure(
+                "Markdown document structural nodes could not be enumerated safely: "
+                + relative_path
+            ) from None
         base_ids = {
             node.local_key: deterministic_node_id(namespace, node)
             for node in nodes
         }
+        if len(base_ids) != len(nodes):
+            raise PilotFailure(
+                "Markdown document contains duplicate structural-node local keys: "
+                + relative_path
+            )
         counts = Counter(base_ids.values())
         final_by_key = source_address_node_ids(namespace, parsed)
         if len(final_by_key) != len(nodes):
