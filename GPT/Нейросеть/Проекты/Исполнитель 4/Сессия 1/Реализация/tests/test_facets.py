@@ -2181,3 +2181,39 @@ def test_facet_filter_snapshots_dict_subclass_candidate_keys_before_lookup() -> 
     result = filter_candidates_by_facets([candidate], [])
     assert len(result) == 1
     assert result[0] is candidate
+
+
+def test_facet_filter_bounds_custom_candidate_mapping_fields_before_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_FACET_QUERY_CANDIDATE_FIELDS", 2)
+
+    class OversizedCandidate:
+        def __init__(self) -> None:
+            self.iterated = []
+            self.looked_up = []
+
+        def __iter__(self):
+            for index in range(10):
+                key = f"field-{index}"
+                self.iterated.append(key)
+                yield key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.looked_up.append(key)
+            return "synthetic"
+
+    candidate = OversizedCandidate()
+    with pytest.raises(
+        ValueError,
+        match="candidates\\[0\\] exceeds the configured field-count limit",
+    ):
+        filter_candidates_by_facets([candidate], [])
+
+    assert candidate.iterated == ["field-0", "field-1", "field-2"]
+    assert candidate.looked_up == ["field-0", "field-1"]
