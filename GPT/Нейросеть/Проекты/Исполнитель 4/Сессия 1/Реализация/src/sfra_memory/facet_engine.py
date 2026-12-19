@@ -848,23 +848,30 @@ def validate_assignment_reopen_transition(
             "an assignment can have only one successor"
         )
 
-def facet_descendants(
-    taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
-) -> frozenset[str]:
-    """Return one facet and all descendants using the taxonomy's parent links."""
-    validate_taxonomy(taxonomy)
-    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
-    if facet_id not in facets:
-        raise FacetValidationError("unknown facet ID")
-    # Build the reverse parent index in one pass, then walk only the
-    # reachable subtree. Repeated full scans make a reverse-ordered deep chain
-    # quadratic even though each facet has at most one parent.
+def _facet_children_by_parent(
+    facets: Mapping[str, Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    """Build the reverse taxonomy index in one pass."""
     children_by_parent: dict[str, list[str]] = {}
     for candidate_id, candidate in facets.items():
         parent_id = candidate.get("parent_id")
         if parent_id is not None:
             children_by_parent.setdefault(parent_id, []).append(candidate_id)
+    return children_by_parent
 
+
+def _facet_descendants_from_index(
+    facets: Mapping[str, Mapping[str, Any]],
+    children_by_parent: Mapping[str, Sequence[str]],
+    facet_id: str,
+    *,
+    include_self: bool = True,
+) -> frozenset[str]:
+    if not isinstance(facet_id, str) or str.__len__(facet_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
+        raise FacetValidationError("unknown facet ID")
+    facet_id = str.__str__(facet_id)
+    if facet_id not in facets:
+        raise FacetValidationError("unknown facet ID")
     result = {facet_id} if include_self else set()
     pending = [facet_id]
     while pending:
@@ -874,6 +881,21 @@ def facet_descendants(
                 result.add(child_id)
                 pending.append(child_id)
     return frozenset(result)
+
+
+def facet_descendants(
+    taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
+) -> frozenset[str]:
+    """Return one facet and all descendants using the taxonomy's parent links."""
+    validate_taxonomy(taxonomy)
+    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
+    children_by_parent = _facet_children_by_parent(facets)
+    return _facet_descendants_from_index(
+        facets,
+        children_by_parent,
+        facet_id,
+        include_self=include_self,
+    )
 
 
 _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
@@ -1480,27 +1502,54 @@ def filter_candidates_by_facets(
             max_items=_MAX_FACET_QUERY_SET_ITEMS,
         )
 
-    def prepare_query(
-        query: Mapping[str, Any],
-    ) -> tuple[frozenset[str], bool, Any]:
+    def query_facet_id(query: Mapping[str, Any]) -> str:
         query_facet = query.get("facet_id")
         if not isinstance(query_facet, str) or not query_facet:
             raise ValueError("each facet filter requires facet_id")
-        if include_descendants and taxonomy is None:
+        return query_facet
+
+    required_facet_ids = [query_facet_id(query) for query in required]
+    excluded_facet_ids = [query_facet_id(query) for query in exclude]
+    taxonomy_facets: dict[str, Mapping[str, Any]] | None = None
+    taxonomy_children: dict[str, list[str]] | None = None
+    if include_descendants and (required_facet_ids or excluded_facet_ids):
+        if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
-        accepted_facets = (
-            facet_descendants(taxonomy, query_facet)
-            if include_descendants
-            else frozenset({query_facet})
-        )
+        # Validate and index the taxonomy once for the complete query batch.
+        validate_taxonomy(taxonomy)
+        taxonomy_facets = {
+            item["facet_id"]: item
+            for item in taxonomy["facets"]
+        }
+        taxonomy_children = _facet_children_by_parent(taxonomy_facets)
+
+    def prepare_query(
+        query: Mapping[str, Any],
+        query_facet: str,
+    ) -> tuple[frozenset[str], bool, Any]:
+        if include_descendants:
+            assert taxonomy_facets is not None and taxonomy_children is not None
+            accepted_facets = _facet_descendants_from_index(
+                taxonomy_facets,
+                taxonomy_children,
+                query_facet,
+            )
+        else:
+            accepted_facets = frozenset({query_facet})
         has_wanted_value = "value" in query
         return accepted_facets, has_wanted_value, query.get("value")
 
-    # Query filters are immutable normalized inputs. Resolve descendant sets
-    # once before candidate traversal rather than revalidating the same
-    # taxonomy for every candidate/filter pair.
-    prepared_required = [prepare_query(query) for query in required]
-    prepared_exclude = [prepare_query(query) for query in exclude]
+    # Descendant sets are compiled per query, while taxonomy validation and
+    # reverse-index construction are shared by all required/excluded queries.
+    # Candidate traversal therefore performs no repeated taxonomy work.
+    prepared_required = [
+        prepare_query(query, query_facet)
+        for query, query_facet in zip(required, required_facet_ids)
+    ]
+    prepared_exclude = [
+        prepare_query(query, query_facet)
+        for query, query_facet in zip(exclude, excluded_facet_ids)
+    ]
 
     def matches(
         assignments: list[Mapping[str, Any]],
