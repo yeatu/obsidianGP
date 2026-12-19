@@ -340,6 +340,7 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
     else:
         original_values: dict[str, Any] = {}
         original_keys: list[str] = []
+        seen_keys: set[str] = set()
         try:
             iterator = iter(record)
             for index in range(MAX_CANONICAL_JSON_ITEMS + 1):
@@ -355,8 +356,9 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                     raise CanonicalizationError(
                         "record object keys must be built-in strings"
                     )
-                if key in original_values or key in original_keys:
+                if key in seen_keys:
                     raise CanonicalizationError("record contains duplicate mapping keys")
+                seen_keys.add(key)
                 original_keys.append(key)
                 if key != id_field:
                     original_values[key] = record[key]
@@ -364,8 +366,30 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                 raise CanonicalizationError(
                     "record exceeds the configured canonical JSON item limit"
                 )
-            final_keys = list(record)
-            if final_keys != original_keys:
+
+            final_keys: list[str] = []
+            final_seen: set[str] = set()
+            iterator = iter(record)
+            for index in range(MAX_CANONICAL_JSON_ITEMS + 1):
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if index >= MAX_CANONICAL_JSON_ITEMS:
+                    raise CanonicalizationError(
+                        "record changed during logical ID snapshot"
+                    )
+                if type(key) is not str or key in final_seen:
+                    raise CanonicalizationError(
+                        "record changed during logical ID snapshot"
+                    )
+                final_seen.add(key)
+                final_keys.append(key)
+            else:
+                raise CanonicalizationError(
+                    "record changed during logical ID snapshot"
+                )
+            if final_seen != seen_keys or len(final_keys) != len(original_keys):
                 raise CanonicalizationError("record changed during logical ID snapshot")
             for key, original in original_values.items():
                 if record[key] is not original:
@@ -378,5 +402,4 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
             ) from exc
         unsigned_source = original_values
 
-    unsigned = _check_unicode(unsigned_source)
-    return content_digest(canonical_json_bytes(unsigned))
+    return content_digest(canonical_json_bytes(unsigned_source))
