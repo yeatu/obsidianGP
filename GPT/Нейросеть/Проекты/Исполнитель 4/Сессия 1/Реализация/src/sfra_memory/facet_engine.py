@@ -919,10 +919,14 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-        elif canonical_key == "value" and isinstance(item_value, str):
-            # A string-valued facet is compared with normalized query scalars.
-            # Do not let a caller-owned str subclass run __eq__ during matching.
-            item_value = str.__str__(item_value)
+        elif canonical_key == "value":
+            # Candidate values use the same scalar/interval normalizer as the
+            # query side. This removes caller-owned str/int/float subclasses
+            # before equality and safely copies interval Mapping values.
+            item_value = _normalize_facet_filter_value(
+                item_value,
+                f"{label} field 'value'",
+            )
         copied[canonical_key] = item_value
 
     guard = (
