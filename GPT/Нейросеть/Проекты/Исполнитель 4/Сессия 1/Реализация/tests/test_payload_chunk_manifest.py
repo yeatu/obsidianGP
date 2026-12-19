@@ -1079,6 +1079,43 @@ def test_payload_manifest_builder_snapshots_custom_part_sequence_once() -> None:
     assert parts.yields == 1
 
 
+def test_payload_manifest_builder_reads_base_part_slots_without_subclass_hooks() -> None:
+    base = v2_part("artifacts", digest("34"), 5, SHA256_PREFIX_2_V1)
+
+    class HostilePart(PayloadChunkManifestPart):
+        def __getattribute__(self, name):
+            if name in {"path", "sha256", "byte_size", "path_scheme"}:
+                raise AssertionError("caller part attribute override must not run")
+            return super().__getattribute__(name)
+
+    hostile = HostilePart(
+        path=base.path,
+        sha256=base.sha256,
+        byte_size=base.byte_size,
+        path_scheme=base.path_scheme,
+    )
+    expected_path = payload_chunk_path(
+        "artifacts",
+        digest("34"),
+        SHA256_PREFIX_2_V1,
+    )
+
+    built = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=digest("ee"),
+        byte_size=5,
+        parts=[hostile],
+    )
+
+    assert built["parts"] == [{
+        "path": expected_path,
+        "sha256": digest("34"),
+        "byte_size": 5,
+        "path_scheme": SHA256_PREFIX_2_V1,
+    }]
+
+
 def test_payload_manifest_builder_rejects_part_mutation_from_later_sequence_callback() -> None:
     from collections.abc import Sequence
 
