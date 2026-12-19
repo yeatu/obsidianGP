@@ -412,6 +412,26 @@ def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
     with pytest.raises(CatalogueIndexError, match="configured length limit"):
         encode_cursor(commit_sha, root_sha, 10 ** 600)
 
+    # Construct the caller-owned giant integer before tracing. encode_cursor
+    # must reject it by bit length before canonical JSON creates a decimal copy.
+    import tracemalloc
+
+    oversized = 1 << 8_000_000
+    tracing_before = tracemalloc.is_tracing()
+    if not tracing_before:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(CatalogueIndexError, match="configured length limit"):
+            encode_cursor(commit_sha, root_sha, oversized)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not tracing_before:
+            tracemalloc.stop()
+
 
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
     commit_a = "a" * 40
