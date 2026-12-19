@@ -81,39 +81,25 @@ class EntityRegistryStreamAudit:
             raise EntityRegistryStreamAuditError(
                 "knowledge record kind could not be read safely"
             )
-        else:
-            # Never dispatch a caller-controlled Mapping based on a preliminary
-            # __getitem__ result. Snapshot the complete bounded object first;
-            # its normalized builtin record_kind is the sole authority.
-            try:
-                record, _ = _snapshot_registry_record(
-                    record,
-                    label="Entity Registry stream knowledge record",
-                )
-            except EntityRegistryValidationError as exc:
-                raise EntityRegistryStreamAuditError(
-                    f"Entity Registry stream record is invalid: {exc}"
-                ) from exc
-            record_kind_hint = record.get("record_kind")
-            if not isinstance(record_kind_hint, str):
-                return
-            record_kind_hint = str.__str__(record_kind_hint)
-            if record_kind_hint not in {"entity", "relation"}:
-                return
 
-        # Builtin dictionaries from the EventLedger are trusted JSON objects,
-        # but snapshot registry records before retaining even compact metadata
-        # so callers of this public auditor cannot mutate a record after checks.
-        if isinstance(record, dict) and record_kind_hint in {"entity", "relation"}:
-            try:
-                record, _ = _snapshot_registry_record(
-                    record,
-                    label="Entity Registry stream knowledge record",
-                )
-            except EntityRegistryValidationError as exc:
-                raise EntityRegistryStreamAuditError(
-                    f"Entity Registry stream record is invalid: {exc}"
-                ) from exc
+        try:
+            # Custom Mappings are snapshotted before dispatch; builtin registry
+            # records are snapshotted before retaining metadata. The normalized
+            # builtin record_kind is the only authority used below.
+            record, _ = _snapshot_registry_record(
+                record,
+                label="Entity Registry stream knowledge record",
+            )
+        except EntityRegistryValidationError as exc:
+            raise EntityRegistryStreamAuditError(
+                f"Entity Registry stream record is invalid: {exc}"
+            ) from exc
+        record_kind_hint = record.get("record_kind")
+        if not isinstance(record_kind_hint, str):
+            return
+        record_kind_hint = str.__str__(record_kind_hint)
+        if record_kind_hint not in {"entity", "relation"}:
+            return
 
         if record_kind_hint == "entity":
             if len(self._entities) >= _MAX_ENTITIES:
