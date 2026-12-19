@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 
 
@@ -21,6 +23,7 @@ _ALLOWED_REASON_CODES = frozenset({
     "owner_cancelled",
 })
 _MAX_REJECTION_BYTES = 4096
+_MAX_INBOX_TREE_ENTRIES = 10_000
 
 
 class InboxPlanError(ValueError):
@@ -44,21 +47,115 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
+def _read_bounded_rejection_text(path: Path) -> str:
+    """Read one rejection record with a hard byte ceiling and stable file identity."""
+    def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (
+            value.st_dev,
+            value.st_ino,
+            value.st_mode,
+            value.st_size,
+            value.st_mtime_ns,
+            value.st_ctime_ns,
+        )
     if path.is_symlink() or not path.is_file():
         raise InboxPlanError("rejection record must be a regular file")
-    size = path.stat().st_size
-    if size <= 0 or size > _MAX_REJECTION_BYTES:
-        raise InboxPlanError("rejection record size is outside the configured limit")
+
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
     try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        raise InboxPlanError("rejection record must be a regular file") from None
+
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise InboxPlanError("rejection record must be a regular file")
+        if opened.st_size <= 0 or opened.st_size > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+
+        # O_NOFOLLOW is not available on every supported platform. Confirm
+        # that the current path still names the same regular file we opened.
+        try:
+            named = path.lstat()
+        except OSError:
+            raise InboxPlanError("rejection record must be a regular file") from None
+        if (
+            stat.S_ISLNK(named.st_mode)
+            or not stat.S_ISREG(named.st_mode)
+            or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise InboxPlanError("rejection record must be a regular file")
+        if named.st_size <= 0 or named.st_size > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+        if named.st_size != opened.st_size:
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            )
+
+        raw = bytearray()
+        while len(raw) <= _MAX_REJECTION_BYTES:
+            remaining = (_MAX_REJECTION_BYTES + 1) - len(raw)
+            try:
+                chunk = os.read(descriptor, remaining)
+            except OSError:
+                raise InboxPlanError("rejection record could not be read safely") from None
+            if not chunk:
+                break
+            raw.extend(chunk)
+        if not raw or len(raw) > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+
+        # A writer may modify the same inode while this descriptor is being
+        # read. Recheck both the open descriptor and the current path before
+        # decoding; the planner must never accept a mixed-time rejection
+        # snapshot even when the replacement has the same byte length.
+        try:
+            opened_after = os.fstat(descriptor)
+            named_after = path.lstat()
+        except OSError:
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            ) from None
+        if (
+            not stat.S_ISREG(named_after.st_mode)
+            or stat.S_ISLNK(named_after.st_mode)
+            or metadata_signature(opened_after) != metadata_signature(opened)
+            or metadata_signature(named_after) != metadata_signature(opened)
+            or len(raw) != opened.st_size
+        ):
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            )
+        try:
+            return bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
+    finally:
+        os.close(descriptor)
+
+
+def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
+    try:
+        raw = _read_bounded_rejection_text(path)
         value = json.loads(
-            path.read_text(encoding="utf-8"),
+            raw,
             object_pairs_hook=_reject_duplicate_pairs,
         )
     except InboxPlanError:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
+    except (RecursionError, ValueError):
+        raise InboxPlanError("rejection record exceeds the configured JSON decoding limits") from None
     if not isinstance(value, dict):
         raise InboxPlanError("rejection record must be a JSON object")
     expected_fields = {
@@ -71,7 +168,12 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
     }
     if set(value) != expected_fields:
         raise InboxPlanError("rejection record fields do not match the v1 contract")
-    if value.get("format") != "sfra.memory.inbox-rejection.v1" or value.get("schema_version") != 1:
+    if (
+        type(value.get("format")) is not str
+        or value.get("format") != "sfra.memory.inbox-rejection.v1"
+        or type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 1
+    ):
         raise InboxPlanError("unsupported inbox rejection format")
     request_id = value.get("request_id")
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id) or request_id != expected_id:
@@ -83,9 +185,10 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
         timestamp = datetime.fromisoformat(rejected_at.replace("Z", "+00:00"))
     except ValueError:
         raise InboxPlanError("rejected_at must be an ISO 8601 timestamp") from None
-    if timestamp.tzinfo is None:
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise InboxPlanError("rejected_at must include a timezone")
-    if value.get("reason_code") not in _ALLOWED_REASON_CODES:
+    reason_code = value.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _ALLOWED_REASON_CODES:
         raise InboxPlanError("rejection reason_code is unsupported")
     replacement = value.get("replacement_request_id")
     if (
@@ -115,7 +218,38 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     requests: dict[str, str] = {}
     rejection_paths: dict[str, Path] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
-    for path in sorted(root.rglob("*")):
+    tree_entries: list[Path] = []
+    try:
+        tree_iterator = iter(root.rglob("*"))
+    except OSError:
+        raise InboxPlanError("inbox tree could not be enumerated safely") from None
+    while True:
+        try:
+            path = next(tree_iterator)
+        except StopIteration:
+            break
+        except OSError:
+            # Directory traversal is lazy. Normalize failures raised after
+            # earlier entries have already been observed; do not sort or
+            # publish a partial inbox plan.
+            raise InboxPlanError("inbox tree could not be enumerated safely") from None
+        # The v1 layout has at most one allowlisted directory and one file.
+        # Reject the first over-depth entry before retaining it or requesting
+        # the iterator's next item (which would descend further).
+        if len(path.relative_to(root).parts) > 2:
+            raise InboxPlanError(
+                "inbox tree exceeds the configured directory-depth limit of 2"
+            )
+        if len(tree_entries) >= _MAX_INBOX_TREE_ENTRIES:
+            raise InboxPlanError(
+                "inbox tree entry count exceeds the bounded per-run limit of "
+                f"{_MAX_INBOX_TREE_ENTRIES}"
+            )
+        tree_entries.append(path)
+
+    # Bound materialization first, then sort only the bounded inventory so
+    # validation errors and the resulting plan remain deterministic.
+    for path in sorted(tree_entries):
         relative = path.relative_to(root).as_posix()
         if path.is_symlink():
             raise InboxPlanError("inbox tree contains a symlink")
