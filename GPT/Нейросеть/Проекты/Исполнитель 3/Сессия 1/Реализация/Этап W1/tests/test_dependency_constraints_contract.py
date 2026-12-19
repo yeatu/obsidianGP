@@ -245,6 +245,38 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
     assert "python -m pip check" in fixture_workflow
     assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in fixture_workflow
 
+    synthetic_probe = (
+        root / ".github" / "workflows" / "sfra-w1-synthetic-issue-probe.yml"
+    ).read_text(encoding="utf-8")
+    assert 'python-version: "3.11.18"' in synthetic_probe
+    assert "PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt" in synthetic_probe
+    assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt" in synthetic_probe
+    assert 'python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"' in synthetic_probe
+    assert "python -m pip install \"pytest==8.4.2\"" not in synthetic_probe
+    assert "python -m pip check" in synthetic_probe
+
+    def synthetic_step(name: str) -> str:
+        marker = f"      - name: {name}"
+        start = synthetic_probe.index(marker)
+        end = synthetic_probe.find(chr(10) + "      - name:", start + len(marker))
+        return synthetic_probe[start:] if end < 0 else synthetic_probe[start:end]
+
+    synthetic_test_install = synthetic_step("Install the isolated SFRA runtime and test dependencies")
+    synthetic_issue_install = synthetic_step("Install the isolated SFRA runtime")
+    constraint_env = (
+        "PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt",
+        "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt",
+    )
+    for install_step in (synthetic_test_install, synthetic_issue_install):
+        assert all(item in install_step for item in constraint_env)
+        assert 'python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"' in install_step
+        assert "python -m pip check" in install_step
+    issue_sparse = synthetic_probe.split(
+        "- name: Check out only SFRA runtime packages (never ГП or sfra-state)",
+        maxsplit=1,
+    )[1].split("sparse-checkout-cone-mode:", maxsplit=1)[0]
+    assert ".github/constraints" in issue_sparse
+
     pilot_workflow = (
         root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
     ).read_text(encoding="utf-8")
