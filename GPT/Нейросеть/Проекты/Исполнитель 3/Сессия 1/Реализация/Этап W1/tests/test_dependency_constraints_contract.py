@@ -251,3 +251,19 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
     assert "PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt" in pilot_workflow
     assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt" in pilot_workflow
     assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in pilot_workflow
+
+    def workflow_step(name: str) -> str:
+        marker = f"      - name: {name}"
+        start = pilot_workflow.index(marker)
+        end = pilot_workflow.find("\\n      - name:", start + len(marker))
+        return pilot_workflow[start:] if end < 0 else pilot_workflow[start:end]
+
+    manual_setup = workflow_step("Set up Python before manual source checkout")
+    manual_install = workflow_step("Install pinned SFRA runtime packages before manual source checkout")
+    historical_setup = workflow_step("Set up Python for the historical PR pilot")
+    historical_install = workflow_step("Install pinned SFRA runtime packages for the historical PR pilot")
+
+    assert manual_setup.count("if: github.event_name == 'workflow_dispatch'") == 1
+    assert manual_install.count("if: github.event_name == 'workflow_dispatch'") == 1
+    assert historical_setup.count("if: github.event_name == 'pull_request'") == 1
+    assert historical_install.count("if: github.event_name == 'pull_request'") == 1
