@@ -691,6 +691,46 @@ def test_bounded_capture_json_rejects_torn_builtin_list_snapshot() -> None:
         )
 
 
+def test_bounded_capture_json_snapshots_custom_mapping_values_before_nested_normalization() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    supplied_values = {}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            assert key == "trigger"
+            supplied_values["b"] = "changed"
+            return "nested value"
+
+    class ParentMapping(Mapping):
+        def __len__(self) -> int:
+            return 2
+
+        def __iter__(self):
+            yield "a"
+            yield "b"
+
+        def __getitem__(self, key):
+            return supplied_values[key]
+
+    supplied_values.update({"a": MutatingMapping(), "b": "original"})
+    normalized, _payload = capture_module._bounded_capture_json(
+        ParentMapping(),
+        label="custom_mapping",
+        maximum_bytes=1024,
+    )
+
+    assert normalized == {"a": {"trigger": "nested value"}, "b": "original"}
+    assert supplied_values["b"] == "changed"
+
+
 def test_bounded_capture_json_snapshots_custom_sequence_before_nested_normalization() -> None:
     from collections.abc import Sequence, Mapping
     import sfra_memory.capture as capture_module
