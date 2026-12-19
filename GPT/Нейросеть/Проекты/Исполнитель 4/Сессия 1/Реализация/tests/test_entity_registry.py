@@ -1402,6 +1402,38 @@ def test_registry_record_sequence_preflights_later_builtin_graph_before_first_ma
         )
 
 
+def test_registry_record_sequence_preflights_first_record_graph_before_later_callback() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    nested = {"state": "original"}
+
+    class MutatingLaterRecord(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "captured"
+
+    records = [
+        {"nested": nested},
+        MutatingLaterRecord(),
+    ]
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        entity_module._snapshot_registry_record_sequence(
+            records,
+            label="synthetic nested registry sequence",
+        )
+
+
 def test_relation_qualifier_mapping_rejects_oversized_integer_before_copy() -> None:
     import tracemalloc
 
