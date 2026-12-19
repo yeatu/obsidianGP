@@ -472,6 +472,29 @@ def test_persisted_catalogue_reader_accepts_exact_maximum_tree_height() -> None:
     assert reader.contains(sorted(values)[-1]) is True
 
 
+def test_append_at_maximum_tree_height_rejects_root_split_atomically() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    tree, values = _build_deep_synthetic_tree("ordered", depth)
+
+    # The rightmost leaf has one slot available, so this append can path-copy
+    # without changing the root-to-leaf height.
+    assert tree.append(digest_for(depth + 1)) is True
+    assert tree.root.count == depth + 2
+    assert tree.root.maximum == depth + 1
+
+    stable_root = tree.root
+    stable_nodes = set(tree.nodes)
+    # The next append fills and splits the rightmost leaf, then all full
+    # ancestors. Publishing the resulting new root would create edge 65.
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(depth + 2))
+
+    assert tree.root is stable_root
+    assert tree.root.count == depth + 2
+    assert set(tree.nodes) == stable_nodes
+    assert tree.page(depth + 1, 1) == [(depth + 1, digest_for(depth + 1))]
+
+
 def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
     depth = MAX_INDEX_TREE_HEIGHT + 1
     tree, values = _build_deep_synthetic_tree("ordered", depth)
