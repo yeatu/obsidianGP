@@ -436,6 +436,11 @@ class MemoryAuditor:
         entity_registry_audit = EntityRegistryStreamAudit()
 
         for _event_sequence, _event_id, event, _event_raw in events:
+            # Taxonomy events do not load a Knowledge payload. Initialise both
+            # locals per iteration so the common end-of-event release is safe
+            # even when the first event is a taxonomy proposal/activation.
+            record = None
+            raw_record = None
             event_type = event["event_type"]
             payload_digest = event["payload_sha256"]
             target = event.get("target")
