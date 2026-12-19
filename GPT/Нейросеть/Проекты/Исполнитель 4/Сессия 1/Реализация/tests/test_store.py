@@ -2398,8 +2398,6 @@ def test_store_bounded_mapping_copies_lookup_custom_values_with_builtin_keys() -
     assert type(additional.lookups[0]) is str
 
 def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
-
-def test_additional_object_snapshot_normalizes_bytes_subclasses_without_overrides():
     import sfra_memory.store as store_module
 
     class HostileBytes(bytes):
