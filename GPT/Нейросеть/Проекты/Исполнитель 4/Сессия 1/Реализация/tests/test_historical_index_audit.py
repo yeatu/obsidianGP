@@ -1268,3 +1268,80 @@ def test_historical_tree_walk_accepts_two_child_root_at_larger_fanout(
     # nodes require at least three children. The audit must preserve root
     # context when it reloads the root from the retained-root frontier.
     _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+def test_historical_walk_rejects_child_blob_with_forged_height() -> None:
+    from sfra_memory.catalogue_index import NodeRef
+
+    values = [
+        f"sha256:{number:064x}"
+        for number in range(1, 4)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=5,
+        height_metadata_enabled=True,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert root_node["height"] == 1
+    assert len(root_node["children"]) == 2
+
+    # The forged parent and its external root reference agree that its
+    # children have height 1. The immutable child leaf blobs still declare
+    # height 0, so retained-root traversal must preserve the parent claim when
+    # it loads each child rather than silently dropping it.
+    root_node["height"] = 2
+    for child in root_node["children"]:
+        child["height"] = 1
+    forged_root_raw = canonical_json_bytes(root_node)
+    forged_root_sha = content_digest(forged_root_raw)
+    forged_root = NodeRef(
+        forged_root_sha,
+        tree.root.minimum,
+        tree.root.maximum,
+        tree.root.count,
+        2,
+    )
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for digest, raw in tree.nodes.items()
+    }
+    files[catalogue_index_node_path(forged_root_sha, sharded=True)] = forged_root_raw
+    tree.root = forged_root
+    tree.nodes.clear()
+    tree.refs.clear()
+    tree._read_port = FixturePort(files)
+    tree._read_commit_sha = PINNED_COMMIT
+    tree._read_node_path_sharded = True
+
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        """
+        CREATE TABLE reachable_nodes (
+            namespace TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            descriptor BLOB NOT NULL,
+            state INTEGER NOT NULL,
+            subtree_height INTEGER,
+            PRIMARY KEY(namespace, kind, digest)
+        ) WITHOUT ROWID
+        """
+    )
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="historical B\\+ node failed structural or digest validation",
+    ):
+        historical_index_audit._walk_tree(
+            connection,
+            "catalogue:knowledge_records",
+            tree,
+            max_pending_nodes=100,
+            max_reachable_nodes=100,
+        )
+    connection.close()
+
