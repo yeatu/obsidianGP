@@ -1325,12 +1325,13 @@ class SFRAIndex:
                 and "проект" in normalized_intent_terms
                 and "статус" in normalized_intent_terms
             )
-            if (
+            open_question_discovery_active = (
                 is_project_task_status_query
                 and not has_numeric_query
                 and not entities
                 and not identity_anchor_selected[0]
-            ):
+            )
+            if open_question_discovery_active:
                 cue_queries = list(dict.fromkeys(
                     cue_query
                     for phrase in _OPEN_QUESTION_CUE_PHRASES
@@ -1370,6 +1371,53 @@ class SFRAIndex:
                         6,
                         rows=cue_rows,
                     )
+
+            # The discovery path is for unresolved work, not a way to turn an
+            # explicitly completed task into an "open" question just because
+            # its source also repeats the generic query words. Only suppress a
+            # candidate when its own text contains both a task reference and
+            # an unnegated completion marker. Negated/pending formulations such
+            # as "задача не выполнена" remain searchable.
+            if open_question_discovery_active:
+                task_terms = {
+                    self.morphology.normalize_word(term)
+                    for term in ("задача", "работа", "проект")
+                }
+                completion_terms = {
+                    self.morphology.normalize_word(term)
+                    for term in ("выполнить", "завершить", "закрыть", "исполнить")
+                }
+                pending_terms = {
+                    "не", "ещё", "еще", "пока", "нужно", "надо",
+                    "предстоит", "требуется", "необходимо",
+                }
+
+                for version_id, item in list(candidates.items()):
+                    if "open_question_intent_cue" in item["reasons"]:
+                        continue
+                    row = item["row"]
+                    indexed_text = " ".join(
+                        str(row[field] or "")
+                        for field in ("raw_text", "heading_original", "title_original")
+                    )
+                    normalized_tokens = [
+                        self.morphology.normalize_word(token)
+                        for token in tokenize(indexed_text)
+                    ]
+                    if not task_terms.intersection(normalized_tokens):
+                        continue
+                    completed_at = [
+                        index
+                        for index, token in enumerate(normalized_tokens)
+                        if token in completion_terms
+                    ]
+                    if any(
+                        not pending_terms.intersection(
+                            normalized_tokens[max(0, index - 4):index]
+                        )
+                        for index in completed_at
+                    ):
+                        del candidates[version_id]
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not
