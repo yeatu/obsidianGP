@@ -427,6 +427,69 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     old_membership_root = membership.root
     next_digest = digest_for(count)
 
+    # Repeat the same append through the lazy persisted-root path used by the
+    # Store. The on-disk fixture contains only immutable nodes reachable from
+    # the exact million-entry roots; each tree initially hydrates its root.
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    persisted_files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    persisted_commit_sha = "e" * 40
+    persisted_port = InMemoryPinnedReadPort(persisted_files)
+    persisted_pair = CatalogueIndexPair.from_root_descriptor(
+        persisted_port,
+        persisted_commit_sha,
+        root_bytes,
+    )
+    assert persisted_pair.ordered.root.count == count
+    assert persisted_pair.membership.root.count == count
+    assert persisted_pair.ordered.created_nodes == {}
+    assert persisted_pair.membership.created_nodes == {}
+
+    # Root hydration is complete. The append should load only the selected
+    # paths, not rebuild or visit the full million-entry indexes.
+    persisted_port.calls.clear()
+    assert persisted_pair.append(next_digest) is True
+    assert len(persisted_pair.ordered.created_nodes) == ordered_split_bound
+    assert len(persisted_pair.membership.created_nodes) == membership_split_bound
+    assert len(persisted_pair.ordered.created_nodes) == 7
+    assert len(persisted_pair.membership.created_nodes) == 7
+    assert len(persisted_port.calls) <= 2 * (ordered_height + membership_height)
+    assert len(persisted_port.calls) < len(persisted_files)
+    assert {commit for commit, _path in persisted_port.calls} == {
+        persisted_commit_sha
+    }
+
+    persisted_new_root = persisted_pair.root_descriptor()
+    persisted_new_files = dict(persisted_files)
+    persisted_new_files.update(persisted_pair.created_node_paths)
+    reopened_new = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_new_files),
+        "f" * 40,
+        persisted_new_root,
+    )
+    assert reopened_new.ordered.root.count == count + 1
+    assert reopened_new.membership.root.count == count + 1
+    assert reopened_new.ordered.page(count, 1) == [(count, next_digest)]
+    assert reopened_new.membership.get(next_digest) == next_digest
+
+    # The previous exact root remains independently readable and cannot see
+    # the appended digest after a new immutable root has been constructed.
+    reopened_old = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_files),
+        persisted_commit_sha,
+        root_bytes,
+    )
+    assert reopened_old.ordered.root.count == count
+    assert reopened_old.membership.root.count == count
+    assert reopened_old.ordered.page(count - 1, 1) == [
+        (count - 1, values[count - 1])
+    ]
+    assert reopened_old.membership.get(next_digest) is None
+
     assert index.append(next_digest) is True
 
     ordered_delta = set(ordered.created_nodes) - ordered_nodes_before
