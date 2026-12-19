@@ -3147,3 +3147,38 @@ def test_filter_query_taxonomy_rejects_unbounded_custom_mapping_before_lookup():
             taxonomy=OversizedTaxonomy(),
         )
 
+
+
+def test_public_facet_descendants_snapshots_the_validated_taxonomy_observation() -> None:
+    from collections.abc import Mapping
+
+    raw = taxonomy()
+    valid_facets = raw["facets"]
+    poisoned_facets = [{"facet_id": "unexpected", "parent_id": None}]
+
+    class SwitchingTaxonomy(Mapping):
+        facets_reads = 0
+
+        def __iter__(self):
+            return iter(raw)
+
+        def __len__(self):
+            raise AssertionError("caller taxonomy __len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "facets":
+                type(self).facets_reads += 1
+                return valid_facets if type(self).facets_reads == 1 else poisoned_facets
+            return raw[key]
+
+    supplied = SwitchingTaxonomy()
+    result = facet_descendants(supplied, "subject")
+    assert result == frozenset({"subject", "subject.person"})
+    assert SwitchingTaxonomy.facets_reads == 1
+
+    class HostileFlag:
+        def __bool__(self):
+            raise AssertionError("include_self truthiness callback must not run")
+
+    with pytest.raises(FacetValidationError, match="include_self must be a boolean"):
+        facet_descendants(raw, "subject", include_self=HostileFlag())
