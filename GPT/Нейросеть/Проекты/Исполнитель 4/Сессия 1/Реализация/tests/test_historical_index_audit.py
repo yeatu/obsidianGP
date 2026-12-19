@@ -999,6 +999,35 @@ def test_historical_audit_reconciles_current_catalogue_event_head_with_ledger_he
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
 
+@pytest.mark.parametrize("forged_field", ["event_id", "event_sha256"])
+def test_historical_audit_requires_current_event_head_tail_to_match_immutable_indexes(
+    forged_field: str,
+) -> None:
+    event_sha = "sha256:" + "a" * 64
+    port = populated_fixture([("event-a", event_sha)])
+    head = json.loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    if forged_field == "event_id":
+        head["event_id_key"] = event_id_key("event-forged")
+        catalogue["event_head"]["event_id"] = "event-forged"
+    else:
+        forged_sha = "sha256:" + "f" * 64
+        head["event_sha256"] = forged_sha
+        catalogue["event_head"]["event_sha256"] = forged_sha
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    # The Catalogue and HEAD agree with each other, and the root descriptor
+    # still has the expected event count. Only the immutable B+ tail indexes
+    # reveal that this is not the event at the pinned final sequence.
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current EventLedger HEAD tail does not match its immutable index roots",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
 def test_historical_audit_requires_null_catalogue_event_head_for_empty_ledger() -> None:
     port = populated_fixture()
     catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
