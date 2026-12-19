@@ -1229,3 +1229,49 @@ def test_audit_report_rejects_hostile_mapping_keys_and_list_subclasses() -> None
     )
     with pytest.raises(AuditContractError, match="phase_coverage.completed must be an array"):
         validate_audit_report(hostile_coverage)
+
+
+def test_audit_report_validator_bounds_inner_metric_mapping_before_lookup() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.audit_contract import MAX_AUDIT_METRICS_PER_PHASE
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+    )
+
+    class ExcessMetrics(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for index in range(MAX_AUDIT_METRICS_PER_PHASE + 4):
+                self.reads += 1
+                yield f"metric_{index}"
+
+        def __len__(self):
+            raise AssertionError("metric __len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("metric values must not be read after overflow is proven")
+
+        def items(self):
+            raise AssertionError("metric .items() must not be called")
+
+    metrics = ExcessMetrics()
+    report["phase_counters"] = {
+        **report["phase_counters"],
+        "events": metrics,
+    }
+
+    with pytest.raises(
+        AuditContractError,
+        match="report phase_counters.events exceeds the configured item-count limit",
+    ):
+        validate_audit_report(report)
+
+    assert metrics.reads == MAX_AUDIT_METRICS_PER_PHASE + 1
+    assert metrics.lookups == 0
