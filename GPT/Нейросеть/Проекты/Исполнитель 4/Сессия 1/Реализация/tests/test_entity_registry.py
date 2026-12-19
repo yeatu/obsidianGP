@@ -851,3 +851,57 @@ def test_reader_rejects_orphaned_relation_in_exact_snapshot():
     }
     with pytest.raises(Exception, match="entity registry|relation link"):
         MemoryReader(port).list_entity_registry(commit_sha=port.head)
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list", "growth"])
+def test_registry_json_snapshot_revalidates_earlier_containers_after_later_mapping_callbacks(
+    container_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    if container_kind == "list":
+        earlier: dict[str, object] | list[object] = ["before"]
+
+        def mutate() -> None:
+            earlier[0] = "after"
+    else:
+        earlier = {"value": "before"}
+
+        def mutate() -> None:
+            if container_kind == "growth":
+                earlier.update({f"extra-{index}": "value" for index in range(4096)})
+            else:
+                earlier["value"] = "after"
+
+    if container_kind == "growth":
+        monkeypatch.setattr(registry_module, "_MAX_REGISTRY_JSON_ITEMS", 128)
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            mutate()
+            return "mutation completed"
+
+    supplied = {
+        "a_previously_copied": earlier,
+        "z_later_callback": Mutator(),
+    }
+    expected_message = (
+        "array changed during normalization"
+        if container_kind == "list"
+        else "mapping changed during normalization"
+    )
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        registry_module._snapshot_registry_json_value(
+            supplied,
+            label="registry recursive snapshot regression",
+            maximum_bytes=4096,
+        )
