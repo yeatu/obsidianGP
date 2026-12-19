@@ -833,3 +833,46 @@ def test_registry_record_sequence_rechecks_earlier_records_after_later_callbacks
             records,
             label="synthetic registry record sequence",
         )
+
+
+@pytest.mark.parametrize(
+    ("container_kind", "wrap", "empty"),
+    [
+        ("mapping", lambda child: {"value": child}, {}),
+        ("list", lambda child: [child], []),
+        ("tuple", lambda child: (child,), ()),
+    ],
+)
+def test_registry_json_snapshot_matches_store_container_depth_boundary(
+    container_kind: str,
+    wrap,
+    empty,
+) -> None:
+    import sfra_memory.entity_registry as entity_module
+
+    maximum_depth = entity_module._MAX_REGISTRY_JSON_DEPTH
+
+    accepted = "leaf"
+    for _ in range(maximum_depth):
+        accepted = wrap(accepted)
+
+    normalized, _byte_size = entity_module._snapshot_registry_json_value(
+        accepted,
+        label=f"synthetic {container_kind} depth boundary",
+    )
+    assert normalized is not None
+
+    # Start with an empty container at depth 0, then add 64 wrappers.
+    # This places another container at depth 64, which must be rejected.
+    rejected = empty
+    for _ in range(maximum_depth):
+        rejected = wrap(rejected)
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="JSON nesting limit",
+    ):
+        entity_module._snapshot_registry_json_value(
+            rejected,
+            label=f"synthetic {container_kind} over-depth boundary",
+        )
