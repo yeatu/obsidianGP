@@ -572,6 +572,96 @@ def test_build_entity_registry_snapshots_list_subclasses_with_builtin_accessors(
     assert registry["relations"] == {}
 
 
+def test_alias_candidates_snapshots_hostile_entity_mapping_and_filter_strings() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import alias_candidates, build_entity_registry
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("alias lookup string hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("alias lookup string equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("alias lookup string inequality override must not run")
+
+        def lower(self):
+            raise AssertionError("alias language lower override must not run")
+
+    class HostileEntities(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileString(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    record = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/hostile-alias-map",
+        "Synthetic Person",
+        [{"value": "Synthetic Alias", "kind": "alternate", "language": "en"}],
+    )
+    registry = build_entity_registry([record])
+    hostile = HostileEntities(registry["entities"])
+    matches = alias_candidates(
+        hostile,
+        HostileString("Synthetic Alias"),
+        entity_type=HostileString("person"),
+        namespace=HostileString("sfra"),
+        language=HostileString("EN"),
+    )
+
+    assert len(matches) == 1
+    assert matches[0]["record_id"] == record["record_id"]
+    assert hostile.lookups
+    assert all(type(key) is str for key in hostile.lookups)
+
+
+def test_alias_candidates_rejects_entity_mapping_over_count_after_bounded_snapshot(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    monkeypatch.setattr(entity_module, "_MAX_ENTITIES", 1)
+    first = _entity_record("sfra", "person", "fixture/person/alias-limit-1", "First")
+    second = _entity_record("sfra", "person", "fixture/person/alias-limit-2", "Second")
+
+    class UnderreportedEntities(Mapping):
+        def __iter__(self):
+            yield first["body"]["entity"]["entity_id"]
+            yield second["body"]["entity"]["entity_id"]
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            if key == first["body"]["entity"]["entity_id"]:
+                return first
+            if key == second["body"]["entity"]["entity_id"]:
+                return second
+            raise KeyError(key)
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="entity count limit",
+    ):
+        entity_module.alias_candidates(
+            UnderreportedEntities(),
+            "First",
+        )
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
