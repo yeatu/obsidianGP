@@ -452,9 +452,12 @@ class PersistentBPlusTree:
         value: str,
         *,
         depth: int = 0,
+        deepest_path_depth: list[int] | None = None,
     ) -> list[NodeRef]:
         if depth > MAX_INDEX_TREE_HEIGHT:
             raise CatalogueIndexError("index tree exceeds the configured height limit")
+        if deepest_path_depth is not None and depth > deepest_path_depth[0]:
+            deepest_path_depth[0] = depth
         node = self._load(ref)
         if node["leaf"]:
             entries = node["entries"]
@@ -480,7 +483,13 @@ class PersistentBPlusTree:
         at = bisect.bisect_left(maxima, key)
         if at == len(children):
             at -= 1
-        replacement = self._insert(children[at], key, value, depth=depth + 1)
+        replacement = self._insert(
+            children[at],
+            key,
+            value,
+            depth=depth + 1,
+            deepest_path_depth=deepest_path_depth,
+        )
         updated_children = children[:at] + replacement + children[at + 1:]
         if len(updated_children) <= self.fanout:
             return [self._store_internal(updated_children)]
@@ -498,8 +507,21 @@ class PersistentBPlusTree:
         return self.insert(self.root.count, value)
 
     def _planned_root(self, key: int | str, value: str) -> NodeRef:
-        result = self._insert(self.root, key, value)
-        return result[0] if len(result) == 1 else self._store_internal(result)
+        deepest_path_depth = [0]
+        result = self._insert(
+            self.root,
+            key,
+            value,
+            deepest_path_depth=deepest_path_depth,
+        )
+        if len(result) == 1:
+            return result[0]
+        # Splitting a full root adds one level to every leaf path. Even though
+        # the descent itself stayed within the current height limit, a root
+        # split at the maximum height would create a tree that readers reject.
+        if deepest_path_depth[0] >= MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree would exceed the configured height limit")
+        return self._store_internal(result)
 
     def insert(self, key: int | str, value: str) -> bool:
         """Insert one key/value pair; return False for an exact replay."""
@@ -522,7 +544,19 @@ class PersistentBPlusTree:
             _validate_ref(key)
             _validate_ref(value)
         before = self.root.sha256
-        self.root = self._planned_root(key, value)
+        owns_transaction = self._transaction_created is None
+        if owns_transaction:
+            self._begin_transaction()
+        try:
+            updated_root = self._planned_root(key, value)
+        except Exception:
+            if owns_transaction:
+                self._rollback_transaction()
+                self._finish_transaction()
+            raise
+        self.root = updated_root
+        if owns_transaction:
+            self._finish_transaction()
         return self.root.sha256 != before
 
     def get(self, key: int | str) -> str | None:
