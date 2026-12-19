@@ -350,7 +350,7 @@ def test_payload_chunk_location_json_normalizes_hostile_string_before_encode() -
     )
     parsed = parse_payload_chunk_location_value(
         HostileJSON(value),
-        namespace=HostileText("interactions") if "HostileText" in globals() else "interactions",
+        namespace="interactions",
         digest=digest,
     )
     assert parsed.path == payload_chunk_path(
