@@ -3398,9 +3398,12 @@ def test_filter_query_descendant_taxonomy_uses_bounded_mapping_projection():
 def test_filter_query_taxonomy_rejects_unbounded_custom_mapping_before_lookup():
     from collections.abc import Mapping
 
+    consumed: list[int] = []
+
     class OversizedTaxonomy(Mapping):
         def __iter__(self):
             for index in range(100):
+                consumed.append(index)
                 yield f"unused-{index}"
 
         def __len__(self):
@@ -3415,6 +3418,9 @@ def test_filter_query_taxonomy_rejects_unbounded_custom_mapping_before_lookup():
             [{"facet_id": "subject"}],
             taxonomy=OversizedTaxonomy(),
         )
+
+    # The 65th key is the single lookahead that proves the limit was exceeded.
+    assert consumed == list(range(65))
 
 
 @pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
