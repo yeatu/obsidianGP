@@ -1,6 +1,8 @@
 import pytest
 
 from sfra_memory.canonical import (
+    MAX_CANONICAL_JSON_DEPTH,
+    MAX_CANONICAL_JSON_ITEMS,
     CanonicalizationError,
     canonical_json_bytes,
     content_digest,
@@ -76,3 +78,13 @@ def test_canonical_json_rejects_logical_id_field_string_subclass() -> None:
     record = {"record_id": "id", "value": "payload"}
     with pytest.raises(ValueError, match="non-empty string"):
         logical_record_id(record, _SpoofedNfcString("record_id"))
+
+
+
+def test_logical_record_id_rejects_string_subclass_mapping_keys() -> None:
+    record = {
+        _SpoofedNfcString("record_id"): "not-the-logical-id",
+        "value": "payload",
+    }
+    with pytest.raises(CanonicalizationError, match="record object keys"):
+        logical_record_id(record, "record_id")
