@@ -877,6 +877,8 @@ _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
 def _snapshot_effective_facet_assignment(
     value: Mapping[str, Any],
     index: int,
+    *,
+    normalize_values: bool = True,
 ) -> tuple[
     dict[str, Any],
     tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int] | None,
@@ -937,7 +939,7 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-        elif canonical_key == "value" and (
+        elif normalize_values and canonical_key == "value" and (
             item_value is None
             or type(item_value) is bool
             or isinstance(item_value, (str, int, float))
@@ -1025,6 +1027,8 @@ def _facet_builtin_dict_matches_snapshot(
 
 def _snapshot_effective_facet_assignments(
     assignments: Any,
+    *,
+    normalize_values: bool = True,
 ) -> list[Mapping[str, Any]]:
     """Take one bounded snapshot of caller-owned assignment sequences."""
     if (
@@ -1079,7 +1083,11 @@ def _snapshot_effective_facet_assignments(
     def snapshot_item(item: Any, index: int) -> None:
         if not isinstance(item, Mapping):
             raise ValueError("facet assignments must contain mapping objects")
-        normalized, _guard = _snapshot_effective_facet_assignment(item, index)
+        normalized, _guard = _snapshot_effective_facet_assignment(
+            item,
+            index,
+            normalize_values=normalize_values,
+        )
         snapshot.append(normalized)
 
     def verify_mapping_guards() -> None:
@@ -1672,7 +1680,14 @@ def filter_candidates_by_facets(
             raise ValueError(
                 "facet query exceeds the configured total assignment-count limit"
             )
-        assignments = _snapshot_effective_facet_assignments(raw)
+        # The filter only needs candidate values when the query explicitly
+        # asks for value comparison. Keep every unrequested value opaque here;
+        # the matching predicate applies the same bounded scalar normalizer
+        # immediately before comparing a selected value.
+        assignments = _snapshot_effective_facet_assignments(
+            raw,
+            normalize_values=False,
+        )
 
         if expected_entries is not None:
             # Nested assignment Mappings can execute caller code during the

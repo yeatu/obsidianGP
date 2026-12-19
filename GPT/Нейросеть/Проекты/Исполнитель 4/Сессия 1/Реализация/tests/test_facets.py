@@ -325,6 +325,33 @@ def test_facet_only_filter_does_not_copy_or_compare_unrequested_large_values() -
     ) == [candidate]
 
 
+def test_facet_value_filter_bounds_large_candidate_value_only_when_requested() -> None:
+    class HostileLargeValue(str):
+        def __str__(self):
+            raise AssertionError("caller-defined candidate value conversion must not run")
+
+    candidate = {
+        "id": "large-value-requested",
+        "facet_assignments": [
+            assignment(value=HostileLargeValue("x" * 4_000_000)),
+        ],
+    }
+
+    # A facet-only query must leave the unrequested value opaque.
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+    ) == [candidate]
+
+    # Once the query compares this value, the bounded scalar normalizer rejects
+    # it before making a builtin string copy or invoking caller conversion.
+    with pytest.raises(ValueError, match="configured scalar length limit"):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": "person"}],
+        )
+
+
 def test_facet_filter_rejects_oversized_control_set_string_before_copy() -> None:
     class OversizedText(str):
         def __str__(self):
@@ -2876,7 +2903,7 @@ def test_effective_facet_assignments_rejects_nested_builtin_mapping_mutation_by_
 
     with pytest.raises(
         ValueError,
-        match="facet assignments\\\\[0\\\\] mapping changed during snapshot",
+        match=r"facet assignments\[0\] mapping changed during snapshot",
     ):
         effective_facet_assignments(MutatingSequence())
 
