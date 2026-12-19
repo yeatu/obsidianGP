@@ -1581,11 +1581,16 @@ def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
 
 
 def test_audit_builtin_phase_counts_rechecks_size_after_nested_callbacks() -> None:
+    from collections.abc import Mapping
+
     raw_counts: dict[str, object] = {}
 
-    class MutatingMetrics:
+    class MutatingMetrics(Mapping):
         def __iter__(self):
             return iter(("records",))
+
+        def __len__(self):
+            raise AssertionError("metric Mapping length must not be trusted")
 
         def __getitem__(self, key):
             assert key == "records"
