@@ -470,6 +470,8 @@ def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() 
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.validate()
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.get(depth)
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
         list(tree.iter_items())
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.reachable_node_hashes()
