@@ -12,6 +12,9 @@ from typing import Any, Callable
 from .canonical import canonical_json_bytes
 
 
+_MAX_FACET_APPLIES_TO_SCOPES = 128
+
+
 class FacetValidationError(ValueError):
     """Taxonomy or assignment violates the SFRA facet contract."""
 
@@ -2161,6 +2164,12 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             if not isinstance(raw_scopes, list):
                 raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
             scope_count = list.__len__(raw_scopes)
+            # Enforce the structural cap before inspecting any caller-owned
+            # string values, including potentially hostile str subclasses.
+            if scope_count > _MAX_FACET_APPLIES_TO_SCOPES:
+                raise FacetValidationError(
+                    f"facet {facet_id} applies_to exceeds the configured item-count limit"
+                )
             if any(
                 not isinstance(list.__getitem__(raw_scopes, scope_index), str)
                 or not list.__getitem__(raw_scopes, scope_index)
@@ -2170,7 +2179,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             result["applies_to"] = copy_string_list(
                 raw_scopes,
                 f"{label}.applies_to",
-                maximum=128,
+                maximum=_MAX_FACET_APPLIES_TO_SCOPES,
             )
         if "values" in fields:
             result["values"] = copy_value_list(fields["values"], index)

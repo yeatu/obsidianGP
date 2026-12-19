@@ -132,6 +132,27 @@ def test_taxonomy_rejects_wrong_types_for_enumerated_fields():
         validate_taxonomy(invalid_scope)
 
 
+def test_taxonomy_rejects_oversized_applies_to_before_string_callbacks(monkeypatch):
+    import sfra_memory.facet_engine as facet_module
+
+    class HostileScope(str):
+        def __bool__(self):
+            raise AssertionError("oversized applies_to must be rejected before string truthiness")
+
+        def __len__(self):
+            raise AssertionError("oversized applies_to must be rejected before string length")
+
+    monkeypatch.setattr(facet_module, "_MAX_FACET_APPLIES_TO_SCOPES", 1)
+    value = taxonomy()
+    value["facets"][0]["applies_to"] = ["node", HostileScope("node")]
+
+    with pytest.raises(
+        FacetValidationError,
+        match="applies_to exceeds the configured item-count limit",
+    ):
+        validate_taxonomy(value)
+
+
 def test_taxonomy_validates_deep_parent_chain_without_python_recursion():
     value = taxonomy()
     depth = 2_500
