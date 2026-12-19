@@ -242,3 +242,35 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     assert read_sizes
     assert max(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
     assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+
+
+def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.inbox as inbox_module
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    yielded = [
+        root / "requests",
+        root / "requests" / "nested",
+        root / "requests" / "nested" / "deeper",
+    ]
+    enumerated: list[Path] = []
+
+    def synthetic_rglob(_self, _pattern):
+        for path in yielded:
+            enumerated.append(path)
+            yield path
+        raise AssertionError("directory walker must stop at the depth boundary")
+
+    monkeypatch.setattr(Path, "rglob", synthetic_rglob)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="directory-depth limit of 2",
+    ):
+        inbox_module.build_inbox_plan(root)
+
+    assert enumerated == yielded[:3]
