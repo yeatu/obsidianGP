@@ -231,8 +231,14 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     def stale_fstat(descriptor):
         return StaleSmallStat(original_fstat(descriptor))
 
-    def stale_lstat():
-        return StaleSmallStat(original_lstat())
+    original_lstat_for = type(path).lstat
+
+    def stale_lstat(self):
+        return (
+            StaleSmallStat(original_lstat())
+            if self == path
+            else original_lstat_for(self)
+        )
 
     def observe_bounded_read(descriptor, size):
         read_sizes.append(size)
@@ -241,8 +247,7 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
         return chunk
 
     monkeypatch.setattr(inbox_module.os, "fstat", stale_fstat)
-    monkeypatch.setattr(type(path), "lstat", lambda self: stale_lstat() if self == path else original_lstat_for(self))
-    original_lstat_for = type(path).lstat
+    monkeypatch.setattr(type(path), "lstat", stale_lstat)
     monkeypatch.setattr(inbox_module.os, "read", observe_bounded_read)
 
     with pytest.raises(InboxPlanError, match="size is outside the configured limit"):
