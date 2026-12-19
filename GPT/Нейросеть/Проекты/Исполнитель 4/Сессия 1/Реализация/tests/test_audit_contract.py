@@ -13,6 +13,7 @@ from sfra_memory.audit_contract import (
     AuditSnapshot,
     build_audit_report,
     serialize_audit_report,
+    validate_audit_report,
 )
 
 D1 = "sha256:" + "1" * 64
@@ -865,3 +866,108 @@ def test_report_validation_rejects_str_subclasses_in_envelope_and_coverage() -> 
     ]
     with pytest.raises(AuditContractError, match="contains a non-string"):
         serialize_audit_report(report)
+
+
+def test_audit_report_phase_inputs_are_bounded_and_builtin() -> None:
+    from collections.abc import Mapping, Sequence
+
+    profile = AuditProfile()
+    snapshot = make_snapshot()
+    completed_limit = len(profile.required_phases)
+
+    class ExtraPhaseSequence(Sequence):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __iter__(self):
+            for _ in range(completed_limit + 5):
+                self.reads += 1
+                yield "events"
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    phases = ExtraPhaseSequence()
+    with pytest.raises(AuditContractError, match="exceeds the audit profile phase limit"):
+        build_audit_report(profile, snapshot, completed_phases=phases)
+    assert phases.reads == completed_limit + 1
+
+    class ExtraPhaseMapping(Mapping):
+        def __iter__(self):
+            yield from profile.required_phases
+            yield "unexpected-extra"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            return {}
+
+    with pytest.raises(AuditContractError, match="exceeds the completed phase count"):
+        build_audit_report(
+            profile,
+            snapshot,
+            completed_phases=profile.required_phases,
+            phase_counts=ExtraPhaseMapping(),
+        )
+
+
+def test_audit_report_rejects_hostile_mapping_keys_and_list_subclasses() -> None:
+    from collections.abc import Mapping
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("hostile string hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("hostile string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("hostile string inequality must not run")
+
+    class HostilePhaseCounts(Mapping):
+        def __iter__(self):
+            yield HostileString("events")
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise AssertionError("phase mapping value lookup must not run")
+
+    with pytest.raises(AuditContractError, match="non-string phase key"):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts=HostilePhaseCounts(),
+        )
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+    )
+
+    class HostileList(list):
+        def __iter__(self):
+            raise AssertionError("hostile list iteration must not run")
+
+    hostile_profile = dict(report)
+    hostile_profile["audit_profile"] = dict(report["audit_profile"])
+    hostile_profile["audit_profile"]["required_phases"] = HostileList(
+        report["audit_profile"]["required_phases"]
+    )
+    with pytest.raises(AuditContractError, match="required_phases must be an array"):
+        validate_audit_report(hostile_profile)
+
+    hostile_coverage = dict(report)
+    hostile_coverage["phase_coverage"] = dict(report["phase_coverage"])
+    hostile_coverage["phase_coverage"]["completed"] = HostileList(
+        report["phase_coverage"]["completed"]
+    )
+    with pytest.raises(AuditContractError, match="phase_coverage.completed must be an array"):
+        validate_audit_report(hostile_coverage)
