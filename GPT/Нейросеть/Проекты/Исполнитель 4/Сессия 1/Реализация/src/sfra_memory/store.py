@@ -79,8 +79,11 @@ _MAX_RETRIES = 4
 # Candidate-v2 catalogue path-copy reads share one invocation budget across
 # ordered/membership indexes and optimistic retries. Root-split admission may
 # scan the full immutable tree, so this must not degrade into unbounded REST GETs.
-MAX_CATALOGUE_INDEX_API_GETS = 4_096
-MAX_CATALOGUE_INDEX_TREE_GETS = 1_024
+# Match the repository's existing historical-index policy: leave headroom
+# below GitHub's 900 secondary-limit points/minute rather than spending the
+# full provider allowance on one catalogue append.
+MAX_CATALOGUE_INDEX_API_GETS = 800
+MAX_CATALOGUE_INDEX_TREE_GETS = 800
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
