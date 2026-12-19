@@ -223,13 +223,9 @@ def _normalize_taxonomy_text(value: Any, *, label: str, maximum_chars: int) -> A
     return str.__str__(value)
 
 
-def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
-    """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies.
+def _validate_taxonomy_snapshot(taxonomy: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a taxonomy and return the bounded builtin snapshot."""
 
-    The validator consumes a bounded builtin snapshot of every field it reads.
-    This prevents custom Mapping.get() implementations and str-subclass equality
-    or hash hooks from changing the meaning of protocol validation.
-    """
     taxonomy = _snapshot_taxonomy_mapping(
         taxonomy,
         label="taxonomy",
@@ -421,6 +417,13 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
         ):
             raise FacetValidationError(f"facet {facet_id} references an unknown parent")
     _assert_acyclic(facet_parents, "facet hierarchy")
+    taxonomy["facets"] = normalized_facets
+    return taxonomy
+
+
+def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
+    """Validate taxonomy identity, parent references, uniqueness and acyclic hierarchies."""
+    _validate_taxonomy_snapshot(taxonomy)
 
 def validate_taxonomy_activation_preserves_review_snapshot(
     review_snapshot: Mapping[str, Any],
