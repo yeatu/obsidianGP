@@ -157,6 +157,18 @@ def test_stream_auditor_snapshots_hostile_record_mappings_before_retaining_metad
         )
         expected_id = supplied["record_id"]
 
+    class HostileText(str):
+        def __hash__(self):
+            raise AssertionError("record-kind hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("record-kind equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("record-kind inequality override must not run")
+
+    supplied = dict(supplied)
+    supplied["record_kind"] = HostileText(record_kind)
     body = dict(supplied["body"])
     hostile_body = HostileMapping(body)
     hostile_record = HostileMapping({**supplied, "body": hostile_body})
