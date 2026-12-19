@@ -513,6 +513,27 @@ def test_facet_filter_does_not_compare_structured_values_for_facet_only_queries(
     ) == [candidate]
 
 
+def test_builtin_dict_snapshot_matcher_checks_size_and_identity_before_matching() -> None:
+    from sfra_memory.facet_engine import _facet_builtin_dict_matches_snapshot
+
+    retained = object()
+    original = {"field": retained}
+    expected = tuple(dict.items(original))
+
+    assert _facet_builtin_dict_matches_snapshot(original, expected)
+
+    # A callback may grow the original dictionary after the snapshot. The
+    # verifier must reject from the builtin size check before enumerating it.
+    original.update({f"extra-{index}": index for index in range(256)})
+    assert not _facet_builtin_dict_matches_snapshot(original, expected)
+
+    # A same-size replacement is also rejected by object-identity comparison.
+    original = {"field": retained}
+    expected = tuple(dict.items(original))
+    original["field"] = object()
+    assert not _facet_builtin_dict_matches_snapshot(original, expected)
+
+
 def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch) -> None:
     import sfra_memory.facet_engine as facet_engine
 
