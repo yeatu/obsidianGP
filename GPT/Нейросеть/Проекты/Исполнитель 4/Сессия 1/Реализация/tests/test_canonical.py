@@ -95,7 +95,7 @@ def test_canonical_json_uses_builtin_dict_storage_not_overridden_items() -> None
         def items(self):
             return [("label", "safe")]
 
-    value = SpoofedItemsDict({"label": "e\\u0301"})
+    value = SpoofedItemsDict({"label": "e\u0301"})
     with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
         canonical_json_bytes(value)
 
@@ -105,7 +105,7 @@ def test_canonical_json_uses_builtin_list_storage_not_overridden_iterator() -> N
         def __iter__(self):
             return iter(["safe"])
 
-    value = SpoofedIteratorList(["e\\u0301"])
+    value = SpoofedIteratorList(["e\u0301"])
     with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
         canonical_json_bytes(value)
 
@@ -120,7 +120,7 @@ def test_canonical_json_encodes_the_validated_snapshot_not_a_later_mutation(
     encoded_values: list[object] = []
 
     def mutate_source_then_encode(snapshot, **kwargs):
-        source["label"] = "e\\u0301"
+        source["label"] = "e\u0301"
         encoded_values.append(snapshot)
         return original_dumps(snapshot, **kwargs)
 
@@ -128,7 +128,7 @@ def test_canonical_json_encodes_the_validated_snapshot_not_a_later_mutation(
 
     assert canonical_json_bytes(source) == b'{"label":"safe"}'
     assert encoded_values[0] is not source
-    assert source["label"] == "e\\u0301"
+    assert source["label"] == "e\u0301"
 
 
 def test_canonical_json_snapshot_supports_tuple_and_container_subclasses() -> None:
@@ -189,7 +189,7 @@ def test_logical_record_id_uses_builtin_dict_storage_not_overridden_keys_or_item
 
     record = SpoofedRecord({
         "record_id": "ignored",
-        "label": "e\\u0301",
+        "label": "e\u0301",
     })
     with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
         logical_record_id(record, "record_id")
