@@ -2903,24 +2903,36 @@ def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> 
         _iter_canonical_json_bytes,
     )
 
-    # The streaming serializer accepts 64 container levels (depth 0..63)
-    # and a scalar at depth 64. Preflight must accept the same shape.
-    accepted: object = "leaf"
-    for _ in range(_MAX_WRITE_JSON_DEPTH):
-        accepted = {"value": accepted}
-    normalized = _copy_bounded_json_value(
-        accepted,
-        label="depth-boundary value",
+    wrappers = (
+        ("mapping", lambda child: {"value": child}, {}),
+        ("list", lambda child: [child], []),
+        ("tuple", lambda child: (child,), ()),
     )
-    encoded = b"".join(_iter_canonical_json_bytes(normalized))
-    assert encoded.startswith(b'{"value":')
+    for kind, wrap, empty in wrappers:
+        # The streaming serializer accepts 64 container levels (depth 0..63)
+        # and a scalar at depth 64. Preflight must accept the same shape.
+        accepted: object = "leaf"
+        for _ in range(_MAX_WRITE_JSON_DEPTH):
+            accepted = wrap(accepted)
+        normalized = _copy_bounded_json_value(
+            accepted,
+            label=f"{kind} depth-boundary value",
+        )
+        encoded = b"".join(_iter_canonical_json_bytes(normalized))
+        assert encoded
 
-    # Add a 65th container at depth 64. It is rejected by both preflight and
-    # the streaming serializer, even when that deepest container is empty.
-    rejected: object = {}
-    for _ in range(_MAX_WRITE_JSON_DEPTH):
-        rejected = {"value": rejected}
-    with pytest.raises(ValueError, match="configured JSON nesting limit"):
-        _copy_bounded_json_value(rejected, label="over-depth value")
-    with pytest.raises(ValueError, match="JSON nesting exceeds the configured streaming depth limit"):
-        list(_iter_canonical_json_bytes(rejected))
+        # Add a 65th container at depth 64. Even an empty deepest container
+        # must be rejected by both preflight and the streaming serializer.
+        rejected: object = empty
+        for _ in range(_MAX_WRITE_JSON_DEPTH):
+            rejected = wrap(rejected)
+        with pytest.raises(ValueError, match="configured JSON nesting limit"):
+            _copy_bounded_json_value(
+                rejected,
+                label=f"{kind} over-depth value",
+            )
+        with pytest.raises(
+            ValueError,
+            match="JSON nesting exceeds the configured streaming depth limit",
+        ):
+            list(_iter_canonical_json_bytes(rejected))
