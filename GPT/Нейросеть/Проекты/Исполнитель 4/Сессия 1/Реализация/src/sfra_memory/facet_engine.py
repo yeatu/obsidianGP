@@ -516,7 +516,13 @@ def validate_assignment_taxonomy_lineage(
     # a predecessor is not re-read when the parent walk reaches it again.
     taxonomy_snapshots: dict[tuple[str, int, str], dict[str, Any]] = {}
 
-    def load_exact_taxonomy_snapshot(version: int, digest: str) -> dict[str, Any]:
+    def load_exact_taxonomy_snapshot(
+        version: int,
+        digest: str,
+        *,
+        snapshot_label: str,
+        identity_error: str,
+    ) -> dict[str, Any]:
         key = (taxonomy_id, version, digest)
         cached = taxonomy_snapshots.get(key)
         if cached is not None:
@@ -524,20 +530,22 @@ def validate_assignment_taxonomy_lineage(
         loaded = load_taxonomy_snapshot(taxonomy_id, version, digest)
         snapshot = _snapshot_facet_taxonomy_for_continuity(
             loaded,
-            label=f"taxonomy snapshot v{version}",
+            label=snapshot_label,
         )
         if (
             snapshot.get("taxonomy_id") != taxonomy_id
             or type(snapshot.get("version")) is not int
             or snapshot.get("version") != version
         ):
-            raise FacetValidationError("taxonomy snapshot identity is inconsistent")
+            raise FacetValidationError(identity_error)
         taxonomy_snapshots[key] = snapshot
         return snapshot
 
     previous_taxonomy = load_exact_taxonomy_snapshot(
         previous_version,
         previous_sha,
+        snapshot_label="predecessor taxonomy snapshot",
+        identity_error="predecessor taxonomy snapshot identity is inconsistent",
     )
     facet_id = successor.get("facet_id")
     assignment_value = successor.get("value")
@@ -569,6 +577,8 @@ def validate_assignment_taxonomy_lineage(
         parent_taxonomy = load_exact_taxonomy_snapshot(
             parent["version"],
             parent_digest,
+            snapshot_label="assignment taxonomy parent snapshot",
+            identity_error="assignment taxonomy parent snapshot identity is inconsistent",
         )
         chain_reversed.append((parent_digest, parent_taxonomy))
         cursor_digest, cursor = parent_digest, parent_taxonomy
