@@ -8,6 +8,7 @@ form reference cycles even when the semantic relation graph itself is cyclic.
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -49,10 +50,365 @@ _MAX_ENTITIES = 1000
 _MAX_RELATIONS = 5000
 _MAX_ALIASES = 100
 _MAX_QUALIFIERS = 32
+_MAX_REGISTRY_JSON_DEPTH = 64
+_MAX_REGISTRY_JSON_ITEMS = 50_000
+_MAX_REGISTRY_RECORD_BYTES = 512 * 1024
+_MAX_REGISTRY_INPUT_RECORDS = _MAX_ENTITIES + _MAX_RELATIONS
+_MAX_REGISTRY_INPUT_BYTES = 20 * 1024 * 1024
 
 
 class EntityRegistryValidationError(ValueError):
     """An entity identity, revision chain or relation link is invalid."""
+
+
+def _registry_json_string_size(value: str, remaining_bytes: int, label: str) -> int:
+    """Count exact canonical JSON UTF-8 bytes for a builtin string before copying."""
+    if str.__len__(value) + 2 > remaining_bytes:
+        raise EntityRegistryValidationError(
+            f"{label} exceeds the configured canonical JSON byte limit"
+        )
+    if not unicodedata.is_normalized("NFC", value):
+        raise EntityRegistryValidationError(f"{label} must use Unicode NFC normalization")
+    size = 2
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if unicodedata.category(character) == "Cs":
+            raise EntityRegistryValidationError(f"{label} contains an unpaired surrogate")
+        if character in {'"', "\\"} or character in {"\\b", "\\f", "\\n", "\\r", "\\t"}:
+            width = 2
+        elif codepoint < 0x20:
+            width = 6
+        elif codepoint <= 0x7F:
+            width = 1
+        elif codepoint <= 0x7FF:
+            width = 2
+        elif codepoint <= 0xFFFF:
+            width = 3
+        else:
+            width = 4
+        if width > remaining_bytes - size:
+            raise EntityRegistryValidationError(
+                f"{label} exceeds the configured canonical JSON byte limit"
+            )
+        size += width
+    return size
+
+
+def _snapshot_registry_json_value(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+) -> tuple[Any, int]:
+    """Snapshot untrusted JSON-like values into builtin containers/scalars under hard bounds."""
+    if type(maximum_bytes) is not int or maximum_bytes < 0:
+        raise EntityRegistryValidationError("registry JSON byte limit is invalid")
+    total_bytes = 0
+    item_count = 0
+    active_containers: set[int] = set()
+
+    def charge(amount: int) -> None:
+        nonlocal total_bytes
+        if amount > maximum_bytes - total_bytes:
+            raise EntityRegistryValidationError(
+                f"{label} exceeds the configured canonical JSON byte limit"
+            )
+        total_bytes += amount
+
+    def snapshot(item: Any, depth: int) -> Any:
+        nonlocal item_count
+        if depth > _MAX_REGISTRY_JSON_DEPTH:
+            raise EntityRegistryValidationError(
+                f"{label} exceeds the configured JSON nesting limit"
+            )
+        item_count += 1
+        if item_count > _MAX_REGISTRY_JSON_ITEMS:
+            raise EntityRegistryValidationError(
+                f"{label} exceeds the configured JSON item-count limit"
+            )
+
+        if item is None:
+            charge(4)
+            return None
+        if type(item) is bool:
+            charge(4 if item else 5)
+            return item
+        if isinstance(item, str):
+            normalized = str.__str__(item)
+            charge(_registry_json_string_size(
+                normalized,
+                maximum_bytes - total_bytes,
+                label,
+            ))
+            return normalized
+        if isinstance(item, int):
+            normalized = int.__int__(item)
+            bit_length = int.bit_length(normalized)
+            # 0.30103 is a safe upper approximation to log10(2); prove the
+            # decimal representation fits before asking Python to materialize it.
+            decimal_bound = 1 if bit_length == 0 else (bit_length * 30103) // 100000 + 1
+            if int.__lt__(normalized, 0):
+                decimal_bound += 1
+            if decimal_bound > maximum_bytes - total_bytes:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured canonical JSON byte limit"
+                )
+            try:
+                decimal_text = int.__str__(normalized)
+            except ValueError:
+                raise EntityRegistryValidationError(
+                    f"{label} contains an integer outside the supported JSON conversion limit"
+                ) from None
+            charge(len(decimal_text))
+            return normalized
+        if isinstance(item, float):
+            normalized = float.__float__(item)
+            if not math.isfinite(normalized):
+                raise EntityRegistryValidationError(
+                    f"{label} contains a non-finite JSON number"
+                )
+            charge(len(float.__repr__(normalized)))
+            return normalized
+
+        if isinstance(item, Mapping):
+            identity = id(item)
+            if identity in active_containers:
+                raise EntityRegistryValidationError(f"{label} contains a circular JSON mapping")
+            active_containers.add(identity)
+            copied: dict[str, Any] = {}
+            original_signature: list[tuple[int, int]] = []
+            charge(2)
+            try:
+                if isinstance(item, dict):
+                    iterator = iter(dict.items(item))
+                    builtin_dict = True
+                else:
+                    iterator = iter(item)
+                    builtin_dict = False
+                member_index = 0
+                for entry in iterator:
+                    if item_count >= _MAX_REGISTRY_JSON_ITEMS:
+                        raise EntityRegistryValidationError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    if member_index:
+                        charge(1)
+                    if builtin_dict:
+                        key, child = entry
+                    else:
+                        key, child = entry, None
+                    if not isinstance(key, str):
+                        raise EntityRegistryValidationError(
+                            f"{label} contains a non-string JSON object key"
+                        )
+                    canonical_key = str.__str__(key)
+                    if canonical_key in copied:
+                        raise EntityRegistryValidationError(
+                            f"{label} contains duplicate keys after canonical normalization"
+                        )
+                    charge(_registry_json_string_size(
+                        canonical_key,
+                        maximum_bytes - total_bytes,
+                        label,
+                    ))
+                    charge(1)
+                    if not builtin_dict:
+                        # Fail before a caller-controlled lookup once the node budget is spent.
+                        if item_count >= _MAX_REGISTRY_JSON_ITEMS:
+                            raise EntityRegistryValidationError(
+                                f"{label} exceeds the configured JSON item-count limit"
+                            )
+                        child = item[canonical_key]
+                    original_signature.append((id(key), id(child)))
+                    copied[canonical_key] = snapshot(child, depth + 1)
+                    member_index += 1
+
+                if builtin_dict:
+                    try:
+                        current_signature = [
+                            (id(key), id(child))
+                            for key, child in dict.items(item)
+                        ]
+                    except RuntimeError:
+                        raise EntityRegistryValidationError(
+                            f"{label} mapping changed during normalization"
+                        ) from None
+                    if (
+                        dict.__len__(item) != len(original_signature)
+                        or current_signature != original_signature
+                    ):
+                        raise EntityRegistryValidationError(
+                            f"{label} mapping changed during normalization"
+                        )
+            except EntityRegistryValidationError:
+                raise
+            except Exception:
+                raise EntityRegistryValidationError(
+                    f"{label} mapping could not be enumerated safely"
+                ) from None
+            finally:
+                active_containers.remove(identity)
+            return copied
+
+        if isinstance(item, list):
+            identity = id(item)
+            if identity in active_containers:
+                raise EntityRegistryValidationError(f"{label} contains a circular JSON array")
+            active_containers.add(identity)
+            size = list.__len__(item)
+            copied_list: list[Any] = []
+            original_items: list[Any] = []
+            charge(2)
+            try:
+                for index in range(size):
+                    if item_count >= _MAX_REGISTRY_JSON_ITEMS:
+                        raise EntityRegistryValidationError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    if index:
+                        charge(1)
+                    child = list.__getitem__(item, index)
+                    original_items.append(child)
+                    copied_list.append(snapshot(child, depth + 1))
+                if (
+                    list.__len__(item) != size
+                    or any(
+                        list.__getitem__(item, index) is not child
+                        for index, child in enumerate(original_items)
+                    )
+                ):
+                    raise EntityRegistryValidationError(
+                        f"{label} array changed during normalization"
+                    )
+            except EntityRegistryValidationError:
+                raise
+            except Exception:
+                raise EntityRegistryValidationError(
+                    f"{label} array could not be normalized safely"
+                ) from None
+            finally:
+                active_containers.remove(identity)
+            return copied_list
+
+        if isinstance(item, tuple):
+            identity = id(item)
+            if identity in active_containers:
+                raise EntityRegistryValidationError(f"{label} contains a circular JSON array")
+            active_containers.add(identity)
+            size = tuple.__len__(item)
+            copied_tuple: list[Any] = []
+            charge(2)
+            try:
+                for index in range(size):
+                    if item_count >= _MAX_REGISTRY_JSON_ITEMS:
+                        raise EntityRegistryValidationError(
+                            f"{label} exceeds the configured JSON item-count limit"
+                        )
+                    if index:
+                        charge(1)
+                    copied_tuple.append(snapshot(tuple.__getitem__(item, index), depth + 1))
+            finally:
+                active_containers.remove(identity)
+            return copied_tuple
+
+        raise EntityRegistryValidationError(
+            f"{label} contains a value that is not JSON-compatible"
+        )
+
+    try:
+        normalized = snapshot(value, 0)
+    except EntityRegistryValidationError:
+        raise
+    except Exception:
+        raise EntityRegistryValidationError(f"{label} could not be normalized safely") from None
+    return normalized, total_bytes
+
+
+def _snapshot_registry_record(
+    record: Mapping[str, Any],
+    *,
+    label: str,
+    maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+) -> tuple[dict[str, Any], int]:
+    if not isinstance(record, Mapping):
+        raise EntityRegistryValidationError(f"{label} must be a mapping")
+    normalized, byte_size = _snapshot_registry_json_value(
+        record,
+        label=label,
+        maximum_bytes=maximum_bytes,
+    )
+    if type(normalized) is not dict:
+        raise EntityRegistryValidationError(f"{label} must be a JSON object")
+    return normalized, byte_size
+
+
+def _snapshot_registry_record_sequence(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    label: str,
+) -> list[dict[str, Any]]:
+    """Copy a caller-owned record sequence under aggregate count and byte limits."""
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes, bytearray)):
+        raise EntityRegistryValidationError(f"{label} must be a bounded sequence")
+    copied: list[dict[str, Any]] = []
+    aggregate_bytes = 0
+    try:
+        if isinstance(records, list):
+            size = list.__len__(records)
+            if size > _MAX_REGISTRY_INPUT_RECORDS:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured record-count limit"
+                )
+            original_items = [list.__getitem__(records, index) for index in range(size)]
+            iterator = iter(original_items)
+            builtin_kind = "list"
+        elif isinstance(records, tuple):
+            size = tuple.__len__(records)
+            if size > _MAX_REGISTRY_INPUT_RECORDS:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured record-count limit"
+                )
+            iterator = (tuple.__getitem__(records, index) for index in range(size))
+            builtin_kind = "tuple"
+            original_items = []
+        else:
+            iterator = iter(records)
+            builtin_kind = "custom"
+            original_items = []
+
+        for item in iterator:
+            if len(copied) >= _MAX_REGISTRY_INPUT_RECORDS:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured record-count limit"
+                )
+            remaining = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+            if remaining <= 0:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured aggregate JSON byte limit"
+                )
+            normalized, byte_size = _snapshot_registry_record(
+                item,
+                label=f"{label} record",
+                maximum_bytes=min(_MAX_REGISTRY_RECORD_BYTES, remaining),
+            )
+            aggregate_bytes += byte_size
+            copied.append(normalized)
+
+        if builtin_kind == "list" and (
+            list.__len__(records) != size
+            or any(
+                list.__getitem__(records, index) is not original
+                for index, original in enumerate(original_items)
+            )
+        ):
+            raise EntityRegistryValidationError(f"{label} changed during normalization")
+        if builtin_kind == "tuple" and tuple.__len__(records) != size:
+            raise EntityRegistryValidationError(f"{label} changed during normalization")
+    except EntityRegistryValidationError:
+        raise
+    except Exception:
+        raise EntityRegistryValidationError(f"{label} could not be enumerated safely") from None
+    return copied
 
 
 def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
@@ -145,6 +501,7 @@ def _validate_aliases(value: Any, preferred_label: str) -> list[dict[str, str]]:
 
 def validate_entity_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     """Validate an immutable knowledge record carrying a stable entity identity."""
+    record, _ = _snapshot_registry_record(record, label="entity knowledge record")
     if record.get("format") != "sfra.knowledge-record.v1" or record.get("record_kind") != "entity":
         raise EntityRegistryValidationError("entity record format or kind is invalid")
     record_id = record.get("record_id")
@@ -301,6 +658,7 @@ def relation_id_for(
 
 def validate_relation_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     """Validate a relation record whose endpoints are stable IDs, not object hashes."""
+    record, _ = _snapshot_registry_record(record, label="relation knowledge record")
     if record.get("format") != "sfra.knowledge-record.v1" or record.get("record_kind") != "relation":
         raise EntityRegistryValidationError("relation record format or kind is invalid")
     record_id = record.get("record_id")
@@ -390,6 +748,14 @@ def validate_entity_revision(
     incoming_record: Mapping[str, Any],
 ) -> None:
     """Require a new entity version to extend the exact current immutable revision."""
+    existing_records = _snapshot_registry_record_sequence(
+        existing_records,
+        label="existing Entity Registry records",
+    )
+    incoming_record, _ = _snapshot_registry_record(
+        incoming_record,
+        label="incoming entity record",
+    )
     entity = validate_entity_record(incoming_record)
     existing_entities = [item for item in existing_records if item.get("record_kind") == "entity"]
     latest = _latest_revisions(
@@ -414,6 +780,14 @@ def validate_relation_revision(
     incoming_record: Mapping[str, Any],
 ) -> None:
     """Require a new relation version to extend the exact current immutable revision."""
+    existing_records = _snapshot_registry_record_sequence(
+        existing_records,
+        label="existing Entity Registry records",
+    )
+    incoming_record, _ = _snapshot_registry_record(
+        incoming_record,
+        label="incoming relation record",
+    )
     relation = validate_relation_record(incoming_record)
     existing_relations = [item for item in existing_records if item.get("record_kind") == "relation"]
     latest = _latest_revisions(
@@ -442,6 +816,10 @@ def build_entity_registry(
     collisions are deliberately preserved; callers must report ambiguity rather
     than choosing an arbitrary entity.
     """
+    records = _snapshot_registry_record_sequence(
+        records,
+        label="Entity Registry input records",
+    )
     entities = [item for item in records if item.get("record_kind") == "entity"]
     relations = [item for item in records if item.get("record_kind") == "relation"]
     if len(entities) > _MAX_ENTITIES or len(relations) > _MAX_RELATIONS:
