@@ -1358,13 +1358,19 @@ def test_audit_report_rejects_unbounded_fixed_envelope_mappings_before_value_loo
         field = "snapshot"
 
     class ExcessMapping(Mapping):
-        def __init__(self, backing):
+        def __init__(self, backing, *, allowed_optional_keys=()):
             self.backing = backing
+            self.allowed_optional_keys = tuple(
+                key for key in allowed_optional_keys if key not in backing
+            )
             self.reads = 0
             self.lookups = 0
 
         def __iter__(self):
             for key in self.backing:
+                self.reads += 1
+                yield key
+            for key in self.allowed_optional_keys:
                 self.reads += 1
                 yield key
             self.reads += 1
@@ -1377,7 +1383,12 @@ def test_audit_report_rejects_unbounded_fixed_envelope_mappings_before_value_loo
             self.lookups += 1
             raise AssertionError("values must not be read after overflow is proven")
 
-    hostile = ExcessMapping(values)
+    optional_keys = (
+        ("max_phase_items_per_invocation",)
+        if target == "profile"
+        else ()
+    )
+    hostile = ExcessMapping(values, allowed_optional_keys=optional_keys)
     supplied = dict(report)
     if field is None:
         supplied = hostile
@@ -1387,7 +1398,8 @@ def test_audit_report_rejects_unbounded_fixed_envelope_mappings_before_value_loo
     with pytest.raises(AuditContractError, match=f"{label} exceeds the configured item-count limit"):
         validate_audit_report(supplied)
 
-    assert hostile.reads == len(values) + 1
+    maximum_items = len(values) + len(hostile.allowed_optional_keys)
+    assert hostile.reads == maximum_items + 1
     assert hostile.lookups == 0
 
 
