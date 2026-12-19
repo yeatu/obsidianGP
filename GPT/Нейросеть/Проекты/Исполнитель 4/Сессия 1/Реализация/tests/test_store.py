@@ -2961,3 +2961,62 @@ def test_record_writers_reject_torn_nested_json_container_snapshots(
 
     assert port.head == original_head
     assert port.commits == 0
+
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("nested_kind", ["mapping", "list"])
+def test_record_writers_reject_late_mutation_of_completed_nested_json_container(
+    writer_version: str,
+    nested_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    nested_mapping = {"value": "before"}
+    nested_list = [{"value": "before"}]
+
+    class MutatingMapping(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            if nested_kind == "mapping":
+                # This mutates a nested dict after its local traversal and
+                # local guard have completed, but while a later sibling is read.
+                nested_mapping["value"] = "after"
+            else:
+                # The containing list has the same object identity in its
+                # parent, so only the retained deep-container guard detects it.
+                nested_list.append({"value": "late"})
+            return "triggered"
+
+    metadata = (
+        {"first": nested_mapping, "later": MutatingMapping()}
+        if nested_kind == "mapping"
+        else {"first": nested_list, "later": MutatingMapping()}
+    )
+    record = sample_interaction()
+    record["untrusted_metadata"] = metadata
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="record (mapping|array) changed"):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-late-nested-mutation-{nested_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-11T12:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
