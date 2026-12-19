@@ -1099,9 +1099,9 @@ def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
     """Return one facet and all descendants using the taxonomy's parent links."""
-    validate_taxonomy(taxonomy)
+    taxonomy = _validate_taxonomy_snapshot(taxonomy)
     facets = {
-        str.__str__(item["facet_id"]): item
+        item["facet_id"]: item
         for item in taxonomy["facets"]
     }
     children_by_parent = _facet_children_by_parent(facets)
@@ -1731,9 +1731,9 @@ def filter_candidates_by_facets(
         if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
         # Validate and index the taxonomy once for the complete query batch.
-        validate_taxonomy(taxonomy)
+        taxonomy = _validate_taxonomy_snapshot(taxonomy)
         taxonomy_facets = {
-            str.__str__(item["facet_id"]): item
+            item["facet_id"]: item
             for item in taxonomy["facets"]
         }
         taxonomy_children = _facet_children_by_parent(taxonomy_facets)
