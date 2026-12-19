@@ -1342,3 +1342,80 @@ def test_audit_report_validator_revalidates_earlier_builtin_metric_dicts_after_l
         match="report phase metric mapping changed during snapshot",
     ):
         validate_audit_report(report)
+
+
+@pytest.mark.parametrize("outer_kind", ["builtin", "custom"])
+def test_audit_report_revalidates_outer_phase_counts_after_nested_mapping_callbacks(
+    outer_kind,
+):
+    from collections.abc import Mapping
+
+    backing = {}
+
+    class MutatingMetrics(Mapping):
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _key):
+            backing["unexpected-phase"] = {}
+            return 1
+
+    backing["events"] = MutatingMetrics()
+    if outer_kind == "builtin":
+        phase_counts = backing
+    else:
+        class PhaseCounts(Mapping):
+            def __iter__(self):
+                return iter(tuple(backing))
+
+            def __len__(self):
+                return len(backing)
+
+            def __getitem__(self, key):
+                return backing[key]
+
+        phase_counts = PhaseCounts()
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts=phase_counts,
+        )
+
+
+def test_audit_report_validator_revalidates_outer_phase_counter_values_after_nested_callbacks():
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": 1}},
+    )
+    phase_counters = report["phase_counters"]
+
+    class MutatingMetrics(Mapping):
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _key):
+            phase_counters["index_reconciliation"] = {"forged": 1}
+            return 1
+
+    phase_counters["events"] = MutatingMetrics()
+    with pytest.raises(
+        AuditContractError,
+        match="report phase_counters changed during snapshot",
+    ):
+        validate_audit_report(report)
