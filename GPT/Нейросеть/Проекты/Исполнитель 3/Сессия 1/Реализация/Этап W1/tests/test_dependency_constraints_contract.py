@@ -240,6 +240,9 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
     assert 'python-version: "3.11.18"' in fixture_workflow
     assert "PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
     assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
+    fixture_sparse = fixture_workflow.split("sparse-checkout: |", maxsplit=1)[1]
+    fixture_sparse = fixture_sparse.split("\n      sparse-checkout-cone-mode:", maxsplit=1)[0]
+    assert ".github/constraints" in fixture_sparse
     assert "python -m pip check" in fixture_workflow
     assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in fixture_workflow
 

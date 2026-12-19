@@ -26,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            .github/constraints
             .github/workflows
             GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
