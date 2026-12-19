@@ -1,6 +1,8 @@
 import pytest
 
 from sfra_memory.canonical import (
+    MAX_CANONICAL_JSON_DEPTH,
+    MAX_CANONICAL_JSON_ITEMS,
     CanonicalizationError,
     canonical_json_bytes,
     content_digest,
@@ -30,3 +32,311 @@ def test_logical_id_ignores_only_its_own_identifier_field():
     first = logical_record_id(record, "record_id")
     record["record_id"] = first
     assert logical_record_id(record, "record_id") == first
+
+
+
+class _SpoofedNfcString(str):
+    """A str subclass that lies about NFC comparison."""
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    __hash__ = str.__hash__
+
+
+def test_canonical_json_rejects_string_subclasses_before_nfc_comparison() -> None:
+    with pytest.raises(CanonicalizationError, match="built-in string"):
+        canonical_json_bytes(_SpoofedNfcString("e\u0301"))
+
+    with pytest.raises(CanonicalizationError, match="built-in string"):
+        canonical_json_bytes({"safe": _SpoofedNfcString("e\u0301")})
+
+
+def test_canonical_json_rejects_str_subclasses_as_object_keys() -> None:
+    key = _SpoofedNfcString("forged-key")
+    with pytest.raises(CanonicalizationError, match="built-in-string object key"):
+        canonical_json_bytes({key: "value"})
+
+
+def test_canonical_json_rejects_excessive_depth_and_item_count() -> None:
+    deeply_nested: object = "leaf"
+    for _ in range(MAX_CANONICAL_JSON_DEPTH + 1):
+        deeply_nested = [deeply_nested]
+
+    with pytest.raises(CanonicalizationError, match="nesting depth"):
+        canonical_json_bytes(deeply_nested)
+
+    wide = [None] * MAX_CANONICAL_JSON_ITEMS
+    with pytest.raises(CanonicalizationError, match="item limit"):
+        canonical_json_bytes(wide)
+
+
+def test_canonical_json_rejects_logical_id_field_string_subclass() -> None:
+    record = {"record_id": "id", "value": "payload"}
+    with pytest.raises(ValueError, match="non-empty string"):
+        logical_record_id(record, _SpoofedNfcString("record_id"))
+
+
+
+def test_logical_record_id_rejects_string_subclass_mapping_keys() -> None:
+    record = {
+        _SpoofedNfcString("record_id"): "not-the-logical-id",
+        "value": "payload",
+    }
+    with pytest.raises(CanonicalizationError, match="record object keys"):
+        logical_record_id(record, "record_id")
+
+
+def test_canonical_json_uses_builtin_dict_storage_not_overridden_items() -> None:
+    class SpoofedItemsDict(dict):
+        def items(self):
+            return [("label", "safe")]
+
+    value = SpoofedItemsDict({"label": "e\u0301"})
+    with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
+        canonical_json_bytes(value)
+
+
+def test_canonical_json_uses_builtin_list_storage_not_overridden_iterator() -> None:
+    class SpoofedIteratorList(list):
+        def __iter__(self):
+            return iter(["safe"])
+
+    value = SpoofedIteratorList(["e\u0301"])
+    with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
+        canonical_json_bytes(value)
+
+
+def test_canonical_json_encodes_the_validated_snapshot_not_a_later_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    source = {"label": "safe"}
+    original_dumps = canonical_module.json.dumps
+    encoded_values: list[object] = []
+
+    def mutate_source_then_encode(snapshot, **kwargs):
+        source["label"] = "e\u0301"
+        encoded_values.append(snapshot)
+        return original_dumps(snapshot, **kwargs)
+
+    monkeypatch.setattr(canonical_module.json, "dumps", mutate_source_then_encode)
+
+    assert canonical_json_bytes(source) == b'{"label":"safe"}'
+    assert encoded_values[0] is not source
+    assert source["label"] == "e\u0301"
+
+
+def test_canonical_json_snapshot_supports_tuple_and_container_subclasses() -> None:
+    class SubclassList(list):
+        def __iter__(self):
+            raise AssertionError("custom list iteration must not be used")
+
+    class SubclassDict(dict):
+        def items(self):
+            raise AssertionError("custom dict items must not be used")
+
+    value = SubclassDict({
+        "nested": SubclassList(["value", ("tuple-value",)]),
+    })
+    assert canonical_json_bytes(value) == (
+        b'{"nested":["value",["tuple-value"]]}'
+    )
+
+
+def test_canonical_json_rejects_custom_mapping_and_sequence_objects() -> None:
+    from collections.abc import Mapping, Sequence
+
+    class CustomMapping(Mapping):
+        def __iter__(self):
+            return iter(("value",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _key):
+            return "value"
+
+    class CustomSequence(Sequence):
+        def __iter__(self):
+            return iter(("value",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index == 0:
+                return "value"
+            raise IndexError
+
+    with pytest.raises(CanonicalizationError, match="built-in JSON object"):
+        canonical_json_bytes(CustomMapping())
+    with pytest.raises(CanonicalizationError, match="built-in JSON array"):
+        canonical_json_bytes(CustomSequence())
+
+
+def test_logical_record_id_uses_builtin_dict_storage_not_overridden_keys_or_items() -> None:
+    class SpoofedRecord(dict):
+        def keys(self):
+            return ("record_id",)
+
+        def items(self):
+            return (("record_id", "spoofed"),)
+
+    record = SpoofedRecord({
+        "record_id": "ignored",
+        "label": "e\u0301",
+    })
+    with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
+        logical_record_id(record, "record_id")
+
+
+def test_canonical_json_enforces_exact_aggregate_utf8_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 64)
+
+    assert canonical_json_bytes("x" * 62) == b'"' + (b"x" * 62) + b'"'
+    assert canonical_json_bytes({"a": "x" * 56}) == (
+        b'{"a":"' + (b"x" * 56) + b'"}'
+    )
+
+    with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+        canonical_json_bytes({"a": "x" * 57})
+
+
+def test_canonical_json_counts_utf8_and_json_escape_expansion_before_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 64)
+    assert canonical_json_bytes("€" * 20) == ('"' + ("€" * 20) + '"').encode("utf-8")
+
+    def unexpected_normalization(*_args, **_kwargs):
+        raise AssertionError("oversized UTF-8 input must fail before NFC normalization")
+
+    monkeypatch.setattr(
+        canonical_module.unicodedata,
+        "is_normalized",
+        unexpected_normalization,
+    )
+    with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+        canonical_json_bytes("€" * 21)
+
+
+def test_canonical_json_bounds_string_work_before_unicode_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracemalloc
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 1024)
+    oversized = "x" * (1024 * 1024)
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+            canonical_json_bytes(oversized)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 256_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_canonical_json_bounds_large_object_keys_before_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 1024)
+    oversized_key = "x" * (1024 * 1024)
+
+    with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+        canonical_json_bytes({oversized_key: None})
+
+
+def test_canonical_json_preflights_large_integer_before_builtin_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 64)
+
+    class HostileInteger(int):
+        def __int__(self):
+            raise AssertionError("caller-defined __int__ must not run")
+
+        def __repr__(self):
+            raise AssertionError("caller-defined __repr__ must not run")
+
+    with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+        canonical_json_bytes(HostileInteger(1 << 400))
+
+    assert canonical_json_bytes(HostileInteger(42)) == b"42"
+
+
+def test_canonical_json_normalizes_float_subclasses_before_encoding() -> None:
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined __float__ must not run")
+
+        def __repr__(self):
+            raise AssertionError("caller-defined __repr__ must not run")
+
+    assert canonical_json_bytes(HostileFloat(1.5)) == b"1.5"
+
+
+def test_canonical_json_accounts_for_object_and_array_separators() -> None:
+    assert canonical_json_bytes({
+        "quote": '"',
+        "slash": "\\",
+        "control": "\\n",
+        "array": [1, 2, 3],
+    }) == (
+        b'{"array":[1,2,3],"control":"\\\\n","quote":"\\"","slash":"\\\\"}'
+    )
+
+
+def test_logical_record_id_bounds_custom_mapping_key_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_ITEMS", 3)
+
+    class InfiniteRecord(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            while True:
+                self.reads += 1
+                yield f"field_{self.reads}"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be used")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            return "value"
+
+    record = InfiniteRecord()
+    with pytest.raises(CanonicalizationError, match="item limit"):
+        logical_record_id(record, "record_id")
+    assert record.reads == 4
+    assert record.lookups == 3

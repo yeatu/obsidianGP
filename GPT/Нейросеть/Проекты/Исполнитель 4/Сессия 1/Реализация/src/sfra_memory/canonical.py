@@ -4,46 +4,406 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+
+MAX_CANONICAL_JSON_DEPTH = 128
+MAX_CANONICAL_JSON_ITEMS = 1_000_000
+MAX_CANONICAL_JSON_BYTES = 20 * 1024 * 1024
 
 
 class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
-def _check_unicode(value: Any, path: str = "$") -> None:
-    if isinstance(value, str):
-        if value != unicodedata.normalize("NFC", value):
-            raise CanonicalizationError(f"{path} must use Unicode NFC normalization")
-        if any(unicodedata.category(char) == "Cs" for char in value):
+def _canonical_json_string_size(
+    value: str,
+    path: str,
+    remaining_bytes: int,
+) -> int:
+    """Preflight exact JSON UTF-8 bytes before Unicode normalization or encoding."""
+    if type(value) is not str:
+        raise CanonicalizationError(f"{path} must be a built-in string")
+    # Every code point occupies at least one UTF-8 byte; reject oversized
+    # caller strings before scanning them or asking Unicode normalization to
+    # allocate a second representation.
+    if str.__len__(value) + 2 > remaining_bytes:
+        raise CanonicalizationError(
+            "value exceeds the configured canonical JSON byte limit"
+        )
+
+    size = 2  # surrounding JSON quotes
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
             raise CanonicalizationError(f"{path} contains an unpaired surrogate")
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise CanonicalizationError(f"{path} has a non-string object key")
-            _check_unicode(key, f"{path}.<key>")
-            _check_unicode(item, f"{path}.{key}")
-        return
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
-        for index, item in enumerate(value):
-            _check_unicode(item, f"{path}[{index}]")
+        if codepoint in {0x22, 0x5C}:
+            width = 2
+        elif codepoint in {0x08, 0x09, 0x0A, 0x0C, 0x0D}:
+            width = 2
+        elif codepoint < 0x20:
+            width = 6
+        elif codepoint <= 0x7F:
+            width = 1
+        elif codepoint <= 0x7FF:
+            width = 2
+        elif codepoint <= 0xFFFF:
+            width = 3
+        else:
+            width = 4
+        if width > remaining_bytes - size:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON byte limit"
+            )
+        size += width
+
+    # Check NFC only after the byte budget has bounded the input work and
+    # memory. is_normalized avoids materializing a second potentially large
+    # string just to compare it with its normalized form.
+    if not unicodedata.is_normalized("NFC", value):
+        raise CanonicalizationError(
+            f"{path} must use Unicode NFC normalization"
+        )
+    return size
+
+
+def _check_unicode(value: Any, path: str = "$") -> Any:
+    """Build the exact bounded builtin graph that will be canonically encoded.
+
+    Container subclass overrides are deliberately bypassed. The validator and
+    JSON encoder must observe the same values; validating a custom .items() or
+    __iter__ view and then encoding a container's underlying storage is unsafe.
+    """
+    root: list[Any] = [None]
+    pending: list[tuple[Any, ...]] = [
+        ("value", value, path, 0, root, 0)
+    ]
+    visited = 0
+    serialized_bytes = 0
+
+    def charge_bytes(amount: int) -> None:
+        nonlocal serialized_bytes
+        if amount < 0 or amount > MAX_CANONICAL_JSON_BYTES - serialized_bytes:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON byte limit"
+            )
+        serialized_bytes += amount
+
+    def charge_string(value: str, path: str) -> None:
+        remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
+        charge_bytes(_canonical_json_string_size(value, path, remaining))
+
+    mapping_guards: list[
+        tuple[dict[Any, Any], int, list[tuple[str, Any]]]
+    ] = []
+    list_guards: list[tuple[list[Any], list[Any]]] = []
+
+    while pending:
+        task = pending.pop()
+        kind = task[0]
+
+        if kind == "mapping":
+            _, source, iterator, output, source_path, depth, expected_entries = task
+            try:
+                key, item = next(iterator)
+            except StopIteration:
+                continue
+            except Exception as exc:
+                raise CanonicalizationError(
+                    f"{source_path} could not be traversed safely"
+                ) from exc
+            pending.append(task)
+            visited += 1
+            if visited > MAX_CANONICAL_JSON_ITEMS:
+                raise CanonicalizationError(
+                    "value exceeds the configured canonical JSON item limit"
+                )
+            if depth + 1 > MAX_CANONICAL_JSON_DEPTH:
+                raise CanonicalizationError(
+                    "value exceeds the configured canonical JSON nesting depth"
+                )
+            if type(key) is not str:
+                raise CanonicalizationError(
+                    f"{source_path} has a non-built-in-string object key"
+                )
+            charge_string(key, f"{source_path}.<key>")
+            # Account for the key/value separator and, after the first field,
+            # the comma. Do not copy untrusted key text into diagnostic paths.
+            charge_bytes(1 + (1 if expected_entries else 0))
+            expected_entries.append((key, item))
+            pending.append((
+                "value",
+                item,
+                f"{source_path}.<value>",
+                depth + 1,
+                output,
+                key,
+            ))
+            continue
+
+        if kind == "sequence":
+            (
+                _,
+                source,
+                output,
+                source_path,
+                depth,
+                index,
+                source_length,
+                expected_items,
+                source_kind,
+            ) = task
+            if index >= source_length:
+                continue
+            if index:
+                charge_bytes(1)
+            try:
+                item = (
+                    list.__getitem__(source, index)
+                    if source_kind == "list"
+                    else tuple.__getitem__(source, index)
+                )
+            except Exception as exc:
+                raise CanonicalizationError(
+                    f"{source_path} changed during canonical JSON snapshot"
+                ) from exc
+            if source_kind == "list":
+                expected_items.append(item)
+            pending.append((
+                "sequence",
+                source,
+                output,
+                source_path,
+                depth,
+                index + 1,
+                source_length,
+                expected_items,
+                source_kind,
+            ))
+            pending.append((
+                "value",
+                item,
+                f"{source_path}[{index}]",
+                depth + 1,
+                output,
+                index,
+            ))
+            continue
+
+        _, current, current_path, depth, parent, parent_key = task
+        visited += 1
+        if visited > MAX_CANONICAL_JSON_ITEMS:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON item limit"
+            )
+        if depth > MAX_CANONICAL_JSON_DEPTH:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON nesting depth"
+            )
+
+        if isinstance(current, str):
+            charge_string(current, current_path)
+            parent[parent_key] = current
+            continue
+
+        if current is None:
+            charge_bytes(4)
+            parent[parent_key] = None
+            continue
+
+        if type(current) is bool:
+            charge_bytes(4 if current else 5)
+            parent[parent_key] = current
+            continue
+
+        if isinstance(current, int):
+            bit_length = int.bit_length(current)
+            decimal_upper_bound = (
+                1 if bit_length == 0
+                else (bit_length * 30103) // 100000 + 1
+            )
+            if int.__lt__(current, 0):
+                decimal_upper_bound += 1
+            remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
+            if decimal_upper_bound > remaining + 1:
+                raise CanonicalizationError(
+                    "value exceeds the configured canonical JSON byte limit"
+                )
+            # The bit-length guard bounds this builtin conversion to at most
+            # one byte above the remaining budget. Use the exact decimal size
+            # so valid boundary values are not rejected by the upper estimate.
+            try:
+                normalized_integer = int.__int__(current)
+                decimal_size = len(int.__str__(normalized_integer))
+            except Exception as exc:
+                raise CanonicalizationError(
+                    "integer cannot be represented within the canonical JSON limits"
+                ) from exc
+            charge_bytes(decimal_size)
+            parent[parent_key] = normalized_integer
+            continue
+
+        if isinstance(current, float):
+            normalized_float = float.__float__(current)
+            if not math.isfinite(normalized_float):
+                raise CanonicalizationError("non-finite floats are not valid canonical JSON")
+            float_size = len(float.__repr__(normalized_float))
+            charge_bytes(float_size)
+            parent[parent_key] = normalized_float
+            continue
+
+        if isinstance(current, dict):
+            try:
+                source_size = dict.__len__(current)
+                if source_size > (MAX_CANONICAL_JSON_ITEMS - visited) // 2:
+                    raise CanonicalizationError(
+                        "value exceeds the configured canonical JSON item limit"
+                    )
+                charge_bytes(2)  # opening and closing object braces
+                output: dict[str, Any] = {}
+                iterator = iter(dict.items(current))
+            except CanonicalizationError:
+                raise
+            except Exception as exc:
+                raise CanonicalizationError(
+                    f"{current_path} could not be snapshotted safely"
+                ) from exc
+            expected_entries: list[tuple[str, Any]] = []
+            mapping_guards.append((current, source_size, expected_entries))
+            parent[parent_key] = output
+            pending.append((
+                "mapping",
+                current,
+                iterator,
+                output,
+                current_path,
+                depth,
+                expected_entries,
+            ))
+            continue
+
+        if isinstance(current, list):
+            try:
+                source_size = list.__len__(current)
+                if source_size > MAX_CANONICAL_JSON_ITEMS - visited:
+                    raise CanonicalizationError(
+                        "value exceeds the configured canonical JSON item limit"
+                    )
+                charge_bytes(2)  # opening and closing array brackets
+                output_list: list[Any] = [None] * source_size
+            except CanonicalizationError:
+                raise
+            except Exception as exc:
+                raise CanonicalizationError(
+                    f"{current_path} could not be snapshotted safely"
+                ) from exc
+            expected_items: list[Any] = []
+            list_guards.append((current, expected_items))
+            parent[parent_key] = output_list
+            pending.append((
+                "sequence",
+                current,
+                output_list,
+                current_path,
+                depth,
+                0,
+                source_size,
+                expected_items,
+                "list",
+            ))
+            continue
+
+        if isinstance(current, tuple):
+            try:
+                source_size = tuple.__len__(current)
+                if source_size > MAX_CANONICAL_JSON_ITEMS - visited:
+                    raise CanonicalizationError(
+                        "value exceeds the configured canonical JSON item limit"
+                    )
+                charge_bytes(2)  # opening and closing array brackets
+                output_list = [None] * source_size
+            except CanonicalizationError:
+                raise
+            except Exception as exc:
+                raise CanonicalizationError(
+                    f"{current_path} could not be snapshotted safely"
+                ) from exc
+            parent[parent_key] = output_list
+            pending.append((
+                "sequence",
+                current,
+                output_list,
+                current_path,
+                depth,
+                0,
+                source_size,
+                [],
+                "tuple",
+            ))
+            continue
+
+        if isinstance(current, Mapping):
+            raise CanonicalizationError(
+                f"{current_path} is not a built-in JSON object"
+            )
+        if isinstance(current, Sequence) and not isinstance(
+            current, (bytes, bytearray, str)
+        ):
+            raise CanonicalizationError(
+                f"{current_path} is not a built-in JSON array"
+            )
+
+        parent[parent_key] = current
+
+    # Revalidate every mutable source only after the detached graph is complete.
+    # Builtin accessors bypass dict/list subclass overrides in this final pass.
+    for original, expected_size, expected_entries in mapping_guards:
+        if dict.__len__(original) != expected_size or len(expected_entries) != expected_size:
+            raise CanonicalizationError(
+                "mapping changed during canonical JSON snapshot"
+            )
+        try:
+            for key, expected_value in expected_entries:
+                if dict.__getitem__(original, key) is not expected_value:
+                    raise CanonicalizationError(
+                        "mapping changed during canonical JSON snapshot"
+                    )
+        except CanonicalizationError:
+            raise
+        except Exception as exc:
+            raise CanonicalizationError(
+                "mapping changed during canonical JSON snapshot"
+            ) from exc
+
+    for original, expected_items in list_guards:
+        if list.__len__(original) != len(expected_items):
+            raise CanonicalizationError(
+                "array changed during canonical JSON snapshot"
+            )
+        for index, expected_item in enumerate(expected_items):
+            if list.__getitem__(original, index) is not expected_item:
+                raise CanonicalizationError(
+                    "array changed during canonical JSON snapshot"
+                )
+
+    return root[0]
 
 
 def canonical_json_bytes(value: Any) -> bytes:
     """Serialize JSON deterministically without normalizing authored strings."""
-    _check_unicode(value)
+    snapshot = _check_unicode(value)
     try:
         return json.dumps(
-            value,
+            snapshot,
             ensure_ascii=False,
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
 
 
@@ -55,7 +415,102 @@ def content_digest(payload: bytes) -> str:
 
 def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
     """Hash record content without its self-referential logical ID field."""
-    if not isinstance(id_field, str) or not id_field:
+    if type(id_field) is not str or not id_field:
         raise ValueError("id_field must be a non-empty string")
-    unsigned = {key: value for key, value in record.items() if key != id_field}
-    return content_digest(canonical_json_bytes(unsigned))
+    if not isinstance(record, Mapping):
+        raise CanonicalizationError("record must be a mapping")
+
+    unsigned_source: dict[str, Any] = {}
+    if isinstance(record, dict):
+        expected_size = dict.__len__(record)
+        if expected_size > MAX_CANONICAL_JSON_ITEMS:
+            raise CanonicalizationError(
+                "record exceeds the configured canonical JSON item limit"
+            )
+        expected_entries: list[tuple[str, Any]] = []
+        try:
+            for key, item in dict.items(record):
+                if type(key) is not str:
+                    raise CanonicalizationError(
+                        "record object keys must be built-in strings"
+                    )
+                expected_entries.append((key, item))
+                if key != id_field:
+                    unsigned_source[key] = item
+        except CanonicalizationError:
+            raise
+        except Exception as exc:
+            raise CanonicalizationError(
+                "record could not be snapshotted safely"
+            ) from exc
+        if dict.__len__(record) != expected_size or len(expected_entries) != expected_size:
+            raise CanonicalizationError("record changed during logical ID snapshot")
+        for key, original in expected_entries:
+            if dict.__getitem__(record, key) is not original:
+                raise CanonicalizationError("record changed during logical ID snapshot")
+    else:
+        original_values: dict[str, Any] = {}
+        original_keys: list[str] = []
+        seen_keys: set[str] = set()
+        try:
+            iterator = iter(record)
+            for index in range(MAX_CANONICAL_JSON_ITEMS + 1):
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if index >= MAX_CANONICAL_JSON_ITEMS:
+                    raise CanonicalizationError(
+                        "record exceeds the configured canonical JSON item limit"
+                    )
+                if type(key) is not str:
+                    raise CanonicalizationError(
+                        "record object keys must be built-in strings"
+                    )
+                if key in seen_keys:
+                    raise CanonicalizationError("record contains duplicate mapping keys")
+                seen_keys.add(key)
+                original_keys.append(key)
+                if key != id_field:
+                    original_values[key] = record[key]
+            else:
+                raise CanonicalizationError(
+                    "record exceeds the configured canonical JSON item limit"
+                )
+
+            final_keys: list[str] = []
+            final_seen: set[str] = set()
+            iterator = iter(record)
+            for index in range(MAX_CANONICAL_JSON_ITEMS + 1):
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if index >= MAX_CANONICAL_JSON_ITEMS:
+                    raise CanonicalizationError(
+                        "record changed during logical ID snapshot"
+                    )
+                if type(key) is not str or key in final_seen:
+                    raise CanonicalizationError(
+                        "record changed during logical ID snapshot"
+                    )
+                final_seen.add(key)
+                final_keys.append(key)
+            else:
+                raise CanonicalizationError(
+                    "record changed during logical ID snapshot"
+                )
+            if final_seen != seen_keys or len(final_keys) != len(original_keys):
+                raise CanonicalizationError("record changed during logical ID snapshot")
+            for key, original in original_values.items():
+                if record[key] is not original:
+                    raise CanonicalizationError("record changed during logical ID snapshot")
+        except CanonicalizationError:
+            raise
+        except Exception as exc:
+            raise CanonicalizationError(
+                "record could not be snapshotted safely"
+            ) from exc
+        unsigned_source = original_values
+
+    return content_digest(canonical_json_bytes(unsigned_source))
