@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
