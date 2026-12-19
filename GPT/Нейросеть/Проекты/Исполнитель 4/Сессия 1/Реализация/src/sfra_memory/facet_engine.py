@@ -919,11 +919,16 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-        elif canonical_key == "value":
-            # Candidate values use the same scalar/interval normalizer as the
-            # query side. This removes caller-owned str/int/float subclasses
-            # before equality and safely copies interval Mapping values.
-            item_value = _normalize_facet_filter_value(
+        elif canonical_key == "value" and (
+            item_value is None
+            or type(item_value) is bool
+            or isinstance(item_value, (str, int, float))
+        ):
+            # Normalize supported scalar values before any equality test.
+            # Structured values are normalized only when the query actually
+            # filters by value, so unrelated entity-reference objects remain
+            # usable for facet-only filtering.
+            item_value = _normalize_facet_filter_scalar(
                 item_value,
                 f"{label} field 'value'",
             )
@@ -1455,7 +1460,13 @@ def filter_candidates_by_facets(
                     )
                 )
             )
-            and ("value" not in query or item.get("value") == wanted_value)
+            and (
+                "value" not in query
+                or _normalize_facet_filter_value(
+                    item.get("value"),
+                    "candidate facet assignment value",
+                ) == wanted_value
+            )
             for item in assignments
         )
 
