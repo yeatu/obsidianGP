@@ -3007,3 +3007,143 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
 
     assert descendants == frozenset(f"facet-{index}" for index in range(count))
     assert CountingFacet.parent_reads == count
+
+def test_filter_query_taxonomy_identity_uses_builtin_snapshot_for_custom_mapping():
+    from collections.abc import Mapping
+
+    class HostileTaxonomyId(str):
+        def __bool__(self):
+            raise AssertionError("caller-defined taxonomy ID truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy ID length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined taxonomy ID conversion must not run")
+
+    backing = {
+        "taxonomy_id": HostileTaxonomyId("demo"),
+        "version": 1,
+    }
+
+    class HostileTaxonomyMapping(Mapping):
+        def __iter__(self):
+            yield "taxonomy_id"
+            yield "version"
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping.get must not run")
+
+    candidate = {
+        "id": "custom-query-taxonomy-identity",
+        "facet_assignments": [assignment(state="confirmed")],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=HostileTaxonomyMapping(),
+    ) == [candidate]
+
+
+def test_filter_query_descendant_taxonomy_uses_bounded_mapping_projection():
+    from collections.abc import Mapping
+
+    def hostile_mapping(values):
+        class HostileMapping(Mapping):
+            def __iter__(self):
+                yield from values
+
+            def __len__(self):
+                raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+            def __getitem__(self, key):
+                assert type(key) is str
+                return values[key]
+
+            def get(self, *_args, **_kwargs):
+                raise AssertionError("caller-defined taxonomy Mapping.get must not run")
+
+        return HostileMapping()
+
+    raw = taxonomy()
+    facets = []
+    for facet in raw["facets"]:
+        facets.append(
+            hostile_mapping({
+                "facet_id": facet["facet_id"],
+                "parent_id": facet["parent_id"],
+                "label": facet["label"],
+                "definition": facet["definition"],
+                "kind": facet["kind"],
+                "value_type": facet["value_type"],
+                "cardinality": facet["cardinality"],
+                "applies_to": list(facet["applies_to"]),
+                "values": [
+                    hostile_mapping({
+                        "value_id": value["value_id"],
+                        **(
+                            {"parent_value_id": value["parent_value_id"]}
+                            if "parent_value_id" in value
+                            else {}
+                        ),
+                    })
+                    for value in facet["values"]
+                ],
+            })
+        )
+
+    query_taxonomy = hostile_mapping({
+        "format": raw["format"],
+        "schema_version": raw["schema_version"],
+        "taxonomy_id": raw["taxonomy_id"],
+        "version": raw["version"],
+        "status": raw["status"],
+        "facets": facets,
+    })
+    candidate = {
+        "id": "custom-descendant-taxonomy",
+        "facet_assignments": [
+            assignment(
+                state="confirmed",
+                facet_id="subject.person",
+                value="wizard",
+            ),
+        ],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "wizard"}],
+        taxonomy=query_taxonomy,
+        include_descendants=True,
+    ) == [candidate]
+
+
+def test_filter_query_taxonomy_rejects_unbounded_custom_mapping_before_lookup():
+    from collections.abc import Mapping
+
+    class OversizedTaxonomy(Mapping):
+        def __iter__(self):
+            for index in range(100):
+                yield f"unused-{index}"
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            raise AssertionError("no taxonomy value lookup should occur before key bound")
+
+    with pytest.raises(ValueError, match="taxonomy exceeds the configured field-count limit"):
+        filter_candidates_by_facets(
+            [],
+            [{"facet_id": "subject"}],
+            taxonomy=OversizedTaxonomy(),
+        )
+

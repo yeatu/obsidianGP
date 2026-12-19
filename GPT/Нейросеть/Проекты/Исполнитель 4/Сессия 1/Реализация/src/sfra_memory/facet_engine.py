@@ -1461,6 +1461,324 @@ def _normalize_facet_filter_string_set(
     return frozenset(normalized)
 
 
+_MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS = 64
+_MAX_FACET_QUERY_TAXONOMY_FACETS = 5_000
+_MAX_FACET_QUERY_TAXONOMY_VALUES = 5_000
+_MAX_FACET_QUERY_TAXONOMY_ITEMS = 50_000
+_MAX_FACET_QUERY_TAXONOMY_TEXT_CHARS = 4_096
+_MAX_FACET_QUERY_TAXONOMY_TOTAL_TEXT_CHARS = 1_000_000
+
+
+def _snapshot_facet_query_taxonomy_identity(
+    taxonomy: Any,
+) -> dict[str, Any]:
+    """Copy the two taxonomy identity fields without invoking Mapping.get."""
+    if not isinstance(taxonomy, Mapping):
+        raise ValueError("taxonomy must be an object")
+
+    missing = object()
+    if isinstance(taxonomy, dict):
+        # Builtin storage only: dict subclasses may expose virtual entries or
+        # override get(), neither of which is part of the persisted snapshot.
+        taxonomy_id = dict.get(taxonomy, "taxonomy_id", missing)
+        version = dict.get(taxonomy, "version", missing)
+    else:
+        try:
+            iterator = iter(taxonomy)
+        except Exception:
+            raise ValueError("taxonomy mapping could not be enumerated safely") from None
+        seen: set[str] = set()
+        found: set[str] = set()
+        count = 0
+        while True:
+            try:
+                key = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise ValueError("taxonomy mapping could not be enumerated safely") from None
+            count += 1
+            if count > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                raise ValueError("taxonomy exceeds the configured field-count limit")
+            if not isinstance(key, str) or str.__len__(key) > 128:
+                raise ValueError("taxonomy contains an invalid mapping key")
+            canonical_key = str.__str__(key)
+            if not canonical_key or canonical_key in seen:
+                raise ValueError("taxonomy contains duplicate canonical mapping keys")
+            seen.add(canonical_key)
+            if canonical_key in {"taxonomy_id", "version"}:
+                found.add(canonical_key)
+
+        values: dict[str, Any] = {}
+        for key in ("taxonomy_id", "version"):
+            if key in found:
+                try:
+                    values[key] = taxonomy[key]
+                except Exception:
+                    raise ValueError("taxonomy mapping lookup failed safely") from None
+        taxonomy_id = values.get("taxonomy_id", missing)
+        version = values.get("version", missing)
+
+    if taxonomy_id is missing or not isinstance(taxonomy_id, str):
+        raise ValueError("taxonomy_id must be a non-empty string")
+    if str.__len__(taxonomy_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
+        raise ValueError("taxonomy_id exceeds the configured scalar length limit")
+    taxonomy_id = str.__str__(taxonomy_id)
+    if not taxonomy_id:
+        raise ValueError("taxonomy_id must be a non-empty string")
+    if type(version) is not int or version < 1:
+        raise ValueError("taxonomy version must be a positive integer")
+    return {"taxonomy_id": taxonomy_id, "version": int.__int__(version)}
+
+
+def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
+    """Take a bounded builtin-only projection of taxonomy fields used by query validation."""
+    item_count = 0
+    text_chars = 0
+    active: set[int] = set()
+    mapping_guards: list[tuple[dict[Any, Any], tuple[tuple[Any, Any], ...]]] = []
+    list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+
+    def charge_item(label: str) -> None:
+        nonlocal item_count
+        item_count += 1
+        if item_count > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+            raise ValueError(f"{label} exceeds the configured item-count limit")
+
+    def copy_text(value: Any, label: str, *, optional: bool = False) -> str | None:
+        nonlocal text_chars
+        if optional and value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{label} must be a string")
+        length = str.__len__(value)
+        if length > _MAX_FACET_QUERY_TAXONOMY_TEXT_CHARS:
+            raise ValueError(f"{label} exceeds the configured scalar length limit")
+        text_chars += length
+        if text_chars > _MAX_FACET_QUERY_TAXONOMY_TOTAL_TEXT_CHARS:
+            raise ValueError("taxonomy exceeds the configured total text limit")
+        return str.__str__(value)
+
+    def copy_int(value: Any, label: str) -> int:
+        if type(value) is not int:
+            raise ValueError(f"{label} must be an integer")
+        if int.bit_length(value) > 32:
+            raise ValueError(f"{label} exceeds the configured integer range")
+        return int.__int__(value)
+
+    def mapping_fields(
+        value: Any,
+        label: str,
+        allowed: frozenset[str],
+    ) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{label} must be an object")
+        identity = id(value)
+        if identity in active:
+            raise ValueError(f"{label} contains a circular mapping")
+        active.add(identity)
+        try:
+            result: dict[str, Any] = {}
+            seen: set[str] = set()
+            if isinstance(value, dict):
+                size = dict.__len__(value)
+                if size > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                    raise ValueError(f"{label} exceeds the configured field-count limit")
+                entries = tuple(dict.items(value))
+                mapping_guards.append((value, entries))
+                iterator = iter(entries)
+                while True:
+                    try:
+                        key, item_value = next(iterator)
+                    except StopIteration:
+                        break
+                    charge_item(label)
+                    if not isinstance(key, str) or str.__len__(key) > 128:
+                        raise ValueError(f"{label} contains an invalid mapping key")
+                    canonical_key = str.__str__(key)
+                    if not canonical_key or canonical_key in seen:
+                        raise ValueError(f"{label} contains duplicate canonical mapping keys")
+                    seen.add(canonical_key)
+                    if canonical_key in allowed:
+                        result[canonical_key] = item_value
+            else:
+                try:
+                    iterator = iter(value)
+                except Exception:
+                    raise ValueError(f"{label} mapping could not be enumerated safely") from None
+                keys: list[str] = []
+                while True:
+                    try:
+                        key = next(iterator)
+                    except StopIteration:
+                        break
+                    except Exception:
+                        raise ValueError(f"{label} mapping could not be enumerated safely") from None
+                    charge_item(label)
+                    if len(keys) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                        raise ValueError(f"{label} exceeds the configured field-count limit")
+                    if not isinstance(key, str) or str.__len__(key) > 128:
+                        raise ValueError(f"{label} contains an invalid mapping key")
+                    canonical_key = str.__str__(key)
+                    if not canonical_key or canonical_key in seen:
+                        raise ValueError(f"{label} contains duplicate canonical mapping keys")
+                    seen.add(canonical_key)
+                    if canonical_key in allowed:
+                        keys.append(canonical_key)
+                for key in keys:
+                    try:
+                        result[key] = value[key]
+                    except Exception:
+                        raise ValueError(f"{label} mapping lookup failed safely") from None
+            return result
+        finally:
+            active.remove(identity)
+
+    def copy_string_list(value: Any, label: str, *, maximum: int) -> list[str]:
+        if not isinstance(value, list):
+            raise ValueError(f"{label} must be an array")
+        identity = id(value)
+        if identity in active:
+            raise ValueError(f"{label} contains a circular array")
+        active.add(identity)
+        try:
+            size = list.__len__(value)
+            if size > maximum:
+                raise ValueError(f"{label} exceeds the configured item-count limit")
+            original_items = tuple(list.__getitem__(value, index) for index in range(size))
+            list_guards.append((value, original_items))
+            result: list[str] = []
+            for item in original_items:
+                charge_item(label)
+                copied = copy_text(item, f"{label} item")
+                assert isinstance(copied, str)
+                result.append(copied)
+            return result
+        finally:
+            active.remove(identity)
+
+    def copy_value(value: Any, index: int, value_index: int) -> dict[str, Any]:
+        label = f"taxonomy facets[{index}].values[{value_index}]"
+        fields = mapping_fields(
+            value,
+            label,
+            frozenset({"value_id", "parent_value_id"}),
+        )
+        result: dict[str, Any] = {}
+        if "value_id" in fields:
+            result["value_id"] = copy_text(fields["value_id"], f"{label}.value_id")
+        if "parent_value_id" in fields:
+            result["parent_value_id"] = copy_text(
+                fields["parent_value_id"],
+                f"{label}.parent_value_id",
+                optional=True,
+            )
+        return result
+
+    def copy_value_list(value: Any, index: int) -> list[dict[str, Any]]:
+        label = f"taxonomy facets[{index}].values"
+        if not isinstance(value, list):
+            raise ValueError(f"{label} must be an array")
+        identity = id(value)
+        if identity in active:
+            raise ValueError(f"{label} contains a circular array")
+        active.add(identity)
+        try:
+            size = list.__len__(value)
+            if size > _MAX_FACET_QUERY_TAXONOMY_VALUES:
+                raise ValueError(f"{label} exceeds the configured item-count limit")
+            original_items = tuple(list.__getitem__(value, i) for i in range(size))
+            list_guards.append((value, original_items))
+            result: list[dict[str, Any]] = []
+            for value_index, item in enumerate(original_items):
+                charge_item(label)
+                result.append(copy_value(item, index, value_index))
+            return result
+        finally:
+            active.remove(identity)
+
+    def copy_facet(value: Any, index: int) -> dict[str, Any]:
+        label = f"taxonomy facets[{index}]"
+        fields = mapping_fields(
+            value,
+            label,
+            frozenset({
+                "facet_id", "parent_id", "label", "definition", "kind",
+                "value_type", "cardinality", "applies_to", "values",
+            }),
+        )
+        result: dict[str, Any] = {}
+        for key in ("facet_id", "label", "definition", "kind", "value_type", "cardinality"):
+            if key in fields:
+                result[key] = copy_text(fields[key], f"{label}.{key}")
+        if "parent_id" in fields:
+            result["parent_id"] = copy_text(
+                fields["parent_id"],
+                f"{label}.parent_id",
+                optional=True,
+            )
+        if "applies_to" in fields:
+            result["applies_to"] = copy_string_list(
+                fields["applies_to"],
+                f"{label}.applies_to",
+                maximum=128,
+            )
+        if "values" in fields:
+            result["values"] = copy_value_list(fields["values"], index)
+        return result
+
+    def copy_facet_list(value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            raise ValueError("taxonomy facets must be an array")
+        identity = id(value)
+        if identity in active:
+            raise ValueError("taxonomy facets contain a circular array")
+        active.add(identity)
+        try:
+            size = list.__len__(value)
+            if size > _MAX_FACET_QUERY_TAXONOMY_FACETS:
+                raise ValueError("taxonomy facets exceed the configured item-count limit")
+            original_items = tuple(list.__getitem__(value, index) for index in range(size))
+            list_guards.append((value, original_items))
+            result: list[dict[str, Any]] = []
+            for index, item in enumerate(original_items):
+                charge_item("taxonomy facets")
+                result.append(copy_facet(item, index))
+            return result
+        finally:
+            active.remove(identity)
+
+    fields = mapping_fields(
+        taxonomy,
+        "taxonomy",
+        frozenset({"format", "schema_version", "taxonomy_id", "version", "status", "facets"}),
+    )
+    result: dict[str, Any] = {}
+    for key in ("format", "taxonomy_id", "status"):
+        if key in fields:
+            result[key] = copy_text(fields[key], f"taxonomy.{key}")
+    for key in ("schema_version", "version"):
+        if key in fields:
+            result[key] = copy_int(fields[key], f"taxonomy.{key}")
+    if "facets" in fields:
+        result["facets"] = copy_facet_list(fields["facets"])
+
+    # Caller-controlled Mapping lookups can mutate any previously visited
+    # builtin object, including a sibling facet or an earlier value list.
+    for original, expected_entries in mapping_guards:
+        if not _facet_builtin_dict_matches_snapshot(original, expected_entries):
+            raise ValueError("taxonomy Mapping changed during query snapshot")
+    for original, expected_items in list_guards:
+        if (
+            list.__len__(original) != len(expected_items)
+            or any(
+                list.__getitem__(original, index) is not item
+                for index, item in enumerate(expected_items)
+            )
+        ):
+            raise ValueError("taxonomy array changed during query snapshot")
+    return result
+
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
@@ -1519,16 +1837,31 @@ def filter_candidates_by_facets(
 
     required_facet_ids = [query_facet_id(query) for query in required]
     excluded_facet_ids = [query_facet_id(query) for query in exclude]
-    taxonomy_facets: dict[str, Mapping[str, Any]] | None = None
-    taxonomy_children: dict[str, list[str]] | None = None
-    if include_descendants and (required_facet_ids or excluded_facet_ids):
+    query_taxonomy: dict[str, Any] | None = None
+    has_facet_queries = bool(required_facet_ids or excluded_facet_ids)
+    if include_descendants and has_facet_queries:
         if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
-        # Validate and index the taxonomy once for the complete query batch.
-        validate_taxonomy(taxonomy)
+        query_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
+    elif (
+        has_facet_queries
+        and taxonomy is not None
+        and taxonomy_compatible is None
+    ):
+        # The legacy identity fallback needs only the canonical taxonomy ID
+        # and version. Do not retain or call methods on the caller Mapping.
+        query_taxonomy = _snapshot_facet_query_taxonomy_identity(taxonomy)
+
+    taxonomy_facets: dict[str, Mapping[str, Any]] | None = None
+    taxonomy_children: dict[str, list[str]] | None = None
+    if include_descendants and has_facet_queries:
+        assert query_taxonomy is not None
+        # Validate and index the bounded builtin projection once for the
+        # complete query batch.
+        validate_taxonomy(query_taxonomy)
         taxonomy_facets = {
             item["facet_id"]: item
-            for item in taxonomy["facets"]
+            for item in query_taxonomy["facets"]
         }
         taxonomy_children = _facet_children_by_parent(taxonomy_facets)
 
@@ -1642,11 +1975,11 @@ def filter_candidates_by_facets(
                 item.get("assignment_id") in taxonomy_compatible
                 if taxonomy_compatible is not None
                 else (
-                    taxonomy is None
+                    query_taxonomy is None
                     or (
                         isinstance(item.get("taxonomy"), Mapping)
-                        and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
-                        and item["taxonomy"].get("version") == taxonomy.get("version")
+                        and item["taxonomy"].get("taxonomy_id") == query_taxonomy.get("taxonomy_id")
+                        and item["taxonomy"].get("version") == query_taxonomy.get("version")
                     )
                 )
             )
