@@ -939,13 +939,23 @@ def _snapshot_effective_facet_assignments(
     snapshot: list[Mapping[str, Any]] = []
     mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
 
+    def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
+        # Capture every builtin assignment dict before reading any custom
+        # Mapping field. An earlier custom Mapping can execute caller code and
+        # mutate a later assignment dict before its own normalizer begins.
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            label = f"facet assignments[{index}]"
+            if dict.__len__(item) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                raise ValueError(f"{label} exceeds the configured field-count limit")
+            mapping_guards.append((item, tuple(dict.items(item)), index))
+
     def snapshot_item(item: Any, index: int) -> None:
         if not isinstance(item, Mapping):
             raise ValueError("facet assignments must contain mapping objects")
-        normalized, guard = _snapshot_effective_facet_assignment(item, index)
+        normalized, _guard = _snapshot_effective_facet_assignment(item, index)
         snapshot.append(normalized)
-        if guard is not None:
-            mapping_guards.append(guard)
 
     def verify_mapping_guards() -> None:
         # A later custom Mapping lookup can mutate an earlier assignment dict
@@ -988,8 +998,9 @@ def _snapshot_effective_facet_assignments(
             for index in range(size):
                 if list.__len__(assignments) != size:
                     raise ValueError("facet assignments sequence changed during snapshot")
-                item = list.__getitem__(assignments, index)
-                original_items.append(item)
+                original_items.append(list.__getitem__(assignments, index))
+            preserve_builtin_mapping_guards(original_items)
+            for index, item in enumerate(original_items):
                 snapshot_item(item, index)
             if (
                 list.__len__(assignments) != size
@@ -1015,8 +1026,13 @@ def _snapshot_effective_facet_assignments(
             size = tuple.__len__(assignments)
             if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
                 raise ValueError("facet assignments exceed the configured item-count limit")
-            for index in range(size):
-                snapshot_item(tuple.__getitem__(assignments, index), index)
+            original_items = [
+                tuple.__getitem__(assignments, index)
+                for index in range(size)
+            ]
+            preserve_builtin_mapping_guards(original_items)
+            for index, item in enumerate(original_items):
+                snapshot_item(item, index)
             verify_mapping_guards()
         except ValueError:
             raise
@@ -1031,6 +1047,7 @@ def _snapshot_effective_facet_assignments(
     except Exception:
         raise ValueError("facet assignments could not be enumerated safely") from None
 
+    original_items: list[Any] = []
     while True:
         try:
             item = next(iterator)
@@ -1039,9 +1056,13 @@ def _snapshot_effective_facet_assignments(
         except Exception:
             raise ValueError("facet assignments could not be enumerated safely") from None
 
-        if len(snapshot) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+        if len(original_items) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
-        snapshot_item(item, len(snapshot))
+        original_items.append(item)
+
+    preserve_builtin_mapping_guards(original_items)
+    for index, item in enumerate(original_items):
+        snapshot_item(item, index)
     verify_mapping_guards()
     return snapshot
 

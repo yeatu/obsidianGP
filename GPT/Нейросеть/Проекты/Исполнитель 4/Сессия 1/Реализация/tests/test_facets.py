@@ -385,6 +385,55 @@ def test_effective_facet_assignments_normalizes_successor_iterator_failures(
             validated_successor_assignment_ids=BrokenIdentifiers(),
         )
 
+@pytest.mark.parametrize("sequence_kind", ["list", "tuple", "custom"])
+def test_effective_facet_assignments_guards_later_dicts_before_custom_mapping_reads(
+    sequence_kind: str,
+) -> None:
+    from collections.abc import Mapping, Sequence
+    from sfra_memory.facet_engine import _snapshot_effective_facet_assignments
+
+    later_assignment = assignment(state="confirmed")
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "probe"
+
+        def __getitem__(self, key):
+            assert key == "probe"
+            later_assignment["state"] = "rejected"
+            return "captured"
+
+    first = MutatingMapping()
+    supplied_items = (first, later_assignment)
+    if sequence_kind == "list":
+        supplied = list(supplied_items)
+    elif sequence_kind == "tuple":
+        supplied = supplied_items
+    else:
+        class SinglePassSequence(Sequence):
+            def __len__(self):
+                raise AssertionError("custom Sequence.__len__ must not run")
+
+            def __getitem__(self, index):
+                if index >= len(supplied_items):
+                    raise IndexError
+                return supplied_items[index]
+
+            def __iter__(self):
+                return iter(supplied_items)
+
+        supplied = SinglePassSequence()
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[1\\] mapping changed during snapshot",
+    ):
+        _snapshot_effective_facet_assignments(supplied)
+
+
 def test_effective_facet_assignments_snapshots_custom_sequence_once_without_len() -> None:
     from collections.abc import Sequence
 
