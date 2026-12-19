@@ -32,6 +32,10 @@ MAX_PAYLOAD_MANIFEST_PARTS = 50_000
 
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SUPPORTED_PATH_SCHEMES = frozenset({FLAT_SHA256_V1, SHA256_PREFIX_2_V1})
+_MAX_MANIFEST_MEDIA_TYPE_CHARS = 256
+_SHA256_REFERENCE_CHARS = 71
+_MAX_MANIFEST_PATH_CHARS = 128
+_MAX_MANIFEST_PATH_SCHEME_CHARS = 32
 _V1_FIELDS = frozenset({"media_type", "sha256", "byte_size", "parts"})
 _V2_FIELDS = frozenset({"format", "schema_version", "media_type", "sha256", "byte_size", "parts"})
 _V1_PART_FIELDS = frozenset({"path", "sha256", "byte_size"})
@@ -260,8 +264,11 @@ def parse_payload_chunk_manifest(
     """Validate a legacy v1 or explicit v2 manifest without reading chunk bytes."""
     if type(namespace) is not str or namespace not in PAYLOAD_CHUNK_NAMESPACES:
         raise PayloadChunkManifestError("payload manifest namespace is unsupported")
-    if expected_media_type is not None and type(expected_media_type) is not str:
-        raise PayloadChunkManifestError("expected payload media type must be a built-in string")
+    if expected_media_type is not None and (
+        type(expected_media_type) is not str
+        or len(expected_media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
+    ):
+        raise PayloadChunkManifestError("expected payload media type must be a bounded built-in string")
     if (
         type(max_total_bytes) is not int
         or max_total_bytes < 1
@@ -321,9 +328,11 @@ def parse_payload_chunk_manifest(
     )
     if (
         type(media_type) is not str
+        or len(media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
         or not media_type.strip()
         or (expected_media_type is not None and media_type != expected_media_type)
         or type(total_digest) is not str
+        or len(total_digest) != _SHA256_REFERENCE_CHARS
         or _SHA256_REF_RE.fullmatch(total_digest) is None
         or type(total_size) is not int
         or not 1 <= total_size <= max_total_bytes
@@ -381,13 +390,19 @@ def parse_payload_chunk_manifest(
 
         if (
             type(digest) is not str
+            or len(digest) != _SHA256_REFERENCE_CHARS
             or _SHA256_REF_RE.fullmatch(digest) is None
             or type(path) is not str
+            or len(path) > _MAX_MANIFEST_PATH_CHARS
             or type(byte_size) is not int
             or not 1 <= byte_size <= max_part_bytes
         ):
             raise PayloadChunkManifestError("payload chunk part digest, path or byte size is invalid")
-        if type(path_scheme) is not str or path_scheme not in _SUPPORTED_PATH_SCHEMES:
+        if (
+            type(path_scheme) is not str
+            or len(path_scheme) > _MAX_MANIFEST_PATH_SCHEME_CHARS
+            or path_scheme not in _SUPPORTED_PATH_SCHEMES
+        ):
             raise PayloadChunkManifestError("payload chunk part path scheme is unknown")
 
         try:
@@ -684,8 +699,11 @@ def build_payload_chunk_manifest_v2(
         raise PayloadChunkManifestError("payload manifest namespace must be a built-in string")
     if type(media_type) is not str or type(sha256) is not str:
         raise PayloadChunkManifestError("payload manifest media type and digest must be built-in strings")
-    if expected_media_type is not None and type(expected_media_type) is not str:
-        raise PayloadChunkManifestError("expected payload media type must be a built-in string")
+    if expected_media_type is not None and (
+        type(expected_media_type) is not str
+        or len(expected_media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
+    ):
+        raise PayloadChunkManifestError("expected payload media type must be a bounded built-in string")
     raw_parts = _snapshot_manifest_part_sequence(parts)
     raw: dict[str, Any] = {
         "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
