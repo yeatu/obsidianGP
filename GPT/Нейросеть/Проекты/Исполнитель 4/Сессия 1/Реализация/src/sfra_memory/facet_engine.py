@@ -468,6 +468,10 @@ def validate_assignment_taxonomy_lineage(
     load_taxonomy_snapshot: Callable[[str, int, str], Mapping[str, Any]],
 ) -> bool:
     """Validate all exact taxonomy parent edges between two linked assignments."""
+    current_taxonomy_snapshot = _snapshot_facet_taxonomy_for_continuity(
+        current_taxonomy,
+        label="current assignment taxonomy",
+    )
     predecessor = _mapping(predecessor_assignment, "predecessor assignment")
     successor = _mapping(assignment, "successor assignment")
     previous_ref = _mapping(predecessor.get("taxonomy"), "predecessor taxonomy")
@@ -489,9 +493,9 @@ def validate_assignment_taxonomy_lineage(
         or current_ref.get("taxonomy_sha256") != current_taxonomy_sha256
         or not isinstance(current_taxonomy_sha256, str)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_taxonomy_sha256)
-        or current_taxonomy.get("taxonomy_id") != taxonomy_id
-        or type(current_taxonomy.get("version")) is not int
-        or current_taxonomy.get("version") != current_version
+        or current_taxonomy_snapshot.get("taxonomy_id") != taxonomy_id
+        or type(current_taxonomy_snapshot.get("version")) is not int
+        or current_taxonomy_snapshot.get("version") != current_version
     ):
         raise FacetValidationError("assignment taxonomy lineage reference is invalid")
     if previous_sha == current_taxonomy_sha256:
@@ -499,14 +503,19 @@ def validate_assignment_taxonomy_lineage(
             raise FacetValidationError("one taxonomy digest cannot identify two versions")
         return False
 
-    previous_taxonomy = load_taxonomy_snapshot(taxonomy_id, previous_version, previous_sha)
+    previous_taxonomy = _snapshot_facet_taxonomy_for_continuity(
+        load_taxonomy_snapshot(taxonomy_id, previous_version, previous_sha),
+        label="predecessor taxonomy snapshot",
+    )
     if previous_taxonomy.get("taxonomy_id") != taxonomy_id or previous_taxonomy.get("version") != previous_version:
         raise FacetValidationError("predecessor taxonomy snapshot identity is inconsistent")
     facet_id = successor.get("facet_id")
     assignment_value = successor.get("value")
-    chain_reversed: list[tuple[str, Mapping[str, Any]]] = [(current_taxonomy_sha256, current_taxonomy)]
+    chain_reversed: list[tuple[str, Mapping[str, Any]]] = [
+        (current_taxonomy_sha256, current_taxonomy_snapshot)
+    ]
     cursor_digest = current_taxonomy_sha256
-    cursor = current_taxonomy
+    cursor = current_taxonomy_snapshot
     for _ in range(1_000):
         cursor_version = cursor.get("version")
         if cursor_version == previous_version:
@@ -527,7 +536,10 @@ def validate_assignment_taxonomy_lineage(
         ):
             raise FacetValidationError("assignment taxonomy parent chain is malformed")
         parent_digest = parent["sha256"]
-        parent_taxonomy = load_taxonomy_snapshot(taxonomy_id, parent["version"], parent_digest)
+        parent_taxonomy = _snapshot_facet_taxonomy_for_continuity(
+            load_taxonomy_snapshot(taxonomy_id, parent["version"], parent_digest),
+            label="parent taxonomy snapshot",
+        )
         if parent_taxonomy.get("taxonomy_id") != taxonomy_id or parent_taxonomy.get("version") != parent["version"]:
             raise FacetValidationError("assignment taxonomy parent snapshot identity is inconsistent")
         chain_reversed.append((parent_digest, parent_taxonomy))
