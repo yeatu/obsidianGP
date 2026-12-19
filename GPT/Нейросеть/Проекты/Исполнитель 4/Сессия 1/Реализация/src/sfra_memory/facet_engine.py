@@ -912,14 +912,12 @@ def _snapshot_effective_facet_assignment(
             except Exception:
                 raise ValueError(f"{label} mapping lookup failed safely") from None
         if canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS:
-            if canonical_key == "facet_id" and (
-                not isinstance(item_value, str) or not item_value
-            ):
-                raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
             if item_value is not None and not isinstance(item_value, str):
                 raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
             if isinstance(item_value, str):
                 item_value = str.__str__(item_value)
+            if canonical_key == "facet_id" and not item_value:
+                raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
         elif canonical_key == "value":
             item_value = _normalize_facet_filter_value(
                 item_value,
@@ -936,11 +934,14 @@ def _snapshot_effective_facet_assignment(
             )
             taxonomy_id = item_value["taxonomy_id"]
             version = item_value["version"]
-            if not isinstance(taxonomy_id, str) or not taxonomy_id:
+            if not isinstance(taxonomy_id, str):
+                raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
+            taxonomy_id = str.__str__(taxonomy_id)
+            if not taxonomy_id:
                 raise ValueError(f"{label}.taxonomy.taxonomy_id must be a non-empty string")
             if type(version) is not int or version < 1:
                 raise ValueError(f"{label}.taxonomy.version must be a positive integer")
-            item_value["taxonomy_id"] = str.__str__(taxonomy_id)
+            item_value["taxonomy_id"] = taxonomy_id
             if "taxonomy_sha256" in item_value:
                 digest = item_value["taxonomy_sha256"]
                 if digest is not None and not isinstance(digest, str):
