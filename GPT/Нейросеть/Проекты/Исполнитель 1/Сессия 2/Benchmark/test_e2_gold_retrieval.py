@@ -99,7 +99,9 @@ def test_full_gold_gq017_parallel_same_basename_sources_are_both_retrieved_and_s
     )
 
 
-def test_full_gold_gq019_empty_root_is_retrieved_from_source_metadata() -> None:
+def test_full_gold_gq019_empty_root_is_retrieved_from_source_metadata(
+    full_gold_e2_index: SFRAIndex,
+):
     found = _search_ids(
         full_gold_e2_index,
         "проверить пустую корневую заметку",
