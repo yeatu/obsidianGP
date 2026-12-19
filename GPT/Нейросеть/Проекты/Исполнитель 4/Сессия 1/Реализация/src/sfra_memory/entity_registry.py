@@ -53,7 +53,7 @@ _MAX_QUALIFIERS = 32
 _MAX_REGISTRY_JSON_DEPTH = 64
 _MAX_REGISTRY_JSON_ITEMS = 50_000
 _MAX_REGISTRY_RECORD_BYTES = 512 * 1024
-_MAX_REGISTRY_INPUT_RECORDS = _MAX_ENTITIES + _MAX_RELATIONS
+_MAX_REGISTRY_INPUT_RECORDS = 50_000
 _MAX_REGISTRY_INPUT_BYTES = 20 * 1024 * 1024
 
 
@@ -74,7 +74,7 @@ def _registry_json_string_size(value: str, remaining_bytes: int, label: str) -> 
         codepoint = ord(character)
         if unicodedata.category(character) == "Cs":
             raise EntityRegistryValidationError(f"{label} contains an unpaired surrogate")
-        if character in {'"', "\\"} or character in {"\\b", "\\f", "\\n", "\\r", "\\t"}:
+        if codepoint in {0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09}:
             width = 2
         elif codepoint < 0x20:
             width = 6
@@ -225,10 +225,13 @@ def _snapshot_registry_json_value(
 
                 if builtin_dict:
                     try:
-                        current_signature = [
-                            (id(key), id(child))
-                            for key, child in dict.items(item)
-                        ]
+                        current_signature: list[tuple[int, int]] = []
+                        for key, child in dict.items(item):
+                            if len(current_signature) >= _MAX_REGISTRY_JSON_ITEMS:
+                                raise EntityRegistryValidationError(
+                                    f"{label} exceeds the configured JSON item-count limit"
+                                )
+                            current_signature.append((id(key), id(child)))
                     except RuntimeError:
                         raise EntityRegistryValidationError(
                             f"{label} mapping changed during normalization"
