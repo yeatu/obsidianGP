@@ -3096,6 +3096,61 @@ def test_effective_facet_assignments_guards_builtin_dict_before_next_custom_sequ
 
 
 
+def test_facet_filter_snapshots_opaque_custom_interval_before_later_assignment_callbacks() -> None:
+    from collections.abc import Mapping
+
+    original_start = "2026-12-01T00:00:00Z"
+    original_end = "2026-12-10T00:00:00Z"
+    interval_backing = {
+        "start": original_start,
+        "end": original_end,
+    }
+
+    class IntervalMapping(Mapping):
+        def __iter__(self):
+            return iter(("start", "end"))
+
+        def __len__(self):
+            raise AssertionError("caller interval Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return interval_backing[key]
+
+    raw_assignment = assignment(value=IntervalMapping())
+    original_assignment = dict(raw_assignment)
+
+    class MutatingAssignment(Mapping):
+        def __iter__(self):
+            return iter(original_assignment)
+
+        def __len__(self):
+            raise AssertionError("caller assignment Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "state":
+                # This callback occurs after the value field was already read.
+                interval_backing["start"] = "2026-12-20T00:00:00Z"
+            return original_assignment[key]
+
+    candidate = {
+        "id": "stable-interval-snapshot",
+        "facet_assignments": [MutatingAssignment()],
+    }
+    selected = filter_candidates_by_facets(
+        [candidate],
+        [{
+            "facet_id": "subject",
+            "value": {
+                "start": original_start,
+                "end": original_end,
+            },
+        }],
+    )
+
+    assert selected == [candidate]
+    assert interval_backing["start"] == "2026-12-20T00:00:00Z"
+
+
 def test_facet_filter_rejects_candidate_dict_mutation_during_assignment_snapshot() -> None:
     from collections.abc import Mapping
 

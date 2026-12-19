@@ -1053,6 +1053,93 @@ _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
 })
 
 
+_DEFERRED_INVALID_FACET_FILTER_VALUE = object()
+
+
+def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
+    """Detach a bounded interval Mapping without validating it until queried.
+
+    Candidate assignment values are intentionally opaque when no value filter
+    is requested. Still, retaining the caller's Mapping would let a later
+    sibling __getitem__ callback rewrite an earlier interval before matching.
+    Capture only the supported interval keys and immutable scalar references.
+    Invalid shapes become a private sentinel and are rejected only if a query
+    actually compares this value.
+    """
+    if not isinstance(value, Mapping):
+        return value
+
+    allowed = frozenset({"start", "end"})
+    raw_entries: list[tuple[str, Any]] = []
+    try:
+        if isinstance(value, dict):
+            iterator = iter(dict.items(value))
+            while True:
+                try:
+                    key, item = next(iterator)
+                except StopIteration:
+                    break
+                if len(raw_entries) >= len(allowed):
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                if not isinstance(key, str):
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                if str.__len__(key) > 5:
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                normalized_key = str.__str__(key)
+                if normalized_key not in allowed or any(
+                    previous == normalized_key for previous, _ in raw_entries
+                ):
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                raw_entries.append((normalized_key, item))
+        else:
+            iterator = iter(value)
+            keys: list[str] = []
+            while True:
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if len(keys) >= len(allowed):
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                if not isinstance(key, str) or str.__len__(key) > 5:
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                normalized_key = str.__str__(key)
+                if normalized_key not in allowed or normalized_key in keys:
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                keys.append(normalized_key)
+            for key in keys:
+                item = value[key]
+                raw_entries.append((key, item))
+    except Exception:
+        return _DEFERRED_INVALID_FACET_FILTER_VALUE
+
+    if {key for key, _ in raw_entries} != allowed:
+        return _DEFERRED_INVALID_FACET_FILTER_VALUE
+
+    detached: dict[str, Any] = {}
+    for key, item in raw_entries:
+        if item is None or type(item) is bool:
+            detached[key] = item
+        elif isinstance(item, str):
+            if str.__len__(item) > _MAX_FACET_QUERY_SCALAR_CHARS:
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+            detached[key] = str.__str__(item)
+        elif isinstance(item, int):
+            if int.bit_length(item) > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+            detached[key] = int.__int__(item)
+        elif isinstance(item, float):
+            normalized = float.__float__(item)
+            if not math.isfinite(normalized):
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+            detached[key] = normalized
+        else:
+            # A mutable/non-scalar interval endpoint is invalid if queried.
+            # Do not keep its reference alive in the deferred projection.
+            return _DEFERRED_INVALID_FACET_FILTER_VALUE
+    return detached
+
+
 def _snapshot_effective_facet_assignment(
     value: Mapping[str, Any],
     index: int,
@@ -1127,6 +1214,8 @@ def _snapshot_effective_facet_assignment(
                     item_value,
                     f"{label} field 'value'",
                 )
+            else:
+                item_value = _snapshot_opaque_facet_filter_mapping(item_value)
         elif canonical_key == "value" and (
             normalize_values
             or item_value is None
