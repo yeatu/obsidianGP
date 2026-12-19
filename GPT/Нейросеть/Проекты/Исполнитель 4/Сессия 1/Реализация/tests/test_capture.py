@@ -2139,7 +2139,7 @@ def test_preview_artifact_batch_rejects_later_request_mutating_earlier_nested_sn
         ])
 
 
-def test_preview_computation_artifact_rejects_hostile_snapshot_guard_collector() -> None:
+def test_preview_computation_artifact_rejects_hostile_snapshot_guard_collectors() -> None:
     payload = b"synthetic capture payload"
     request = build_computation_artifact_request(
         request_id="capture-hostile-snapshot-collector",
@@ -2157,12 +2157,25 @@ def test_preview_computation_artifact_rejects_hostile_snapshot_guard_collector()
         def __iter__(self):
             raise AssertionError("caller-defined snapshot collector iteration must not run")
 
-    with pytest.raises(
-        CaptureError,
-        match="snapshot guard collector must be a built-in list",
-    ):
-        preview_computation_artifact(
-            request,
-            payload,
-            _snapshot_guards=HostileCollector(),
-        )
+    class HostileCollectorPair(tuple):
+        def __getitem__(self, index):
+            raise AssertionError("caller-defined snapshot collector indexing must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined snapshot collector iteration must not run")
+
+    hostile_values = (
+        HostileCollector(),
+        HostileCollectorPair(([], [])),
+        (HostileCollector(), []),
+    )
+    for collector in hostile_values:
+        with pytest.raises(
+            CaptureError,
+            match="snapshot guard collector must be a built-in tuple of built-in lists",
+        ):
+            preview_computation_artifact(
+                request,
+                payload,
+                _snapshot_guards=collector,
+            )
