@@ -1351,7 +1351,7 @@ def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_any_item(
     monkeypatch.setattr(capture_module, "_MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
     visited: list[int] = []
 
-    def fake_preview(request, payload):
+    def fake_preview(request, payload, *, _snapshot_guards=None):
         visited.append(bytes.__len__(payload))
         return {
             "request_id": request["request_id"],
