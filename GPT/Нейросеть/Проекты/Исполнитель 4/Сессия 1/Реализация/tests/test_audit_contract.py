@@ -1428,3 +1428,65 @@ def test_audit_report_rejects_hostile_string_subclass_in_fixed_envelope_keys() -
 
     with pytest.raises(AuditContractError, match="report fields do not match"):
         validate_audit_report(HostileEnvelope())
+
+
+@pytest.mark.parametrize(
+    "field,keys,overrides",
+    [
+        (
+            "catalogue_family_root_sha256",
+            CATALOGUE_FAMILIES,
+            {"catalogue_descriptor_sha256": D3},
+        ),
+        (
+            "facet_assignment_lineage_root_sha256",
+            LINEAGE_ROOTS,
+            {"facet_assignment_lineage_head_sha256": D3},
+        ),
+    ],
+)
+def test_snapshot_root_mapping_rejects_excess_keys_before_value_lookup(
+    field: str,
+    keys: tuple[str, ...],
+    overrides: dict[str, object],
+) -> None:
+    from collections.abc import Mapping
+
+    class ExcessRootMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for key in keys:
+                self.reads += 1
+                yield key
+            self.reads += 1
+            yield "unexpected-extra"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("root values must not be read after overflow")
+
+    roots = ExcessRootMapping()
+    with pytest.raises(
+        AuditContractError,
+        match=f"{field} exceeds the configured item-count limit",
+    ):
+        make_snapshot(**{**overrides, field: roots})
+
+    assert roots.reads == len(keys) + 1
+    assert roots.lookups == 0
+
+
+def test_audit_profile_rejects_oversized_phase_tuple_before_set_construction() -> None:
+    too_many_phases = (
+        "events",
+        "index_reconciliation",
+        *("orphan_event_records" for _ in range(10_000)),
+    )
+    with pytest.raises(AuditContractError, match="exceeds the supported phase count"):
+        AuditProfile(required_phases=too_many_phases)
