@@ -507,7 +507,10 @@ def test_persisted_catalogue_reader_rejects_excessive_page_and_membership_depth(
 
     port.calls.clear()
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
-        reader.contains(values[-1])
+        # Membership lookup follows digest order, not the ordered sequence
+        # fixture's construction order. Use the maximum digest to exercise
+        # the deliberately right-skewed membership path.
+        reader.contains(sorted(values)[-1])
     assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
 
 
