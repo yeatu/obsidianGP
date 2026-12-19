@@ -1067,7 +1067,7 @@ def _snapshot_effective_facet_assignments(
                 if nested_size <= 2:
                     mapping_guards.append((nested, tuple(dict.items(nested)), index))
                 else:
-                    nested_mapping_size_guards.append((nested, nested_size, index)))
+                    nested_mapping_size_guards.append((nested, nested_size, index))
 
     def preserve_builtin_mapping_guards(items: Sequence[Any]) -> None:
         # Capture every builtin assignment dict before reading any custom
