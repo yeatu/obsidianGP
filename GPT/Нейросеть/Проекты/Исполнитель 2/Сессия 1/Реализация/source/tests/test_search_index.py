@@ -1981,3 +1981,18 @@ def test_search_normalizes_entity_iterator_traversal_failure_before_database_acc
 
     assert supplied.read_count == 2
     assert "untrusted iterator traversal detail" not in str(exc.value)
+
+
+
+def test_search_preflights_entity_name_length_before_blank_whitespace_check():
+    from sfra_search.normalize import (
+        MAX_SEARCH_ENTITY_CHARS,
+        validate_search_request,
+    )
+
+    oversized_whitespace = " " * (MAX_SEARCH_ENTITY_CHARS + 1)
+    with pytest.raises(
+        ValueError,
+        match="entity name exceeds the .*character search limit",
+    ):
+        validate_search_request("query", entities=[oversized_whitespace])
