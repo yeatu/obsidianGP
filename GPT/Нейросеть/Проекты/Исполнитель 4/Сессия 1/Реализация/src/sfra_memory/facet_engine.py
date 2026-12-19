@@ -2172,11 +2172,12 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 raise FacetValidationError(
                     f"facet {facet_id} applies_to exceeds the configured item-count limit"
                 )
-            if any(
-                not isinstance(list.__getitem__(raw_scopes, scope_index), str)
-                or not list.__getitem__(raw_scopes, scope_index)
-                for scope_index in range(scope_count)
-            ):
+            for scope_index in range(scope_count):
+                scope = list.__getitem__(raw_scopes, scope_index)
+                if (
+                    not isinstance(scope, str)
+                    or str.__len__(scope) == 0
+                ):
                 raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
             result["applies_to"] = copy_string_list(
                 raw_scopes,

@@ -153,6 +153,17 @@ def test_taxonomy_rejects_oversized_applies_to_before_string_callbacks(monkeypat
         validate_taxonomy(value)
 
 
+def test_taxonomy_applies_to_accepts_string_subclass_without_truthiness_hook():
+    class HostileScope(str):
+        def __bool__(self):
+            raise AssertionError("facet scope truthiness hook must not run")
+
+    value = taxonomy()
+    value["facets"][0]["applies_to"] = [HostileScope("node")]
+
+    validate_taxonomy(value)
+
+
 def test_taxonomy_validates_deep_parent_chain_without_python_recursion():
     value = taxonomy()
     depth = 2_500
