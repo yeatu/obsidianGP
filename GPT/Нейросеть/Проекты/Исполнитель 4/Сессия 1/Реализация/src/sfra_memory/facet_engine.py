@@ -864,8 +864,11 @@ _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
 def _snapshot_effective_facet_assignment(
     value: Mapping[str, Any],
     index: int,
-) -> dict[str, Any]:
-    """Copy one assignment Mapping once, using bounded canonical builtin keys."""
+) -> tuple[
+    dict[str, Any],
+    tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int] | None,
+]:
+    """Copy one assignment Mapping once, retaining a post-read dict guard when possible."""
     label = f"facet assignments[{index}]"
     is_builtin_dict = isinstance(value, dict)
     try:
@@ -874,6 +877,7 @@ def _snapshot_effective_facet_assignment(
         raise ValueError(f"{label} mapping could not be enumerated safely") from None
 
     copied: dict[str, Any] = {}
+    expected_entries: list[tuple[Any, Any]] | None = [] if is_builtin_dict else None
     while True:
         try:
             entry = next(iterator)
@@ -886,6 +890,8 @@ def _snapshot_effective_facet_assignment(
             raise ValueError(f"{label} exceeds the configured field-count limit")
         if is_builtin_dict:
             key, item_value = entry
+            assert expected_entries is not None
+            expected_entries.append((key, item_value))
         else:
             key, item_value = entry, None
         if not isinstance(key, str):
@@ -905,13 +911,19 @@ def _snapshot_effective_facet_assignment(
                 item_value = value[canonical_key]
             except Exception:
                 raise ValueError(f"{label} mapping lookup failed safely") from None
-        if (
-            canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS
-            and isinstance(item_value, str)
-        ):
-            item_value = str.__str__(item_value)
+        if canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS:
+            if item_value is not None and not isinstance(item_value, str):
+                raise ValueError(f"{label} field {canonical_key!r} must be a string or null")
+            if isinstance(item_value, str):
+                item_value = str.__str__(item_value)
         copied[canonical_key] = item_value
-    return copied
+
+    guard = (
+        (value, tuple(expected_entries), index)
+        if expected_entries is not None
+        else None
+    )
+    return copied, guard
 
 
 def _snapshot_effective_facet_assignments(
@@ -925,11 +937,41 @@ def _snapshot_effective_facet_assignments(
         raise ValueError("facet assignments must be a finite sequence")
 
     snapshot: list[Mapping[str, Any]] = []
+    mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...], int]] = []
 
     def snapshot_item(item: Any, index: int) -> None:
         if not isinstance(item, Mapping):
             raise ValueError("facet assignments must contain mapping objects")
-        snapshot.append(_snapshot_effective_facet_assignment(item, index))
+        normalized, guard = _snapshot_effective_facet_assignment(item, index)
+        snapshot.append(normalized)
+        if guard is not None:
+            mapping_guards.append(guard)
+
+    def verify_mapping_guards() -> None:
+        # A later custom Mapping lookup can mutate an earlier assignment dict
+        # while the original Sequence still points at the same object. Verify
+        # every builtin assignment dict only after all Mapping reads complete.
+        for original, expected_entries, index in mapping_guards:
+            label = f"facet assignments[{index}]"
+            try:
+                current_by_identity = {
+                    id(key): (key, item_value)
+                    for key, item_value in dict.items(original)
+                }
+                unchanged = (
+                    dict.__len__(original) == len(expected_entries)
+                    and len(current_by_identity) == len(expected_entries)
+                    and all(
+                        id(key) in current_by_identity
+                        and current_by_identity[id(key)][0] is key
+                        and current_by_identity[id(key)][1] is item_value
+                        for key, item_value in expected_entries
+                    )
+                )
+            except Exception:
+                unchanged = False
+            if not unchanged:
+                raise ValueError(f"{label} mapping changed during snapshot")
 
     # Builtin lists are mutable and may be changed by a custom Mapping while
     # one of its assignment fields is being read. Use builtin accessors to
@@ -957,6 +999,7 @@ def _snapshot_effective_facet_assignments(
                 )
             ):
                 raise ValueError("facet assignments sequence changed during snapshot")
+            verify_mapping_guards()
         except ValueError:
             raise
         except Exception:
@@ -974,6 +1017,7 @@ def _snapshot_effective_facet_assignments(
                 raise ValueError("facet assignments exceed the configured item-count limit")
             for index in range(size):
                 snapshot_item(tuple.__getitem__(assignments, index), index)
+            verify_mapping_guards()
         except ValueError:
             raise
         except Exception:
@@ -998,6 +1042,7 @@ def _snapshot_effective_facet_assignments(
         if len(snapshot) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
         snapshot_item(item, len(snapshot))
+    verify_mapping_guards()
     return snapshot
 
 
