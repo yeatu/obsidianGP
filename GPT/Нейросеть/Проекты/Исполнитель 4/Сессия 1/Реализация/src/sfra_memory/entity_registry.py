@@ -50,6 +50,7 @@ _MAX_ENTITIES = 1000
 _MAX_RELATIONS = 5000
 _MAX_ALIASES = 100
 _MAX_QUALIFIERS = 32
+_MAX_QUALIFIER_INTEGER_DECIMAL_DIGITS = 512
 _MAX_REGISTRY_JSON_DEPTH = 64
 _MAX_REGISTRY_JSON_ITEMS = 50_000
 _MAX_REGISTRY_RECORD_BYTES = 512 * 1024
@@ -662,6 +663,19 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                     )
                 item_value = str.__str__(item_value)
             elif isinstance(item_value, int) and type(item_value) is not bool:
+                # Reject huge integer scalars before int.__int__ can allocate a
+                # builtin copy. 0.30103 safely overestimates log10(2).
+                bit_length = int.bit_length(item_value)
+                decimal_bound = (
+                    1 if bit_length == 0
+                    else (bit_length * 30103) // 100000 + 1
+                )
+                if int.__lt__(item_value, 0):
+                    decimal_bound += 1
+                if decimal_bound > _MAX_QUALIFIER_INTEGER_DECIMAL_DIGITS:
+                    raise EntityRegistryValidationError(
+                        "relation qualifier integer is outside the allowed bounds"
+                    )
                 item_value = int.__int__(item_value)
             elif isinstance(item_value, float):
                 item_value = float.__float__(item_value)
