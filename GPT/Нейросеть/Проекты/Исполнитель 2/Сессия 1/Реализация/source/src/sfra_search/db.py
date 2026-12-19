@@ -134,6 +134,64 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_candidate_origin
 """
 
 
+def _related_structural_groups(
+    rows: Iterable[sqlite3.Row],
+) -> list[set[int]]:
+    """Return explicit parent/child, sibling and heading groups in linear time."""
+    rows_by_node_id: dict[tuple[str, str], set[int]] = {}
+    rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
+    rows_by_heading: dict[tuple[str, str], set[int]] = {}
+
+    for row in rows:
+        source_path = str(row["source_path"])
+        version_id = int(row["version_id"])
+        node_id = str(row["node_id"])
+        rows_by_node_id.setdefault((source_path, node_id), set()).add(version_id)
+
+        parent_id = row["parent_node_id"]
+        if parent_id is not None:
+            rows_by_parent_id.setdefault(
+                (source_path, str(parent_id)),
+                set(),
+            ).add(version_id)
+
+        heading_path = str(row["heading_path_json"])
+        if heading_path and heading_path != "[]":
+            rows_by_heading.setdefault(
+                (source_path, heading_path),
+                set(),
+            ).add(version_id)
+
+    groups: list[set[int]] = []
+    seen: set[frozenset[int]] = set()
+
+    def add_group(ids: set[int]) -> None:
+        if len(ids) < 2:
+            return
+        frozen = frozenset(ids)
+        if frozen not in seen:
+            seen.add(frozen)
+            groups.append(set(ids))
+
+    for parent_key, child_ids in rows_by_parent_id.items():
+        add_group(child_ids)
+        parent_ids = rows_by_node_id.get(parent_key, set())
+        if parent_ids and child_ids:
+            add_group(parent_ids | child_ids)
+
+    for heading_ids in rows_by_heading.values():
+        add_group(heading_ids)
+
+    return groups
+
+
+def _related_structural_version_ids(
+    rows: Iterable[sqlite3.Row],
+) -> set[int]:
+    """Collect IDs in explicit structural groups in linear time."""
+    return set().union(*_related_structural_groups(rows)) if rows else set()
+
+
 class SFRAIndex:
     """Local lexical and entity index. Search results always contain original text."""
 
@@ -761,6 +819,7 @@ class SFRAIndex:
         try:
             candidates: dict[int, dict[str, Any]] = {}
             identity_anchor_selected = [False]
+            has_numeric_query = bool(extract_numbers(query))
 
             fts_sql = """SELECT v.*, bm25(node_fts,8.0,2.0,6.0,1.0,6.0,4.0,1.0) AS bm25_rank
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
@@ -1090,7 +1149,124 @@ class SFRAIndex:
                 if not match_query:
                     return
                 try:
-                    count = collect_fts(match_query, reason, tier)
+                    exact_rows = fetch_fts_rows(match_query)
+                    if " AND " in match_query and not has_numeric_query:
+                        # Numeric queries have a separate, stricter sibling-coverage
+                        # policy below; do not let lexical root preference override it.
+                        document_paths = {
+                            row["source_path"]
+                            for row in exact_rows
+                            if str(row["node_type"]).casefold() == "document"
+                        }
+                        if document_paths:
+                            fallback_query = match_query.replace(" AND ", " OR ")
+                            fallback_rows = fetch_fts_rows(fallback_query)
+                            allowed_versions = qualifying_partial_versions(fallback_rows, channel)
+                            structural_rows = [
+                                row for row in fallback_rows
+                                if int(row["version_id"]) in allowed_versions
+                                and str(row["node_type"]).casefold() != "document"
+                            ]
+
+                            query_terms = {
+                                (
+                                    self.morphology.normalize_word(term)
+                                    if channel == "morphology"
+                                    else term
+                                )
+                                for term in _non_numeric_query_tokens(query)
+                                if len(term) >= 3
+                            }
+                            row_query_terms: dict[int, set[str]] = {}
+                            for row in structural_rows:
+                                indexed_text = " ".join(
+                                    str(row[field] or "")
+                                    for field in (
+                                        "raw_text",
+                                        "title_original",
+                                        "path_original",
+                                        "heading_original",
+                                    )
+                                )
+                                indexed_terms = set(tokenize(indexed_text))
+                                if channel == "morphology":
+                                    indexed_terms = {
+                                        self.morphology.normalize_word(term)
+                                        for term in indexed_terms
+                                    }
+                                row_query_terms[int(row["version_id"])] = (
+                                    query_terms & indexed_terms
+                                )
+
+                            # Prefer a structural group only when query evidence
+                            # is genuinely distributed across its members. If
+                            # one section alone already covers the full query,
+                            # preserve the broader document result for callers
+                            # that need complete source context.
+                            preferred_structural_ids: set[int] = set()
+                            if query_terms:
+                                for group in _related_structural_groups(structural_rows):
+                                    member_terms = [
+                                        row_query_terms.get(version_id, set())
+                                        for version_id in group
+                                    ]
+                                    group_terms: set[str] = set().union(*member_terms)
+                                    if (
+                                        query_terms.issubset(group_terms)
+                                        and not any(
+                                            query_terms.issubset(terms_for_member)
+                                            for terms_for_member in member_terms
+                                        )
+                                    ):
+                                        preferred_structural_ids.update(group)
+
+                            preferred_paths = {
+                                row["source_path"]
+                                for row in structural_rows
+                                if int(row["version_id"]) in preferred_structural_ids
+                                and row["source_path"] in document_paths
+                            }
+                            # Do not let an unrelated qualifying group in another
+                            # document expand the candidate set for a masked root.
+                            preferred_structural_ids = {
+                                int(row["version_id"])
+                                for row in structural_rows
+                                if (
+                                    int(row["version_id"]) in preferred_structural_ids
+                                    and row["source_path"] in preferred_paths
+                                )
+                            }
+                            if preferred_paths:
+                                masked_document_ids = {
+                                    int(row["version_id"])
+                                    for row in exact_rows
+                                    if (
+                                        str(row["node_type"]).casefold() == "document"
+                                        and row["source_path"] in preferred_paths
+                                    )
+                                }
+                                if masked_document_ids:
+                                    identity_anchor_selected[0] = True
+                                    exact_rows = [
+                                        row for row in exact_rows
+                                        if int(row["version_id"]) not in masked_document_ids
+                                    ]
+                                    collect_fts(
+                                        match_query,
+                                        reason,
+                                        tier,
+                                        rows=exact_rows,
+                                    )
+                                    collect_fts(
+                                        fallback_query,
+                                        reason + "_or_fallback",
+                                        6,
+                                        rows=fallback_rows,
+                                        allowed_version_ids=preferred_structural_ids,
+                                    )
+                                    return
+
+                    count = collect_fts(match_query, reason, tier, rows=exact_rows)
                     if count == 0 and " AND " in match_query:
                         fallback_query = match_query.replace(" AND ", " OR ")
                         fallback_rows = fetch_fts_rows(fallback_query)

@@ -876,6 +876,69 @@ def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_p
     assert "cedar_decoy" not in by_id
 
 
+def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections(tmp_path):
+    source_path = "synthetic/entities/aylin-profile.md"
+    root = node(
+        "aylin_profile_document_root",
+        source_path,
+        (
+            "# Карточка оператора\\n"
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
+            "В записях смены её иногда обозначают как «Лин В.».\\n"
+            "Основная специализация: оптические датчики и контроль дрейфа.\\n"
+        ),
+    )
+    root["node_type"] = "document"
+
+    identity = node(
+        "aylin_identity",
+        source_path,
+        (
+            "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
+            "В записях смены её иногда обозначают как «Лин В.».\\n"
+        ),
+        line=2,
+        heading=["Карточка оператора"],
+    )
+    identity["parent_node_id"] = "aylin_profile_document_root"
+
+    specialty = node(
+        "aylin_specialty",
+        source_path,
+        "Основная специализация: оптические датчики и контроль дрейфа.\\n",
+        line=4,
+        heading=["Карточка оператора"],
+    )
+    specialty["parent_node_id"] = "aylin_identity"
+
+    index = SFRAIndex(tmp_path / "search-with-document-root.sqlite3")
+    try:
+        index.import_nodes([root, identity, specialty])
+        found = {
+            item["node_id"]
+            for item in results(index, "Лин В. оптические датчики")
+        }
+    finally:
+        index.close()
+
+    assert {"aylin_identity", "aylin_specialty"} <= found
+    assert "aylin_profile_document_root" not in found
+
+
+def test_document_root_remains_when_no_multi_node_structural_group_qualifies(index):
+    root = node(
+        "single_document_root",
+        "synthetic/notes/single-document.md",
+        "Реформа полномочия доступны в 1944 году.",
+    )
+    root["node_type"] = "document"
+    index.import_nodes([root])
+
+    found = {item["node_id"] for item in results(index, "реформа полномочия 1944")}
+
+    assert found == {"single_document_root"}
+
+
 def test_partial_fallback_groups_root_sections_with_the_same_explicit_heading_path(index):
     launch = node(
         "launch_z9",
@@ -1296,3 +1359,74 @@ def test_unique_name_anchor_suppresses_unrelated_exact_group_candidates(index):
     # Only the narrowest typed source span should survive as the identity hit.
     found = results(index, "прочитать весь документ профиля Aylin")
     assert {item["node_id"] for item in found} == {"aylin_identity"}
+
+def test_related_structural_version_ids_builds_only_explicit_same_document_groups():
+    from sfra_search.db import _related_structural_version_ids
+
+    rows = [
+        {
+            "version_id": 1,
+            "source_path": "same.md",
+            "node_id": "parent",
+            "parent_node_id": None,
+            "heading_path_json": "[]",
+        },
+        {
+            "version_id": 2,
+            "source_path": "same.md",
+            "node_id": "identity",
+            "parent_node_id": "parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 3,
+            "source_path": "same.md",
+            "node_id": "specialty",
+            "parent_node_id": "parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 4,
+            "source_path": "other.md",
+            "node_id": "unrelated",
+            "parent_node_id": "parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 5,
+            "source_path": "same.md",
+            "node_id": "lonely",
+            "parent_node_id": None,
+            "heading_path_json": "[]",
+        },
+    ]
+
+    assert _related_structural_version_ids(rows) == {1, 2, 3}
+
+
+def test_related_structural_version_ids_uses_linear_row_reads_for_large_sibling_groups():
+    from sfra_search.db import _related_structural_version_ids
+
+    class CountingRow:
+        reads = 0
+
+        def __init__(self, version_id: int) -> None:
+            self.data = {
+                "version_id": version_id,
+                "source_path": "same.md",
+                "node_id": f"node-{version_id}",
+                "parent_node_id": "shared-parent",
+                "heading_path_json": "[]",
+            }
+
+        def __getitem__(self, key):
+            type(self).reads += 1
+            return self.data[key]
+
+    rows = [CountingRow(index) for index in range(5_000)]
+    CountingRow.reads = 0
+
+    selected = _related_structural_version_ids(rows)
+
+    assert selected == set(range(5_000))
+    assert CountingRow.reads == len(rows) * 5

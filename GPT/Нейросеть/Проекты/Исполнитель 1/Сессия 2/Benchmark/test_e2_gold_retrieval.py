@@ -99,6 +99,79 @@ def test_full_gold_gq017_parallel_same_basename_sources_are_both_retrieved_and_s
     )
 
 
+
+def test_full_gold_gq030_document_scope_query_retrieves_profile_identity(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(
+        full_gold_e2_index,
+        "прочитать весь документ профиля Aylin",
+    )
+
+    assert "aylin_identity" in found
+    assert (
+        found["aylin_identity"]["source_path"]
+        == "synthetic/entities/aylin-profile.md"
+    )
+
+
+def test_full_gold_gq007_russian_alias_retrieves_identity_and_specialty(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(
+        full_gold_e2_index,
+        "Лин В. оптические датчики",
+    )
+
+    expected = {"aylin_identity", "aylin_specialty"}
+    assert expected <= set(found)
+    assert found["aylin_identity"]["source_path"] == "synthetic/entities/aylin-profile.md"
+    assert found["aylin_specialty"]["source_path"] == "synthetic/entities/aylin-profile.md"
+
+
+def test_full_gold_gq007_prefers_alias_and_specialty_sections_over_document_root(
+    full_gold_e2_index: SFRAIndex,
+):
+    corpus_bytes = (_find_repository_root() / GOLD_CORPUS_RELATIVE_PATH).read_bytes()
+    corpus = json.loads(corpus_bytes.decode("utf-8"))
+    document = next(
+        item for item in corpus["documents"]
+        if item["source_path"] == "synthetic/entities/aylin-profile.md"
+    )
+    document_root_id = "aylin-profile-document-root"
+    document_root = {
+        "node_id": document_root_id,
+        "source_path": document["source_path"],
+        "node_type": "document",
+        "heading_path": [],
+        "line_start": 1,
+        "line_end": len(document["content"].splitlines()),
+        "content_hash": "sha256:" + hashlib.sha256(
+            document["content"].encode("utf-8")
+        ).hexdigest(),
+        "document_hash": document["document_hash"],
+        "raw_text": document["content"],
+        "parent_node_id": None,
+    }
+    full_gold_e2_index.import_nodes(
+        [document_root],
+        manifest={
+            "schema": "sfra-node-batch/v1",
+            "mode": "delta",
+            "deleted_node_ids": [],
+        },
+    )
+
+    found = _search_ids(
+        full_gold_e2_index,
+        "Лин В. оптические датчики",
+    )
+
+    expected = {"aylin_identity", "aylin_specialty"}
+    assert expected <= set(found)
+    assert document_root_id not in found
+
+
 def test_full_gold_gq015_dependency_root_is_retrieved_before_b1_resolution(
     full_gold_e2_index: SFRAIndex,
 ):
