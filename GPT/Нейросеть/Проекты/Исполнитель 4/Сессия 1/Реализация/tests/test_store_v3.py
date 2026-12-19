@@ -1590,6 +1590,56 @@ def test_v3_direct_append_bounds_caller_controlled_additional_object_mapping(mon
     assert port.commits == 0
 
 
+def test_v3_direct_append_rejects_string_subclass_additional_path_before_lookup() -> None:
+    from collections.abc import Mapping
+
+    class HostilePath(str):
+        def __hash__(self):
+            raise AssertionError("path subclass hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("path subclass equality override must not run")
+
+    class HostileAdditionalObjects(Mapping):
+        def __init__(self) -> None:
+            self.path = HostilePath("memory/v1/interactions/chunks/synthetic.bin")
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.path
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            raise AssertionError("V3 additional-object lookup must not receive a string subclass")
+
+    record, valid_chunks = _chunked_interaction()
+    additional = HostileAdditionalObjects()
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="additional objects contains a non-string or duplicate key",
+    ):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-reject-string-subclass-additional-path",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+            additional_objects=additional,
+        )
+
+    assert additional.lookups == []
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v3_high_level_chunked_decision_interaction_preserves_event_classification() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
     from sfra_memory.reader import MemoryReader
