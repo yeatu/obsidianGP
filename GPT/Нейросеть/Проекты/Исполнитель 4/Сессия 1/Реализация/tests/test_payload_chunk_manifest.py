@@ -944,7 +944,6 @@ def test_payload_manifest_rejects_builtin_graph_mutation_from_custom_part_callba
 
     raw = v1_manifest()
     original_sha = raw["sha256"]
-    first_digest = raw["parts"][0]["sha256"]
     second_digest = digest("cd")
     raw["parts"][0]["byte_size"] = 3
     raw["byte_size"] = 7
@@ -1028,10 +1027,6 @@ def test_payload_manifest_rejects_duplicate_keys_from_custom_mapping() -> None:
         def __getitem__(self, _key):
             raise AssertionError("duplicate keys must fail before value lookup")
 
-    raw = v1_manifest()
-    raw["parts"] = [raw["parts"][0]]
-    raw["sha256"] = digest("ff")
-    raw["byte_size"] = 7
     # A custom Mapping cannot expose duplicate keys through an ordinary dict,
     # but it can yield duplicates from its public iteration protocol.
     with pytest.raises(
