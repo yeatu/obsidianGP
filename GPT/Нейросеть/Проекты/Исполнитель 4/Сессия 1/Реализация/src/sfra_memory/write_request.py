@@ -14,6 +14,8 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+_MAX_SENSITIVE_SCAN_DEPTH = 64
+_MAX_SENSITIVE_SCAN_ITEMS = 100_000
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
@@ -50,17 +52,37 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _scan_sensitive_value(value: Any) -> None:
-    """Reject credential fields and high-confidence credential material."""
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
-                raise MemoryWriteRequestError("record contains a credential-like field")
-            _scan_sensitive_value(child)
-    elif isinstance(value, list):
-        for child in value:
-            _scan_sensitive_value(child)
-    elif isinstance(value, str) and _SECRET_TEXT_RE.search(value):
-        raise MemoryWriteRequestError("record contains high-confidence credential material")
+    """Reject credential material with a bounded, non-recursive JSON walk."""
+    pending: list[tuple[Any, int]] = [(value, 0)]
+    visited = 0
+    while pending:
+        current, depth = pending.pop()
+        visited += 1
+        if visited > _MAX_SENSITIVE_SCAN_ITEMS:
+            raise MemoryWriteRequestError(
+                "record exceeds the configured sensitive-data scan item limit"
+            )
+        if depth > _MAX_SENSITIVE_SCAN_DEPTH:
+            raise MemoryWriteRequestError(
+                "record exceeds the configured sensitive-data scan depth limit"
+            )
+        if isinstance(current, Mapping):
+            if len(current) > _MAX_SENSITIVE_SCAN_ITEMS - visited - len(pending):
+                raise MemoryWriteRequestError(
+                    "record exceeds the configured sensitive-data scan item limit"
+                )
+            for key, child in current.items():
+                if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
+                    raise MemoryWriteRequestError("record contains a credential-like field")
+                pending.append((child, depth + 1))
+        elif isinstance(current, list):
+            if len(current) > _MAX_SENSITIVE_SCAN_ITEMS - visited - len(pending):
+                raise MemoryWriteRequestError(
+                    "record exceeds the configured sensitive-data scan item limit"
+                )
+            pending.extend((child, depth + 1) for child in current)
+        elif isinstance(current, str) and _SECRET_TEXT_RE.search(current):
+            raise MemoryWriteRequestError("record contains high-confidence credential material")
 
 
 def _scan_sensitive_bytes(payload: bytes) -> None:
@@ -123,6 +145,10 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
         raise
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise MemoryWriteRequestError(f"{label} is not valid UTF-8 JSON") from None
+    except (RecursionError, ValueError):
+        raise MemoryWriteRequestError(
+            f"{label} exceeds the configured JSON decoding limits"
+        ) from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError(f"{label} must contain a JSON object")
     return value
@@ -170,7 +196,7 @@ def process_write_request(
             _schema(),
             format_checker=FormatChecker(),
         ).validate(request)
-    except ValidationError:
+    except (ValidationError, RecursionError):
         raise MemoryWriteRequestError("write request does not match the v1 contract") from None
 
     try:
@@ -259,7 +285,7 @@ def process_write_request(
                 raise MemoryWriteRequestError("interaction transcript media type is invalid")
             try:
                 entries = json.loads(payload.decode("utf-8", errors="strict"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
                 raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryWriteRequestError("interaction transcript payload must be an array of entry objects")
