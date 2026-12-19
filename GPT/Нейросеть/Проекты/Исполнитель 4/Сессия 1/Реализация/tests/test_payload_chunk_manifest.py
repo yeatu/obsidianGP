@@ -268,6 +268,23 @@ def test_manifest_v2_rejects_unknown_fields_in_manifest_or_part() -> None:
         parse_payload_chunk_manifest(changed, namespace="artifacts")
 
 
+def test_manifest_parser_bounds_namespace_before_fixed_set_membership(monkeypatch) -> None:
+    class MembershipTrap:
+        def __contains__(self, _value):
+            raise AssertionError("namespace set membership must not run before the length cap")
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "PAYLOAD_CHUNK_NAMESPACES",
+        MembershipTrap(),
+    )
+    with pytest.raises(PayloadChunkManifestError, match="namespace"):
+        parse_payload_chunk_manifest(
+            v1_manifest(),
+            namespace="x" * 4_000_000,
+        )
+
+
 def test_manifest_parser_rejects_unsupported_namespace_and_nonpositive_limits() -> None:
     raw = v1_manifest()
     with pytest.raises(PayloadChunkManifestError, match="namespace"):
@@ -541,6 +558,36 @@ def test_manifest_verifier_revalidates_public_dataclass_metadata_before_reads(
         verify_payload_chunk_manifest(
             forged,
             read_part=lambda _part: pytest.fail("untrusted metadata must fail before exact-commit reads"),
+        )
+
+
+def test_manifest_verifier_bounds_namespace_before_fixed_set_membership(monkeypatch) -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"namespace-bound"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    forged = type(parsed)(
+        version=parsed.version,
+        namespace="x" * 4_000_000,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=parsed.parts,
+    )
+
+    class MembershipTrap:
+        def __contains__(self, _value):
+            raise AssertionError("namespace set membership must not run before the length cap")
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "PAYLOAD_CHUNK_NAMESPACES",
+        MembershipTrap(),
+    )
+    with pytest.raises(PayloadChunkManifestError, match="metadata is malformed"):
+        verify_payload_chunk_manifest(
+            forged,
+            read_part=lambda _part: pytest.fail("invalid namespace must fail before reading payload"),
         )
 
 
