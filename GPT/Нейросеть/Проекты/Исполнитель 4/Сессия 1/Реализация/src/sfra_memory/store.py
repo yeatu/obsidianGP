@@ -556,6 +556,12 @@ def _copy_bounded_json_value(
             charge(float_bytes)
             return normalized_float
 
+        # Match the canonical streaming encoder: JSON scalars may sit at
+        # depth 64, but another Mapping/list/tuple container at that depth
+        # would exceed the shared nesting contract even when it is empty.
+        if depth >= _MAX_WRITE_JSON_DEPTH and isinstance(item, (Mapping, list, tuple)):
+            raise ValueError(f"{label} exceeds the configured JSON nesting limit")
+
         if isinstance(item, Mapping):
             identity = id(item)
             if identity in active:
