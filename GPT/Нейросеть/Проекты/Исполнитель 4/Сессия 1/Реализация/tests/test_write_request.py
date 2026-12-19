@@ -630,3 +630,47 @@ def test_write_request_sensitive_scan_rejects_flat_item_overflow(tmp_path):
         )
 
     assert store.calls == []
+
+
+
+def test_interaction_payload_duplicate_keys_are_rejected(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "interaction-duplicate-keys-1",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "format": "sfra.interaction-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payload = b'[{"entry_id":"turn-1","entry_id":"turn-2","content":"ambiguous"}]'
+    digest = content_digest(payload)
+    payload_path = root / "payloads" / f"{digest.split(':', 1)[1]}.bin"
+    payload_path.parent.mkdir()
+    payload_path.write_bytes(payload)
+    request["payload_ref"] = {
+        "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+    }
+    path.write_text(json.dumps(request), encoding="utf-8")
+    store = FakeStore()
+
+    with pytest.raises(MemoryWriteRequestError, match="duplicate keys"):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
