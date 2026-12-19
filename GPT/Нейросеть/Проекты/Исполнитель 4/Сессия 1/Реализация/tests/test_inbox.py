@@ -131,6 +131,7 @@ def test_plan_rejects_payload_inventory_over_limit(tmp_path):
 
 def test_plan_bounds_total_tree_inventory_before_sorting(tmp_path):
     root = _make_root(tmp_path, ["one"])
+    (root / "rejections").mkdir()
     # The tree contains the request and three allowlisted directories already.
     # Enumeration must stop at the fixed global ceiling instead of materializing
     # an arbitrarily large directory listing for sorting.
