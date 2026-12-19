@@ -68,6 +68,8 @@ MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 # Leave headroom below GitHub's 900 REST secondary-limit points per minute.
 DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS = 800
+# Bound every retained B+ root traversal independently of the inventory frontier.
+MAX_HISTORICAL_INDEX_TREE_HEIGHT = 64
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -340,17 +342,22 @@ def _walk_tree(
     max_reachable_nodes: int,
 ) -> int:
     """Validate every node under one retained root and record disk-backed reachability."""
-    pending: list[tuple[NodeRef, bool, bool]] = [(tree.root, True, False)]
+    pending: list[tuple[NodeRef, bool, bool, int]] = [(tree.root, True, False, 0)]
     tree.nodes.clear()
     tree.refs.clear()
     newly_reachable = 0
+    expected_leaf_depth: int | None = None
 
     while pending:
         if len(pending) > max_pending_nodes:
             raise HistoricalIndexAuditError(
                 "historical B+ traversal exceeded its pending-node frontier bound"
             )
-        ref, is_root, exiting = pending.pop()
+        ref, is_root, exiting, depth = pending.pop()
+        if depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
+            raise HistoricalIndexAuditError(
+                "historical B+ traversal exceeded its configured tree-height limit"
+            )
         descriptor = canonical_json_bytes(ref.as_json())
         row = connection.execute(
             """
@@ -409,10 +416,16 @@ def _walk_tree(
                 NodeRef(item["sha256"], item["min"], item["max"], item["count"])
                 for item in node["children"]
             ]
-            pending.append((ref, is_root, True))
+            pending.append((ref, is_root, True, depth))
             for child in reversed(children):
-                pending.append((child, False, False))
+                pending.append((child, False, False, depth + 1))
         else:
+            if expected_leaf_depth is None:
+                expected_leaf_depth = depth
+            elif depth != expected_leaf_depth:
+                raise HistoricalIndexAuditError(
+                    "historical B+ tree leaves are not at a uniform depth"
+                )
             connection.execute(
                 """
                 UPDATE reachable_nodes SET state = 2
