@@ -682,6 +682,18 @@ def _snapshot_registry_record_sequence(
                         f"{label} exceeds the configured record-count limit"
                     )
                 original_items.append(item)
+                # A custom Sequence may run caller code while yielding the
+                # next record. Capture each yielded record's builtin graph
+                # immediately, before advancing the iterator can mutate an
+                # earlier record. Custom Mapping lookup still remains deferred
+                # until enumeration of the complete Sequence has finished.
+                _capture_registry_builtin_graph(
+                    item,
+                    label=f"{label} record",
+                    visited_ids=preflighted_builtin_ids,
+                    item_budget=preflight_item_budget,
+                    guards=snapshot_guards,
+                )
             builtin_kind = "custom"
 
         # Capture every builtin subtree in every record before normalizing the
