@@ -204,6 +204,121 @@ def test_reader_effective_projection_applies_verified_successor_at_one_as_of_ins
     assert at_end == []
 
 
+@pytest.mark.parametrize("family", ["knowledge", "interactions"])
+def test_query_family_payload_excludes_incompatible_taxonomy_assignments(
+    family: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class NoReadPort:
+        def branch_head(self, branch=BRANCH):
+            raise AssertionError("query should use the supplied pinned snapshot fixtures")
+
+    current_taxonomy = _taxonomy()
+    current_taxonomy["version"] = 2
+    current_taxonomy["status"] = "active"
+    taxonomy_digests = {
+        version: "sha256:" + (str(version) * 64)
+        for version in (1, 2)
+    }
+
+    def make_assignment(version: int, marker: str) -> dict:
+        item = {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "assignment_id": "sha256:" + marker * 64,
+            "target": {
+                "target_type": family[:-1] if family == "interactions" else "knowledge",
+                "target_id": "sha256:" + "e" * 64,
+            },
+            "taxonomy": {
+                "taxonomy_id": current_taxonomy["taxonomy_id"],
+                "version": version,
+                "taxonomy_sha256": taxonomy_digests[version],
+            },
+            "facet_id": "interaction.kind",
+            "value": "interaction.kind.retrieval",
+            "state": "proposed",
+            "origin": "rule",
+            "confidence": 0.9,
+            "created_at": CREATED_AT,
+            "valid_from": None,
+            "valid_until": None,
+            "supersedes": None,
+            "evidence": [{"evidence_type": "rule", "reference": "synthetic"}],
+            "review": None,
+        }
+        item["assignment_id"] = logical_record_id(item, "assignment_id")
+        return item
+
+    historical = make_assignment(1, "a")
+    current = make_assignment(2, "b")
+    if family == "knowledge":
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_id": "sha256:" + "c" * 64,
+            "record_kind": "note",
+            "created_at": CREATED_AT,
+            "source": None,
+            "body": {"label": "Synthetic", "content": "not persisted"},
+        }
+        candidate_id = record["record_id"]
+    else:
+        record = _interaction()
+        candidate_id = record["interaction_id"]
+    historical["target"]["target_id"] = candidate_id
+    current["target"]["target_id"] = candidate_id
+    # Target identity is not part of the assignment logical ID in this fixture
+    # until it is recomputed below.
+    historical["assignment_id"] = logical_record_id(historical, "assignment_id")
+    current["assignment_id"] = logical_record_id(current, "assignment_id")
+
+    candidate = {
+        "object_sha256": "sha256:" + "f" * 64,
+        "record": record,
+        "facet_assignments": [historical, current],
+    }
+    reader = MemoryReader(NoReadPort())
+    reader._validated_assignment_successor_ids[HEAD] = frozenset()
+    reader._taxonomy_compatible_assignment_ids[HEAD] = frozenset({
+        current["assignment_id"],
+    })
+    if family == "knowledge":
+        monkeypatch.setattr(
+            reader,
+            "_list_knowledge_records_from_snapshot",
+            lambda *_args, **_kwargs: [candidate],
+        )
+        result = reader._query_knowledge_records_from_snapshot(
+            HEAD,
+            {"format": "sfra.memory.catalogue.v2"},
+            [INTERACTION_FACET],
+            states=("proposed",),
+            _taxonomy=current_taxonomy,
+        )
+    else:
+        monkeypatch.setattr(
+            reader,
+            "_list_interactions_from_snapshot",
+            lambda *_args, **_kwargs: [candidate],
+        )
+        result = reader._query_interactions_from_snapshot(
+            HEAD,
+            {"format": "sfra.memory.catalogue.v2"},
+            [INTERACTION_FACET],
+            states=("proposed",),
+            _taxonomy=current_taxonomy,
+        )
+
+    assert result["total_matches"] == 1
+    assert len(result["results"]) == 1
+    assert result["results"][0]["facet_assignments"] == [current]
+    assert all(
+        item["assignment_id"] != historical["assignment_id"]
+        for item in result["results"][0]["facet_assignments"]
+    )
+
+
 def test_effective_assignment_projection_excludes_old_taxonomy_versions_but_preserves_v1_legacy():
     class NoReadPort:
         def branch_head(self, branch=BRANCH):
