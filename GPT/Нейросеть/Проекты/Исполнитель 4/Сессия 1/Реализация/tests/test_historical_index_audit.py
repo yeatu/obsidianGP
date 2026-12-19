@@ -240,6 +240,7 @@ def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, dict[str, ob
     add_lineage_root(files, root_sha, event_count=1)
     catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
     catalogue = json.loads(files[catalogue_path])
+    catalogue["generation"] = 1
     catalogue["event_head"] = {
         "sequence": 1,
         "event_id": event_id,
@@ -295,7 +296,7 @@ def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePor
     files[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
-        "generation": 0,
+        "generation": len(events),
         "branch": MEMORY_BRANCH,
         "root": "memory/v1",
         "taxonomy": {
@@ -499,6 +500,7 @@ def test_historical_audit_reconciles_event_ledger_head_count_with_immutable_root
 
     catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
     catalogue = __import__("json").loads(port.files[catalogue_path])
+    catalogue["generation"] = 1
     catalogue["event_head"] = {
         "sequence": 1,
         "event_id": event_id,
@@ -985,5 +987,21 @@ def test_historical_audit_requires_catalogue_event_head_for_nonempty_ledger() ->
     with pytest.raises(
         HistoricalIndexAuditError,
         match="current catalogue event_head",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+
+def test_historical_audit_requires_catalogue_generation_to_match_event_count() -> None:
+    event = ("event-a", "sha256:" + "a" * 64)
+    port = populated_fixture([event])
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["generation"] = 0
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current catalogue generation disagrees with the current EventLedger event_count",
     ):
         audit_historical_index_nodes(port, PINNED_COMMIT)
