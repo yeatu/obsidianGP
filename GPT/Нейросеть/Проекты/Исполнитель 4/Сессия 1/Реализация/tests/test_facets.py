@@ -3389,12 +3389,12 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
             return len(self.data)
 
         def __getitem__(self, key):
-            return self.data[key]
-
-        def get(self, key, default=None):
             if key == "parent_id":
                 type(self).parent_reads += 1
-            return self.data.get(key, default)
+            return self.data[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run")
 
     # Place children before their parents, the adversarial order that forces
     # the former repeated-scan algorithm to revisit each parent link per level.
@@ -3420,6 +3420,17 @@ def test_public_facet_descendants_snapshots_custom_taxonomy_and_rejects_hostile_
     from collections.abc import Mapping
 
     raw = taxonomy()
+    raw["facets"].append({
+        "facet_id": "subject.location",
+        "parent_id": "subject",
+        "label": "Location",
+        "definition": "A place associated with a subject.",
+        "kind": "classification",
+        "value_type": "string",
+        "cardinality": "many",
+        "applies_to": ["node"],
+        "values": [],
+    })
 
     class HostileFacetMapping(Mapping):
         def __init__(self, value):
