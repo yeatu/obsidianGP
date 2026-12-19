@@ -431,17 +431,31 @@ def test_cursor_sequence_preflight_accepts_exact_maximum_and_rejects_before_seri
 
     # Allocate the hostile integer before any memory observation and ensure
     # the encoder rejects it without invoking canonical JSON serialization.
+    import tracemalloc
+
     oversized = 1 << 10_000_000
 
     def unexpected_serialization(_value):
         raise AssertionError("oversized cursor sequence reached JSON serialization")
 
     monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_serialization)
-    with pytest.raises(
-        CatalogueIndexError,
-        match="cursor sequence exceeds the configured token payload limit",
-    ):
-        encode_cursor(commit_sha, root_sha, oversized)
+    tracing_before = tracemalloc.is_tracing()
+    if not tracing_before:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            CatalogueIndexError,
+            match="cursor sequence exceeds the configured token payload limit",
+        ):
+            encode_cursor(commit_sha, root_sha, oversized)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not tracing_before:
+            tracemalloc.stop()
 
 
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
