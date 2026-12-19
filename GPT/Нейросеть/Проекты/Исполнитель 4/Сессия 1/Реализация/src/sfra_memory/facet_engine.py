@@ -1080,10 +1080,18 @@ def _snapshot_effective_facet_assignment(
             # numeric/null/bool scalars still pass JSON scalar validation
             # (including the finite-float and integer-size checks). Structured
             # values are normalized only when the query compares them.
-            item_value = _normalize_facet_filter_scalar(
-                item_value,
-                f"{label} field 'value'",
-            )
+            try:
+                item_value = _normalize_facet_filter_scalar(
+                    item_value,
+                    f"{label} field 'value'",
+                )
+            except ValueError as exc:
+                # Preserve the public assignment-validation error text even
+                # though the bounded preflight now rejects non-finite numbers
+                # before the later facet-type validation runs.
+                if str(exc).endswith("field 'value' must be a finite JSON number"):
+                    raise ValueError("facet value must be a finite number") from None
+                raise
         elif canonical_key == "taxonomy":
             if not isinstance(item_value, Mapping):
                 raise ValueError(f"{label}.taxonomy must be an object")
