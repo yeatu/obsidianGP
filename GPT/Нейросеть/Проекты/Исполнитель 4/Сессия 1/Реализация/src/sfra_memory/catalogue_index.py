@@ -26,8 +26,12 @@ from .github_gitdata import GitDataError, MAX_BLOB_BYTES
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# V2 is the legacy unannotated graph. V3 authenticates relative subtree height
+# in each immutable node and in its parent/root references.
 FORMAT_NODE = "sfra.memory.catalogue-index-node.v2"
+FORMAT_NODE_HEIGHT = "sfra.memory.catalogue-index-node.v3"
 FORMAT_ROOT = "sfra.memory.catalogue-index-root.v2"
+FORMAT_ROOT_HEIGHT = "sfra.memory.catalogue-index-root.v3"
 FORMAT_CURSOR = "sfra.memory.catalogue-cursor.v2"
 LEGACY_INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
@@ -197,14 +201,14 @@ class PersistentBPlusTree:
             maximum = normalized[-1] if self.kind == "membership" else normalized[-1][0]
         else:
             minimum = maximum = 0 if self.kind == "ordered" else ""
+        height = 0 if self._height_metadata_enabled else None
         payload = {
             "entries": normalized,
-            "format": FORMAT_NODE,
+            "format": FORMAT_NODE_HEIGHT if height is not None else FORMAT_NODE,
             "kind": self.kind,
             "leaf": True,
-            "schema_version": 2,
+            "schema_version": 3 if height is not None else 2,
         }
-        height = 0 if self._height_metadata_enabled else None
         if height is not None:
             payload["height"] = height
         return self._store(
@@ -230,10 +234,14 @@ class PersistentBPlusTree:
         height: int | None = None
         payload = {
             "children": [child.as_json() for child in children],
-            "format": FORMAT_NODE,
+            "format": (
+                FORMAT_NODE_HEIGHT
+                if self._height_metadata_enabled
+                else FORMAT_NODE
+            ),
             "kind": self.kind,
             "leaf": False,
-            "schema_version": 2,
+            "schema_version": 3 if self._height_metadata_enabled else 2,
         }
         if self._height_metadata_enabled:
             child_heights = [child.height for child in children]
@@ -455,9 +463,11 @@ class PersistentBPlusTree:
             expected_fields.add("height")
         if (
             actual_fields != expected_fields
-            or value.get("format") != FORMAT_NODE
+            or has_height != self._height_metadata_enabled
+            or value.get("format")
+            != (FORMAT_NODE_HEIGHT if has_height else FORMAT_NODE)
             or type(value.get("schema_version")) is not int
-            or value.get("schema_version") != 2
+            or value.get("schema_version") != (3 if has_height else 2)
             or value.get("kind") != self.kind
             or type(is_leaf) is not bool
         ):
@@ -660,6 +670,7 @@ class PersistentBPlusTree:
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root, is_root=True)
         tree.root = tree.refs.get(root.sha256, root)
+        tree._height_metadata_enabled = tree.root.height is not None
         if tree.root.height is not None:
             tree._maximum_height_cache = (tree.root, tree.root.height)
         return tree
@@ -1094,12 +1105,12 @@ class PersistentBPlusTree:
                         raise CatalogueIndexError("non-root index leaf is empty")
                     minimum = maximum = 0 if self.kind == "ordered" else ""
                 actual = NodeRef(
-                ref.sha256,
-                minimum,
-                maximum,
-                len(entries),
-                node.get("height"),
-            )
+                    ref.sha256,
+                    minimum,
+                    maximum,
+                    len(entries),
+                    node.get("height"),
+                )
             else:
                 children_json = node.get("children")
                 minimum_children = 2 if is_root else (self.fanout + 1) // 2
@@ -1339,9 +1350,17 @@ class CatalogueIndexPair:
         return ordered_count
 
     def root_descriptor(self) -> bytes:
+        height_metadata_enabled = (
+            self.ordered._height_metadata_enabled
+            and self.membership._height_metadata_enabled
+            and self.ordered.root.height is not None
+            and self.membership.root.height is not None
+        )
+        if self.ordered._height_metadata_enabled != self.membership._height_metadata_enabled:
+            raise CatalogueIndexError("paired catalogue trees use mixed node format versions")
         root = canonical_json_bytes(
             {
-                "format": FORMAT_ROOT,
+                "format": FORMAT_ROOT_HEIGHT if height_metadata_enabled else FORMAT_ROOT,
                 "fanout": self.ordered.fanout,
                 "leaf_capacity": self.ordered.leaf_capacity,
                 "membership_key": "object-sha256-ascending-v1",
@@ -1350,7 +1369,7 @@ class CatalogueIndexPair:
                 "ordering": "append-sequence-ascending-v1",
                 "ordered_root": self.ordered.root.as_json(),
                 "record_count": self.ordered.root.count,
-                "schema_version": 2,
+                "schema_version": 3 if height_metadata_enabled else 2,
             }
         )
         if len(root) > MAX_BLOB_BYTES:
@@ -1531,11 +1550,13 @@ class PersistentCatalogueIndexReader:
             "record_count",
             "schema_version",
         }
+        root_format = root.get("format")
+        height_metadata_enabled = root_format == FORMAT_ROOT_HEIGHT
         if (
             set(root) != required
-            or root.get("format") != FORMAT_ROOT
+            or root_format not in {FORMAT_ROOT, FORMAT_ROOT_HEIGHT}
             or type(root.get("schema_version")) is not int
-            or root.get("schema_version") != 2
+            or root.get("schema_version") != (3 if height_metadata_enabled else 2)
             or type(root.get("fanout")) is not int
             or root["fanout"] < 3
             or type(root.get("leaf_capacity")) is not int
@@ -1556,9 +1577,19 @@ class PersistentCatalogueIndexReader:
         self.leaf_capacity = root["leaf_capacity"]
         self.max_page_entries = root["max_page_entries"]
         self.record_count = root["record_count"]
+        self.height_metadata_enabled = height_metadata_enabled
         self._node_path_sharded_by_kind = {"ordered": True, "membership": True}
         self.ordered_root = self._parse_ref(root["ordered_root"], "ordered root")
         self.membership_root = self._parse_ref(root["membership_root"], "membership root")
+        if height_metadata_enabled != (
+            self.ordered_root.height is not None and self.membership_root.height is not None
+        ):
+            raise CatalogueIndexError("catalogue root height metadata is missing or mixed")
+        if not height_metadata_enabled and (
+            self.ordered_root.height is not None
+            or self.membership_root.height is not None
+        ):
+            raise CatalogueIndexError("legacy catalogue root cannot carry v3 height metadata")
         if self.ordered_root.count != self.record_count or self.membership_root.count != self.record_count:
             raise CatalogueIndexError("catalogue index root counts disagree")
         if self.record_count:
@@ -1668,11 +1699,16 @@ class PersistentCatalogueIndexReader:
         has_height = "height" in node
         if has_height:
             expected_fields.add("height")
+        has_height = "height" in node
+        if has_height:
+            expected_fields.add("height")
         if (
             set(node) != expected_fields
-            or node.get("format") != FORMAT_NODE
+            or has_height != self.height_metadata_enabled
+            or node.get("format")
+            != (FORMAT_NODE_HEIGHT if has_height else FORMAT_NODE)
             or type(node.get("schema_version")) is not int
-            or node.get("schema_version") != 2
+            or node.get("schema_version") != (3 if has_height else 2)
             or node.get("kind") != kind
             or type(leaf) is not bool
         ):
@@ -1748,7 +1784,7 @@ class PersistentCatalogueIndexReader:
                         type(child.height) is not int
                         or child.height != node_height - 1
                     )
-                ):
+                ) or (not has_height and child.height is not None):
                     raise CatalogueIndexError(
                         "index child authenticated height disagrees with its parent"
                     )
