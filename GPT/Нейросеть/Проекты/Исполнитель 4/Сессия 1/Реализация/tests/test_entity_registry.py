@@ -905,3 +905,53 @@ def test_registry_json_snapshot_revalidates_earlier_containers_after_later_mappi
             label="registry recursive snapshot regression",
             maximum_bytes=4096,
         )
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list", "growth"])
+def test_registry_record_sequence_revalidates_earlier_records_after_later_mapping_callbacks(
+    container_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    earlier_mapping: dict[str, object] = {"value": "before"}
+    earlier_list: list[object] = ["before"]
+
+    if container_kind == "growth":
+        monkeypatch.setattr(registry_module, "_MAX_REGISTRY_JSON_ITEMS", 128)
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            if container_kind == "list":
+                earlier_list[0] = "after"
+            elif container_kind == "growth":
+                earlier_mapping.update(
+                    {f"extra-{index}": "value" for index in range(4096)}
+                )
+            else:
+                earlier_mapping["value"] = "after"
+            return "mutation completed"
+
+    earlier_container = earlier_list if container_kind == "list" else earlier_mapping
+    records = [
+        {"nested": earlier_container},
+        Mutator(),
+    ]
+    expected_message = (
+        "array changed during normalization"
+        if container_kind == "list"
+        else "mapping changed during normalization"
+    )
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        registry_module._snapshot_registry_record_sequence(
+            records,
+            label="existing Entity Registry records",
+        )
