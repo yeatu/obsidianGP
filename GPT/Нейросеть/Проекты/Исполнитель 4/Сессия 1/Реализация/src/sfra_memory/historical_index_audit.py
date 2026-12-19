@@ -341,10 +341,30 @@ def _walk_tree(
     max_pending_nodes: int,
     max_reachable_nodes: int,
 ) -> int:
-    """Validate every node under one retained root and record disk-backed reachability."""
+    """Validate every node under one retained root and record disk-backed reachability.
+
+    The optional v3 relative height travels alongside NodeRef rather than being
+    read from the reference object. This keeps the auditor compatible with the
+    v2 four-field NodeRef while preserving the parent-authenticated height
+    expectation when v3 nodes are available.
+    """
     pending: list[
-        tuple[NodeRef, bool, bool, int, tuple[NodeRef, ...] | None]
-    ] = [(tree.root, True, False, 0, None)]
+        tuple[
+            NodeRef,
+            bool,
+            bool,
+            int,
+            tuple[tuple[str, int | None], ...] | None,
+            int | None,
+        ]
+    ] = [(
+        tree.root,
+        True,
+        False,
+        0,
+        None,
+        getattr(tree.root, "height", None),
+    )]
     tree.nodes.clear()
     tree.refs.clear()
     newly_reachable = 0
@@ -355,7 +375,7 @@ def _walk_tree(
             raise HistoricalIndexAuditError(
                 "historical B+ traversal exceeded its pending-node frontier bound"
             )
-        ref, is_root, exiting, depth, children = pending.pop()
+        ref, is_root, exiting, depth, children, expected_height = pending.pop()
         if depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
             raise HistoricalIndexAuditError(
                 "historical B+ traversal exceeded its configured tree-height limit"
@@ -374,7 +394,7 @@ def _walk_tree(
             if row is None or row[1] != 1 or not children:
                 raise HistoricalIndexAuditError("historical B+ traversal lost an active node")
             child_heights: list[int] = []
-            for child_ref in children:
+            for child_sha, child_expected_height in children:
                 child_row = connection.execute(
                     """
                     SELECT state, subtree_height
@@ -384,7 +404,7 @@ def _walk_tree(
                     (
                         namespace,
                         tree.kind,
-                        child_ref.sha256,
+                        child_sha,
                     ),
                 ).fetchone()
                 if (
@@ -395,7 +415,10 @@ def _walk_tree(
                     raise HistoricalIndexAuditError(
                         "historical B+ traversal lost a completed child node"
                     )
-                if child_ref.height is not None and child_ref.height != child_row[1]:
+                if (
+                    child_expected_height is not None
+                    and child_expected_height != child_row[1]
+                ):
                     raise HistoricalIndexAuditError(
                         "historical B+ child authenticated height disagrees with its immutable node"
                     )
@@ -405,7 +428,7 @@ def _walk_tree(
                     "historical B+ tree leaves are not at a uniform depth"
                 )
             subtree_height = child_heights[0] + 1
-            if ref.height is not None and ref.height != subtree_height:
+            if expected_height is not None and expected_height != subtree_height:
                 raise HistoricalIndexAuditError(
                     "historical B+ node authenticated height disagrees with its audited subtree"
                 )
@@ -443,7 +466,7 @@ def _walk_tree(
                 raise HistoricalIndexAuditError(
                     "historical B+ traversal found a node without completed height metadata"
                 )
-            if ref.height is not None and ref.height != row[2]:
+            if expected_height is not None and expected_height != row[2]:
                 raise HistoricalIndexAuditError(
                     "historical B+ node descriptor height disagrees with its audited immutable node"
                 )
@@ -467,6 +490,17 @@ def _walk_tree(
                 f"historical B+ node failed structural or digest validation: {exc}"
             ) from None
 
+        node_height = node.get("height")
+        if expected_height is not None and node_height != expected_height:
+            raise HistoricalIndexAuditError(
+                "historical B+ child authenticated height disagrees with its immutable node"
+            )
+        effective_height = (
+            node_height
+            if type(node_height) is int
+            else expected_height
+        )
+
         connection.execute(
             """
             INSERT INTO reachable_nodes(
@@ -483,20 +517,38 @@ def _walk_tree(
             )
 
         if node["leaf"] is False:
-            child_refs = tuple(
-                NodeRef(
+            child_descriptors = tuple(
+                (item["sha256"], item.get("height"))
+                for item in node["children"]
+            )
+            pending.append((
+                ref,
+                is_root,
+                True,
+                depth,
+                child_descriptors,
+                effective_height,
+            ))
+            for item in reversed(node["children"]):
+                child = NodeRef(
                     item["sha256"],
                     item["min"],
                     item["max"],
                     item["count"],
-                    item.get("height"),
                 )
-                for item in node["children"]
-            )
-            pending.append((ref, is_root, True, depth, child_refs))
-            for child in reversed(child_refs):
-                pending.append((child, False, False, depth + 1, None))
+                pending.append((
+                    child,
+                    False,
+                    False,
+                    depth + 1,
+                    None,
+                    item.get("height"),
+                ))
         else:
+            if effective_height is not None and effective_height != 0:
+                raise HistoricalIndexAuditError(
+                    "historical B+ leaf authenticated height must be zero"
+                )
             if expected_leaf_depth is None:
                 expected_leaf_depth = depth
             elif depth != expected_leaf_depth:
@@ -515,7 +567,6 @@ def _walk_tree(
         tree.refs.clear()
 
     return newly_reachable
-
 
 def _catalogue_trees(
     port: _SQLiteNodePort,
