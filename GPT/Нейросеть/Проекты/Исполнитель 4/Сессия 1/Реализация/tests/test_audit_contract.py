@@ -1275,3 +1275,35 @@ def test_audit_report_validator_bounds_inner_metric_mapping_before_lookup() -> N
 
     assert metrics.reads == MAX_AUDIT_METRICS_PER_PHASE + 1
     assert metrics.lookups == 0
+
+
+def test_audit_report_revalidates_earlier_builtin_metric_dicts_after_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    earlier_metrics = {"records": 1}
+
+    class LaterMetricMapping(Mapping):
+        def __iter__(self):
+            yield "rows"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier_metrics["records"] = 2
+            return 5
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase metric mapping changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts={
+                "events": earlier_metrics,
+                "index_reconciliation": LaterMetricMapping(),
+            },
+        )
+
