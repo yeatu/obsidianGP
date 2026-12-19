@@ -491,24 +491,42 @@ def test_manifest_verifier_rejects_forged_duplicate_chunk_references() -> None:
             read_part=lambda _part: pytest.fail("duplicate metadata must fail before reading bytes"),
         )
 
-class OversizedManifestParts(Sequence[PayloadChunkManifestPart]):
-    def __len__(self) -> int:
-        return MAX_PAYLOAD_MANIFEST_PARTS + 1
+def test_manifest_v2_builder_rejects_oversized_custom_sequence_after_one_lookahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "MAX_PAYLOAD_MANIFEST_PARTS",
+        2,
+    )
+    part = v2_part("interactions", digest("ff"), 1, FLAT_SHA256_V1)
 
-    def __getitem__(self, index):
-        raise AssertionError("builder must reject the count before iterating parts")
+    class OversizedManifestParts(Sequence[PayloadChunkManifestPart]):
+        def __init__(self) -> None:
+            self.reads = 0
 
+        def __iter__(self):
+            for _ in range(10):
+                self.reads += 1
+                yield part
 
-def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> None:
+        def __len__(self) -> int:
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = OversizedManifestParts()
     with pytest.raises(PayloadChunkManifestError, match="maximum part-count bound"):
         build_payload_chunk_manifest_v2(
             namespace="interactions",
             media_type=INTERACTION_MEDIA,
             sha256=digest("ff"),
             byte_size=1,
-            parts=OversizedManifestParts(),
+            parts=parts,
         )
 
+    assert parts.reads == 3
 
 
 @pytest.mark.parametrize(
@@ -541,6 +559,181 @@ def test_manifest_verifier_revalidates_public_dataclass_metadata_before_reads(
         verify_payload_chunk_manifest(
             forged,
             read_part=lambda _part: pytest.fail("untrusted metadata must fail before exact-commit reads"),
+        )
+
+
+def test_manifest_verifier_snapshots_base_slots_before_reader_callbacks() -> None:
+    import hashlib
+
+    raw, content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"immutable-payload"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    original_part = parsed.parts[0]
+
+    class HostilePart(PayloadChunkManifestPart):
+        def __getattribute__(self, name):
+            if name in {"path", "sha256", "byte_size", "path_scheme"}:
+                raise AssertionError("caller part attribute override must not run")
+            return super().__getattribute__(name)
+
+    class HostileParts(tuple):
+        def __iter__(self):
+            raise AssertionError("caller parts tuple iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("caller parts tuple length override must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller parts tuple indexing override must not run")
+
+    class HostileManifest(type(parsed)):
+        def __getattribute__(self, name):
+            if name in {
+                "version", "namespace", "media_type", "sha256",
+                "byte_size", "parts",
+            }:
+                raise AssertionError("caller manifest attribute override must not run")
+            return super().__getattribute__(name)
+
+    hostile_part = HostilePart(
+        path=original_part.path,
+        sha256=original_part.sha256,
+        byte_size=original_part.byte_size,
+        path_scheme=original_part.path_scheme,
+    )
+    hostile_parts = HostileParts((hostile_part,))
+    hostile_manifest = HostileManifest(
+        version=parsed.version,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=hostile_parts,
+    )
+
+    observed_reader: list[tuple[type, str, str, int]] = []
+    observed_callback: list[tuple[type, str, str, int]] = []
+
+    def read_part(part: PayloadChunkManifestPart) -> bytes | None:
+        observed_reader.append((type(part), part.path, part.sha256, part.byte_size))
+        assert type(part) is PayloadChunkManifestPart
+        # The callback can mutate the caller-owned subclass after validation
+        # has captured base slots. The verifier must continue using its tuple.
+        object.__setattr__(hostile_part, "sha256", digest("ff"))
+        object.__setattr__(hostile_part, "byte_size", 1)
+        object.__setattr__(hostile_manifest, "sha256", digest("aa"))
+        object.__setattr__(hostile_manifest, "byte_size", 1)
+        object.__setattr__(hostile_manifest, "namespace", "interactions")
+        object.__setattr__(hostile_manifest, "parts", ())
+        return content_by_path[part.path]
+
+    def on_verified(part: PayloadChunkManifestPart, chunk: bytes) -> None:
+        observed_callback.append((type(part), part.path, part.sha256, part.byte_size))
+        assert chunk == b"immutable-payload"
+        # Mutating a descriptor supplied to this callback must not change the
+        # verifier's internal metadata or aggregate result.
+        object.__setattr__(part, "sha256", digest("aa"))
+        object.__setattr__(part, "byte_size", 2)
+
+    result = verify_payload_chunk_manifest(
+        hostile_manifest,
+        read_part=read_part,
+        on_verified_part=on_verified,
+    )
+
+    expected_digest = "sha256:" + hashlib.sha256(b"immutable-payload").hexdigest()
+    expected = (
+        PayloadChunkManifestPart,
+        original_part.path,
+        original_part.sha256,
+        original_part.byte_size,
+    )
+    assert observed_reader == [expected]
+    assert observed_callback == [expected]
+    assert result.sha256 == expected_digest
+    assert result.byte_size == len(b"immutable-payload")
+    assert result.verified_parts == 1
+    assert hostile_part.sha256 == digest("ff")
+    assert hostile_part.byte_size == 1
+    assert hostile_manifest.sha256 == digest("aa")
+    assert hostile_manifest.byte_size == 1
+    assert hostile_manifest.namespace == "interactions"
+    assert hostile_manifest.parts == ()
+
+
+def test_manifest_verifier_accepts_hostile_bytes_subclass_without_length_hook() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined bytes length override must not run")
+
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"payload"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+    supplied = HostileBytes(b"payload")
+
+    result = verify_payload_chunk_manifest(
+        parsed,
+        read_part=lambda _part: supplied,
+    )
+
+    assert result.byte_size == len(b"payload")
+    assert result.sha256 == raw["sha256"]
+    assert result.verified_parts == 1
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["media_type", "sha256", "part_sha256", "part_path", "path_scheme"],
+)
+def test_manifest_verifier_rejects_oversized_scalar_metadata_before_reader(
+    field: str,
+) -> None:
+    oversized = "x" * 4_000_000
+    part_path = payload_chunk_path(
+        "artifacts",
+        digest("34"),
+        SHA256_PREFIX_2_V1,
+    )
+    part_sha = digest("34")
+    path_scheme = SHA256_PREFIX_2_V1
+    media_type = "application/octet-stream"
+    total_sha = digest("ee")
+
+    if field == "media_type":
+        media_type = oversized
+    elif field == "sha256":
+        total_sha = "sha256:" + oversized
+    elif field == "part_sha256":
+        part_sha = "sha256:" + oversized
+    elif field == "part_path":
+        part_path = oversized
+    else:
+        path_scheme = oversized
+
+    manifest = PayloadChunkManifest(
+        version=2,
+        namespace="artifacts",
+        media_type=media_type,
+        sha256=total_sha,
+        byte_size=5,
+        parts=(
+            PayloadChunkManifestPart(
+                path=part_path,
+                sha256=part_sha,
+                byte_size=5,
+                path_scheme=path_scheme,
+            ),
+        ),
+    )
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="parsed payload manifest metadata is malformed|parsed payload manifest part metadata is malformed",
+    ):
+        verify_payload_chunk_manifest(
+            manifest,
+            read_part=lambda _part: pytest.fail("oversized metadata must fail before reading payload bytes"),
         )
 
 
@@ -600,3 +793,680 @@ def test_manifest_verifier_rejects_forged_v2_unsupported_chunk_scheme() -> None:
                 "unsupported public dataclass path scheme must fail before reading bytes"
             ),
         )
+
+
+
+class _SpoofedEqualityString(str):
+    """A str subclass that lies during equality and membership checks."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+class _SpoofedMembershipString(str):
+    """A str subclass with a supported path-scheme hash and forged equality."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = lambda self: hash(SHA256_PREFIX_2_V1)
+
+
+class _SpoofedNamespaceString(str):
+    """A str subclass with a supported namespace hash and forged equality."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = lambda self: hash("artifacts")
+
+
+def test_manifest_parser_rejects_hostile_string_subclasses() -> None:
+    valid_v1 = v1_manifest()
+    with pytest.raises(PayloadChunkManifestError, match="namespace"):
+        parse_payload_chunk_manifest(
+            valid_v1,
+            namespace=_SpoofedNamespaceString("not-a-namespace"),
+        )
+
+    valid_v2 = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=digest("ff"),
+        byte_size=1,
+        parts=[v2_part("artifacts", digest("01"), 1, SHA256_PREFIX_2_V1)],
+    )
+
+    changed = dict(valid_v2)
+    changed["format"] = _SpoofedEqualityString("unsupported-format")
+    with pytest.raises(PayloadChunkManifestError, match="version marker"):
+        parse_payload_chunk_manifest(changed, namespace="artifacts")
+
+    changed = dict(valid_v2)
+    changed["media_type"] = _SpoofedEqualityString("application/forged")
+    with pytest.raises(PayloadChunkManifestError, match="invalid or outside"):
+        parse_payload_chunk_manifest(changed, namespace="artifacts")
+
+    changed = dict(valid_v2)
+    changed["parts"] = [dict(valid_v2["parts"][0])]
+    changed["parts"][0]["path_scheme"] = _SpoofedMembershipString(
+        "not-a-supported-scheme"
+    )
+    with pytest.raises(PayloadChunkManifestError, match="path scheme is unknown"):
+        parse_payload_chunk_manifest(changed, namespace="artifacts")
+
+    with pytest.raises(PayloadChunkManifestError, match="expected payload media type"):
+        parse_payload_chunk_manifest(
+            valid_v2,
+            namespace="artifacts",
+            expected_media_type=_SpoofedEqualityString("application/forged"),
+        )
+
+
+def test_manifest_verifier_rejects_hostile_strings_in_forged_dataclasses_before_reads() -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"verified metadata"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+
+    forged_namespace = type(parsed)(
+        version=parsed.version,
+        namespace=_SpoofedNamespaceString("not-a-namespace"),
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=parsed.parts,
+    )
+    with pytest.raises(PayloadChunkManifestError, match="metadata is malformed"):
+        verify_payload_chunk_manifest(
+            forged_namespace,
+            read_part=lambda _part: pytest.fail("forged namespace must fail before reads"),
+        )
+
+    original = parsed.parts[0]
+    forged_part = PayloadChunkManifestPart(
+        path=original.path,
+        sha256=original.sha256,
+        byte_size=original.byte_size,
+        path_scheme=_SpoofedMembershipString("not-a-scheme"),
+    )
+    forged_parts = type(parsed)(
+        version=parsed.version,
+        namespace=parsed.namespace,
+        media_type=parsed.media_type,
+        sha256=parsed.sha256,
+        byte_size=parsed.byte_size,
+        parts=(forged_part,),
+    )
+    with pytest.raises(PayloadChunkManifestError, match="part metadata is malformed"):
+        verify_payload_chunk_manifest(
+            forged_parts,
+            read_part=lambda _part: pytest.fail("forged scheme must fail before reads"),
+        )
+
+
+
+def test_manifest_parser_rejects_str_subclasses_with_valid_underlying_values() -> None:
+    raw = v1_manifest()
+    raw["media_type"] = _SpoofedEqualityString(INTERACTION_MEDIA)
+    with pytest.raises(PayloadChunkManifestError, match="invalid or outside"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    raw = v1_manifest()
+    raw["sha256"] = _SpoofedEqualityString(raw["sha256"])
+    with pytest.raises(PayloadChunkManifestError, match="invalid or outside"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    raw = v1_manifest()
+    raw["parts"] = [dict(raw["parts"][0])]
+    raw["parts"][0]["path"] = _SpoofedEqualityString(raw["parts"][0]["path"])
+    with pytest.raises(PayloadChunkManifestError, match="digest, path or byte size"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    raw = v1_manifest()
+    raw["parts"] = [dict(raw["parts"][0])]
+    raw["parts"][0]["sha256"] = _SpoofedEqualityString(raw["parts"][0]["sha256"])
+    with pytest.raises(PayloadChunkManifestError, match="digest, path or byte size"):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+
+def test_manifest_verifier_rejects_valid_looking_string_subclasses_before_reads() -> None:
+    raw, _content_by_path = _payload_manifest_with_bytes([
+        ("artifacts", SHA256_PREFIX_2_V1, b"verified metadata"),
+    ])
+    parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
+
+    for field in ("namespace", "media_type", "sha256"):
+        values = {
+            "version": parsed.version,
+            "namespace": parsed.namespace,
+            "media_type": parsed.media_type,
+            "sha256": parsed.sha256,
+            "byte_size": parsed.byte_size,
+            "parts": parsed.parts,
+        }
+        values[field] = _SpoofedEqualityString(values[field])
+        forged = type(parsed)(**values)
+        with pytest.raises(PayloadChunkManifestError, match="metadata is malformed"):
+            verify_payload_chunk_manifest(
+                forged,
+                read_part=lambda _part: pytest.fail("untrusted string metadata must fail before reads"),
+            )
+
+    original = parsed.parts[0]
+    for field in ("path", "sha256"):
+        values = {
+            "path": original.path,
+            "sha256": original.sha256,
+            "byte_size": original.byte_size,
+            "path_scheme": original.path_scheme,
+        }
+        values[field] = _SpoofedEqualityString(values[field])
+        forged_part = PayloadChunkManifestPart(**values)
+        forged = type(parsed)(
+            version=parsed.version,
+            namespace=parsed.namespace,
+            media_type=parsed.media_type,
+            sha256=parsed.sha256,
+            byte_size=parsed.byte_size,
+            parts=(forged_part,),
+        )
+        with pytest.raises(PayloadChunkManifestError, match="part metadata is malformed"):
+            verify_payload_chunk_manifest(
+                forged,
+                read_part=lambda _part: pytest.fail("untrusted part metadata must fail before reads"),
+            )
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("media_type", "payload manifest is invalid or outside configured bounds"),
+        ("sha256", "payload manifest is invalid or outside configured bounds"),
+        ("part_sha256", "payload chunk part digest, path or byte size is invalid"),
+        ("part_path", "payload chunk part digest, path or byte size is invalid"),
+    ],
+)
+def test_payload_manifest_rejects_oversized_scalar_metadata_before_validation(
+    field: str,
+    message: str,
+) -> None:
+    raw = v1_manifest()
+    oversized = "x" * 4_000_000
+    if field == "media_type":
+        raw["media_type"] = oversized
+    elif field == "sha256":
+        raw["sha256"] = "sha256:" + oversized
+    elif field == "part_sha256":
+        raw["parts"][0]["sha256"] = "sha256:" + oversized
+    else:
+        raw["parts"][0]["path"] = oversized
+
+    with pytest.raises(PayloadChunkManifestError, match=message):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+
+def test_payload_manifest_rejects_oversized_expected_media_type_before_mapping_snapshot() -> None:
+    raw = v1_manifest()
+    oversized = "x" * 4_000_000
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="expected payload media type must be a bounded built-in string",
+    ):
+        parse_payload_chunk_manifest(
+            raw,
+            namespace="interactions",
+            expected_media_type=oversized,
+        )
+
+
+def test_payload_manifest_v2_rejects_oversized_path_scheme_before_set_lookup() -> None:
+    part = v2_part("artifacts", digest("45"), 5, SHA256_PREFIX_2_V1)
+    raw = {
+        "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
+        "schema_version": 2,
+        "media_type": "application/octet-stream",
+        "sha256": digest("ee"),
+        "byte_size": 5,
+        "parts": [{
+            "path": part.path,
+            "sha256": part.sha256,
+            "byte_size": part.byte_size,
+            "path_scheme": "x" * 4_000_000,
+        }],
+    }
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part path scheme is unknown",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="artifacts")
+
+
+def test_payload_manifest_snapshots_custom_outer_and_part_mappings_with_builtin_keys() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    raw_part = raw["parts"][0]
+
+    class GuardedMapping(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return iter(dict.keys(self.backing))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+        def keys(self):
+            raise AssertionError("caller Mapping.keys must not be trusted")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not be trusted")
+
+        def items(self):
+            raise AssertionError("caller Mapping.items must not be trusted")
+
+    part = GuardedMapping(raw_part)
+    raw["parts"] = [part]
+    manifest = GuardedMapping(raw)
+
+    parsed = parse_payload_chunk_manifest(manifest, namespace="interactions")
+
+    assert parsed.version == 1
+    assert parsed.parts[0].path == raw_part["path"]
+    assert manifest.iterations == 2
+    assert part.iterations == 2
+    assert manifest.lookups == list(raw) * 2
+    assert part.lookups == list(raw_part) * 2
+    assert all(type(key) is str for key in manifest.lookups + part.lookups)
+
+
+def test_payload_manifest_rejects_unbounded_outer_mapping_before_value_lookup() -> None:
+    from collections.abc import Mapping
+
+    allowed = list(v1_manifest())
+    allowed.extend(("format", "schema_version"))
+
+    class UnboundedManifest(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for key in (*allowed, "extra"):
+                self.reads += 1
+                yield key
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("manifest values must not be read after overflow is proven")
+
+    manifest = UnboundedManifest()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest exceeds the configured field-count limit",
+    ):
+        parse_payload_chunk_manifest(manifest, namespace="interactions")
+
+    assert manifest.reads == len(allowed) + 1
+    assert manifest.lookups == 0
+
+
+def test_payload_manifest_rejects_unbounded_part_mapping_before_value_lookup() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    backing = raw["parts"][0]
+
+    class UnboundedPart(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for key in (*backing, "path_scheme", "extra"):
+                self.reads += 1
+                yield key
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("part values must not be read after overflow is proven")
+
+    part = UnboundedPart()
+    raw["parts"] = [part]
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part 0 exceeds the configured field-count limit",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    assert part.reads == len(backing) + 2
+    assert part.lookups == 0
+
+
+def test_payload_manifest_uses_builtin_dict_storage_for_container_subclasses() -> None:
+    class HostileDict(dict):
+        def __iter__(self):
+            raise AssertionError("dict subclass iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("dict subclass length override must not run")
+
+        def keys(self):
+            raise AssertionError("dict subclass keys must not run")
+
+        def items(self):
+            raise AssertionError("dict subclass items override must not run")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("dict subclass get must not run")
+
+    raw = v1_manifest()
+    raw["parts"] = [HostileDict(raw["parts"][0])]
+    manifest = HostileDict(raw)
+
+    parsed = parse_payload_chunk_manifest(manifest, namespace="interactions")
+
+    assert parsed.version == 1
+    assert parsed.parts[0].sha256 == raw["parts"][0]["sha256"]
+
+
+def test_payload_manifest_rejects_builtin_graph_mutation_from_custom_part_callback() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    original_sha = raw["sha256"]
+    second_digest = digest("cd")
+    raw["parts"][0]["byte_size"] = 3
+    raw["byte_size"] = 7
+    sibling = {
+        "path": payload_chunk_path(
+            "interactions",
+            second_digest,
+            FLAT_SHA256_V1,
+        ),
+        "sha256": second_digest,
+        "byte_size": 4,
+    }
+
+    part_backing = dict(raw["parts"][0])
+
+    class MutatingPart(Mapping):
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            # Mutate both an already-snapshotted outer dict and a sibling
+            # builtin part dict after their preflight snapshots were captured.
+            raw["sha256"] = digest("ee")
+            sibling["path"] = "memory/v1/interactions/chunks/forged.bin"
+            return part_backing[key]
+
+    raw["parts"] = [MutatingPart(), sibling]
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    assert raw["sha256"] == digest("ee")
+    assert original_sha != raw["sha256"]
+
+
+def test_payload_manifest_rejects_parts_list_mutation_from_custom_part_callback() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    parts = raw["parts"]
+
+    part_backing = dict(raw["parts"][0])
+
+    class MutatingPart(Mapping):
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller part Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            parts.append(dict(part_backing))
+            return part_backing[key]
+
+    raw["parts"] = [MutatingPart()]
+    parts = raw["parts"]
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest parts changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+def test_payload_manifest_rejects_duplicate_keys_from_custom_mapping() -> None:
+    from collections.abc import Mapping
+
+    class DuplicateKeyMapping(Mapping):
+        def __iter__(self):
+            yield "media_type"
+            yield "media_type"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("duplicate keys must fail before value lookup")
+
+    # A custom Mapping cannot expose duplicate keys through an ordinary dict,
+    # but it can yield duplicates from its public iteration protocol.
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest contains missing or unknown fields",
+    ):
+        parse_payload_chunk_manifest(
+            DuplicateKeyMapping(),
+            namespace="interactions",
+        )
+
+
+def test_payload_manifest_builder_snapshots_custom_part_sequence_once() -> None:
+    from collections.abc import Sequence
+
+    part = v2_part("artifacts", digest("12"), 5, SHA256_PREFIX_2_V1)
+
+    class SinglePassParts(Sequence):
+        def __init__(self) -> None:
+            self.iterations = 0
+            self.yields = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            self.yields += 1
+            yield part
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = SinglePassParts()
+    built = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=digest("ee"),
+        byte_size=5,
+        parts=parts,
+    )
+
+    assert built["parts"] == [{
+        "path": part.path,
+        "sha256": part.sha256,
+        "byte_size": part.byte_size,
+        "path_scheme": part.path_scheme,
+    }]
+    assert parts.iterations == 1
+    assert parts.yields == 1
+
+
+def test_payload_manifest_builder_reads_base_part_slots_without_subclass_hooks() -> None:
+    base = v2_part("artifacts", digest("34"), 5, SHA256_PREFIX_2_V1)
+
+    class HostilePart(PayloadChunkManifestPart):
+        def __getattribute__(self, name):
+            if name in {"path", "sha256", "byte_size", "path_scheme"}:
+                raise AssertionError("caller part attribute override must not run")
+            return super().__getattribute__(name)
+
+    hostile = HostilePart(
+        path=base.path,
+        sha256=base.sha256,
+        byte_size=base.byte_size,
+        path_scheme=base.path_scheme,
+    )
+    expected_path = payload_chunk_path(
+        "artifacts",
+        digest("34"),
+        SHA256_PREFIX_2_V1,
+    )
+
+    built = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=digest("ee"),
+        byte_size=5,
+        parts=[hostile],
+    )
+
+    assert built["parts"] == [{
+        "path": expected_path,
+        "sha256": digest("34"),
+        "byte_size": 5,
+        "path_scheme": SHA256_PREFIX_2_V1,
+    }]
+
+
+def test_payload_manifest_builder_normalizes_uninitialized_part_slots() -> None:
+    malformed = object.__new__(PayloadChunkManifestPart)
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="validated part records",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=5,
+            parts=[malformed],
+        )
+
+
+def test_payload_manifest_builder_rejects_part_mutation_from_later_sequence_callback() -> None:
+    from collections.abc import Sequence
+
+    first = v2_part("artifacts", digest("01"), 3, FLAT_SHA256_V1)
+    second = v2_part("artifacts", digest("02"), 4, FLAT_SHA256_V1)
+
+    class MutatingParts(Sequence):
+        def __iter__(self):
+            yield first
+            # Frozen dataclasses can still be altered by object.__setattr__.
+            # This callback occurs after the first part has been yielded.
+            object.__setattr__(first, "sha256", digest("ff"))
+            yield second
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = MutatingParts()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest part record changed during snapshot",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=7,
+            parts=parts,
+        )
+
+    assert first.sha256 == digest("ff")
+
+
+def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "MAX_PAYLOAD_MANIFEST_PARTS",
+        2,
+    )
+
+    valid_part = v2_part("artifacts", digest("ee"), 5, FLAT_SHA256_V1)
+
+    class UnboundedParts(Sequence):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __iter__(self):
+            for _ in range(10):
+                self.reads += 1
+                yield valid_part
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = UnboundedParts()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="maximum part-count bound",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=5,
+            parts=parts,
+        )
+
+    assert parts.reads == 3
+
+
+
