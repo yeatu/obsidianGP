@@ -862,3 +862,47 @@ def test_historical_audit_detects_concrete_github_adapter_before_any_request(mon
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert requests == []
+
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("format", "sfra.memory.catalogue.v1"),
+        ("schema_version", 3),
+        ("schema_version", True),
+        ("generation", -1),
+        ("generation", 1.5),
+        ("branch", "other-branch"),
+        ("root", "memory/other"),
+    ],
+)
+def test_historical_audit_rejects_malformed_current_catalogue_identity(
+    field: str,
+    value: object,
+) -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue[field] = value
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current candidate catalogue format, version or identity",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_rejects_current_catalogue_pointer_extensions() -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["catalogue_indexes"]["knowledge_records"]["unreviewed"] = True
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current catalogue pointer for knowledge_records is malformed",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
