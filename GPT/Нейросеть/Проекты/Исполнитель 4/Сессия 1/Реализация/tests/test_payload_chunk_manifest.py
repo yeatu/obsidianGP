@@ -889,7 +889,7 @@ def test_payload_manifest_rejects_unbounded_part_mapping_before_value_lookup() -
             self.lookups = 0
 
         def __iter__(self):
-            for key in (*backing, "path_scheme"):
+            for key in (*backing, "path_scheme", "extra"):
                 self.reads += 1
                 yield key
 
@@ -908,7 +908,7 @@ def test_payload_manifest_rejects_unbounded_part_mapping_before_value_lookup() -
     ):
         parse_payload_chunk_manifest(raw, namespace="interactions")
 
-    assert part.reads == len(backing) + 1
+    assert part.reads == len(backing) + 2
     assert part.lookups == 0
 
 
@@ -951,6 +951,8 @@ def test_payload_manifest_rejects_builtin_graph_mutation_from_custom_part_callba
         FLAT_SHA256_V1,
     )
 
+    part_backing = dict(raw["parts"][0])
+
     class MutatingPart(Mapping):
         def __iter__(self):
             return iter(("path", "sha256", "byte_size"))
@@ -964,11 +966,7 @@ def test_payload_manifest_rejects_builtin_graph_mutation_from_custom_part_callba
             # builtin part dict after their preflight snapshots were captured.
             raw["sha256"] = digest("ee")
             sibling["path"] = "memory/v1/interactions/chunks/forged.bin"
-            return {
-                "path": raw["parts"][0]["path"],
-                "sha256": raw["parts"][0]["sha256"],
-                "byte_size": raw["parts"][0]["byte_size"],
-            }[key]
+            return part_backing[key]
 
     raw["parts"] = [MutatingPart(), sibling]
     with pytest.raises(
@@ -987,6 +985,8 @@ def test_payload_manifest_rejects_parts_list_mutation_from_custom_part_callback(
     raw = v1_manifest()
     parts = raw["parts"]
 
+    part_backing = dict(raw["parts"][0])
+
     class MutatingPart(Mapping):
         def __iter__(self):
             return iter(("path", "sha256", "byte_size"))
@@ -996,8 +996,8 @@ def test_payload_manifest_rejects_parts_list_mutation_from_custom_part_callback(
 
         def __getitem__(self, key):
             assert type(key) is str
-            parts.append(dict(parts[0]))
-            return dict.__getitem__(raw["parts"][0], key)
+            parts.append(dict(part_backing))
+            return part_backing[key]
 
     raw["parts"] = [MutatingPart()]
     parts = raw["parts"]
