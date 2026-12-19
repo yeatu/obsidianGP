@@ -795,6 +795,70 @@ def test_manifest_verifier_rejects_valid_looking_string_subclasses_before_reads(
                 read_part=lambda _part: pytest.fail("untrusted part metadata must fail before reads"),
             )
 
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("media_type", "payload manifest is invalid or outside configured bounds"),
+        ("sha256", "payload manifest is invalid or outside configured bounds"),
+        ("part_sha256", "payload chunk part digest, path or byte size is invalid"),
+        ("part_path", "payload chunk part digest, path or byte size is invalid"),
+    ],
+)
+def test_payload_manifest_rejects_oversized_scalar_metadata_before_validation(
+    field: str,
+    message: str,
+) -> None:
+    raw = v1_manifest()
+    oversized = "x" * 4_000_000
+    if field == "media_type":
+        raw["media_type"] = oversized
+    elif field == "sha256":
+        raw["sha256"] = "sha256:" + oversized
+    elif field == "part_sha256":
+        raw["parts"][0]["sha256"] = "sha256:" + oversized
+    else:
+        raw["parts"][0]["path"] = oversized
+
+    with pytest.raises(PayloadChunkManifestError, match=message):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+
+def test_payload_manifest_rejects_oversized_expected_media_type_before_mapping_snapshot() -> None:
+    raw = v1_manifest()
+    oversized = "x" * 4_000_000
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="expected payload media type must be a bounded built-in string",
+    ):
+        parse_payload_chunk_manifest(
+            raw,
+            namespace="interactions",
+            expected_media_type=oversized,
+        )
+
+
+def test_payload_manifest_v2_rejects_oversized_path_scheme_before_set_lookup() -> None:
+    part = v2_part("artifacts", digest("45"), 5, SHA256_PREFIX_2_V1)
+    raw = {
+        "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
+        "schema_version": 2,
+        "media_type": "application/octet-stream",
+        "sha256": digest("ee"),
+        "byte_size": 5,
+        "parts": [{
+            "path": part.path,
+            "sha256": part.sha256,
+            "byte_size": part.byte_size,
+            "path_scheme": "x" * 4_000_000,
+        }],
+    }
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part path scheme is unknown",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="artifacts")
+
+
 def test_payload_manifest_snapshots_custom_outer_and_part_mappings_with_builtin_keys() -> None:
     from collections.abc import Mapping
 
