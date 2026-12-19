@@ -321,12 +321,14 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
             raise CanonicalizationError(
                 "record exceeds the configured canonical JSON item limit"
             )
+        expected_entries: list[tuple[str, Any]] = []
         try:
             for key, item in dict.items(record):
                 if type(key) is not str:
                     raise CanonicalizationError(
                         "record object keys must be built-in strings"
                     )
+                expected_entries.append((key, item))
                 if key != id_field:
                     unsigned_source[key] = item
         except CanonicalizationError:
@@ -335,8 +337,11 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
             raise CanonicalizationError(
                 "record could not be snapshotted safely"
             ) from exc
-        if dict.__len__(record) != expected_size:
+        if dict.__len__(record) != expected_size or len(expected_entries) != expected_size:
             raise CanonicalizationError("record changed during logical ID snapshot")
+        for key, original in expected_entries:
+            if dict.__getitem__(record, key) is not original:
+                raise CanonicalizationError("record changed during logical ID snapshot")
     else:
         original_values: dict[str, Any] = {}
         original_keys: list[str] = []
