@@ -961,6 +961,40 @@ def _snapshot_effective_facet_assignment(
     return copied, guard
 
 
+def _facet_builtin_dict_matches_snapshot(
+    original: dict[Any, Any],
+    expected_entries: Sequence[tuple[Any, Any]],
+) -> bool:
+    """Verify builtin dict storage without unbounded enumeration after a callback."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+    current_by_identity: dict[int, tuple[Any, Any]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, item_value = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, item_value)
+    except RuntimeError:
+        return False
+    if (
+        dict.__len__(original) != expected_count
+        or len(current_by_identity) != expected_count
+    ):
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and current_by_identity[id(key)][1] is item_value
+        for key, item_value in expected_entries
+    )
+
+
 def _snapshot_effective_facet_assignments(
     assignments: Any,
 ) -> list[Mapping[str, Any]]:
@@ -1001,23 +1035,10 @@ def _snapshot_effective_facet_assignments(
         # every builtin assignment dict only after all Mapping reads complete.
         for original, expected_entries, index in mapping_guards:
             label = f"facet assignments[{index}]"
-            try:
-                current_by_identity = {
-                    id(key): (key, item_value)
-                    for key, item_value in dict.items(original)
-                }
-                unchanged = (
-                    dict.__len__(original) == len(expected_entries)
-                    and len(current_by_identity) == len(expected_entries)
-                    and all(
-                        id(key) in current_by_identity
-                        and current_by_identity[id(key)][0] is key
-                        and current_by_identity[id(key)][1] is item_value
-                        for key, item_value in expected_entries
-                    )
-                )
-            except Exception:
-                unchanged = False
+            unchanged = _facet_builtin_dict_matches_snapshot(
+                original,
+                expected_entries,
+            )
             if not unchanged:
                 raise ValueError(f"{label} mapping changed during snapshot")
 
@@ -1521,6 +1542,7 @@ def filter_candidates_by_facets(
         except Exception:
             raise ValueError(f"{label} mapping could not be enumerated safely") from None
         seen_fields: set[str] = set()
+        expected_entries: list[tuple[Any, Any]] | None = [] if is_builtin_dict else None
         member_count = 0
         has_facet_assignments = False
         raw: Any = []
@@ -1536,6 +1558,8 @@ def filter_candidates_by_facets(
             member_count += 1
             if is_builtin_dict:
                 key, item_value = entry
+                assert expected_entries is not None
+                expected_entries.append((key, item_value))
             else:
                 key, item_value = entry, None
             if not isinstance(key, str):
@@ -1566,7 +1590,14 @@ def filter_candidates_by_facets(
             raise ValueError(
                 "facet query exceeds the configured total assignment-count limit"
             )
-        return _snapshot_effective_facet_assignments(raw)
+        assignments = _snapshot_effective_facet_assignments(raw)
+
+        if expected_entries is not None and not _facet_builtin_dict_matches_snapshot(
+            candidate,
+            expected_entries,
+        ):
+            raise ValueError(f"{label} mapping changed during facet assignment snapshot")
+        return assignments
 
     if (
         isinstance(candidates, (str, bytes, bytearray))
