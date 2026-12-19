@@ -20,6 +20,7 @@ from typing import Any
 from .github_gitdata import MAX_BLOB_BYTES
 from .payload_chunks import (
     FLAT_SHA256_V1,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS,
     PAYLOAD_CHUNK_NAMESPACES,
     SHA256_PREFIX_2_V1,
     PayloadChunkPathError,
@@ -93,6 +94,8 @@ def _snapshot_manifest_mapping(
     observed_keys: list[str] = []
     if isinstance(value, dict):
         expected_size = dict.__len__(value)
+        if expected_size > len(allowed_fields):
+            raise PayloadChunkManifestError(invalid_message)
         expected_entries: list[tuple[str, Any]] = []
         try:
             iterator = iter(dict.items(value))
@@ -258,7 +261,11 @@ def parse_payload_chunk_manifest(
     max_parts: int = MAX_PAYLOAD_MANIFEST_PARTS,
 ) -> PayloadChunkManifest:
     """Validate a legacy v1 or explicit v2 manifest without reading chunk bytes."""
-    if type(namespace) is not str or namespace not in PAYLOAD_CHUNK_NAMESPACES:
+    if (
+        type(namespace) is not str
+        or len(namespace) > MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS
+        or namespace not in PAYLOAD_CHUNK_NAMESPACES
+    ):
         raise PayloadChunkManifestError("payload manifest namespace is unsupported")
     if expected_media_type is not None and (
         type(expected_media_type) is not str
@@ -497,6 +504,7 @@ def verify_payload_chunk_manifest(
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
     if (
         type(namespace) is not str
+        or len(namespace) > MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS
         or namespace not in PAYLOAD_CHUNK_NAMESPACES
         or type(media_type) is not str
         or len(media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
@@ -659,13 +667,27 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
     if isinstance(parts, (str, bytes, bytearray)) or not isinstance(parts, Sequence):
         raise PayloadChunkManifestError(error_message)
 
-    snapshots: list[dict[str, Any]] = []
+    snapshots: list[dict[str, Any] | None] = []
     record_guards: list[
         tuple[PayloadChunkManifestPart, tuple[Any, Any, Any, Any]]
     ] = []
+    deferred_invalid_record: str | None = None
 
-    def capture(value: object) -> None:
-        record, fields = _snapshot_manifest_part_record(value)
+    def capture(
+        value: object,
+        *,
+        defer_invalid: bool = False,
+    ) -> None:
+        nonlocal deferred_invalid_record
+        try:
+            record, fields = _snapshot_manifest_part_record(value)
+        except PayloadChunkManifestError as exc:
+            if not defer_invalid:
+                raise
+            if deferred_invalid_record is None:
+                deferred_invalid_record = str(exc)
+            snapshots.append(None)
+            return
         snapshots.append(record)
         record_guards.append((value, fields))
 
@@ -690,6 +712,18 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
         for index in range(size):
             capture(tuple.__getitem__(parts, index))
     else:
+        # A Sequence length is only an advisory upper-bound hint. If the
+        # caller's implementation raises or is unusable, bounded iteration
+        # below remains authoritative; a claimed over-limit length can be
+        # rejected before invoking __iter__/__getitem__.
+        try:
+            reported_size = len(parts)
+        except Exception:
+            reported_size = None
+        if reported_size is not None and reported_size > MAX_PAYLOAD_MANIFEST_PARTS:
+            raise PayloadChunkManifestError(
+                "payload manifest exceeds the maximum part-count bound"
+            )
         try:
             iterator = iter(parts)
             while True:
@@ -701,7 +735,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
                     raise PayloadChunkManifestError(
                         "payload manifest exceeds the maximum part-count bound"
                     )
-                capture(part)
+                capture(part, defer_invalid=True)
         except PayloadChunkManifestError:
             raise
         except Exception:
@@ -710,6 +744,9 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
             ) from None
         if not snapshots:
             raise PayloadChunkManifestError(error_message)
+
+    if deferred_invalid_record is not None:
+        raise PayloadChunkManifestError(deferred_invalid_record)
 
     # A custom Sequence may mutate a previously yielded frozen dataclass from
     # a later __next__ callback via object.__setattr__. Recheck every original
@@ -730,7 +767,8 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
             raise PayloadChunkManifestError(
                 "payload manifest part record changed during snapshot"
             )
-    return snapshots
+    # Invalid placeholders are impossible after the deferred-error check.
+    return [record for record in snapshots if record is not None]
 
 
 def build_payload_chunk_manifest_v2(

@@ -55,6 +55,44 @@ def test_payload_chunk_path_rejects_unknown_namespace_digest_and_scheme(
         payload_chunk_path(namespace, digest, scheme)
 
 
+def test_payload_chunk_namespace_is_bounded_before_fixed_set_membership(monkeypatch) -> None:
+    import sfra_memory.payload_chunks as payload_chunks_module
+
+    class MembershipTrap:
+        def __contains__(self, _value):
+            raise AssertionError("namespace set membership must not run before the length cap")
+
+    monkeypatch.setattr(payload_chunks_module, "PAYLOAD_CHUNK_NAMESPACES", MembershipTrap())
+    with pytest.raises(PayloadChunkPathError, match="namespace"):
+        payload_chunk_path(
+            "x" * 4_000_000,
+            "sha256:" + "a" * 64,
+            FLAT_SHA256_V1,
+        )
+
+
+def test_payload_chunk_namespace_subclass_is_normalized_before_membership() -> None:
+    class HostileNamespace(str):
+        def __len__(self):
+            raise AssertionError("caller-defined namespace length must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined namespace hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined namespace equality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined namespace stringification must not run")
+
+    result = payload_chunk_path(
+        HostileNamespace("artifacts"),
+        "sha256:" + "a" * 64,
+        FLAT_SHA256_V1,
+    )
+    assert result == "memory/v1/artifacts/chunks/" + "a" * 64 + ".bin"
+
+
 def test_payload_chunk_path_validator_rejects_aliases_and_wrong_namespace() -> None:
     digest = "sha256:" + "ab" + "c" * 62
     canonical = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
