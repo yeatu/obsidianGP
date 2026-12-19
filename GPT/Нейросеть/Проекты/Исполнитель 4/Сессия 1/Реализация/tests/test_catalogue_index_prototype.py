@@ -2004,3 +2004,51 @@ def test_pinned_reader_accepts_two_child_root_at_larger_fanout() -> None:
             (sequence, digest)
             for sequence, digest in enumerate(values)
         ]
+
+
+
+def test_pinned_reader_rejects_child_blob_with_forged_height() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(3)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=2,
+        fanout=5,
+    )
+    root = json.loads(root_bytes)
+    original_root = json.loads(ordered.nodes[ordered.root.sha256])
+    assert original_root["height"] == 1
+    assert all(child["height"] == 0 for child in original_root["children"])
+
+    # Forge a self-consistent root descriptor and parent node that claim the
+    # children have height 1, while the content-addressed child leaf blobs still
+    # declare height 0. The parent hash alone must not make this mismatch valid.
+    original_root["height"] = 2
+    for child in original_root["children"]:
+        child["height"] = 1
+    forged_root_bytes = canonical_json_bytes(original_root)
+    forged_root_sha = content_digest(forged_root_bytes)
+    root["ordered_root"] = {
+        **root["ordered_root"],
+        "sha256": forged_root_sha,
+        "height": 2,
+    }
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    files[catalogue_index_node_path(forged_root_sha, sharded=True)] = forged_root_bytes
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "d" * 40,
+        canonical_json_bytes(root),
+    )
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="index node authenticated height is invalid",
+    ):
+        reader.page(0, len(values))
