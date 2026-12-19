@@ -3029,3 +3029,47 @@ def test_record_writers_reject_in_place_mutation_of_previously_copied_json_conta
 
     assert port.head == original_head
     assert port.commits == 0
+
+
+
+def test_record_writers_bound_revalidation_after_nested_mapping_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 16)
+    earlier: dict[str, object] = {"already_read": "before"}
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "nested"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier.update({f"extra-{index}": "value" for index in range(4096)})
+            return "value"
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = {
+        "a_previously_copied": earlier,
+        "z_later_callback": Mutator(),
+    }
+    port = FakeGitDataPort()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match="record mapping changed during JSON normalization"):
+        MemoryStore(port).append_record(
+            record,
+            record_kind="interaction_record",
+            event_id="v1-mapping-growth-snapshot",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at="2026-12-11T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
