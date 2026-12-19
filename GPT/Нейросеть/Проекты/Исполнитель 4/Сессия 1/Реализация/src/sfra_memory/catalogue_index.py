@@ -1037,6 +1037,17 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
         raise CatalogueIndexError("cursor root SHA is invalid")
     if type(next_sequence) is not int or next_sequence < 0:
         raise CatalogueIndexError("cursor sequence is invalid")
+    # Reject huge integer encodings before canonical_json_bytes materializes
+    # their decimal representation. The bound is conservative and the final
+    # base64 token length is checked again after serialization.
+    sequence_bits = int.bit_length(next_sequence)
+    decimal_bound = (
+        1
+        if sequence_bits == 0
+        else (sequence_bits * 30103) // 100000 + 1
+    )
+    if decimal_bound > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
     payload = canonical_json_bytes(
         {
             "format": FORMAT_CURSOR,
