@@ -1604,24 +1604,25 @@ def test_v3_direct_append_uses_builtin_key_for_string_subclass_additional_path()
             raise AssertionError("path subclass inequality override must not run")
 
     record, valid_chunks = _chunked_interaction()
-    path_text, payload = next(iter(valid_chunks.items()))
+    builtin_payloads = dict(valid_chunks)
+    paths = list(builtin_payloads)
 
     class HostileAdditionalObjects(Mapping):
         def __init__(self) -> None:
-            self.path = HostilePath(path_text)
+            self.paths = [HostilePath(path) for path in paths]
             self.lookups = []
 
         def __iter__(self):
-            yield self.path
+            yield from self.paths
 
         def __len__(self) -> int:
-            return 1
+            return len(self.paths)
 
         def __getitem__(self, key):
             assert type(key) is str, "V3 lookup must receive a builtin canonical path"
-            assert key == path_text
+            assert key in builtin_payloads
             self.lookups.append(key)
-            return payload
+            return builtin_payloads[key]
 
     additional = HostileAdditionalObjects()
     port = _candidate_port()
@@ -1638,13 +1639,14 @@ def test_v3_direct_append_uses_builtin_key_for_string_subclass_additional_path()
         additional_objects=additional,
     )
 
-    assert additional.lookups == [path_text]
-    assert type(additional.lookups[0]) is str
+    assert additional.lookups == paths
+    assert all(type(key) is str for key in additional.lookups)
     assert port.head == appended.commit_sha
     assert port.head != original_head
-    assert port.read_file(appended.commit_sha, path_text) == payload
-
-def test_v3_high_level_chunked_decision_interaction_preserves_event_classification()
+    assert all(
+        port.read_file(appended.commit_sha, path) == payload
+        for path, payload in builtin_payloads.items()
+    )
 
 def test_v3_high_level_chunked_decision_interaction_preserves_event_classification() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
