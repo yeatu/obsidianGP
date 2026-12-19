@@ -16,6 +16,50 @@ from .normalize import Morphology, alias_key, build_fts_query, build_morph_fts_q
 
 SCHEMA_VERSION = 2
 
+_OPEN_TASK_INTENT_TERMS = ("задача", "задание", "вопрос", "проект")
+_OPEN_STATUS_INTENT_TERMS = ("статус", "состояние", "актуальный", "текущий")
+_OPEN_QUESTION_CUE_INDEX_TERMS = (
+    "ответить",
+    "продумать",
+    "составить",
+    "определить",
+    "уточнить",
+    "проверить",
+    "решение",
+    "определение",
+    "уточнение",
+    "проверка",
+    "открытый",
+)
+_OPEN_QUESTION_CUE_PATTERNS = (
+    re.compile(
+        r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
+        r"определ\w*|уточн\w*|провер\w*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!не )\b(?:ещ[её]\s+)?треб(?:ует|уют)\s+"
+        r"(?:отдельн\w+\s+)?(?:решени\w+|определени\w+|"
+        r"уточнени\w+|проверки)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!не )\bпредстоит\s+(?:отдельно\s+)?"
+        r"(?:определить|уточнить|решить)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:пока\s+|ещ[её]\s+)?не\s+"
+        r"(?:решен\w+|определен\w+|уточнен\w+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bоста[её]тся\s+(?:определить|уточнить|открыт\w+\s+вопрос\w+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bоткрыт\w+\s+вопрос\w+\b", re.IGNORECASE),
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -1293,6 +1337,78 @@ class SFRAIndex:
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
             if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
+
+            # A broad task/status query needs a dedicated, deliberately low-priority
+            # path: project notes often express unresolved work as design questions
+            # ("needs definition", "remains to be decided") without reusing the
+            # query's generic task/status vocabulary. This path is only enabled when
+            # both task and status intent are explicit, and it admits only known
+            # open-question formulations, never generic "need to do" instructions.
+            query_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _non_numeric_query_tokens(query)
+            }
+            task_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_TASK_INTENT_TERMS
+            }
+            status_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_STATUS_INTENT_TERMS
+            }
+            if (
+                not extract_numbers(query)
+                and query_lemmas.intersection(task_intent_lemmas)
+                and query_lemmas.intersection(status_intent_lemmas)
+            ):
+                open_question_rows: dict[int, sqlite3.Row] = {}
+                for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS:
+                    cue_query = build_morph_fts_query(cue_term, self.morphology)
+                    for cue_row in fetch_fts_rows(cue_query):
+                        open_question_rows.setdefault(
+                            int(cue_row["version_id"]),
+                            cue_row,
+                        )
+
+                matched_open_rows: list[sqlite3.Row] = []
+                for cue_row in open_question_rows.values():
+                    cue_text = " ".join(
+                        str(cue_row[field] or "")
+                        for field in ("title_original", "heading_original", "raw_text")
+                    )
+                    if any(pattern.search(cue_text) for pattern in _OPEN_QUESTION_CUE_PATTERNS):
+                        matched_open_rows.append(cue_row)
+
+                # If both the aggregate document root and focused sections carry
+                # open-question cues, prefer the sections and keep the root only
+                # where no focused child has such evidence.
+                focused_open_paths = {
+                    row["source_path"]
+                    for row in matched_open_rows
+                    if str(row["node_type"]).casefold() != "document"
+                }
+                for cue_row in matched_open_rows:
+                    if (
+                        str(cue_row["node_type"]).casefold() == "document"
+                        and cue_row["source_path"] in focused_open_paths
+                    ):
+                        continue
+                    version_id = int(cue_row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": cue_row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": cue_row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    item["reasons"].add("project_task_open_question_cue")
+                    item["tiers"].append(6)
+                    if item["bm25"] is None or cue_row["bm25_rank"] < item["bm25"]:
+                        item["bm25"] = cue_row["bm25_rank"]
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not
