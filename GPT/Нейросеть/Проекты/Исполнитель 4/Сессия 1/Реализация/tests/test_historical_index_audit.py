@@ -941,6 +941,46 @@ def test_historical_audit_rejects_current_catalogue_pointer_extensions() -> None
         ("unreviewed", True),
     ],
 )
+@pytest.mark.parametrize(
+    ("events", "previous_event_sha256", "message"),
+    [
+        (
+            [("event-a", "sha256:" + "a" * 64)],
+            "sha256:" + "f" * 64,
+            "first current EventLedger event must have a null previous-event digest",
+        ),
+        (
+            [
+                ("event-a", "sha256:" + "a" * 64),
+                ("event-b", "sha256:" + "b" * 64),
+            ],
+            None,
+            "non-first current EventLedger event must have a previous-event digest",
+        ),
+        (
+            [
+                ("event-a", "sha256:" + "a" * 64),
+                ("event-b", "sha256:" + "b" * 64),
+            ],
+            "sha256:" + "b" * 64,
+            "non-empty current EventLedger HEAD has invalid tail metadata",
+        ),
+    ],
+)
+def test_historical_audit_enforces_event_head_predecessor_nullability_by_sequence(
+    events,
+    previous_event_sha256,
+    message: str,
+) -> None:
+    port = populated_fixture(events)
+    head = json.loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    head["previous_event_sha256"] = previous_event_sha256
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(HistoricalIndexAuditError, match=message):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
 def test_historical_audit_reconciles_current_catalogue_event_head_with_ledger_head(
     field: str,
     value: object,

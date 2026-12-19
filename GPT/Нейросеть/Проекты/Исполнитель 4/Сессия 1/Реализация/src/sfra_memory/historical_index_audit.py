@@ -720,17 +720,30 @@ def _verify_current_root_anchors(
                     "empty current EventLedger HEAD has non-empty tail metadata"
                 )
         else:
+            previous_event_sha256 = event_head.get("previous_event_sha256")
+            if event_head["event_count"] == 1 and previous_event_sha256 is not None:
+                raise HistoricalIndexAuditError(
+                    "first current EventLedger event must have a null previous-event digest"
+                )
+            if event_head["event_count"] > 1 and previous_event_sha256 is None:
+                raise HistoricalIndexAuditError(
+                    "non-first current EventLedger event must have a previous-event digest"
+                )
             if (
                 not isinstance(event_head.get("event_id_key"), str)
                 or not SHA256_REF_RE.fullmatch(event_head["event_id_key"])
                 or not isinstance(event_head.get("event_sha256"), str)
                 or not SHA256_REF_RE.fullmatch(event_head["event_sha256"])
                 or (
-                    event_head.get("previous_event_sha256") is not None
+                    previous_event_sha256 is not None
                     and (
-                        not isinstance(event_head["previous_event_sha256"], str)
-                        or not SHA256_REF_RE.fullmatch(event_head["previous_event_sha256"])
+                        not isinstance(previous_event_sha256, str)
+                        or not SHA256_REF_RE.fullmatch(previous_event_sha256)
                     )
+                )
+                or (
+                    previous_event_sha256 is not None
+                    and previous_event_sha256 == event_head["event_sha256"]
                 )
             ):
                 raise HistoricalIndexAuditError(
