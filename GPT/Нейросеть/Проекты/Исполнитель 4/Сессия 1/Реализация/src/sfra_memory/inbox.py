@@ -91,9 +91,10 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
         timestamp = datetime.fromisoformat(rejected_at.replace("Z", "+00:00"))
     except ValueError:
         raise InboxPlanError("rejected_at must be an ISO 8601 timestamp") from None
-    if timestamp.tzinfo is None:
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise InboxPlanError("rejected_at must include a timezone")
-    if value.get("reason_code") not in _ALLOWED_REASON_CODES:
+    reason_code = value.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _ALLOWED_REASON_CODES:
         raise InboxPlanError("rejection reason_code is unsupported")
     replacement = value.get("replacement_request_id")
     if (
