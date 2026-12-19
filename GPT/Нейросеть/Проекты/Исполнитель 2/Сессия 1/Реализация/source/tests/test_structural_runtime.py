@@ -557,3 +557,27 @@ def test_one_shot_runtime_rejects_too_many_query_terms_before_reading_source(tmp
     query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS + 1))
     with pytest.raises(ValueError, match="term search limit"):
         search_structural_database(missing_source, query)
+
+
+def test_one_shot_runtime_normalizes_entity_iterator_failure_before_source_read(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.runtime import search_structural_database
+
+    class BrokenIterator:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("untrusted runtime iterator detail")
+
+    with pytest.raises(
+        ValueError,
+        match="entity iterable could not be consumed safely",
+    ) as exc:
+        search_structural_database(
+            missing_source,
+            "query",
+            entities=BrokenIterator(),
+        )
+
+    assert "untrusted runtime iterator detail" not in str(exc.value)
