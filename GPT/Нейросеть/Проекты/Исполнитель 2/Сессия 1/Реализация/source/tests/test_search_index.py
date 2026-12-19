@@ -1933,3 +1933,51 @@ def test_search_accepts_query_at_exact_unique_term_limit(index, monkeypatch) -> 
 
     query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS))
     assert validate_search_request(query) == []
+
+
+def test_search_normalizes_entity_iterator_setup_failure_before_database_access(
+    index,
+    monkeypatch,
+) -> None:
+    class BrokenIterable:
+        def __iter__(self):
+            raise RuntimeError("untrusted iterator setup detail")
+
+    def unexpected_connect():
+        raise AssertionError("entity iterator setup must fail before SQLite access")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="entities could not be enumerated safely") as exc:
+        index.search("query", entities=BrokenIterable())
+
+    assert "untrusted iterator setup detail" not in str(exc.value)
+
+
+def test_search_normalizes_entity_iterator_traversal_failure_before_database_access(
+    index,
+    monkeypatch,
+) -> None:
+    class BrokenIterator:
+        def __init__(self) -> None:
+            self.read_count = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.read_count += 1
+            if self.read_count == 1:
+                return "Valid Entity"
+            raise RuntimeError("untrusted iterator traversal detail")
+
+    supplied = BrokenIterator()
+
+    def unexpected_connect():
+        raise AssertionError("entity iterator traversal must fail before SQLite access")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="entity iterable could not be consumed safely") as exc:
+        index.search("query", entities=supplied)
+
+    assert supplied.read_count == 2
+    assert "untrusted iterator traversal detail" not in str(exc.value)
