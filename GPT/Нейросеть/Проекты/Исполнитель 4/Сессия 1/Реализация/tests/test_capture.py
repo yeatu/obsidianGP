@@ -772,6 +772,74 @@ def test_bounded_capture_json_snapshots_custom_sequence_before_nested_normalizat
     assert supplied_values[1] == "changed"
 
 
+def test_bounded_capture_json_rejects_mutated_nested_builtin_dict() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    supplied = [MutatingMapping(), nested]
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            supplied,
+            label="nested_builtin_graph",
+            maximum_bytes=1024,
+        )
+
+
+def test_bounded_capture_json_rejects_mutated_child_from_custom_parent_mapping() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    class ParentMapping(Mapping):
+        def __len__(self) -> int:
+            return 2
+
+        def __iter__(self):
+            yield "a"
+            yield "b"
+
+        def __getitem__(self, key):
+            return nested if key == "a" else MutatingMapping()
+
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            ParentMapping(),
+            label="custom_parent_mapping",
+            maximum_bytes=1024,
+        )
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):

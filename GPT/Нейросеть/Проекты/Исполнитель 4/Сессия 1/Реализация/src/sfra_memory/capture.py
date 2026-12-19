@@ -96,11 +96,103 @@ def _bounded_capture_json(
 
     active: set[int] = set()
     item_count = 0
+    guarded_builtin_ids: set[int] = set()
+    builtin_mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...]]] = []
+    builtin_list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+    guarded_builtin_items = 0
+
+    def capture_builtin_graph(item: Any, depth: int) -> None:
+        """Retain bounded identity snapshots of reachable builtin containers."""
+        nonlocal guarded_builtin_items
+        pending = [(item, depth)]
+        while pending:
+            current, current_depth = pending.pop()
+            if current_depth > _MAX_CAPTURE_JSON_DEPTH:
+                continue
+            if not isinstance(current, (dict, list, tuple)):
+                # Custom containers are opaque until their bounded public
+                # Mapping/Sequence accessors return a value to the normalizer.
+                continue
+            identity = id(current)
+            if identity in guarded_builtin_ids:
+                continue
+            guarded_builtin_ids.add(identity)
+
+            if isinstance(current, dict):
+                entries = tuple(dict.items(current))
+                guarded_builtin_items += len(entries)
+                if guarded_builtin_items > _MAX_CAPTURE_JSON_ITEMS:
+                    raise CaptureError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                builtin_mapping_guards.append((current, entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in entries
+                )
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                guarded_builtin_items += size
+                if guarded_builtin_items > _MAX_CAPTURE_JSON_ITEMS:
+                    raise CaptureError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                builtin_list_guards.append((current, children))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current)
+                guarded_builtin_items += size
+                if guarded_builtin_items > _MAX_CAPTURE_JSON_ITEMS:
+                    raise CaptureError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    tuple.__getitem__(current, index)
+                    for index in range(size)
+                )
+                pending.extend((child, current_depth + 1) for child in children)
+
+    def verify_builtin_graph() -> None:
+        """Reject mutations anywhere in the builtin subgraph captured by the preflight."""
+        for original, expected_entries in builtin_mapping_guards:
+            current_by_identity = {
+                id(key): (key, value)
+                for key, value in dict.items(original)
+            }
+            if (
+                dict.__len__(original) != len(expected_entries)
+                or len(current_by_identity) != len(expected_entries)
+                or any(
+                    id(key) not in current_by_identity
+                    or current_by_identity[id(key)][0] is not key
+                    or current_by_identity[id(key)][1] is not value
+                    for key, value in expected_entries
+                )
+            ):
+                raise CaptureError(
+                    f"{label} mapping changed during JSON normalization"
+                )
+        for original, expected_items in builtin_list_guards:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise CaptureError(
+                    f"{label} array changed size or contents during JSON normalization"
+                )
 
     def copy_value(item: Any, depth: int, remaining_bytes: int) -> tuple[Any, int]:
         nonlocal item_count
         if depth > _MAX_CAPTURE_JSON_DEPTH:
             raise CaptureError(f"{label} exceeds the configured JSON nesting limit")
+        capture_builtin_graph(item, depth)
 
         if item is None:
             if remaining_bytes < 4:
@@ -238,11 +330,6 @@ def _bounded_capture_json(
                 total = key_total
                 copied: dict[str, Any] = {}
 
-                # Resolve every custom-Mapping value before recursively
-                # normalizing any child. A nested child may execute caller code;
-                # it must not be able to change a sibling value before that
-                # sibling has been captured into this mapping snapshot.
-                resolved_pairs: list[tuple[str, Any]] = []
                 for normalized_key, _key_size, child, requires_lookup in pairs:
                     if requires_lookup:
                         try:
@@ -256,9 +343,10 @@ def _bounded_capture_json(
                             raise CaptureError(
                                 f"{label} mapping value could not be retrieved safely"
                             ) from None
-                    resolved_pairs.append((normalized_key, child))
-
-                for normalized_key, child in resolved_pairs:
+                    # Snapshot each retrieved child before making the next
+                    # caller-controlled Mapping lookup. A later callback may
+                    # mutate a prior child object; builtin subgraphs are guarded
+                    # globally and custom children are already copied.
                     normalized_child, child_size = copy_value(
                         child,
                         depth + 1,
@@ -387,6 +475,10 @@ def _bounded_capture_json(
                             raise CaptureError(
                                 f"{label} exceeds the configured JSON byte limit"
                             )
+                    # Snapshot builtin descendants immediately after an item
+                    # is yielded and before asking a custom iterator for another
+                    # item, which may mutate the yielded object.
+                    capture_builtin_graph(child, depth + 1)
                     captured_items.append(child)
 
                 copied: list[Any] = []
@@ -405,6 +497,7 @@ def _bounded_capture_json(
         raise CaptureError(f"{label} contains a value that is not JSON-compatible")
 
     normalized, measured_bytes = copy_value(value, 0, maximum_bytes)
+    verify_builtin_graph()
     try:
         payload = canonical_json_bytes(normalized)
     except (TypeError, ValueError, RecursionError, UnicodeError):
