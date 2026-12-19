@@ -263,3 +263,51 @@ def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
         build_inbox_plan(root)
 
     assert "private filesystem path" not in str(exc.value)
+
+
+def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    original_bytes = path.read_bytes()
+    mutated_bytes = original_bytes.replace(b'"good"', b'"evil"')
+    assert len(mutated_bytes) == len(original_bytes)
+
+    original_read = os.read
+    read_sizes: list[int] = []
+    mutated = False
+
+    def mutate_after_first_read(descriptor, size):
+        nonlocal mutated
+        read_sizes.append(size)
+        chunk = original_read(descriptor, size)
+        if chunk and not mutated:
+            mutated = True
+            path.write_bytes(mutated_bytes)
+            current = path.stat()
+            # Make the mtime difference observable even on filesystems with
+            # coarse timestamp resolution; the content size and inode remain
+            # unchanged by the in-place rewrite.
+            os.utime(
+                path,
+                ns=(current.st_atime_ns, current.st_mtime_ns + 2_000_000_000),
+            )
+        return chunk
+
+    monkeypatch.setattr(inbox_module.os, "read", mutate_after_first_read)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record changed during bounded read",
+    ):
+        build_inbox_plan(root)
+
+    assert mutated is True
+    assert path.stat().st_size == len(original_bytes)
+    assert read_sizes
+    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
