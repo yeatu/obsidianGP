@@ -488,8 +488,8 @@ def test_write_request_rejects_deep_json_before_store_dispatch(tmp_path):
     raw = path.read_text(encoding="utf-8")
     nested = "[" * 1_500 + "0" + "]" * 1_500
     raw = raw.replace(
-        '"record":{"format":',
-        '"record":{"deep":' + nested + ',"format":',
+        '"record": {"format":',
+        '"record": {"deep":' + nested + ', "format":',
     )
     path.write_text(raw, encoding="utf-8")
     store = FakeStore()
