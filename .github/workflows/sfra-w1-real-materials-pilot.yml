@@ -121,8 +121,8 @@ jobs:
         with:
           python-version: "3.11.18"
 
-        if: github.event_name == 'workflow_dispatch'
       - name: Install pinned SFRA runtime packages before manual source checkout
+        if: github.event_name == 'workflow_dispatch'
         env:
           PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
           PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
@@ -253,8 +253,8 @@ jobs:
         with:
           python-version: "3.11.18"
 
-        if: github.event_name == 'pull_request'
       - name: Install pinned SFRA runtime packages for the historical PR pilot
+        if: github.event_name == 'pull_request'
         env:
           PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
           PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
