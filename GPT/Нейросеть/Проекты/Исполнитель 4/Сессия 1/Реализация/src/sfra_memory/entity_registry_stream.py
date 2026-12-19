@@ -13,6 +13,7 @@ from .entity_registry import (
     _MAX_ENTITIES,
     _MAX_RELATIONS,
     EntityRegistryValidationError,
+    _snapshot_registry_record,
     validate_entity_record,
     validate_relation_record,
 )
@@ -67,6 +68,34 @@ class EntityRegistryStreamAudit:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
             )
+        try:
+            if isinstance(record, dict):
+                record_kind_hint = dict.get(record, "record_kind")
+            elif isinstance(record, Mapping):
+                record_kind_hint = record["record_kind"]
+            else:
+                raise TypeError("knowledge record must be a mapping")
+        except Exception:
+            raise EntityRegistryStreamAuditError(
+                "knowledge record kind could not be read safely"
+            ) from None
+        if not isinstance(record_kind_hint, str):
+            return
+        record_kind_hint = str.__str__(record_kind_hint)
+        if record_kind_hint not in {"entity", "relation"}:
+            return
+        try:
+            # Snapshot before retaining any metadata. The validators also
+            # validate this builtin copy, but this prevents later reads from
+            # returning to a caller-owned Mapping after validation.
+            record, _ = _snapshot_registry_record(
+                record,
+                label="Entity Registry stream knowledge record",
+            )
+        except EntityRegistryValidationError as exc:
+            raise EntityRegistryStreamAuditError(
+                f"Entity Registry stream record is invalid: {exc}"
+            ) from exc
         if record.get("record_kind") == "entity":
             if len(self._entities) >= _MAX_ENTITIES:
                 raise EntityRegistryStreamAuditError(
