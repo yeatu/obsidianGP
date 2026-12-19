@@ -1568,21 +1568,23 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
     import sfra_memory.catalogue_index as catalogue_module
 
     monkeypatch.setattr(catalogue_module, "MAX_INDEX_TREE_HEIGHT", 1)
-    values = [digest_for(number) for number in range(3)]
+    values = [digest_for(number) for number in range(5)]
 
     if kind == "ordered":
+        # With leaf capacity 2 and fanout 2, three entries produce two leaves
+        # and a height-1 root; five entries need a height-2 root.
         at_limit = PersistentBPlusTree.bulk_load(
             "ordered",
-            [(0, values[0]), (1, values[1])],
-            leaf_capacity=1,
+            [(index, values[index]) for index in range(3)],
+            leaf_capacity=2,
             fanout=2,
         )
         assert at_limit.height == 1
         with pytest.raises(CatalogueIndexError, match="configured height limit"):
             PersistentBPlusTree.bulk_load(
                 "ordered",
-                [(0, values[0]), (1, values[1]), (2, values[2])],
-                leaf_capacity=1,
+                [(index, values[index]) for index in range(5)],
+                leaf_capacity=2,
                 fanout=2,
             )
     else:
@@ -1590,10 +1592,10 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
         at_limit = PersistentBPlusTree.bulk_load(
             "membership",
             [
-                (membership_values[0], membership_values[0]),
-                (membership_values[1], membership_values[1]),
+                (value, value)
+                for value in membership_values[:3]
             ],
-            leaf_capacity=1,
+            leaf_capacity=2,
             fanout=2,
         )
         assert at_limit.height == 1
@@ -1601,10 +1603,9 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
             PersistentBPlusTree.bulk_load(
                 "membership",
                 [
-                    (membership_values[0], membership_values[0]),
-                    (membership_values[1], membership_values[1]),
-                    (membership_values[2], membership_values[2]),
+                    (value, value)
+                    for value in membership_values
                 ],
-                leaf_capacity=1,
+                leaf_capacity=2,
                 fanout=2,
             )
