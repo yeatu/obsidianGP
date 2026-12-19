@@ -105,5 +105,7 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
     """Hash record content without its self-referential logical ID field."""
     if type(id_field) is not str or not id_field:
         raise ValueError("id_field must be a non-empty string")
+    if any(type(key) is not str for key in record.keys()):
+        raise CanonicalizationError("record object keys must be built-in strings")
     unsigned = {key: value for key, value in record.items() if key != id_field}
     return content_digest(canonical_json_bytes(unsigned))
