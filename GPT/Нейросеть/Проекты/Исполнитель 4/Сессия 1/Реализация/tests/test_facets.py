@@ -2840,3 +2840,35 @@ def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callbac
         filter_candidates_by_facets([], [], include_descendants=HostileFlag())
 
 
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_facet_filter_rejects_non_finite_query_values(non_finite) -> None:
+    candidate = {
+        "id": "finite-query-candidate",
+        "facet_assignments": [assignment(value=7.5)],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="required facet filters\\\\[0\\\\].value must be a finite JSON number",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": non_finite}],
+        )
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_facet_filter_rejects_non_finite_candidate_assignment_values(non_finite) -> None:
+    candidate = {
+        "id": "non-finite-assignment-candidate",
+        "facet_assignments": [assignment(value=non_finite)],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\\\[0\\\\] field 'value' must be a finite JSON number",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject"}],
+        )
