@@ -188,6 +188,28 @@ def parse_payload_chunk_inventory_path(
     )
 
 
+def _snapshot_location_fields(
+    location: "PayloadChunkLocation",
+) -> tuple[str, str, str, str]:
+    """Read dataclass instance storage without invoking subclass attribute hooks."""
+    try:
+        fields = object.__getattribute__(location, "__dict__")
+        if type(fields) is not dict:
+            raise TypeError("location instance storage is not a builtin dictionary")
+        namespace = dict.__getitem__(fields, "namespace")
+        digest = dict.__getitem__(fields, "sha256")
+        path_scheme = dict.__getitem__(fields, "path_scheme")
+        path = dict.__getitem__(fields, "path")
+    except Exception:
+        raise PayloadChunkPathError("payload chunk location fields are malformed") from None
+    return (
+        _validate_namespace(namespace),
+        _snapshot_bounded_text(digest, "payload chunk digest", _SHA256_REFERENCE_CHARS),
+        _validate_path_scheme(path_scheme),
+        _snapshot_bounded_text(path, "payload chunk path", _MAX_PAYLOAD_CHUNK_PATH_CHARS),
+    )
+
+
 @dataclass(frozen=True)
 class PayloadChunkLocation:
     """Versioned exact physical location for one namespace-qualified chunk digest."""
@@ -198,21 +220,29 @@ class PayloadChunkLocation:
     path: str
 
     def __post_init__(self) -> None:
+        namespace, digest, path_scheme, path = _snapshot_location_fields(self)
         validate_payload_chunk_path(
-            self.path,
-            namespace=self.namespace,
-            digest=self.sha256,
-            path_scheme=self.path_scheme,
+            path,
+            namespace=namespace,
+            digest=digest,
+            path_scheme=path_scheme,
         )
 
     def as_value(self) -> str:
-        """Serialize the location as the canonical string stored in an EventLedger B+ map."""
+        """Serialize the canonical location as the string stored in an EventLedger B+ map."""
+        namespace, digest, path_scheme, path = _snapshot_location_fields(self)
+        canonical_path = validate_payload_chunk_path(
+            path,
+            namespace=namespace,
+            digest=digest,
+            path_scheme=path_scheme,
+        )
         return canonical_json_bytes(
             {
                 "format": PAYLOAD_CHUNK_LOCATION_FORMAT,
-                "path": self.path,
-                "path_scheme": self.path_scheme,
-                "sha256": self.sha256,
+                "path": canonical_path,
+                "path_scheme": path_scheme,
+                "sha256": "sha256:" + _digest_hex(digest),
             }
         ).decode("utf-8")
 
@@ -223,6 +253,9 @@ def build_payload_chunk_location_value(
     path_scheme: str,
 ) -> str:
     """Build a canonical location value for an EventLedger v3 payload-chunk map."""
+    namespace = _validate_namespace(namespace)
+    digest = "sha256:" + _digest_hex(digest)
+    path_scheme = _validate_path_scheme(path_scheme)
     path = payload_chunk_path(namespace, digest, path_scheme)
     return PayloadChunkLocation(namespace, digest, path_scheme, path).as_value()
 
@@ -242,19 +275,16 @@ def parse_payload_chunk_location_value(
     namespace: str,
     digest: str,
 ) -> PayloadChunkLocation:
-    """Parse a canonical location value and bind it to its external B+ map key."""
-    _validate_namespace(namespace)
-    _digest_hex(digest)
-    if not isinstance(value, str) or not value:
-        raise PayloadChunkPathError("payload chunk location value is empty or oversized")
+    """Parse a bounded canonical location value and bind it to its external B+ map key."""
+    namespace = _validate_namespace(namespace)
+    digest = "sha256:" + _digest_hex(digest)
+    normalized_value = _snapshot_bounded_utf8_text(
+        value,
+        "payload chunk location value",
+        _MAX_LOCATION_JSON_BYTES,
+    )
     try:
-        encoded_value = value.encode("utf-8", errors="strict")
-    except UnicodeEncodeError:
-        raise PayloadChunkPathError("payload chunk location value is not valid UTF-8 text") from None
-    if len(encoded_value) > 4096:
-        raise PayloadChunkPathError("payload chunk location value is empty or oversized")
-    try:
-        parsed = json.loads(value, object_pairs_hook=_unique_object)
+        parsed = json.loads(normalized_value, object_pairs_hook=_unique_object)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise PayloadChunkPathError("payload chunk location is not valid unambiguous JSON") from None
     if (
@@ -272,7 +302,7 @@ def parse_payload_chunk_location_value(
         path_scheme=parsed["path_scheme"],
         path=parsed["path"],
     )
-    if location.as_value() != value:
+    if location.as_value() != normalized_value:
         raise PayloadChunkPathError("payload chunk location JSON is not canonical")
     return location
 
@@ -289,7 +319,7 @@ def count_payload_chunk_shards(
     path set and fails immediately when any prefix shard exceeds its caller-side
     file limit.
     """
-    _validate_namespace(namespace)
+    namespace = _validate_namespace(namespace)
     if (
         type(max_files_per_shard) is not int
         or not 1 <= max_files_per_shard <= MAX_FILES_PER_PREFIX_SHARD
@@ -299,8 +329,23 @@ def count_payload_chunk_shards(
         )
     prefix = f"memory/v1/{namespace}/chunks/sha256/"
     counts = [0] * SHARD_COUNT
-    for path in paths:
-        if not isinstance(path, str) or not path.startswith(prefix):
+    try:
+        iterator = iter(paths)
+    except Exception:
+        raise PayloadChunkPathError("payload chunk inventory could not be enumerated safely") from None
+    while True:
+        try:
+            raw_path = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise PayloadChunkPathError("payload chunk inventory could not be enumerated safely") from None
+        path = _snapshot_bounded_text(
+            raw_path,
+            "payload chunk inventory path",
+            _MAX_PAYLOAD_CHUNK_PATH_CHARS,
+        )
+        if not path.startswith(prefix):
             raise PayloadChunkPathError("payload chunk inventory contains an out-of-namespace path")
         relative = path[len(prefix):]
         match = _SHARDED_RELATIVE_PATH_RE.fullmatch(relative)
@@ -318,3 +363,4 @@ def count_payload_chunk_shards(
         if counts[shard] > max_files_per_shard:
             raise PayloadChunkPathError("payload chunk prefix shard exceeds its configured file limit")
     return tuple(counts)
+
