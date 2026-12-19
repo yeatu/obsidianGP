@@ -177,3 +177,19 @@ def test_canonical_json_rejects_custom_mapping_and_sequence_objects() -> None:
         canonical_json_bytes(CustomMapping())
     with pytest.raises(CanonicalizationError, match="built-in JSON array"):
         canonical_json_bytes(CustomSequence())
+
+
+def test_logical_record_id_uses_builtin_dict_storage_not_overridden_keys_or_items() -> None:
+    class SpoofedRecord(dict):
+        def keys(self):
+            return ("record_id",)
+
+        def items(self):
+            return (("record_id", "spoofed"),)
+
+    record = SpoofedRecord({
+        "record_id": "ignored",
+        "label": "e\\u0301",
+    })
+    with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
+        logical_record_id(record, "record_id")
