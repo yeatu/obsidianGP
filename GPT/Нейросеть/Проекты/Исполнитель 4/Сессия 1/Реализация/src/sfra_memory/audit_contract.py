@@ -883,6 +883,11 @@ def _snapshot_fixed_audit_mapping(
     for key_set in allowed_key_sets:
         allowed_keys.update(key_set)
     maximum_items = max(len(key_set) for key_set in allowed_key_sets)
+    # A builtin dict exposes its exact physical key count without invoking
+    # caller code. For a fixed schema, excess keys are a schema violation,
+    # not an iterator-budget exhaustion; preserve the strict-v1 error.
+    if isinstance(value, dict) and dict.__len__(value) > maximum_items:
+        raise AuditContractError(invalid_message)
 
     def validate_key(key: object) -> None:
         if type(key) is not str or key not in allowed_keys:
