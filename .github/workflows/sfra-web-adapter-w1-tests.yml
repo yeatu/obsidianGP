@@ -46,24 +46,63 @@ jobs:
           echo "PRODUCTION_SOURCE_AND_STATE=EXCLUDED"
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
           cache: pip
-      - name: Install SFRA core and isolated adapter
+          cache-dependency-path: |
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/requirements-w1.constraints.txt
+            GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/build-w1.constraints.txt
+      - name: Install SFRA core and isolated adapter with pinned dependencies
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/requirements-w1.constraints.txt
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/build-w1.constraints.txt
+        shell: bash
         run: |
+          set -euo pipefail
           E1_DIR="GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
           B1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"
           E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
           E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pip install --upgrade pip
-          python -m pip install -e "$E1_DIR"
-          python -m pip install -r "$E1_DIR/requirements-dev.txt"
-          python -m pip install -e "$B1_DIR"
-          python -m pip install -e "$E3_DIR[test]"
-          python -m pip install -e "$E2_DIR"
-          python -m pip install -e "$V2_2_DIR[test]"
-          python -m pip install -e "$W1_DIR[test]"
+
+          python - <<'PY'
+          import sys
+          if sys.version_info[:3] != (3, 11, 18):
+              raise SystemExit(f"unexpected Python runtime: {sys.version}")
+          PY
+
+          python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"
+          python -m pip install --disable-pip-version-check -e "$E1_DIR"
+          python -m pip install --disable-pip-version-check -r "$E1_DIR/requirements-dev.txt"
+          python -m pip install --disable-pip-version-check -e "$B1_DIR"
+          python -m pip install --disable-pip-version-check -e "$E3_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$E2_DIR"
+          python -m pip install --disable-pip-version-check -e "$V2_2_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$W1_DIR[test]"
+
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+
+          constraints = Path(
+              "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/"
+              "Этап W1/requirements-w1.constraints.txt"
+          )
+          for raw_line in constraints.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              package, separator, expected = line.partition("==")
+              if not separator or not package or not expected:
+                  raise SystemExit(f"invalid exact constraint: {line!r}")
+              actual = version(package)
+              if actual != expected:
+                  raise SystemExit(
+                      f"{package} version mismatch: expected {expected}, got {actual}"
+                  )
+          print("W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED")
+          PY
       - name: Run E1 isolated structural-indexer fixture suite
         working-directory: "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация"
         run: python -m pytest -q

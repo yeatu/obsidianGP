@@ -233,3 +233,12 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
     ) in workflow
     assert "python -m pip check" in workflow
     assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in workflow
+
+    fixture_workflow = (
+        root / ".github" / "workflows" / "sfra-web-adapter-w1-tests.yml"
+    ).read_text(encoding="utf-8")
+    assert 'python-version: "3.11.18"' in fixture_workflow
+    assert "PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
+    assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
+    assert "python -m pip check" in fixture_workflow
+    assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in fixture_workflow
