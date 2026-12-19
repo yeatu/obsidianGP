@@ -1817,14 +1817,24 @@ def filter_candidates_by_facets(
             max_items=_MAX_FACET_QUERY_SET_ITEMS,
         )
 
+    query_taxonomy: dict[str, Any] | None = None
+    if include_descendants:
+        if taxonomy is None:
+            raise ValueError("taxonomy is required when include_descendants is enabled")
+        query_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
+    elif taxonomy is not None and taxonomy_compatible is None:
+        # Exact identity fallback needs only two fields. Do not retain or call
+        # methods on the caller-owned Mapping.
+        query_taxonomy = _snapshot_facet_query_taxonomy_identity(taxonomy)
+
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
         if not isinstance(query_facet, str) or not query_facet:
             raise ValueError("each facet filter requires facet_id")
-        if include_descendants and taxonomy is None:
+        if include_descendants and query_taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
         accepted_facets = (
-            facet_descendants(taxonomy, query_facet)
+            facet_descendants(query_taxonomy, query_facet)
             if include_descendants
             else frozenset({query_facet})
         )
@@ -1906,11 +1916,11 @@ def filter_candidates_by_facets(
                 item.get("assignment_id") in taxonomy_compatible
                 if taxonomy_compatible is not None
                 else (
-                    taxonomy is None
+                    query_taxonomy is None
                     or (
                         isinstance(item.get("taxonomy"), Mapping)
-                        and item["taxonomy"].get("taxonomy_id") == taxonomy.get("taxonomy_id")
-                        and item["taxonomy"].get("version") == taxonomy.get("version")
+                        and item["taxonomy"].get("taxonomy_id") == query_taxonomy.get("taxonomy_id")
+                        and item["taxonomy"].get("version") == query_taxonomy.get("version")
                     )
                 )
             )
