@@ -1148,6 +1148,67 @@ def test_payload_manifest_snapshots_custom_outer_and_part_mappings_with_builtin_
     assert all(type(key) is str for key in manifest.lookups + part.lookups)
 
 
+def test_custom_outer_manifest_mapping_snapshots_parts_before_later_callbacks() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    original_path = raw["parts"][0]["path"]
+
+    class MutatingOuterManifest(Mapping):
+        def __iter__(self):
+            return iter(("media_type", "parts", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            if key == "sha256":
+                # This callback occurs after the outer Mapping returned parts.
+                raw["parts"][0]["path"] = "memory/v1/interactions/chunks/forged.bin"
+            return raw[key]
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part 0 changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(
+            MutatingOuterManifest(),
+            namespace="interactions",
+        )
+
+    assert raw["parts"][0]["path"] != original_path
+
+
+def test_custom_outer_manifest_mapping_detects_parts_inventory_mutation() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    original_count = len(raw["parts"])
+
+    class MutatingOuterManifest(Mapping):
+        def __iter__(self):
+            return iter(("media_type", "parts", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            if key == "sha256":
+                raw["parts"].append(dict(raw["parts"][0]))
+            return raw[key]
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest parts changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(
+            MutatingOuterManifest(),
+            namespace="interactions",
+        )
+
+    assert len(raw["parts"]) == original_count + 1
+
+
 def test_payload_manifest_rejects_unbounded_outer_mapping_before_value_lookup() -> None:
     from collections.abc import Mapping
 

@@ -78,6 +78,47 @@ class PayloadChunkVerificationResult:
     verified_parts: int
 
 
+def _snapshot_manifest_parts_before_outer_callbacks(
+    value: object,
+    *,
+    mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]], str]],
+    list_guards: list[tuple[list[Any], list[Any]]],
+) -> list[dict[str, Any]]:
+    """Detach parts as soon as a custom outer Mapping returns the parts list.
+
+    A later outer-Mapping __getitem__ callback must not be able to rewrite a
+    previously returned part dictionary or alter the parts inventory before
+    the parser gets around to copying it.
+    """
+    if not isinstance(value, list):
+        raise PayloadChunkManifestError(
+            "payload manifest is invalid or outside configured bounds"
+        )
+    size = list.__len__(value)
+    if size < 1 or size > MAX_PAYLOAD_MANIFEST_PARTS:
+        raise PayloadChunkManifestError(
+            "payload manifest is invalid or outside configured bounds"
+        )
+    original_items = [
+        list.__getitem__(value, index)
+        for index in range(size)
+    ]
+    list_guards.append((value, original_items))
+
+    snapshots: list[dict[str, Any]] = []
+    for index, part in enumerate(original_items):
+        snapshots.append(
+            _snapshot_manifest_mapping(
+                part,
+                allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
+                label=f"payload chunk part {index}",
+                invalid_message="payload chunk part contains missing or unknown fields",
+                mapping_guards=mapping_guards,
+            )
+        )
+    return snapshots
+
+
 def _snapshot_manifest_mapping(
     value: object,
     *,
@@ -85,6 +126,8 @@ def _snapshot_manifest_mapping(
     label: str,
     invalid_message: str,
     mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]], str]],
+    list_guards: list[tuple[list[Any], list[Any]]] | None = None,
+    snapshot_nested_parts: bool = False,
 ) -> dict[str, Any]:
     """Copy a bounded manifest Mapping without trusting keys(), len(), get() or items()."""
     if not isinstance(value, Mapping):
@@ -128,6 +171,7 @@ def _snapshot_manifest_mapping(
     # Custom Mappings are traversed directly and bounded by the fixed schema.
     # Never call caller-controlled keys(), items(), len(), get() or contains.
     seen_keys: set[str] = set()
+    original_values: dict[str, Any] = {}
     try:
         iterator = iter(value)
         while True:
@@ -152,9 +196,23 @@ def _snapshot_manifest_mapping(
 
     try:
         for key in observed_keys:
-            copied[key] = value[key]
-        # Verify the same ordered key inventory and the value identities
-        # immediately. Later nested callbacks only consume this detached copy.
+            item = value[key]
+            original_values[key] = item
+            if snapshot_nested_parts and key == "parts":
+                if list_guards is None:
+                    raise PayloadChunkManifestError(
+                        f"{label} cannot snapshot nested parts safely"
+                    )
+                copied[key] = _snapshot_manifest_parts_before_outer_callbacks(
+                    item,
+                    mapping_guards=mapping_guards,
+                    list_guards=list_guards,
+                )
+            else:
+                copied[key] = item
+
+        # Verify the same ordered key inventory and original value identities.
+        # The detached parts graph was captured before the next value callback.
         final_keys: list[str] = []
         iterator = iter(value)
         while True:
@@ -176,7 +234,7 @@ def _snapshot_manifest_mapping(
                 f"{label} changed during snapshot"
             )
         for key in observed_keys:
-            if value[key] is not copied[key]:
+            if value[key] is not original_values[key]:
                 raise PayloadChunkManifestError(
                     f"{label} changed during snapshot"
                 )
@@ -299,6 +357,8 @@ def parse_payload_chunk_manifest(
         label="payload manifest",
         invalid_message="payload manifest contains missing or unknown fields",
         mapping_guards=mapping_guards,
+        list_guards=list_guards,
+        snapshot_nested_parts=True,
     )
 
     has_version_marker = "format" in raw_manifest or "schema_version" in raw_manifest
