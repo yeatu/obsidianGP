@@ -489,3 +489,38 @@ def test_run_once_cli_accepts_explicit_snapshot_output(tmp_path, capsys):
     assert snapshot_path.is_file()
     assert str(snapshot_path) not in output.out
     assert not persistent_db.exists()
+
+
+
+def test_one_shot_runtime_rejects_oversized_query_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.normalize import MAX_SEARCH_QUERY_CHARS
+    from sfra_search.runtime import search_structural_database
+
+    with pytest.raises(ValueError, match="character search limit"):
+        search_structural_database(
+            missing_source,
+            "x" * (MAX_SEARCH_QUERY_CHARS + 1),
+        )
+
+
+def test_one_shot_runtime_bounds_entity_iterable_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.normalize import MAX_SEARCH_ENTITY_NAMES
+    from sfra_search.runtime import search_structural_database
+
+    consumed: list[int] = []
+
+    def too_many_entities():
+        for number in range(MAX_SEARCH_ENTITY_NAMES + 100):
+            consumed.append(number)
+            yield f"Entity {number}"
+
+    with pytest.raises(ValueError, match="name search limit"):
+        search_structural_database(
+            missing_source,
+            "query",
+            entities=too_many_entities(),
+        )
+
+    assert len(consumed) == MAX_SEARCH_ENTITY_NAMES + 1
