@@ -16,6 +16,38 @@ from .normalize import Morphology, alias_key, build_fts_query, build_morph_fts_q
 
 SCHEMA_VERSION = 2
 
+
+_EMPTY_NODE_METADATA_QUERY_ALIAS_RULES = (
+    (("пуст", "empty", "blank"), frozenset({"empty", "blank"})),
+    (("корнев", "root"), frozenset({"root"})),
+    (("заметк", "note"), frozenset({"note"})),
+)
+
+
+def _empty_node_metadata_query_alias_groups(
+    query: str,
+    morphology: Morphology,
+) -> list[frozenset[str]]:
+    """Return bounded bilingual aliases for queries about empty structural notes.
+
+    This is deliberately metadata-only: it does not invent or alter source text.
+    It is used only for empty nodes, and only when at least two recognized
+    structural concepts are present in the query.
+    """
+    normalized_terms = {
+        morphology.normalize_word(term) or term
+        for term in _non_numeric_query_tokens(query)
+    }
+    groups: list[frozenset[str]] = []
+    for prefixes, aliases in _EMPTY_NODE_METADATA_QUERY_ALIAS_RULES:
+        if any(
+            term.startswith(prefix)
+            for term in normalized_terms
+            for prefix in prefixes
+        ):
+            groups.append(aliases)
+    return groups
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -1111,6 +1143,62 @@ class SFRAIndex:
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
             if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
+
+            # Empty structural nodes have no lexical body to match. For the
+            # narrow, explicitly recognized empty/root/note query concepts,
+            # search only FTS-indexed source-path aliases first, then verify all
+            # concepts against current-node metadata. This never fabricates
+            # raw_text and never scans non-empty nodes.
+            metadata_alias_groups = _empty_node_metadata_query_alias_groups(
+                query,
+                self.morphology,
+            )
+            empty_alias_group = next(
+                (
+                    group for group in metadata_alias_groups
+                    if group.intersection({"empty", "blank"})
+                ),
+                None,
+            )
+            if empty_alias_group is not None and len(metadata_alias_groups) >= 2:
+                metadata_path_query = " OR ".join(
+                    f'path_original : "{term}"'
+                    for term in sorted(empty_alias_group)
+                )
+                for row in fetch_fts_rows(metadata_path_query):
+                    raw_text = row["raw_text"]
+                    if not isinstance(raw_text, str) or raw_text.strip():
+                        continue
+                    metadata_tokens = set(tokenize(" ".join(
+                        str(row[field] or "")
+                        for field in (
+                            "node_id",
+                            "source_path",
+                            "node_type",
+                            "title_original",
+                            "path_original",
+                            "heading_original",
+                        )
+                    )))
+                    if not all(
+                        aliases.intersection(metadata_tokens)
+                        for aliases in metadata_alias_groups
+                    ):
+                        continue
+                    version_id = int(row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    item["reasons"].add("empty_node_metadata_alias")
+                    item["tiers"].append(6)
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not

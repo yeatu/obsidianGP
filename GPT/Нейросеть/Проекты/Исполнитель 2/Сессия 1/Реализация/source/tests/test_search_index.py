@@ -607,6 +607,56 @@ def test_partial_fallback_does_not_allow_single_morphology_anchor(index):
 
     assert results(index, "узел с двумя несовместимыми версиями") == []
 
+def test_empty_structural_root_is_retrieved_from_bounded_russian_metadata_aliases(index):
+    empty_root = node(
+        "empty_root",
+        "synthetic/empty/blank-note.md",
+        "",
+    )
+    empty_root["node_type"] = "section"
+    index.import_nodes([empty_root])
+
+    found = results(index, "проверить пустую корневую заметку")
+    by_id = {item["node_id"]: item for item in found}
+
+    assert "empty_root" in by_id
+    assert by_id["empty_root"]["source_path"] == "synthetic/empty/blank-note.md"
+    assert "empty_node_metadata_alias" in by_id["empty_root"]["match_reasons"]
+
+    connection = index._connect()
+    try:
+        stored = connection.execute(
+            "SELECT raw_text FROM node_versions WHERE node_id = ? "
+            "ORDER BY version_id DESC LIMIT 1",
+            ("empty_root",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert stored is not None
+    assert stored["raw_text"] == ""
+    assert "empty_node_metadata_alias" in by_id["empty_root"]["match_reasons"]
+
+
+def test_empty_node_metadata_alias_does_not_promote_non_empty_or_unrelated_nodes(index):
+    non_empty = node(
+        "empty_root_with_content",
+        "synthetic/empty/blank-note-content.md",
+        "Техническое описание общего назначения без совпадающих слов.",
+    )
+    unrelated = node(
+        "unrelated_empty_section",
+        "synthetic/empty/other.md",
+        "",
+    )
+    unrelated["node_type"] = "section"
+    index.import_nodes([non_empty, unrelated])
+
+    found = {item["node_id"] for item in results(index, "проверить пустую корневую заметку")}
+
+    assert "empty_root_with_content" not in found
+    assert "unrelated_empty_section" not in found
+
+
 def test_partial_fallback_does_not_combine_distinct_sections_in_one_document(index):
     north = node(
         "north_section", "docs/shared.md", "Пост Север расположен у моря.",
