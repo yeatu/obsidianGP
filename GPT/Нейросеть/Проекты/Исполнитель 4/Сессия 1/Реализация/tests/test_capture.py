@@ -1571,3 +1571,39 @@ def test_preview_artifact_batch_rejects_later_item_replacement_during_earlier_pr
 
     with pytest.raises(CaptureError, match="artifact batch (item )?changed during preview"):
         preview_computation_artifact_batch(batch)
+
+
+
+def test_bounded_capture_json_caps_post_copy_mapping_revalidation_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_JSON_ITEMS", 128)
+    earlier: dict[str, object] = {"already_read": "before"}
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "nested"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier.update({f"extra-{index}": "value" for index in range(4096)})
+            return "value"
+
+    supplied = {
+        "a_previously_copied": earlier,
+        "z_later_callback": Mutator(),
+    }
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            supplied,
+            label="capture mapping growth regression",
+            maximum_bytes=4096,
+        )
