@@ -8,6 +8,7 @@ from sfra_memory.facet_engine import (
     filter_candidates_by_facets,
     normalize_facet_as_of,
     validate_assignment_reopen_transition,
+    validate_assignment_taxonomy_lineage,
     validate_assignment_review_transition,
     validate_assignment_supersession_transition,
     validate_facet_assignment,
@@ -3621,3 +3622,40 @@ def test_public_taxonomy_validation_and_assignment_use_one_builtin_snapshot(
 
     assert SwitchingTaxonomy.facets_reads == 1
 
+
+
+
+def test_assignment_taxonomy_lineage_uses_current_taxonomy_snapshot_before_loader_callbacks():
+    previous_sha = "sha256:" + "a" * 64
+    current_sha = "sha256:" + "b" * 64
+    previous_taxonomy = taxonomy()
+    current_taxonomy = taxonomy()
+    current_taxonomy["version"] = 2
+    current_taxonomy["parent_taxonomy"] = {
+        "taxonomy_id": "demo",
+        "version": 1,
+        "sha256": previous_sha,
+    }
+
+    predecessor = assignment(facet_id="subject.person", value="wizard")
+    predecessor["taxonomy"]["taxonomy_sha256"] = previous_sha
+    successor = assignment(facet_id="subject.person", value="wizard")
+    successor["taxonomy"].update(version=2, taxonomy_sha256=current_sha)
+
+    def load_snapshot(taxonomy_id, version, digest):
+        assert taxonomy_id == "demo"
+        assert version == 1
+        assert digest == previous_sha
+        # A storage callback must not change the taxonomy snapshot that the
+        # lineage proof already captured at function entry.
+        current_taxonomy["facets"][1]["values"][0]["label"] = "Sorcerer"
+        return previous_taxonomy
+
+    assert validate_assignment_taxonomy_lineage(
+        predecessor,
+        successor,
+        current_taxonomy,
+        current_taxonomy_sha256=current_sha,
+        load_taxonomy_snapshot=load_snapshot,
+    ) is True
+    assert current_taxonomy["facets"][1]["values"][0]["label"] == "Sorcerer"
