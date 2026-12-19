@@ -2413,3 +2413,81 @@ def test_v3_direct_append_uses_builtin_key_for_string_subclass_additional_path()
         port.read_file(appended.commit_sha, path) == payload
         for path, payload in builtin_payloads.items()
     )
+
+
+
+def test_v3_direct_record_append_preflights_builtin_dict_size_before_graph_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    record = sample_interaction(content="bounded builtin graph preflight regression")
+    record["untrusted_metadata"] = {
+        f"field-{index}": "value"
+        for index in range(129)
+    }
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match="configured JSON item-count limit"):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-preflight-builtin-dict-size",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_direct_record_append_bounds_final_verification_after_nested_dict_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    nested: dict[str, object] = {"already-copied": "value"}
+
+    class Mutator(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            nested.update({
+                f"late-{index}": "value"
+                for index in range(4096)
+            })
+            return "mutated"
+
+    record = sample_interaction(content="bounded nested graph verification regression")
+    record["untrusted_metadata"] = {
+        "a_nested": nested,
+        "z_later_mapping": Mutator(),
+    }
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match="record mapping changed during JSON normalization"):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id="store-v3-bounded-final-dict-verification",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
