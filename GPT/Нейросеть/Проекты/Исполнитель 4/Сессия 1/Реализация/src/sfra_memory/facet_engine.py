@@ -1137,8 +1137,10 @@ def _snapshot_effective_facet_assignment(
                 # Preserve the public assignment-validation error text even
                 # though the bounded preflight now rejects non-finite numbers
                 # before the later facet-type validation runs.
-                if str(exc).endswith("field 'value' must be a finite JSON number"):
-                    raise ValueError("facet value must be a finite number") from None
+                if (
+                    normalize_values
+                    and str(exc).endswith("field 'value' must be a finite JSON number")
+                ):                    raise ValueError("facet value must be a finite number") from None
                 raise
         elif canonical_key == "taxonomy":
             if not isinstance(item_value, Mapping):
