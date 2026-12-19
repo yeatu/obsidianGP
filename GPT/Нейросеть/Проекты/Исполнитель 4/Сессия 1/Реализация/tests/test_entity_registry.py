@@ -1501,3 +1501,23 @@ def test_registry_json_snapshot_preflights_exact_utf8_bytes_before_string_copy()
         )
     )
     assert value_peak < 1_000_000
+
+def test_registry_record_sequence_aggregate_item_budget_counts_repeated_builtin_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.entity_registry as registry_module
+
+    monkeypatch.setattr(registry_module, "_MAX_REGISTRY_INPUT_ITEMS", 5)
+    shared_record = {"body": {"value": "synthetic"}}
+
+    # The same builtin object graph appears twice. Preflight guard storage may
+    # deduplicate identity snapshots, but the normalized JSON contains two
+    # occurrences and must charge both against the aggregate item ceiling.
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="aggregate JSON item-count limit",
+    ):
+        registry_module._snapshot_registry_record_sequence(
+            [shared_record, shared_record],
+            label="synthetic repeated graph aggregate budget",
+        )
