@@ -386,10 +386,32 @@ def _copy_bounded_json_value(
             guarded_builtin_ids.add(identity)
 
             if isinstance(current, dict):
-                entries = tuple(dict.items(current))
-                guarded_builtin_items += len(entries)
-                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                # Prove the snapshot fits the remaining graph-item budget
+                # before allocating an entries tuple. A caller-owned dict may
+                # already be oversized before the bounded JSON copier runs.
+                size = dict.__len__(current)
+                if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(f"{label} exceeds the configured JSON item-count limit")
+                entries_list: list[tuple[Any, Any]] = []
+                try:
+                    for key, child in dict.items(current):
+                        # Bound capture even if another thread changes the
+                        # dict after the initial size read.
+                        if len(entries_list) >= size:
+                            raise ValueError(
+                                f"{label} mapping changed during JSON normalization"
+                            )
+                        entries_list.append((key, child))
+                except RuntimeError:
+                    raise ValueError(
+                        f"{label} mapping changed during JSON normalization"
+                    ) from None
+                if len(entries_list) != size or dict.__len__(current) != size:
+                    raise ValueError(
+                        f"{label} mapping changed during JSON normalization"
+                    )
+                entries = tuple(entries_list)
+                guarded_builtin_items += size
                 builtin_mapping_guards.append((current, entries))
                 pending.extend(
                     (child, current_depth + 1)
@@ -420,13 +442,27 @@ def _copy_bounded_json_value(
     def verify_builtin_graph() -> None:
         """Reject mutations in every builtin dict/list captured by preflight."""
         for original, expected_entries in builtin_mapping_guards:
-            current_by_identity = {
-                id(key): (key, child)
-                for key, child in dict.items(original)
-            }
+            expected_count = len(expected_entries)
+            # Check the live size before allocating the verification map. A
+            # later Mapping callback may have expanded this dict dramatically
+            # after preflight; reject it without copying that new key set.
+            if dict.__len__(original) != expected_count:
+                raise ValueError(f"{label} mapping changed during JSON normalization")
+            current_by_identity: dict[int, tuple[Any, Any]] = {}
+            try:
+                for key, child in dict.items(original):
+                    if len(current_by_identity) >= expected_count:
+                        raise ValueError(
+                            f"{label} mapping changed during JSON normalization"
+                        )
+                    current_by_identity[id(key)] = (key, child)
+            except RuntimeError:
+                raise ValueError(
+                    f"{label} mapping changed during JSON normalization"
+                ) from None
             if (
-                dict.__len__(original) != len(expected_entries)
-                or len(current_by_identity) != len(expected_entries)
+                dict.__len__(original) != expected_count
+                or len(current_by_identity) != expected_count
                 or any(
                     id(key) not in current_by_identity
                     or current_by_identity[id(key)][0] is not key
