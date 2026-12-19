@@ -1306,18 +1306,6 @@ def _maximum_leaf_depth(tree: PersistentBPlusTree) -> int:
     return maximum
 
 
-def _rightmost_leaf_depth(tree: PersistentBPlusTree) -> int:
-    ref = tree.root
-    depth = 0
-    while True:
-        node = tree._load(ref)
-        if node["leaf"]:
-            return depth
-        child = node["children"][-1]
-        ref = NodeRef(child["sha256"], child["min"], child["max"], child["count"])
-        depth += 1
-
-
 def test_catalogue_index_rejects_root_split_that_would_overflow_an_untouched_sibling_branch() -> None:
     tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     deep_values = [digest_for(number) for number in range(1, 129)]
