@@ -1334,7 +1334,7 @@ def test_historical_walk_rejects_child_blob_with_forged_height() -> None:
 
     with pytest.raises(
         HistoricalIndexAuditError,
-        match="child authenticated height disagrees with its immutable node",
+        match="node failed structural or digest validation",
     ):
         historical_index_audit._walk_tree(
             connection,
