@@ -8,6 +8,7 @@ import sfra_memory.payload_chunk_manifest as payload_chunk_manifest_module
 from sfra_memory.payload_chunk_manifest import (
     PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
     MAX_PAYLOAD_MANIFEST_PARTS,
+    PayloadChunkManifest,
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
     build_payload_chunk_manifest_v2,
@@ -701,12 +702,12 @@ def test_manifest_verifier_snapshots_base_slots_before_reader_callbacks() -> Non
     assert result.sha256 == expected_digest
     assert result.byte_size == len(b"immutable-payload")
     assert result.verified_parts == 1
-    assert hostile_part.sha256 == digest("ff")
-    assert hostile_part.byte_size == 1
-    assert hostile_manifest.sha256 == digest("aa")
-    assert hostile_manifest.byte_size == 1
-    assert hostile_manifest.namespace == "interactions"
-    assert hostile_manifest.parts == ()
+    assert PayloadChunkManifestPart.sha256.__get__(hostile_part, type(hostile_part)) == digest("ff")
+    assert PayloadChunkManifestPart.byte_size.__get__(hostile_part, type(hostile_part)) == 1
+    assert PayloadChunkManifest.sha256.__get__(hostile_manifest, type(hostile_manifest)) == digest("aa")
+    assert PayloadChunkManifest.byte_size.__get__(hostile_manifest, type(hostile_manifest)) == 1
+    assert PayloadChunkManifest.namespace.__get__(hostile_manifest, type(hostile_manifest)) == "interactions"
+    assert PayloadChunkManifest.parts.__get__(hostile_manifest, type(hostile_manifest)) == ()
 
 
 def test_manifest_verifier_accepts_hostile_bytes_subclass_without_length_hook() -> None:
@@ -1604,6 +1605,14 @@ def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
 
 
 
+
+
+class OversizedManifestParts(Sequence[PayloadChunkManifestPart]):
+    def __len__(self) -> int:
+        return MAX_PAYLOAD_MANIFEST_PARTS + 1
+
+    def __getitem__(self, index):
+        raise AssertionError("builder must reject the count before iterating parts")
 
 
 def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> None:
