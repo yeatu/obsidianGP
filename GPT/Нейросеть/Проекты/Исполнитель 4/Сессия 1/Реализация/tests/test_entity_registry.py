@@ -1222,12 +1222,18 @@ def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback(
         def __getitem__(self, key):
             if not self.mutated:
                 self.mutated = True
-                second["body"]["entity"]["preferred_label"] = "Second Person Mutated"
+                extra = _entity_record(
+                    "sfra",
+                    "person",
+                    "fixture/person/alias-map-torn-extra",
+                    "Extra Person",
+                )
+                extra_id = extra["body"]["entity"]["entity_id"]
+                entities[extra_id] = extra
             return first[key]
 
-    # The record itself remains valid JSON. The callback runs while its outer
-    # Mapping is copied and mutates a sibling builtin entity that was captured
-    # earlier by the recursive graph snapshot.
+    # The callback runs while a record Mapping is copied and grows the
+    # containing builtin entity-ID map after its original entries were captured.
     entities[first["body"]["entity"]["entity_id"]] = MutatingRecord()
 
     with pytest.raises(
