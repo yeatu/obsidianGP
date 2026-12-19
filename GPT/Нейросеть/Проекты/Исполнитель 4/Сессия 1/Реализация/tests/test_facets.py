@@ -443,6 +443,39 @@ def test_facet_filter_normalizes_custom_interval_assignment_values() -> None:
     ) == [candidate]
 
 
+def test_facet_filter_does_not_compare_structured_values_for_facet_only_queries() -> None:
+    from collections.abc import Mapping
+
+    class EntityReference(Mapping):
+        def __iter__(self):
+            yield "entity_id"
+            yield "entity_type"
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            return {
+                "entity_id": "entity-123",
+                "entity_type": "person",
+            }[key]
+
+        def __eq__(self, other):
+            raise AssertionError("unrequested structured facet value must not be compared")
+
+    candidate = {
+        "id": "facet-only-entity-reference",
+        "facet_assignments": [
+            assignment(value=EntityReference()),
+        ],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+    ) == [candidate]
+
+
 def test_facet_filter_uses_bounded_snapshot_for_candidate_assignment_lists() -> None:
     candidate_assignment = assignment()
 
