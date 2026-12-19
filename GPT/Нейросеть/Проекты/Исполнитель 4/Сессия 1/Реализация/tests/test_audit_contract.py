@@ -1476,8 +1476,6 @@ def test_audit_report_fixed_envelopes_use_bounded_mapping_snapshots() -> None:
 
 @pytest.mark.parametrize("target", ["report", "profile", "coverage", "snapshot"])
 
-
-@pytest.mark.parametrize("target", ["report", "profile", "coverage", "snapshot"])
 def test_audit_report_rejects_unbounded_fixed_envelope_mappings_before_value_lookup(
     target: str,
 ) -> None:
@@ -1644,8 +1642,6 @@ def test_audit_profile_rejects_oversized_phase_tuple_before_set_construction() -
 
 @pytest.mark.parametrize("entrypoint", ["build", "validate"])
 
-
-@pytest.mark.parametrize("entrypoint", ["build", "validate"])
 def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
     entrypoint: str,
 ) -> None:
