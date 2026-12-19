@@ -1513,3 +1513,106 @@ def test_partial_fallback_does_not_combine_duplicate_heading_paths_across_parent
     # Both terms are individually retrievable, but equal heading text under
     # different parent branches is not evidence that the sections are related.
     assert results(index, "поста температура") == []
+
+
+def test_broad_project_task_status_intent_discovers_open_design_questions(index):
+    source_path = "synthetic/open-questions/project.md"
+    open_questions = [
+        node(
+            "open_policy",
+            source_path,
+            "Нужно ответить, каким образом магическая аристократия может перехватывать сферы влияния. Вариант ещё не выбран.",
+            line=1,
+            heading=["Открытый вопрос", "Политика"],
+        ),
+        node(
+            "open_student_trial",
+            source_path,
+            "Остаётся определить, сохраняются ли после пробуждения приобретённые привычки и навыки. Также не решено, какой объём учебных знаний остаётся доступен.",
+            line=5,
+            heading=["Испытание", "Состояние учеников"],
+        ),
+        node(
+            "open_space_tattoos",
+            source_path,
+            "Нужно продумать, насколько пространственные татуировки доступны в государстве.",
+            line=9,
+            heading=["Пространственная магия", "Доступность"],
+        ),
+        node(
+            "open_ritual_inventory",
+            source_path,
+            "Нужно составить перечень магических и ритуальных объектов Великобритании после реформы. Состав и критерии включения ещё не определены.",
+            line=13,
+            heading=["История", "Объекты Великобритании"],
+        ),
+        node(
+            "open_magic_limits",
+            source_path,
+            "Для нескольких дисциплин предстоит определить возможности и ограничения. Требуют уточнения безопасное воздействие на чужую цель и пределы телекинеза.",
+            line=17,
+            heading=["Система магии", "Открытые ограничения"],
+        ),
+        node(
+            "closed_task_decoy",
+            "synthetic/project-status/completed.md",
+            "Задача выполнена, результат утверждён, текущий статус: завершено.",
+            heading=["Завершённые работы"],
+        ),
+    ]
+    noise = [
+        node(
+            f"ordinary_project_note_{number}",
+            f"synthetic/project-noise/{number}.md",
+            f"Справочная заметка о проекте номер {number}.",
+            heading=["Материалы"],
+        )
+        for number in range(12)
+    ]
+    index.import_nodes([*open_questions, *noise])
+
+    found = results(
+        index,
+        "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+    )
+    found_ids = {item["node_id"] for item in found}
+    expected = {
+        "open_policy",
+        "open_student_trial",
+        "open_space_tattoos",
+        "open_ritual_inventory",
+        "open_magic_limits",
+    }
+    assert expected.issubset(found_ids)
+    assert "closed_task_decoy" not in found_ids
+    assert len(found) <= 20
+    for item in found:
+        if item["node_id"] in expected:
+            assert "open_question_intent_cue" in item["match_reasons"]
+            assert item["relevance"]["tier"] == 6
+
+
+def test_open_question_discovery_channel_is_narrowly_gated_to_task_status_intent(index):
+    index.import_nodes([
+        node(
+            "open_need_note",
+            "synthetic/open-questions/need.md",
+            "Нужно определить условия применения пространственной магии.",
+            heading=["Открытый вопрос"],
+        ),
+    ])
+
+    # Task/project words without status intent do not activate the extra cue scan.
+    task_only = results(index, "Какие задачи проекта перечислены в заметке?")
+    assert all(
+        "open_question_intent_cue" not in item["match_reasons"]
+        for item in task_only
+    )
+
+    # A general request for current status without project-task intent is also
+    # kept on the ordinary lexical channels.
+    status_only = results(index, "Каков текущий статус магической системы?")
+    assert all(
+        "open_question_intent_cue" not in item["match_reasons"]
+        for item in status_only
+    )
