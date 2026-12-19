@@ -737,7 +737,7 @@ def test_scan_node_id_collisions_rejects_line_explosion_before_markdown_parse(
     indexer = ModuleType("sfra_indexer")
     indexer.__path__ = []
     indexer.read_vault_markdown_file = lambda _root, _relative: (
-        "\\n" * (_RUNNER_NAMESPACE["_MAX_MARKDOWN_LINES_PER_DOCUMENT"] + 1)
+        "\n" * (_RUNNER_NAMESPACE["_MAX_MARKDOWN_LINES_PER_DOCUMENT"] + 1)
     )
 
     def unexpected_parse(*_args, **_kwargs):
@@ -764,7 +764,7 @@ def test_scan_node_id_collisions_caps_nodes_in_one_document_before_identity_maps
     source_root = tmp_path / "ГП"
     source_root.mkdir()
     source_file = source_root / "many-nodes.md"
-    source_file.write_text("# bounded\\n", encoding="utf-8")
+    source_file.write_text("# bounded\n", encoding="utf-8")
     node_limit = _RUNNER_NAMESPACE["_MAX_NODES_PER_DOCUMENT"]
     observed = {"yielded": 0}
 
@@ -776,7 +776,7 @@ def test_scan_node_id_collisions_caps_nodes_in_one_document_before_identity_maps
 
     indexer = ModuleType("sfra_indexer")
     indexer.__path__ = []
-    indexer.read_vault_markdown_file = lambda _root, _relative: "# bounded\\n"
+    indexer.read_vault_markdown_file = lambda _root, _relative: "# bounded\n"
     indexer.parse_markdown = lambda _text, _relative: ParsedDocument()
 
     def unexpected_identity(*_args, **_kwargs):
