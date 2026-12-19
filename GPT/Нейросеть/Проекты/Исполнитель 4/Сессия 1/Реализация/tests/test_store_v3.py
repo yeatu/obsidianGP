@@ -2189,3 +2189,53 @@ def test_v3_direct_record_append_rejects_torn_nested_json_container_snapshots(
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+
+@pytest.mark.parametrize("nested_kind", ["mapping", "list"])
+def test_v3_direct_record_append_rejects_late_mutation_of_completed_nested_container(
+    nested_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    nested_mapping = {"value": "before"}
+    nested_list = [{"value": "before"}]
+
+    class MutatingMapping(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            if nested_kind == "mapping":
+                nested_mapping["value"] = "after"
+            else:
+                nested_list.append({"value": "late"})
+            return "triggered"
+
+    metadata = (
+        {"first": nested_mapping, "later": MutatingMapping()}
+        if nested_kind == "mapping"
+        else {"first": nested_list, "later": MutatingMapping()}
+    )
+    record = sample_interaction(content="bounded deep snapshot mutation")
+    record["untrusted_metadata"] = metadata
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match="record (mapping|array) changed"):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id=f"store-v3-late-nested-mutation-{nested_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
