@@ -248,8 +248,18 @@ def _relation_descriptor(
     relation_type = _required_text(relation_type, "relation type", max_length=64)
     if relation_type not in _RELATION_TYPES:
         raise EntityRegistryValidationError("relation type is not in the supported vocabulary")
+    source_entity_id = _required_text(
+        source_entity_id,
+        "relation source entity ID",
+        max_length=68,
+    )
+    target_entity_id = _required_text(
+        target_entity_id,
+        "relation target entity ID",
+        max_length=68,
+    )
     for entity_id in (source_entity_id, target_entity_id):
-        if not isinstance(entity_id, str) or not _ENTITY_ID_RE.fullmatch(entity_id):
+        if not _ENTITY_ID_RE.fullmatch(entity_id):
             raise EntityRegistryValidationError("relation endpoint is not a stable entity ID")
     if source_entity_id == target_entity_id:
         raise EntityRegistryValidationError("self-relations are not supported")
