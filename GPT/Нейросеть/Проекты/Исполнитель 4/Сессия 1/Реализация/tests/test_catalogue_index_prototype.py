@@ -414,6 +414,8 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     membership_height = membership.height
     ordered_nodes_before = set(ordered.created_nodes)
     membership_nodes_before = set(membership.created_nodes)
+    old_ordered_root = ordered.root
+    old_membership_root = membership.root
     next_digest = digest_for(count)
 
     assert index.append(next_digest) is True
@@ -434,6 +436,18 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     assert ordered.page(count, 1) == [(count, next_digest)]
     assert membership.get(next_digest) == next_digest
     assert old_root["record_count"] == count
+
+    # Keep both exact prior roots usable after the new root is published.
+    new_ordered_root = ordered.root
+    new_membership_root = membership.root
+    ordered.root = old_ordered_root
+    membership.root = old_membership_root
+    assert ordered.page(count - 7, 10) == [
+        (number, values[number]) for number in range(count - 7, count)
+    ]
+    assert membership.get(next_digest) is None
+    ordered.root = new_ordered_root
+    membership.root = new_membership_root
 
 
 
