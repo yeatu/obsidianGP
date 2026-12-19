@@ -160,6 +160,19 @@ def _bounded_capture_json(
     """Normalize JSON data and prove its exact canonical size before encoding."""
     if type(maximum_bytes) is not int or maximum_bytes < 1:
         raise CaptureError("capture JSON byte limit must be a positive integer")
+    if _snapshot_guards is not None:
+        # The private batch collector is an exact tuple of two exact lists:
+        # mapping guards and list guards. Do not accept caller subclasses,
+        # since exporting snapshots calls the collector's .extend method.
+        if (
+            type(_snapshot_guards) is not tuple
+            or tuple.__len__(_snapshot_guards) != 2
+            or type(tuple.__getitem__(_snapshot_guards, 0)) is not list
+            or type(tuple.__getitem__(_snapshot_guards, 1)) is not list
+        ):
+            raise CaptureError(
+                "capture snapshot guard collector must be a built-in tuple of built-in lists"
+            )
 
     active: set[int] = set()
     item_count = 0
