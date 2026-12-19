@@ -1504,13 +1504,22 @@ def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
             self.lookups = 0
 
         def __iter__(self):
-            return iter(SUPPORTED_AUDIT_PHASES)
+            # The builder accepts only completed phases; the report validator
+            # requires a complete counter envelope for every supported phase.
+            return iter(
+                ("events",)
+                if entrypoint == "build"
+                else SUPPORTED_AUDIT_PHASES
+            )
 
         def __len__(self):
             raise AssertionError("outer phase-count length must not be trusted")
 
         def __getitem__(self, key):
-            assert key in SUPPORTED_AUDIT_PHASES
+            if entrypoint == "build":
+                assert key == "events"
+            else:
+                assert key in SUPPORTED_AUDIT_PHASES
             self.lookups += 1
             return self.value if key == "events" else None
 
@@ -1576,7 +1585,10 @@ def test_audit_phase_metric_callback_cannot_mutate_outer_phase_envelope(
         ):
             validate_audit_report(report)
 
-    assert outer.lookups == 2 * len(SUPPORTED_AUDIT_PHASES)
+    expected_outer_lookups = (
+        2 if entrypoint == "build" else len(SUPPORTED_AUDIT_PHASES) + 1
+    )
+    assert outer.lookups == expected_outer_lookups
     assert metrics.lookups == 2
 
 
