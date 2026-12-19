@@ -858,6 +858,8 @@ _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
 _MAX_FACET_QUERY_SCALAR_CHARS = 512
 _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS = 512
+# 10**512 is below 2**1701; larger bit lengths cannot fit the decimal digit cap.
+_MAX_FACET_QUERY_INTEGER_BIT_LENGTH = 1_701
 _MAX_FACET_QUERY_CANDIDATE_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
     "assignment_id", "supersedes", "state", "facet_id", "valid_from", "valid_until",
@@ -1279,15 +1281,16 @@ def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
         return str.__str__(value)
     if isinstance(value, int):
         bit_length = int.bit_length(value)
-        decimal_bound = (
-            1 if bit_length == 0
-            else (bit_length * 30103) // 100000 + 1
-        )
-        if int.__lt__(value, 0):
-            decimal_bound += 1
-        if decimal_bound > _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS:
+        if bit_length > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
             raise ValueError(f"{label} exceeds the configured integer digit limit")
-        return int.__int__(value)
+        # At most 1,701 bits can reach this point, so the builtin decimal
+        # conversion is small and safe. Check the exact digit count at the
+        # boundary rather than rejecting valid 512-digit values by estimate.
+        normalized = int.__int__(value)
+        decimal_text = int.__str__(normalized)
+        if len(decimal_text.lstrip("-")) > _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS:
+            raise ValueError(f"{label} exceeds the configured integer digit limit")
+        return normalized
     if isinstance(value, float):
         return float.__float__(value)
     raise ValueError(f"{label} must be a scalar facet value")
