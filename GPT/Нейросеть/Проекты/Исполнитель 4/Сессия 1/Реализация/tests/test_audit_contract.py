@@ -13,6 +13,7 @@ from sfra_memory.audit_contract import (
     AuditSnapshot,
     build_audit_report,
     serialize_audit_report,
+    validate_audit_report,
 )
 
 D1 = "sha256:" + "1" * 64
@@ -775,3 +776,76 @@ def test_snapshot_rejects_str_subclasses_in_identity_and_digest_fields() -> None
     for field, value, message in invalid_values:
         with pytest.raises(AuditContractError, match=message):
             make_snapshot(**{field: _SpoofedEqualityString(value)})
+
+
+class _HostileHashString(str):
+    def __hash__(self):
+        raise AssertionError("caller string hash override must not run")
+
+    def __eq__(self, _other):
+        return True
+
+    def __ne__(self, _other):
+        return False
+
+
+def test_build_audit_report_rejects_string_subclasses_before_phase_and_metric_operations() -> None:
+    with pytest.raises(AuditContractError, match="non-string value"):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=(_HostileHashString("events"),),
+        )
+
+    with pytest.raises(AuditContractError, match="non-string phase key"):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts={_HostileHashString("events"): {"event_count": 1}},
+        )
+
+    with pytest.raises(AuditContractError, match="invalid metric name"):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts={
+                "events": {_HostileHashString("event_count"): 1},
+                "index_reconciliation": {},
+            },
+        )
+
+
+def test_validate_audit_report_rejects_string_subclasses_in_phase_and_metric_fields() -> None:
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+        phase_counts={
+            "events": {"event_count": 1},
+            "index_reconciliation": {},
+        },
+    )
+
+    hostile_completion = dict(report)
+    hostile_completion["completion_status"] = _HostileHashString("complete")
+    with pytest.raises(AuditContractError, match="completion_status is invalid"):
+        validate_audit_report(hostile_completion)
+
+    hostile_phase = dict(report)
+    hostile_phase["phase_coverage"] = dict(report["phase_coverage"])
+    hostile_phase["phase_coverage"]["completed"] = [
+        _HostileHashString("events"),
+        "index_reconciliation",
+    ]
+    with pytest.raises(AuditContractError, match="contains a non-string"):
+        validate_audit_report(hostile_phase)
+
+    hostile_metric = dict(report)
+    hostile_metric["phase_counters"] = dict(report["phase_counters"])
+    hostile_metric["phase_counters"]["events"] = {
+        _HostileHashString("event_count"): 1,
+    }
+    with pytest.raises(AuditContractError, match="invalid metric name"):
+        validate_audit_report(hostile_metric)
