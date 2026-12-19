@@ -2153,3 +2153,31 @@ def test_facet_filter_rejects_missing_or_invalid_assignment_facet_identity(
             [{"facet_id": "subject"}],
             taxonomy=taxonomy(),
         )
+
+
+def test_facet_filter_snapshots_dict_subclass_candidate_keys_before_lookup() -> None:
+    candidate_assignment = assignment(state="confirmed")
+
+    class HostileFieldKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined candidate key equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined candidate key inequality must not run")
+
+    class HostileCandidate(dict):
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined candidate get must not run")
+
+    candidate = HostileCandidate()
+    dict.__setitem__(
+        candidate,
+        HostileFieldKey("facet_assignments"),
+        [candidate_assignment],
+    )
+
+    result = filter_candidates_by_facets([candidate], [])
+    assert len(result) == 1
+    assert result[0] is candidate
