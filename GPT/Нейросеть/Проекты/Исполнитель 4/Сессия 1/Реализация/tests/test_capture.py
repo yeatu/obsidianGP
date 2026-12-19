@@ -1607,3 +1607,42 @@ def test_bounded_capture_json_caps_post_copy_mapping_revalidation_work(
             label="capture mapping growth regression",
             maximum_bytes=4096,
         )
+
+
+
+def test_preview_artifact_batch_snapshots_pairs_during_custom_sequence_iteration() -> None:
+    from collections.abc import Sequence
+
+    payload = b"synthetic sequence batch payload"
+
+    def make_request(request_id: str) -> dict[str, object]:
+        return build_computation_artifact_request(
+            request_id=request_id,
+            artifact_kind="other",
+            source_binding=_source_binding(),
+            producer={"component": "fixture", "version": "1.0.0"},
+            payload_bytes=payload,
+            media_type="application/octet-stream",
+        )
+
+    first_pair = [make_request("sequence-first-original"), payload]
+    second_pair = (make_request("sequence-second"), payload)
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return first_pair
+            if index == 1:
+                return second_pair
+            raise IndexError
+
+        def __iter__(self):
+            yield first_pair
+            first_pair[0] = make_request("sequence-first-replacement")
+            yield second_pair
+
+    with pytest.raises(CaptureError, match="artifact batch item changed during preview"):
+        preview_computation_artifact_batch(MutatingSequence())
