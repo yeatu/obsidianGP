@@ -261,6 +261,11 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
         end = synthetic_probe.find(chr(10) + "      - name:", start + len(marker))
         return synthetic_probe[start:] if end < 0 else synthetic_probe[start:end]
 
+    synthetic_test_sparse = synthetic_probe.split(
+        "- name: Check out only SFRA runtime packages",
+        maxsplit=1,
+    )[1].split("sparse-checkout-cone-mode:", maxsplit=1)[0]
+    assert ".github/constraints" in synthetic_test_sparse
     synthetic_test_install = synthetic_step("Install the isolated SFRA runtime and test dependencies")
     synthetic_issue_install = synthetic_step("Install the isolated SFRA runtime")
     constraint_env = (
