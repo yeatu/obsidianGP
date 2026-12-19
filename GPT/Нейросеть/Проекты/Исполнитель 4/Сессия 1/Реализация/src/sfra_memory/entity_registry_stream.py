@@ -68,26 +68,25 @@ class EntityRegistryStreamAudit:
             raise EntityRegistryStreamAuditError(
                 "cannot append Entity Registry records after final validation"
             )
-        try:
-            if isinstance(record, dict):
-                record_kind_hint = dict.get(record, "record_kind")
-            elif isinstance(record, Mapping):
-                record_kind_hint = record["record_kind"]
-            else:
-                raise TypeError("knowledge record must be a mapping")
-        except Exception:
+        if isinstance(record, dict):
+            # Parsed V1 EventLedger records are builtin dictionaries. Their
+            # stored kind can be checked without invoking caller overrides, so
+            # unrelated Knowledge payloads retain the streaming fast-skip path.
+            record_kind_hint = dict.get(record, "record_kind")
+            if not isinstance(record_kind_hint, str):
+                return
+            record_kind_hint = str.__str__(record_kind_hint)
+            if record_kind_hint not in {"entity", "relation"}:
+                return
+        elif not isinstance(record, Mapping):
             raise EntityRegistryStreamAuditError(
                 "knowledge record kind could not be read safely"
-            ) from None
-        if not isinstance(record_kind_hint, str):
-            return
-        record_kind_hint = str.__str__(record_kind_hint)
-        if record_kind_hint not in {"entity", "relation"}:
-            return
+            )
+
         try:
-            # Snapshot before retaining any metadata. The validators also
-            # validate this builtin copy, but this prevents later reads from
-            # returning to a caller-owned Mapping after validation.
+            # Custom Mappings are snapshotted before dispatch. Do not trust a
+            # preliminary __getitem__ result to decide whether the record can
+            # be skipped; the normalized builtin object is the sole authority.
             record, _ = _snapshot_registry_record(
                 record,
                 label="Entity Registry stream knowledge record",
