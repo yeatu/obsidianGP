@@ -414,9 +414,34 @@ def build_audit_report(
         completed_phases, (str, bytes, bytearray)
     ):
         raise AuditContractError("completed_phases must be an ordered sequence")
-    completed = tuple(completed_phases)
-    if any(type(phase) is not str for phase in completed):
-        raise AuditContractError("completed_phases contains a non-string value")
+    completed_items: list[str] = []
+    try:
+        iterator = iter(completed_phases)
+        # A completed prefix can never contain more phases than the profile.
+        # Read at most one extra item to prove the caller did not overrun it.
+        for index in range(len(profile.required_phases) + 1):
+            try:
+                phase = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise AuditContractError(
+                    "completed_phases could not be enumerated safely"
+                ) from None
+            if index >= len(profile.required_phases):
+                raise AuditContractError(
+                    "completed_phases exceeds the audit profile phase limit"
+                )
+            if type(phase) is not str:
+                raise AuditContractError("completed_phases contains a non-string value")
+            completed_items.append(phase)
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            "completed_phases could not be enumerated safely"
+        ) from None
+    completed = tuple(completed_items)
     if len(set(completed)) != len(completed):
         raise AuditContractError("completed_phases contains duplicate phases")
     if any(phase not in profile.required_phases for phase in completed):
@@ -430,8 +455,33 @@ def build_audit_report(
         phase_counts = {}
     if not isinstance(phase_counts, Mapping):
         raise AuditContractError("phase_counts must be a mapping")
-    if any(phase not in completed for phase in phase_counts):
-        raise AuditContractError("phase_counts may contain completed phases only")
+    phase_count_keys = 0
+    try:
+        iterator = iter(phase_counts)
+        while True:
+            try:
+                phase = next(iterator)
+            except StopIteration:
+                break
+            phase_count_keys += 1
+            if phase_count_keys > len(completed):
+                raise AuditContractError(
+                    "phase_counts exceeds the completed phase count"
+                )
+            if type(phase) is not str:
+                raise AuditContractError(
+                    "phase_counts contains a non-string phase key"
+                )
+            if phase not in completed:
+                raise AuditContractError(
+                    "phase_counts may contain completed phases only"
+                )
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            "phase_counts could not be enumerated safely"
+        ) from None
 
     normalized_counts: dict[str, dict[str, int]] = {}
     for phase in completed:
@@ -536,7 +586,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     ):
         raise AuditContractError("report audit_profile supported_phases are unsupported")
     profile_phases = profile_payload.get("required_phases")
-    if not isinstance(profile_phases, list):
+    if type(profile_phases) is not list:
         raise AuditContractError("report audit_profile required_phases must be an array")
     try:
         report_profile = AuditProfile(
@@ -575,7 +625,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         raise AuditContractError("report phase_coverage fields are invalid")
 
     def phase_list(value: object, label: str) -> tuple[str, ...]:
-        if not isinstance(value, list):
+        if type(value) is not list:
             raise AuditContractError(f"report phase_coverage.{label} must be an array")
         phases = tuple(value)
         if any(type(phase) is not str for phase in phases):
