@@ -2163,6 +2163,28 @@ def test_facet_filter_rejects_missing_or_invalid_assignment_facet_identity(
         )
 
 
+@pytest.mark.parametrize("bad_version", [0, -1, True])
+def test_facet_filter_rejects_non_positive_or_non_integer_assignment_taxonomy_version(
+    bad_version,
+) -> None:
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["taxonomy"]["version"] = bad_version
+    candidate = {
+        "id": "invalid-assignment-taxonomy-version",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\].taxonomy.version must be a positive integer",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject"}],
+            taxonomy=taxonomy(),
+        )
+
+
 def test_facet_filter_snapshots_dict_subclass_candidate_keys_before_lookup() -> None:
     candidate_assignment = assignment(state="confirmed")
 
