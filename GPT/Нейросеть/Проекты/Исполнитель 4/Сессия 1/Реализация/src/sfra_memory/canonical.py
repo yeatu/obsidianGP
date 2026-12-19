@@ -9,27 +9,75 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 
+MAX_CANONICAL_JSON_DEPTH = 128
+MAX_CANONICAL_JSON_ITEMS = 1_000_000
+
+
 class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
 def _check_unicode(value: Any, path: str = "$") -> None:
-    if isinstance(value, str):
-        if value != unicodedata.normalize("NFC", value):
-            raise CanonicalizationError(f"{path} must use Unicode NFC normalization")
-        if any(unicodedata.category(char) == "Cs" for char in value):
-            raise CanonicalizationError(f"{path} contains an unpaired surrogate")
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise CanonicalizationError(f"{path} has a non-string object key")
-            _check_unicode(key, f"{path}.<key>")
-            _check_unicode(item, f"{path}.{key}")
-        return
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
-        for index, item in enumerate(value):
-            _check_unicode(item, f"{path}[{index}]")
+    """Validate JSON text iteratively under explicit depth and item ceilings."""
+    pending: list[tuple[str, Any, str, int]] = [("value", value, path, 0)]
+    visited = 0
+
+    while pending:
+        kind, current, current_path, depth = pending.pop()
+        if kind == "mapping":
+            try:
+                key, item = next(current)
+            except StopIteration:
+                continue
+            pending.append(("mapping", current, current_path, depth))
+            if type(key) is not str:
+                raise CanonicalizationError(
+                    f"{current_path} has a non-built-in-string object key"
+                )
+            pending.append(("value", item, f"{current_path}.{key}", depth + 1))
+            pending.append(("value", key, f"{current_path}.<key>", depth + 1))
+            continue
+        if kind == "sequence":
+            try:
+                index, item = next(current)
+            except StopIteration:
+                continue
+            pending.append(("sequence", current, current_path, depth))
+            pending.append(("value", item, f"{current_path}[{index}]", depth + 1))
+            continue
+
+        visited += 1
+        if visited > MAX_CANONICAL_JSON_ITEMS:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON item limit"
+            )
+        if depth > MAX_CANONICAL_JSON_DEPTH:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON nesting depth"
+            )
+
+        if isinstance(current, str):
+            if type(current) is not str:
+                raise CanonicalizationError(
+                    f"{current_path} must be a built-in string"
+                )
+            if current != unicodedata.normalize("NFC", current):
+                raise CanonicalizationError(
+                    f"{current_path} must use Unicode NFC normalization"
+                )
+            if any(unicodedata.category(char) == "Cs" for char in current):
+                raise CanonicalizationError(
+                    f"{current_path} contains an unpaired surrogate"
+                )
+            continue
+        if isinstance(current, Mapping):
+            pending.append(("mapping", iter(current.items()), current_path, depth))
+            continue
+        if isinstance(current, Sequence) and not isinstance(
+            current, (bytes, bytearray, str)
+        ):
+            pending.append(("sequence", iter(enumerate(current)), current_path, depth))
+
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -43,7 +91,7 @@ def canonical_json_bytes(value: Any) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
 
 
@@ -55,7 +103,7 @@ def content_digest(payload: bytes) -> str:
 
 def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
     """Hash record content without its self-referential logical ID field."""
-    if not isinstance(id_field, str) or not id_field:
+    if type(id_field) is not str or not id_field:
         raise ValueError("id_field must be a non-empty string")
     unsigned = {key: value for key, value in record.items() if key != id_field}
     return content_digest(canonical_json_bytes(unsigned))
