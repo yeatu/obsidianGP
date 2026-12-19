@@ -1630,7 +1630,7 @@ def test_open_question_candidate_discovery_is_bounded_before_result_projection(i
     ]
 
 
-@pytest.mark.parametrize("separator", [" ", "  ", "\\t", "\\n", "\\u00a0"])
+@pytest.mark.parametrize("separator", [" ", "  ", "\t", "\n", "\u00a0"])
 def test_project_task_status_intent_rejects_negated_requirement_cues_across_whitespace(index, separator):
     index.import_nodes([
         node(
@@ -1653,7 +1653,7 @@ def test_project_task_status_intent_keeps_later_positive_cue_after_negated_phras
         node(
             "negative_then_positive_open_question",
             "synthetic/open-questions/negative-then-positive.md",
-            "Не\\nнужно продумывать общий механизм. Нужно определить отдельный параметр.",
+            "Не\nнужно продумывать общий механизм. Нужно определить отдельный параметр.",
         )
     ])
 
