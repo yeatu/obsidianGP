@@ -2840,3 +2840,43 @@ def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callbac
         filter_candidates_by_facets([], [], include_descendants=HostileFlag())
 
 
+@pytest.mark.parametrize("nested_field", ["taxonomy", "value"])
+def test_effective_facet_assignments_rejects_nested_builtin_mapping_mutation_by_sequence_iterator(
+    nested_field: str,
+) -> None:
+    from collections.abc import Sequence
+
+    first = assignment()
+    if nested_field == "taxonomy":
+        nested = first["taxonomy"]
+    else:
+        nested = {
+            "start": "2026-12-01T00:00:00Z",
+            "end": "2026-12-10T00:00:00Z",
+        }
+        first["value"] = nested
+
+    second = assignment(state="proposed")
+
+    class MutatingSequence(Sequence):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, index: int):
+            if index == 0:
+                return first
+            if index == 1:
+                # The next Sequence item changes a nested builtin Mapping in
+                # the first yielded assignment before normalization starts.
+                nested["version" if nested_field == "taxonomy" else "start"] = (
+                    2 if nested_field == "taxonomy" else "2026-12-02T00:00:00Z"
+                )
+                return second
+            raise IndexError
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\\\[0\\\\] mapping changed during snapshot",
+    ):
+        effective_facet_assignments(MutatingSequence())
+
