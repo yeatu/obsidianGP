@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -175,3 +176,28 @@ def test_plan_validates_bounded_tree_in_deterministic_path_order(tmp_path, monke
     monkeypatch.setattr(type(root), "rglob", reverse_tree_entries)
     with pytest.raises(InboxPlanError, match="unexpected directory"):
         build_inbox_plan(root)
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="Python does not expose the integer-string conversion limit",
+)
+def test_rejection_oversized_integer_json_token_is_normalized(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    raw = path.read_text(encoding="utf-8")
+    oversized_integer = "9" * 700
+    raw = raw.replace(
+        '"request_id": "bad",',
+        '"oversized": ' + oversized_integer + ', "request_id": "bad",',
+    )
+    path.write_text(raw, encoding="utf-8")
+    assert path.stat().st_size <= 4096
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        with pytest.raises(InboxPlanError, match="JSON decoding limits"):
+            build_inbox_plan(root)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
