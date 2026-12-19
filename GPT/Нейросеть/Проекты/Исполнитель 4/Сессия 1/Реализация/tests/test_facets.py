@@ -404,6 +404,115 @@ def test_facet_filter_uses_bounded_snapshot_for_candidate_assignment_lists() -> 
         )
 
 
+def test_facet_filter_normalizes_numeric_assignment_values_before_comparison() -> None:
+    class HostileInteger(int):
+        def __eq__(self, other):
+            raise AssertionError("assignment integer equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("assignment integer inequality must not run")
+
+    class HostileFloat(float):
+        def __eq__(self, other):
+            raise AssertionError("assignment float equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("assignment float inequality must not run")
+
+    integer_candidate = {
+        "id": "normalized-integer-value",
+        "facet_assignments": [
+            assignment(value=HostileInteger(7)),
+        ],
+    }
+    float_candidate = {
+        "id": "normalized-float-value",
+        "facet_assignments": [
+            assignment(value=HostileFloat(7.5)),
+        ],
+    }
+
+    assert filter_candidates_by_facets(
+        [integer_candidate],
+        [{"facet_id": "subject", "value": 7}],
+    ) == [integer_candidate]
+    assert filter_candidates_by_facets(
+        [float_candidate],
+        [{"facet_id": "subject", "value": 7.5}],
+    ) == [float_candidate]
+
+
+def test_facet_filter_normalizes_custom_interval_assignment_values() -> None:
+    from collections.abc import Mapping
+
+    class HostileInterval(Mapping):
+        def __iter__(self):
+            yield "start"
+            yield "end"
+
+        def __len__(self):
+            raise AssertionError("caller-defined interval length must not run")
+
+        def __getitem__(self, key):
+            return {
+                "start": "2026-12-01T00:00:00Z",
+                "end": "2026-12-10T00:00:00Z",
+            }[key]
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined interval equality must not run")
+
+    candidate = {
+        "id": "normalized-interval-value",
+        "facet_assignments": [
+            assignment(value=HostileInterval()),
+        ],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{
+            "facet_id": "subject",
+            "value": {
+                "start": "2026-12-01T00:00:00Z",
+                "end": "2026-12-10T00:00:00Z",
+            },
+        }],
+    ) == [candidate]
+
+
+def test_facet_filter_does_not_compare_structured_values_for_facet_only_queries() -> None:
+    from collections.abc import Mapping
+
+    class EntityReference(Mapping):
+        def __iter__(self):
+            yield "entity_id"
+            yield "entity_type"
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            return {
+                "entity_id": "entity-123",
+                "entity_type": "person",
+            }[key]
+
+        def __eq__(self, other):
+            raise AssertionError("unrequested structured facet value must not be compared")
+
+    candidate = {
+        "id": "facet-only-entity-reference",
+        "facet_assignments": [
+            assignment(value=EntityReference()),
+        ],
+    }
+
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject"}],
+    ) == [candidate]
+
+
 def test_facet_filter_rejects_malformed_and_unbounded_control_inputs(monkeypatch) -> None:
     import sfra_memory.facet_engine as facet_engine
 
