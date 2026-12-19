@@ -180,7 +180,20 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     rejection_paths: dict[str, Path] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
     tree_entries: list[Path] = []
-    for path in root.rglob("*"):
+    try:
+        tree_iterator = iter(root.rglob("*"))
+    except OSError:
+        raise InboxPlanError("inbox tree could not be enumerated safely") from None
+    while True:
+        try:
+            path = next(tree_iterator)
+        except StopIteration:
+            break
+        except OSError:
+            # Directory traversal is lazy. Normalize failures raised after
+            # earlier entries have already been observed; do not sort or
+            # publish a partial inbox plan.
+            raise InboxPlanError("inbox tree could not be enumerated safely") from None
         if len(tree_entries) >= _MAX_INBOX_TREE_ENTRIES:
             raise InboxPlanError(
                 "inbox tree entry count exceeds the bounded per-run limit of "

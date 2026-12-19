@@ -242,3 +242,24 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     assert read_sizes
     assert max(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
     assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+
+
+def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
+    root = _make_root(tmp_path, ["one"])
+    expected_entry = root / "requests" / "one.json"
+    original_rglob = type(root).rglob
+
+    def failing_tree_scan(self, pattern):
+        if self == root and pattern == "*":
+            yield expected_entry
+            raise PermissionError("private filesystem path")
+        yield from original_rglob(self, pattern)
+
+    monkeypatch.setattr(type(root), "rglob", failing_tree_scan)
+    with pytest.raises(
+        InboxPlanError,
+        match="inbox tree could not be enumerated safely",
+    ) as exc:
+        build_inbox_plan(root)
+
+    assert "private filesystem path" not in str(exc.value)
