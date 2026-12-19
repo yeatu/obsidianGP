@@ -1208,6 +1208,7 @@ def test_historical_tree_walk_checks_cached_subtree_height_in_each_retained_root
 ) -> None:
     first = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
     shared_leaf = first._store_leaf([(0, "sha256:" + "0" * 64)])
+    shared_leaf_raw = first.nodes[shared_leaf.sha256]
     first_other_leaf = first._store_leaf([(1, "sha256:" + "1" * 64)])
     first.root = first._store_internal([shared_leaf, first_other_leaf])
 
@@ -1220,7 +1221,7 @@ def test_historical_tree_walk_checks_cached_subtree_height_in_each_retained_root
         )
 
         second = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
-        second.nodes[shared_leaf.sha256] = first.nodes[shared_leaf.sha256]
+        second.nodes[shared_leaf.sha256] = shared_leaf_raw
         second.refs[shared_leaf.sha256] = shared_leaf
         deeper_branch = second._store_internal([
             second._store_leaf([(1, "sha256:" + "1" * 64)]),
