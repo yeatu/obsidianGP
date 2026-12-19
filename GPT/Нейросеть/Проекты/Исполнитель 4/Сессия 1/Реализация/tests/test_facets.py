@@ -3917,3 +3917,55 @@ def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions
     ]
     assert v3_source["status"] == "retired"
     assert v1_source["facets"][0]["definition"] == "tampered after snapshot"
+
+
+def test_query_taxonomy_rejects_custom_mapping_mutation_during_projection() -> None:
+    from collections.abc import Mapping
+
+    backing = taxonomy()
+    changed = False
+
+    class MutatingTaxonomy(Mapping):
+        def __iter__(self):
+            return iter(backing)
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            nonlocal changed
+            value = backing[key]
+            if key == "facets" and not changed:
+                # The query has already snapshotted taxonomy_id and version.
+                # A later facet lookup must not silently change that earlier
+                # part of the same caller-owned Mapping snapshot.
+                backing["taxonomy_id"] = "mutated-after-identity-read"
+                changed = True
+            return value
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping.get must not run")
+
+    candidate = {
+        "id": "mutating-query-taxonomy",
+        "facet_assignments": [
+            assignment(
+                state="confirmed",
+                facet_id="subject.person",
+                value="wizard",
+            ),
+        ],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="taxonomy Mapping changed during query snapshot",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": "wizard"}],
+            taxonomy=MutatingTaxonomy(),
+            include_descendants=True,
+        )
+
+    assert changed is True
