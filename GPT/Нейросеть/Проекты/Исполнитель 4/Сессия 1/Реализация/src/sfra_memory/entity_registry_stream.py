@@ -1,8 +1,9 @@
-"""Bounded Entity Registry integrity checks for candidate v2 streaming audits.
+"""Bounded Entity Registry metadata accumulator shared by V1 and V2 audits.
 
 Only the identity/revision/link metadata needed to validate the registry is
 retained. Descriptive knowledge text and complete record objects are discarded
-after their per-record validators have run.
+after their per-record validators have run. The same bounded collector is used
+by the authoritative V1 MemoryAuditor and the candidate V2 EventLedger audit.
 """
 from __future__ import annotations
 
