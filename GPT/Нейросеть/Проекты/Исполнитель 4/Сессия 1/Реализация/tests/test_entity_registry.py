@@ -1521,3 +1521,35 @@ def test_registry_record_sequence_aggregate_item_budget_counts_repeated_builtin_
             [shared_record, shared_record],
             label="synthetic repeated graph aggregate budget",
         )
+
+
+def test_registry_record_sequence_preflights_first_record_graph_before_later_callback() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    nested = {"state": "original"}
+
+    class MutatingLaterRecord(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "captured"
+
+    records = [
+        {"nested": nested},
+        MutatingLaterRecord(),
+    ]
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="mapping changed during normalization",
+    ):
+        entity_module._snapshot_registry_record_sequence(
+            records,
+            label="synthetic nested registry sequence",
+        )
