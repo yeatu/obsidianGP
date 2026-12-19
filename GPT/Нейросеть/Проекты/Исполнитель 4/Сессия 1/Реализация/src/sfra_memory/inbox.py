@@ -21,6 +21,7 @@ _ALLOWED_REASON_CODES = frozenset({
     "owner_cancelled",
 })
 _MAX_REJECTION_BYTES = 4096
+_MAX_INBOX_TREE_ENTRIES = 10_000
 
 
 class InboxPlanError(ValueError):
@@ -122,7 +123,14 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     requests: dict[str, str] = {}
     rejection_paths: dict[str, Path] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
-    for path in sorted(root.rglob("*")):
+    entries_seen = 0
+    for path in root.rglob("*"):
+        entries_seen += 1
+        if entries_seen > _MAX_INBOX_TREE_ENTRIES:
+            raise InboxPlanError(
+                "inbox tree entry count exceeds the bounded per-run limit of "
+                f"{_MAX_INBOX_TREE_ENTRIES}"
+            )
         relative = path.relative_to(root).as_posix()
         if path.is_symlink():
             raise InboxPlanError("inbox tree contains a symlink")
