@@ -2206,7 +2206,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     except Exception:
                         raise ValueError(f"{label} mapping could not be enumerated safely") from None
                     charge_item(label)
-                    if len(keys) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                    if len(seen) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
                         raise ValueError(f"{label} exceeds the configured field-count limit")
                     if not isinstance(key, str) or str.__len__(key) > 128:
                         raise ValueError(f"{label} contains an invalid mapping key")
