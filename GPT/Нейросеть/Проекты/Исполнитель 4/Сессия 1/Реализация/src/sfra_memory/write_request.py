@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,6 +16,8 @@ from .store import AppendResult, MemoryStore
 
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+_MAX_SENSITIVE_SCAN_DEPTH = 64
+_MAX_SENSITIVE_SCAN_ITEMS = 100_000
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PAYLOAD_PATH_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
 
@@ -50,17 +54,37 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _scan_sensitive_value(value: Any) -> None:
-    """Reject credential fields and high-confidence credential material."""
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
-                raise MemoryWriteRequestError("record contains a credential-like field")
-            _scan_sensitive_value(child)
-    elif isinstance(value, list):
-        for child in value:
-            _scan_sensitive_value(child)
-    elif isinstance(value, str) and _SECRET_TEXT_RE.search(value):
-        raise MemoryWriteRequestError("record contains high-confidence credential material")
+    """Reject credential material with a bounded, non-recursive JSON walk."""
+    pending: list[tuple[Any, int]] = [(value, 0)]
+    visited = 0
+    while pending:
+        current, depth = pending.pop()
+        visited += 1
+        if visited > _MAX_SENSITIVE_SCAN_ITEMS:
+            raise MemoryWriteRequestError(
+                "record exceeds the configured sensitive-data scan item limit"
+            )
+        if depth > _MAX_SENSITIVE_SCAN_DEPTH:
+            raise MemoryWriteRequestError(
+                "record exceeds the configured sensitive-data scan depth limit"
+            )
+        if isinstance(current, Mapping):
+            if len(current) > _MAX_SENSITIVE_SCAN_ITEMS - visited - len(pending):
+                raise MemoryWriteRequestError(
+                    "record exceeds the configured sensitive-data scan item limit"
+                )
+            for key, child in current.items():
+                if isinstance(key, str) and _CREDENTIAL_KEY_RE.search(key):
+                    raise MemoryWriteRequestError("record contains a credential-like field")
+                pending.append((child, depth + 1))
+        elif isinstance(current, list):
+            if len(current) > _MAX_SENSITIVE_SCAN_ITEMS - visited - len(pending):
+                raise MemoryWriteRequestError(
+                    "record exceeds the configured sensitive-data scan item limit"
+                )
+            pending.extend((child, depth + 1) for child in current)
+        elif isinstance(current, str) and _SECRET_TEXT_RE.search(current):
+            raise MemoryWriteRequestError("record contains high-confidence credential material")
 
 
 def _scan_sensitive_bytes(payload: bytes) -> None:
@@ -95,10 +119,53 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
     if not resolved.is_file():
         raise MemoryWriteRequestError("inbox input is not a regular file")
-    size = resolved.stat().st_size
-    if size <= 0 or size > max_bytes:
-        raise MemoryWriteRequestError("inbox input size is outside the configured limit")
-    return resolved.read_bytes()
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        descriptor = os.open(resolved, flags)
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be opened safely") from None
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise MemoryWriteRequestError("inbox input is not a regular file")
+        if before.st_size <= 0 or before.st_size > max_bytes:
+            raise MemoryWriteRequestError("inbox input size is outside the configured limit")
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while total_bytes <= max_bytes:
+            requested = min(64 * 1024, max_bytes + 1 - total_bytes)
+            chunk = os.read(descriptor, requested)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise MemoryWriteRequestError(
+                    "inbox input size is outside the configured limit"
+                )
+
+        after = os.fstat(descriptor)
+        if (
+            total_bytes <= 0
+            or total_bytes != after.st_size
+            or before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
+            raise MemoryWriteRequestError("inbox input changed while it was being read")
+        return b"".join(chunks)
+    except OSError:
+        raise MemoryWriteRequestError("inbox input could not be read safely") from None
+    finally:
+        os.close(descriptor)
 
 
 def _schema() -> dict[str, Any]:
@@ -123,6 +190,10 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
         raise
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise MemoryWriteRequestError(f"{label} is not valid UTF-8 JSON") from None
+    except (RecursionError, ValueError):
+        raise MemoryWriteRequestError(
+            f"{label} exceeds the configured JSON decoding limits"
+        ) from None
     if not isinstance(value, dict):
         raise MemoryWriteRequestError(f"{label} must contain a JSON object")
     return value
@@ -170,7 +241,7 @@ def process_write_request(
             _schema(),
             format_checker=FormatChecker(),
         ).validate(request)
-    except ValidationError:
+    except (ValidationError, RecursionError):
         raise MemoryWriteRequestError("write request does not match the v1 contract") from None
 
     try:
@@ -258,8 +329,13 @@ def process_write_request(
             if payload_ref.get("media_type") != expected_media:
                 raise MemoryWriteRequestError("interaction transcript media type is invalid")
             try:
-                entries = json.loads(payload.decode("utf-8", errors="strict"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                entries = json.loads(
+                    payload.decode("utf-8", errors="strict"),
+                    object_pairs_hook=_reject_duplicate_pairs,
+                )
+            except MemoryWriteRequestError:
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
                 raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
                 raise MemoryWriteRequestError("interaction transcript payload must be an array of entry objects")
