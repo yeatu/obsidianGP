@@ -822,6 +822,9 @@ def _snapshot_report_phase_counters(
         ) from None
 
     normalized: dict[str, dict[str, int] | None] = {}
+    builtin_metric_snapshots: list[
+        tuple[dict[str, int], dict[str, int]]
+    ] = []
     completed_set = set(completed)
     for phase in SUPPORTED_AUDIT_PHASES:
         values = raw_values[phase]
@@ -839,7 +842,28 @@ def _snapshot_report_phase_counters(
         normalized[phase] = _snapshot_phase_metric_mapping(
             values,
             phase=f"report phase_counters.{phase}",
+            _builtin_snapshots=builtin_metric_snapshots,
         )
+
+    # A custom Mapping in a later report phase can mutate a builtin metric dict
+    # already copied for an earlier phase. Revalidate every builtin source map
+    # after the full phase-counter envelope has been normalized.
+    for original, expected_values in builtin_metric_snapshots:
+        if dict.__len__(original) != len(expected_values):
+            raise AuditContractError(
+                "report phase metric mapping changed during snapshot"
+            )
+        for metric, expected_value in expected_values.items():
+            try:
+                current = dict.__getitem__(original, metric)
+            except Exception:
+                raise AuditContractError(
+                    "report phase metric mapping changed during snapshot"
+                ) from None
+            if type(current) is not int or current != expected_value:
+                raise AuditContractError(
+                    "report phase metric mapping changed during snapshot"
+                )
     return normalized
 
 
