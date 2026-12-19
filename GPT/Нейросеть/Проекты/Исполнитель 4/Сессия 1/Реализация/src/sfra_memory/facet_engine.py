@@ -135,9 +135,123 @@ def _assignment_is_valid_at(
     )
 
 
+_MAX_FACET_TAXONOMY_MAPPING_FIELDS = 64
+_MAX_FACET_TAXONOMY_FACETS = 5_000
+_MAX_FACET_TAXONOMY_VALUES = 5_000
+_MAX_FACET_TAXONOMY_APPLIES_TO = 128
+_MAX_FACET_TAXONOMY_ID_CHARS = 512
+_MAX_FACET_TAXONOMY_FACET_ID_CHARS = 128
+_MAX_FACET_TAXONOMY_LABEL_CHARS = 512
+_MAX_FACET_TAXONOMY_DEFINITION_CHARS = 8_192
+_MAX_FACET_TAXONOMY_SCOPE_CHARS = 128
+
+
+def _snapshot_taxonomy_mapping(
+    value: Any,
+    *,
+    label: str,
+    allowed_keys: frozenset[str],
+) -> dict[str, Any]:
+    """Read only the fields used by taxonomy validation into builtin storage."""
+    if not isinstance(value, Mapping):
+        raise FacetValidationError(f"{label} must be an object")
+    is_builtin_dict = isinstance(value, dict)
+    try:
+        iterator = iter(dict.items(value) if is_builtin_dict else value)
+    except Exception:
+        raise FacetValidationError(f"{label} could not be enumerated safely") from None
+
+    copied: dict[str, Any] = {}
+    item_count = 0
+    while True:
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise FacetValidationError(f"{label} could not be enumerated safely") from None
+        item_count += 1
+        if item_count > _MAX_FACET_TAXONOMY_MAPPING_FIELDS:
+            raise FacetValidationError(f"{label} exceeds the configured field-count limit")
+        if is_builtin_dict:
+            key, item_value = entry
+        else:
+            key, item_value = entry, None
+        if not isinstance(key, str):
+            # Unknown non-string fields have never participated in taxonomy
+            # validation. They are intentionally ignored rather than hashed.
+            continue
+        if str.__len__(key) > _MAX_FACET_TAXONOMY_FACET_ID_CHARS:
+            raise FacetValidationError(f"{label} contains an oversized field name")
+        canonical_key = str.__str__(key)
+        if canonical_key not in allowed_keys:
+            continue
+        if canonical_key in copied:
+            raise FacetValidationError(f"{label} contains duplicate canonical fields")
+        if not is_builtin_dict:
+            try:
+                # The Mapping contract is keyed by the normalized field name.
+                # Never call the custom .get() or use a caller-owned str subclass.
+                item_value = value[canonical_key]
+            except Exception:
+                raise FacetValidationError(
+                    f"{label} field lookup failed safely"
+                ) from None
+        copied[canonical_key] = item_value
+    return copied
+
+
+def _snapshot_taxonomy_array(value: Any, *, label: str, maximum_items: int) -> Any:
+    """Copy a taxonomy array through builtin list storage before nested callbacks."""
+    if not isinstance(value, list):
+        return value
+    size = list.__len__(value)
+    if size > maximum_items:
+        raise FacetValidationError(f"{label} exceeds the configured item-count limit")
+    try:
+        return [list.__getitem__(value, index) for index in range(size)]
+    except Exception:
+        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
+
+
+def _normalize_taxonomy_text(value: Any, *, label: str, maximum_chars: int) -> Any:
+    """Remove caller string-subclass hooks before taxonomy comparisons or hashing."""
+    if not isinstance(value, str):
+        return value
+    if str.__len__(value) > maximum_chars:
+        raise FacetValidationError(f"{label} exceeds the configured length limit")
+    return str.__str__(value)
+
+
 def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
-    """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies."""
-    taxonomy = _mapping(taxonomy, "taxonomy")
+    """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies.
+
+    The validator consumes a bounded builtin snapshot of every field it reads.
+    This prevents custom Mapping.get() implementations and str-subclass equality
+    or hash hooks from changing the meaning of protocol validation.
+    """
+    taxonomy = _snapshot_taxonomy_mapping(
+        taxonomy,
+        label="taxonomy",
+        allowed_keys=frozenset({
+            "format", "schema_version", "taxonomy_id", "version", "status", "facets",
+        }),
+    )
+    taxonomy["format"] = _normalize_taxonomy_text(
+        taxonomy.get("format"),
+        label="taxonomy format",
+        maximum_chars=64,
+    )
+    taxonomy["taxonomy_id"] = _normalize_taxonomy_text(
+        taxonomy.get("taxonomy_id"),
+        label="taxonomy_id",
+        maximum_chars=_MAX_FACET_TAXONOMY_ID_CHARS,
+    )
+    taxonomy["status"] = _normalize_taxonomy_text(
+        taxonomy.get("status"),
+        label="taxonomy status",
+        maximum_chars=32,
+    )
     if (
         taxonomy.get("format") != "sfra.facet-taxonomy.v1"
         or type(taxonomy.get("schema_version")) is not int
@@ -152,74 +266,161 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
     if not isinstance(status, str) or status not in {"draft", "review", "active", "retired"}:
         raise FacetValidationError("taxonomy status is invalid")
 
-    raw_facets = taxonomy.get("facets")
+    raw_facets = _snapshot_taxonomy_array(
+        taxonomy.get("facets"),
+        label="taxonomy facets",
+        maximum_items=_MAX_FACET_TAXONOMY_FACETS,
+    )
     if not isinstance(raw_facets, list) or not raw_facets:
         raise FacetValidationError("taxonomy facets must be a non-empty array")
     facets: dict[str, Mapping[str, Any]] = {}
+    facet_parents: dict[str, str | None] = {}
     global_values: set[str] = set()
+    total_values = 0
     for index, raw in enumerate(raw_facets):
-        facet = _mapping(raw, f"facets[{index}]")
-        facet_id = facet.get("facet_id")
+        facet = _snapshot_taxonomy_mapping(
+            raw,
+            label=f"facets[{index}]",
+            allowed_keys=frozenset({
+                "facet_id", "parent_id", "label", "definition", "kind",
+                "value_type", "cardinality", "applies_to", "values",
+            }),
+        )
+        facet_id = _normalize_taxonomy_text(
+            facet.get("facet_id"),
+            label=f"facets[{index}].facet_id",
+            maximum_chars=_MAX_FACET_TAXONOMY_FACET_ID_CHARS,
+        )
         if not isinstance(facet_id, str) or not facet_id or facet_id in facets:
             raise FacetValidationError("facet IDs must be non-empty and unique")
         facets[facet_id] = facet
-        if not isinstance(facet.get("label"), str) or not facet["label"].strip():
+        label = _normalize_taxonomy_text(
+            facet.get("label"),
+            label=f"facet {facet_id} label",
+            maximum_chars=_MAX_FACET_TAXONOMY_LABEL_CHARS,
+        )
+        definition = _normalize_taxonomy_text(
+            facet.get("definition"),
+            label=f"facet {facet_id} definition",
+            maximum_chars=_MAX_FACET_TAXONOMY_DEFINITION_CHARS,
+        )
+        if not isinstance(label, str) or not label.strip():
             raise FacetValidationError(f"facet {facet_id} has no label")
-        if not isinstance(facet.get("definition"), str) or not facet["definition"].strip():
+        if not isinstance(definition, str) or not definition.strip():
             raise FacetValidationError(f"facet {facet_id} has no definition")
-        kind = facet.get("kind")
+        facet["label"] = label
+        facet["definition"] = definition
+
+        kind = _normalize_taxonomy_text(
+            facet.get("kind"),
+            label=f"facet {facet_id} kind",
+            maximum_chars=32,
+        )
+        value_type = _normalize_taxonomy_text(
+            facet.get("value_type"),
+            label=f"facet {facet_id} value_type",
+            maximum_chars=32,
+        )
+        cardinality = _normalize_taxonomy_text(
+            facet.get("cardinality"),
+            label=f"facet {facet_id} cardinality",
+            maximum_chars=32,
+        )
+        facet["kind"] = kind
+        facet["value_type"] = value_type
+        facet["cardinality"] = cardinality
         if not isinstance(kind, str) or kind not in {"classification", "attribute", "relation", "lifecycle"}:
             raise FacetValidationError(f"facet {facet_id} has invalid kind")
-        value_type = facet.get("value_type")
         if not isinstance(value_type, str) or value_type not in {"controlled", "string", "number", "boolean", "date", "datetime", "interval", "entity_ref"}:
             raise FacetValidationError(f"facet {facet_id} has invalid value_type")
-        cardinality = facet.get("cardinality")
         if not isinstance(cardinality, str) or cardinality not in {"one", "many"}:
             raise FacetValidationError(f"facet {facet_id} has invalid cardinality")
-        applies_to = facet.get("applies_to")
+
+        applies_to = _snapshot_taxonomy_array(
+            facet.get("applies_to"),
+            label=f"facet {facet_id} applies_to",
+            maximum_items=_MAX_FACET_TAXONOMY_APPLIES_TO,
+        )
         if (
             not isinstance(applies_to, list)
             or not applies_to
-            or any(not isinstance(scope, str) or not scope for scope in applies_to)
+            or any(
+                not isinstance(scope, str)
+                or not scope
+                or str.__len__(scope) > _MAX_FACET_TAXONOMY_SCOPE_CHARS
+                for scope in applies_to
+            )
         ):
             raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
-        values = facet.get("values")
-        if not isinstance(values, list):
+        facet["applies_to"] = [
+            str.__str__(scope)
+            for scope in applies_to
+        ]
+
+        raw_values = _snapshot_taxonomy_array(
+            facet.get("values"),
+            label=f"facet {facet_id} values",
+            maximum_items=_MAX_FACET_TAXONOMY_VALUES,
+        )
+        if not isinstance(raw_values, list):
             raise FacetValidationError(f"facet {facet_id} values must be an array")
+        total_values += len(raw_values)
+        if total_values > _MAX_FACET_TAXONOMY_VALUES:
+            raise FacetValidationError("taxonomy values exceed the configured total item-count limit")
         local_values: dict[str, Mapping[str, Any]] = {}
-        for raw_value in values:
-            item = _mapping(raw_value, f"facet {facet_id} value")
-            value_id = item.get("value_id")
+        value_parents: dict[str, str | None] = {}
+        for value_index, raw_value in enumerate(raw_values):
+            item = _snapshot_taxonomy_mapping(
+                raw_value,
+                label=f"facet {facet_id} value {value_index}",
+                allowed_keys=frozenset({"value_id", "parent_value_id"}),
+            )
+            value_id = _normalize_taxonomy_text(
+                item.get("value_id"),
+                label=f"facet {facet_id} value ID",
+                maximum_chars=_MAX_FACET_TAXONOMY_FACET_ID_CHARS,
+            )
             if not isinstance(value_id, str) or not value_id:
                 raise FacetValidationError(f"facet {facet_id} contains an invalid value ID")
             if value_id in global_values:
                 raise FacetValidationError("value IDs must be globally unique")
             global_values.add(value_id)
             local_values[value_id] = item
-        if facet.get("value_type") == "controlled" and not local_values:
+            parent_value = _normalize_taxonomy_text(
+                item.get("parent_value_id"),
+                label=f"facet {facet_id} parent value ID",
+                maximum_chars=_MAX_FACET_TAXONOMY_FACET_ID_CHARS,
+            )
+            item["value_id"] = value_id
+            item["parent_value_id"] = parent_value
+            value_parents[value_id] = parent_value
+        if value_type == "controlled" and not local_values:
             raise FacetValidationError(f"controlled facet {facet_id} has no values")
-        for value_id, item in local_values.items():
-            parent_value = item.get("parent_value_id")
+        for value_id, parent_value in value_parents.items():
             if parent_value is not None and (
                 not isinstance(parent_value, str) or parent_value not in local_values
             ):
                 raise FacetValidationError(f"value {value_id} references an unknown parent value")
         _assert_acyclic(
-            {key: item.get("parent_value_id") for key, item in local_values.items()},
+            value_parents,
             f"facet {facet_id} value hierarchy",
         )
 
-    for facet_id, facet in facets.items():
-        parent = facet.get("parent_id")
+        parent_id = _normalize_taxonomy_text(
+            facet.get("parent_id"),
+            label=f"facet {facet_id} parent ID",
+            maximum_chars=_MAX_FACET_TAXONOMY_FACET_ID_CHARS,
+        )
+        facet["facet_id"] = facet_id
+        facet["parent_id"] = parent_id
+        facet_parents[facet_id] = parent_id
+
+    for facet_id, parent in facet_parents.items():
         if parent is not None and (
             not isinstance(parent, str) or parent not in facets
         ):
             raise FacetValidationError(f"facet {facet_id} references an unknown parent")
-    _assert_acyclic(
-        {facet_id: facet.get("parent_id") for facet_id, facet in facets.items()},
-        "facet hierarchy",
-    )
-
+    _assert_acyclic(facet_parents, "facet hierarchy")
 
 def validate_taxonomy_activation_preserves_review_snapshot(
     review_snapshot: Mapping[str, Any],
