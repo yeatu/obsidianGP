@@ -1135,11 +1135,11 @@ def _run_historical_tree_walk(
     saved_nodes = dict(tree.nodes)
     original_load = tree._load
 
-    def load_saved_node(ref):
+    def load_saved_node(ref, *, is_root: bool | None = None):
         raw = saved_nodes.get(ref.sha256)
         if raw is not None:
             tree.nodes[ref.sha256] = raw
-        return original_load(ref)
+        return original_load(ref, is_root=is_root)
 
     monkeypatch.setattr(tree, "_load", load_saved_node)
     owns_connection = connection is None
@@ -1245,3 +1245,26 @@ def test_historical_tree_walk_checks_cached_subtree_height_in_each_retained_root
         connection.close()
 
 
+
+
+
+def test_historical_tree_walk_accepts_two_child_root_at_larger_fanout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [
+            (0, "sha256:" + "0" * 64),
+            (1, "sha256:" + "1" * 64),
+            (2, "sha256:" + "2" * 64),
+        ],
+        leaf_capacity=2,
+        fanout=5,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert len(root_node["children"]) == 2
+
+    # A two-child root is legal at fanout 5 even though non-root internal
+    # nodes require at least three children. The audit must preserve root
+    # context when it reloads the root from the retained-root frontier.
+    _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
