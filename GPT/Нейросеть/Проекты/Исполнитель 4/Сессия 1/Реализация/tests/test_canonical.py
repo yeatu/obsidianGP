@@ -193,3 +193,35 @@ def test_logical_record_id_uses_builtin_dict_storage_not_overridden_keys_or_item
     })
     with pytest.raises(CanonicalizationError, match="Unicode NFC normalization"):
         logical_record_id(record, "record_id")
+
+
+def test_logical_record_id_bounds_custom_mapping_key_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_ITEMS", 3)
+
+    class InfiniteRecord(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            while True:
+                self.reads += 1
+                yield f"field_{self.reads}"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be used")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            return "value"
+
+    record = InfiniteRecord()
+    with pytest.raises(CanonicalizationError, match="item limit"):
+        logical_record_id(record, "record_id")
+    assert record.reads == 4
+    assert record.lookups == 3
