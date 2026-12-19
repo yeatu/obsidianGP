@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/sfra-w1-synthetic-issue-probe.yml"
+      - ".github/constraints/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
@@ -34,6 +35,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            .github/constraints
             .github/workflows
             GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
@@ -56,7 +58,7 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
           cache: pip
       - name: Install the isolated SFRA runtime and test dependencies
         shell: bash
@@ -152,7 +154,7 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
           cache: pip
       - name: Install the isolated SFRA runtime
         shell: bash

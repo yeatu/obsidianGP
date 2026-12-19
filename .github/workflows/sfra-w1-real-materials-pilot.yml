@@ -6,6 +6,7 @@ on:
     paths:
       - "SFRA_TEST/real-materials-pilot/**"
       - ".github/workflows/sfra-w1-real-materials-pilot.yml"
+      - ".github/constraints/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
@@ -85,6 +86,7 @@ jobs:
           # The code and source live in the same repository. Never let the
           # harness checkout fetch the full tree (which includes ГП/).
           sparse-checkout: |
+            .github/constraints
             .github/workflows
             SFRA_TEST/real-materials-pilot
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
@@ -117,10 +119,13 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
 
-      - name: Install accepted SFRA runtime packages before manual source checkout
         if: github.event_name == 'workflow_dispatch'
+      - name: Install pinned SFRA runtime packages before manual source checkout
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
         shell: bash
         run: |
           set -euo pipefail
@@ -130,14 +135,35 @@ jobs:
           E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pip install --upgrade pip
-          python -m pip install -e "$E1_DIR"
-          python -m pip install -r "$E1_DIR/requirements-dev.txt"
-          python -m pip install -e "$B1_DIR"
-          python -m pip install -e "$E3_DIR[test]"
-          python -m pip install -e "$E2_DIR[dev]"
-          python -m pip install -e "$V2_2_DIR[test]"
-          python -m pip install -e "$W1_DIR[test]"
+          python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"
+          python -m pip install --disable-pip-version-check -e "$E1_DIR"
+          python -m pip install --disable-pip-version-check -r "$E1_DIR/requirements-dev.txt"
+          python -m pip install --disable-pip-version-check -e "$B1_DIR"
+          python -m pip install --disable-pip-version-check -e "$E3_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$E2_DIR[dev]"
+          python -m pip install --disable-pip-version-check -e "$V2_2_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$W1_DIR[test]"
+
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+
+          constraints = Path(".github/constraints/w1-runtime.constraints.txt")
+          for raw_line in constraints.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              package, separator, expected = line.partition("==")
+              if not separator or not package or not expected:
+                  raise SystemExit(f"invalid exact constraint: {line!r}")
+              actual = version(package)
+              if actual != expected:
+                  raise SystemExit(
+                      f"{package} version mismatch: expected {expected}, got {actual}"
+                  )
+          print("W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED")
+          PY
 
       - name: Verify the accepted gq-030 E2 fix before reading real materials
         if: github.event_name == 'workflow_dispatch'
@@ -225,10 +251,13 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
 
-      - name: Install accepted SFRA runtime packages for the historical PR pilot
         if: github.event_name == 'pull_request'
+      - name: Install pinned SFRA runtime packages for the historical PR pilot
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
         shell: bash
         run: |
           set -euo pipefail
@@ -238,14 +267,35 @@ jobs:
           E2_DIR="GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pip install --upgrade pip
-          python -m pip install -e "$E1_DIR"
-          python -m pip install -r "$E1_DIR/requirements-dev.txt"
-          python -m pip install -e "$B1_DIR"
-          python -m pip install -e "$E3_DIR[test]"
-          python -m pip install -e "$E2_DIR"
-          python -m pip install -e "$V2_2_DIR[test]"
-          python -m pip install -e "$W1_DIR[test]"
+          python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"
+          python -m pip install --disable-pip-version-check -e "$E1_DIR"
+          python -m pip install --disable-pip-version-check -r "$E1_DIR/requirements-dev.txt"
+          python -m pip install --disable-pip-version-check -e "$B1_DIR"
+          python -m pip install --disable-pip-version-check -e "$E3_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$E2_DIR"
+          python -m pip install --disable-pip-version-check -e "$V2_2_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$W1_DIR[test]"
+
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+
+          constraints = Path(".github/constraints/w1-runtime.constraints.txt")
+          for raw_line in constraints.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              package, separator, expected = line.partition("==")
+              if not separator or not package or not expected:
+                  raise SystemExit(f"invalid exact constraint: {line!r}")
+              actual = version(package)
+              if actual != expected:
+                  raise SystemExit(
+                      f"{package} version mismatch: expected {expected}, got {actual}"
+                  )
+          print("W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED")
+          PY
 
       - name: Verify E1 source-address indexing contract
         shell: bash
@@ -312,7 +362,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
       - name: Install pytest
         run: python -m pip install pytest
       - name: Test pilot input and in-memory projector guards

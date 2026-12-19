@@ -72,6 +72,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            .github/constraints
             ГП/
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/
             GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/
@@ -103,8 +104,8 @@ jobs:
 
       - name: Install the pinned SFRA runtime and test packages
         env:
-          PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/requirements-w1.constraints.txt
-          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1/build-w1.constraints.txt
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
         shell: bash
         run: |
           set -euo pipefail

@@ -65,7 +65,7 @@ def test_worker_runtime_constraints_pin_the_resolved_dependency_set() -> None:
         / "Реализация"
         / "Этап W1"
     )
-    pins = _parse_pins(w1 / "requirements-w1.constraints.txt")
+    pins = _parse_pins(root / ".github" / "constraints" / "w1-runtime.constraints.txt")
     expected = {
         "attrs": "26.1.0",
         "certifi": "2026.11.20",
@@ -113,8 +113,8 @@ def test_worker_constraints_cover_all_declared_runtime_and_build_requirements() 
         / "Реализация"
         / "Этап W1"
     )
-    runtime_pins = _parse_pins(w1 / "requirements-w1.constraints.txt")
-    build_pins = _parse_pins(w1 / "build-w1.constraints.txt")
+    runtime_pins = _parse_pins(root / ".github" / "constraints" / "w1-runtime.constraints.txt")
+    build_pins = _parse_pins(root / ".github" / "constraints" / "w1-build.constraints.txt")
 
     package_specs = [
         (
@@ -242,3 +242,10 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
     assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
     assert "python -m pip check" in fixture_workflow
     assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in fixture_workflow
+
+    pilot_workflow = (
+        root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+    assert "PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt" in pilot_workflow
+    assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt" in pilot_workflow
+    assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in pilot_workflow
