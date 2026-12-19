@@ -507,6 +507,23 @@ def _build_full_rightmost_tree(
     return tree, values
 
 
+def _maximum_leaf_depth(tree: PersistentBPlusTree) -> int:
+    pending = [(tree.root, 0)]
+    maximum = 0
+    while pending:
+        ref, depth = pending.pop()
+        node = tree._load(ref)
+        if node["leaf"]:
+            maximum = max(maximum, depth)
+        else:
+            for child in node["children"]:
+                pending.append((
+                    NodeRef(child["sha256"], child["min"], child["max"], child["count"]),
+                    depth + 1,
+                ))
+    return maximum
+
+
 def _rightmost_leaf_depth(tree: PersistentBPlusTree) -> int:
     ref = tree.root
     depth = 0
@@ -518,6 +535,45 @@ def _rightmost_leaf_depth(tree: PersistentBPlusTree) -> int:
         ref = NodeRef(child["sha256"], child["min"], child["max"], child["count"])
         depth += 1
 
+
+
+def test_catalogue_index_rejects_root_split_that_would_overflow_an_untouched_sibling_branch() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    deep_values = [digest_for(number) for number in range(1, 129)]
+    subtree = tree._store_leaf([
+        (127, deep_values[126]),
+        (128, deep_values[127]),
+    ])
+    for index in reversed(range(MAX_INDEX_TREE_HEIGHT - 1)):
+        first = 1 + (2 * index)
+        left = [
+            tree._store_leaf([(first, deep_values[2 * index])]),
+            tree._store_leaf([(first + 1, deep_values[(2 * index) + 1])]),
+        ]
+        subtree = tree._store_internal([left[0], left[1], subtree])
+
+    shallow_left = tree._store_leaf([(0, digest_for(0))])
+    shallow_right = tree._store_leaf([
+        (129, digest_for(129)),
+        (130, digest_for(130)),
+    ])
+    tree.root = tree._store_internal([shallow_left, subtree, shallow_right])
+
+    assert tree.height == 1
+    assert _rightmost_leaf_depth(tree) == 1
+    assert _maximum_leaf_depth(tree) == MAX_INDEX_TREE_HEIGHT
+    old_root = tree.root
+    old_nodes = set(tree.nodes)
+    old_refs = set(tree.refs)
+    old_created = set(tree.created_nodes)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(131))
+
+    assert tree.root is old_root
+    assert set(tree.nodes) == old_nodes
+    assert set(tree.refs) == old_refs
+    assert set(tree.created_nodes) == old_created
 
 
 def test_catalogue_index_accepts_root_growth_to_exact_maximum_height() -> None:

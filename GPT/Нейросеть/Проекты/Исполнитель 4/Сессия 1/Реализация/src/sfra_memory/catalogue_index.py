@@ -120,6 +120,7 @@ class PersistentBPlusTree:
         self._read_path_streaming = False
         self._read_tree_get_budget: Any | None = None
         self.root = self._store_leaf([])
+        self._maximum_height_cache: tuple[NodeRef, int] | None = (self.root, 0)
 
     def _store(self, payload: dict[str, Any], minimum: int | str, maximum: int | str, count: int) -> NodeRef:
         raw = canonical_json_bytes(payload)
@@ -192,6 +193,94 @@ class PersistentBPlusTree:
             children[-1].maximum,
             sum(child.count for child in children),
         )
+
+    def _maximum_tree_height(self) -> int:
+        """Return the maximum leaf depth across every branch of this immutable tree.
+
+        Root splits increase the depth of every leaf path, not only the branch
+        being inserted. Persisted trees are loaded lazily, so the first root
+        split performs one bounded DFS and caches the result against the exact
+        immutable root descriptor. Subsequent mutations of the same root use
+        the cached maximum.
+        """
+        cached = self._maximum_height_cache
+        if cached is not None and cached[0] == self.root:
+            return cached[1]
+
+        root = self.root
+        pending: list[tuple[NodeRef, int]] = [(root, 0)]
+        visited_nodes = 0
+        maximum_depth = 0
+        maximum_node_visits = max(1, root.count * 2 + 1)
+        try:
+            while pending:
+                ref, depth = pending.pop()
+                if depth > MAX_INDEX_TREE_HEIGHT:
+                    raise CatalogueIndexError(
+                        "index tree exceeds the configured height limit"
+                    )
+                visited_nodes += 1
+                if visited_nodes > maximum_node_visits:
+                    raise CatalogueIndexError(
+                        "index tree exceeds the configured structural node bound"
+                    )
+                node = self._load(ref)
+                if node["leaf"]:
+                    maximum_depth = max(maximum_depth, depth)
+                    if maximum_depth >= MAX_INDEX_TREE_HEIGHT:
+                        self._maximum_height_cache = (root, MAX_INDEX_TREE_HEIGHT)
+                        return MAX_INDEX_TREE_HEIGHT
+                else:
+                    if depth >= MAX_INDEX_TREE_HEIGHT:
+                        raise CatalogueIndexError(
+                            "index tree exceeds the configured height limit"
+                        )
+                    for child_data in reversed(node["children"]):
+                        pending.append((
+                            NodeRef(
+                                child_data["sha256"],
+                                child_data["min"],
+                                child_data["max"],
+                                child_data["count"],
+                            ),
+                            depth + 1,
+                        ))
+            if self.root != root:
+                raise CatalogueIndexError(
+                    "index root changed during maximum-height verification"
+                )
+            self._maximum_height_cache = (root, maximum_depth)
+            return maximum_depth
+        finally:
+            # Persisted scans may touch every node. Retain newly-created
+            # path-copy blobs but discard fetched old nodes to avoid turning a
+            # rare root split into a full-tree in-memory cache.
+            if self._read_port is not None:
+                self.nodes = {
+                    sha: raw
+                    for sha, raw in self.nodes.items()
+                    if sha in self.created_nodes
+                }
+                self.refs = {
+                    sha: ref_value
+                    for sha, ref_value in self.refs.items()
+                    if sha in self.created_nodes
+                }
+
+    def _publish_root(
+        self,
+        updated_root: NodeRef,
+        planned_height: int | None,
+    ) -> None:
+        previous_root = self.root
+        previous_cache = self._maximum_height_cache
+        self.root = updated_root
+        if planned_height is not None:
+            self._maximum_height_cache = (updated_root, planned_height)
+        elif previous_cache is not None and previous_cache[0] == previous_root:
+            self._maximum_height_cache = (updated_root, previous_cache[1])
+        else:
+            self._maximum_height_cache = None
 
     def _load(self, ref: NodeRef) -> dict[str, Any]:
         raw = self.nodes.get(ref.sha256)
@@ -441,6 +530,7 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("API request budget requires a Tree GET budget")
         tree._read_api_request_budget = request_budget
         tree.root = root
+        tree._maximum_height_cache = None
         # Verify only the root envelope now; inserts lazily load each path they touch.
         tree._load(root)
         return tree
@@ -506,7 +596,11 @@ class PersistentBPlusTree:
         _validate_ref(value)
         return self.insert(self.root.count, value)
 
-    def _planned_root(self, key: int | str, value: str) -> NodeRef:
+    def _planned_root(
+        self,
+        key: int | str,
+        value: str,
+    ) -> tuple[NodeRef, int | None]:
         deepest_path_depth = [0]
         result = self._insert(
             self.root,
@@ -515,13 +609,15 @@ class PersistentBPlusTree:
             deepest_path_depth=deepest_path_depth,
         )
         if len(result) == 1:
-            return result[0]
-        # Splitting a full root adds one level to every leaf path. Even though
-        # the descent itself stayed within the current height limit, a root
-        # split at the maximum height would create a tree that readers reject.
+            return result[0], None
+        # A root split adds one edge to every branch. The insertion path may
+        # be shallow while an untouched sibling is already at the height cap.
         if deepest_path_depth[0] >= MAX_INDEX_TREE_HEIGHT:
             raise CatalogueIndexError("index tree would exceed the configured height limit")
-        return self._store_internal(result)
+        previous_maximum_height = self._maximum_tree_height()
+        if previous_maximum_height >= MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree would exceed the configured height limit")
+        return self._store_internal(result), previous_maximum_height + 1
 
     def insert(self, key: int | str, value: str) -> bool:
         """Insert one key/value pair; return False for an exact replay."""
@@ -548,13 +644,13 @@ class PersistentBPlusTree:
         if owns_transaction:
             self._begin_transaction()
         try:
-            updated_root = self._planned_root(key, value)
+            updated_root, planned_height = self._planned_root(key, value)
         except Exception:
             if owns_transaction:
                 self._rollback_transaction()
                 self._finish_transaction()
             raise
-        self.root = updated_root
+        self._publish_root(updated_root, planned_height)
         if owns_transaction:
             self._finish_transaction()
         return self.root.sha256 != before
@@ -747,6 +843,7 @@ class PersistentBPlusTree:
             leaves.append(tree._store_leaf(chunk))
 
         level = leaves
+        tree_height = 0
         while len(level) > 1:
             next_level: list[NodeRef] = []
             group_count = (len(level) + fanout - 1) // fanout
@@ -757,7 +854,9 @@ class PersistentBPlusTree:
                 next_level.append(tree._store_internal(level[offset:offset + group_size]))
                 offset += group_size
             level = next_level
+            tree_height += 1
         tree.root = level[0]
+        tree._maximum_height_cache = (tree.root, tree_height)
         # The constructor creates an empty placeholder root. For a non-empty
         # bulk load the real root replaces it; do not retain or persist that
         # now-unreachable blob as a created index node.
@@ -1003,8 +1102,8 @@ class CatalogueIndexPair:
             self.membership._begin_transaction()
             membership_started = True
             sequence = self.ordered.root.count
-            ordered_root = self.ordered._planned_root(sequence, digest)
-            membership_root = self.membership._planned_root(digest, digest)
+            ordered_root, ordered_height = self.ordered._planned_root(sequence, digest)
+            membership_root, membership_height = self.membership._planned_root(digest, digest)
         except Exception:
             if membership_started:
                 self.membership._rollback_transaction()
@@ -1017,8 +1116,8 @@ class CatalogueIndexPair:
             if ordered_started:
                 self.ordered._finish_transaction()
 
-        self.ordered.root = ordered_root
-        self.membership.root = membership_root
+        self.ordered._publish_root(ordered_root, ordered_height)
+        self.membership._publish_root(membership_root, membership_height)
         return True
 
     def validate(self) -> int:
