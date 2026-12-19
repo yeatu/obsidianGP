@@ -135,8 +135,10 @@ def _assignment_is_valid_at(
     )
 
 
-def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
-    """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies."""
+def _validate_taxonomy_and_build_index(
+    taxonomy: Mapping[str, Any],
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, list[str]]]:
+    """Validate one taxonomy read and return its exact facet/child indexes."""
     taxonomy = _mapping(taxonomy, "taxonomy")
     if (
         taxonomy.get("format") != "sfra.facet-taxonomy.v1"
@@ -209,16 +211,24 @@ def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
             f"facet {facet_id} value hierarchy",
         )
 
+    children_by_parent: dict[str, list[str]] = {}
+    parent_by_facet: dict[str, str | None] = {}
     for facet_id, facet in facets.items():
+        # Read each parent link once. Validation and the reverse index must
+        # describe the same observed taxonomy state, even for custom Mappings.
         parent = facet.get("parent_id")
-        if parent is not None and (
-            not isinstance(parent, str) or parent not in facets
-        ):
-            raise FacetValidationError(f"facet {facet_id} references an unknown parent")
-    _assert_acyclic(
-        {facet_id: facet.get("parent_id") for facet_id, facet in facets.items()},
-        "facet hierarchy",
-    )
+        if parent is not None:
+            if not isinstance(parent, str) or parent not in facets:
+                raise FacetValidationError(f"facet {facet_id} references an unknown parent")
+            children_by_parent.setdefault(parent, []).append(facet_id)
+        parent_by_facet[facet_id] = parent
+    _assert_acyclic(parent_by_facet, "facet hierarchy")
+    return facets, children_by_parent
+
+
+def validate_taxonomy(taxonomy: Mapping[str, Any]) -> None:
+    """Check taxonomy identity, parent references, uniqueness and acyclic hierarchies."""
+    _validate_taxonomy_and_build_index(taxonomy)
 
 
 def validate_taxonomy_activation_preserves_review_snapshot(
@@ -887,9 +897,7 @@ def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
     """Return one facet and all descendants using the taxonomy's parent links."""
-    validate_taxonomy(taxonomy)
-    facets = {item["facet_id"]: item for item in taxonomy["facets"]}
-    children_by_parent = _facet_children_by_parent(facets)
+    facets, children_by_parent = _validate_taxonomy_and_build_index(taxonomy)
     return _facet_descendants_from_index(
         facets,
         children_by_parent,
@@ -1524,13 +1532,11 @@ def filter_candidates_by_facets(
     if include_descendants and (required_facet_ids or excluded_facet_ids):
         if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
-        # Validate and index the taxonomy once for the complete query batch.
-        validate_taxonomy(taxonomy)
-        taxonomy_facets = {
-            item["facet_id"]: item
-            for item in taxonomy["facets"]
-        }
-        taxonomy_children = _facet_children_by_parent(taxonomy_facets)
+        # Validate and index the exact same taxonomy observation once for
+        # the complete query batch. Never re-read the caller-owned facets list.
+        taxonomy_facets, taxonomy_children = _validate_taxonomy_and_build_index(
+            taxonomy
+        )
 
     def prepare_query(
         query: Mapping[str, Any],
