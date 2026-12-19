@@ -524,3 +524,12 @@ def test_one_shot_runtime_bounds_entity_iterable_before_reading_source(tmp_path)
         )
 
     assert len(consumed) == MAX_SEARCH_ENTITY_NAMES + 1
+
+
+
+def test_one_shot_runtime_rejects_invalid_limit_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.runtime import search_structural_database
+
+    with pytest.raises(TypeError, match="built-in integer"):
+        search_structural_database(missing_source, "query", limit="20")
