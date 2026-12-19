@@ -497,8 +497,10 @@ def validate_assignment_taxonomy_lineage(
         or previous_version < 1
         or current_version < previous_version
         or type(previous_sha) is not str
+        or str.__len__(previous_sha) != 71
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha)
         or type(current_taxonomy_sha256) is not str
+        or str.__len__(current_taxonomy_sha256) != 71
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_taxonomy_sha256)
         or current_ref.get("taxonomy_sha256") != current_taxonomy_sha256
         or current.get("taxonomy_id") != taxonomy_id
@@ -570,6 +572,7 @@ def validate_assignment_taxonomy_lineage(
             or type(parent.get("version")) is not int
             or parent.get("version") != cursor_version - 1
             or type(parent.get("sha256")) is not str
+            or str.__len__(parent["sha256"]) != 71
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", parent["sha256"])
         ):
             raise FacetValidationError("assignment taxonomy parent chain is malformed")
