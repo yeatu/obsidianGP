@@ -1104,6 +1104,228 @@ def _facet_builtin_dict_matches_snapshot(
     )
 
 
+_MAX_FACET_CONTINUITY_TAXONOMY_DEPTH = 64
+_MAX_FACET_CONTINUITY_MAPPING_FIELDS = 64
+_MAX_FACET_CONTINUITY_ARRAY_ITEMS = 50_000
+
+
+def _snapshot_facet_taxonomy_for_continuity(
+    taxonomy: Any,
+    *,
+    label: str = "taxonomy",
+) -> dict[str, Any]:
+    """Take a bounded full-JSON taxonomy snapshot for continuity/activation proofs.
+
+    Unlike the query projection, this preserves parent links, review metadata,
+    value labels and every other JSON descriptor field used by exact snapshot
+    comparisons. The returned object is builtin-only; all source guards are
+    checked after every nested caller-controlled Mapping lookup has completed.
+    """
+    item_count = 0
+    text_chars = 0
+    active: set[int] = set()
+    mapping_guards: list[
+        tuple[str, Any, tuple[tuple[str, Any], ...]]
+    ] = []
+    list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+
+    def charge_item(path: str) -> None:
+        nonlocal item_count
+        item_count += 1
+        if item_count > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+            raise ValueError(f"{path} exceeds the configured taxonomy item-count limit")
+
+    def copy_text(value: Any, path: str) -> str:
+        nonlocal text_chars
+        if not isinstance(value, str):
+            raise ValueError(f"{path} must be a string")
+        length = str.__len__(value)
+        if length > _MAX_FACET_QUERY_TAXONOMY_TEXT_CHARS:
+            raise ValueError(f"{path} exceeds the configured scalar length limit")
+        text_chars += length
+        if text_chars > _MAX_FACET_QUERY_TAXONOMY_TOTAL_TEXT_CHARS:
+            raise ValueError("taxonomy exceeds the configured total text limit")
+        return str.__str__(value)
+
+    def copy_mapping(value: Mapping[str, Any], path: str, depth: int) -> dict[str, Any]:
+        identity = id(value)
+        if identity in active:
+            raise ValueError(f"{path} contains a circular mapping")
+        active.add(identity)
+        try:
+            expected_entries: list[tuple[str, Any]] = []
+            if isinstance(value, dict):
+                size = dict.__len__(value)
+                if size > _MAX_FACET_CONTINUITY_MAPPING_FIELDS:
+                    raise ValueError(f"{path} exceeds the configured mapping field-count limit")
+                iterator = iter(dict.items(value))
+                while True:
+                    try:
+                        key, item_value = next(iterator)
+                    except StopIteration:
+                        break
+                    if type(key) is not str:
+                        raise ValueError(f"{path} contains a non-string mapping key")
+                    canonical_key = str.__str__(key)
+                    if not canonical_key or str.__len__(canonical_key) > 128:
+                        raise ValueError(f"{path} contains an invalid mapping key")
+                    charge_item(path)
+                    expected_entries.append((canonical_key, item_value))
+                if dict.__len__(value) != size or len(expected_entries) != size:
+                    raise ValueError(f"{path} changed during continuity snapshot")
+                mapping_guards.append(("dict", value, tuple(expected_entries)))
+            else:
+                try:
+                    iterator = iter(value)
+                except Exception:
+                    raise ValueError(f"{path} mapping could not be enumerated safely") from None
+                keys: list[str] = []
+                for index in range(_MAX_FACET_CONTINUITY_MAPPING_FIELDS + 1):
+                    try:
+                        key = next(iterator)
+                    except StopIteration:
+                        break
+                    except Exception:
+                        raise ValueError(f"{path} mapping could not be enumerated safely") from None
+                    if index >= _MAX_FACET_CONTINUITY_MAPPING_FIELDS:
+                        raise ValueError(f"{path} exceeds the configured mapping field-count limit")
+                    if type(key) is not str:
+                        raise ValueError(f"{path} contains a non-string mapping key")
+                    canonical_key = str.__str__(key)
+                    if not canonical_key or str.__len__(canonical_key) > 128:
+                        raise ValueError(f"{path} contains an invalid mapping key")
+                    charge_item(path)
+                    if canonical_key in keys:
+                        raise ValueError(f"{path} contains duplicate canonical mapping keys")
+                    keys.append(canonical_key)
+                for key in keys:
+                    try:
+                        item_value = value[key]
+                    except Exception:
+                        raise ValueError(f"{path} mapping lookup failed safely") from None
+                    expected_entries.append((key, item_value))
+                mapping_guards.append(("mapping", value, tuple(expected_entries)))
+
+            result: dict[str, Any] = {}
+            for key, item_value in expected_entries:
+                if key in result:
+                    raise ValueError(f"{path} contains duplicate canonical mapping keys")
+                # Keys are short builtin strings and are charged as part of the
+                # same total text budget as all scalar values.
+                result[key] = copy_text(key, f"{path} mapping key")
+                result[key] = copy_value(item_value, f"{path}.{key}", depth + 1)
+            return result
+        finally:
+            active.remove(identity)
+
+    def copy_list(value: Any, path: str, depth: int) -> list[Any]:
+        identity = id(value)
+        if identity in active:
+            raise ValueError(f"{path} contains a circular array")
+        active.add(identity)
+        try:
+            if not isinstance(value, list):
+                raise ValueError(f"{path} must be an array")
+            size = list.__len__(value)
+            if size > _MAX_FACET_CONTINUITY_ARRAY_ITEMS:
+                raise ValueError(f"{path} exceeds the configured array item-count limit")
+            original_items = tuple(list.__getitem__(value, index) for index in range(size))
+            list_guards.append((value, original_items))
+            result: list[Any] = []
+            for index, item in enumerate(original_items):
+                charge_item(path)
+                result.append(copy_value(item, f"{path}[{index}]", depth + 1))
+            return result
+        finally:
+            active.remove(identity)
+
+    def copy_value(value: Any, path: str, depth: int) -> Any:
+        if depth > _MAX_FACET_CONTINUITY_TAXONOMY_DEPTH:
+            raise ValueError(f"{path} exceeds the configured taxonomy nesting limit")
+        if value is None:
+            return None
+        if type(value) is bool:
+            return value
+        if isinstance(value, str):
+            return copy_text(value, path)
+        if isinstance(value, int):
+            bit_length = int.bit_length(value)
+            if bit_length > 64:
+                raise ValueError(f"{path} exceeds the configured integer range")
+            return int.__int__(value)
+        if isinstance(value, float):
+            normalized = float.__float__(value)
+            if not math.isfinite(normalized):
+                raise ValueError(f"{path} must be a finite JSON number")
+            return normalized
+        if isinstance(value, Mapping):
+            return copy_mapping(value, path, depth)
+        if isinstance(value, list):
+            return copy_list(value, path, depth)
+        raise ValueError(f"{path} contains a value that is not JSON-compatible")
+
+    try:
+        normalized = copy_value(taxonomy, label, 0)
+        if type(normalized) is not dict:
+            raise ValueError(f"{label} must be an object")
+
+        # Re-read custom Mappings only after all nested copy callbacks have
+        # completed. Builtin dict/list storage can then be checked without
+        # invoking user-defined methods or allocating from caller iteration.
+        for kind, original, entries in mapping_guards:
+            if kind == "mapping":
+                try:
+                    iterator = iter(original)
+                    current_keys: list[str] = []
+                    for index in range(_MAX_FACET_CONTINUITY_MAPPING_FIELDS + 1):
+                        try:
+                            key = next(iterator)
+                        except StopIteration:
+                            break
+                        except Exception:
+                            raise ValueError(
+                                f"{label} changed during continuity snapshot"
+                            ) from None
+                        if index >= _MAX_FACET_CONTINUITY_MAPPING_FIELDS or type(key) is not str:
+                            raise ValueError(f"{label} changed during continuity snapshot")
+                        current_keys.append(str.__str__(key))
+                    expected_keys = [key for key, _item in entries]
+                    if (
+                        len(current_keys) != len(expected_keys)
+                        or set(current_keys) != set(expected_keys)
+                    ):
+                        raise ValueError(f"{label} changed during continuity snapshot")
+                    for key, expected_value in entries:
+                        if original[key] is not expected_value:
+                            raise ValueError(f"{label} changed during continuity snapshot")
+                except ValueError:
+                    raise
+                except Exception:
+                    raise ValueError(f"{label} changed during continuity snapshot") from None
+            else:
+                if not _facet_builtin_dict_matches_snapshot(original, entries):
+                    raise ValueError(f"{label} changed during continuity snapshot")
+
+        for original, expected_items in list_guards:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not item
+                    for index, item in enumerate(expected_items)
+                )
+            ):
+                raise ValueError(f"{label} changed during continuity snapshot")
+        return normalized
+    except FacetValidationError:
+        raise
+    except ValueError as exc:
+        raise FacetValidationError(str(exc)) from None
+    except Exception:
+        raise FacetValidationError(
+            f"{label} could not be snapshotted safely"
+        ) from None
+
+
 def _snapshot_effective_facet_assignments(
     assignments: Any,
     *,
