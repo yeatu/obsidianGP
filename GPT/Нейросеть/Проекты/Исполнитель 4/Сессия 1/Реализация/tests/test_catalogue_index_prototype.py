@@ -441,6 +441,15 @@ def test_cursor_rejects_duplicate_keys_noncanonical_json_padding_and_extensions(
             expected_root_sha=root_sha,
         )
 
+    loose_version_payload = dict(payload, schema_version=2.0)
+    loose_version_json = canonical_json_bytes(loose_version_payload)
+    with pytest.raises(CatalogueIndexError, match="exact memory commit"):
+        decode_cursor(
+            encode_raw(loose_version_json),
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
     extended_payload = dict(payload, unexpected_extension="must-not-be-ignored")
     extended_json = json.dumps(
         extended_payload, sort_keys=True, separators=(",", ":")
