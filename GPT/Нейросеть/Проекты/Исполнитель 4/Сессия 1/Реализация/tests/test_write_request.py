@@ -674,3 +674,48 @@ def test_interaction_payload_duplicate_keys_are_rejected(tmp_path):
         )
 
     assert store.calls == []
+
+
+
+def test_write_request_file_read_is_capped_after_size_preflight(tmp_path, monkeypatch):
+    import os
+
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "read-cap-1",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    requested_bytes = []
+
+    def oversized_stream_read(_fd, size):
+        requested_bytes.append(size)
+        return b"x" * size
+
+    monkeypatch.setattr(os, "read", oversized_stream_read)
+    store = FakeStore()
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="configured limit",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert sum(requested_bytes) == 512 * 1024 + 1
+    assert max(requested_bytes) <= 64 * 1024
+    assert store.calls == []
