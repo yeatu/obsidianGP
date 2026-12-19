@@ -128,11 +128,36 @@ def _registry_mapping_matches_snapshot(
     )
 
 
+def _verify_registry_snapshot_guards(
+    mapping_snapshots: list[tuple[dict[Any, Any], list[tuple[Any, Any]]]],
+    list_snapshots: list[tuple[list[Any], list[Any]]],
+    label: str,
+) -> None:
+    """Verify all mutable builtin descendants after every outer callback has returned."""
+    for original, expected_entries in mapping_snapshots:
+        if not _registry_mapping_matches_snapshot(original, expected_entries):
+            raise EntityRegistryValidationError(
+                f"{label} mapping changed during normalization"
+            )
+    for original, expected_items in list_snapshots:
+        if (
+            list.__len__(original) != len(expected_items)
+            or any(
+                list.__getitem__(original, index) is not child
+                for index, child in enumerate(expected_items)
+            )
+        ):
+            raise EntityRegistryValidationError(
+                f"{label} array changed during normalization"
+            )
+
+
 def _snapshot_registry_json_value(
     value: Any,
     *,
     label: str,
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+    _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
 ) -> tuple[Any, int]:
     """Snapshot untrusted JSON-like values into builtin containers/scalars under hard bounds."""
     if type(maximum_bytes) is not int or maximum_bytes < 0:
@@ -344,24 +369,21 @@ def _snapshot_registry_json_value(
 
     try:
         normalized = snapshot(value, 0)
-        # Revalidate every mutable builtin container after the entire recursive
-        # copy. Later custom Mapping callbacks may mutate earlier descendants.
-        for original, expected_entries in mapping_snapshots:
-            if not _registry_mapping_matches_snapshot(original, expected_entries):
-                raise EntityRegistryValidationError(
-                    f"{label} mapping changed during normalization"
-                )
-        for original, expected_items in list_snapshots:
-            if (
-                list.__len__(original) != len(expected_items)
-                or any(
-                    list.__getitem__(original, index) is not child
-                    for index, child in enumerate(expected_items)
-                )
-            ):
-                raise EntityRegistryValidationError(
-                    f"{label} array changed during normalization"
-                )
+        if _snapshot_guards is None:
+            _verify_registry_snapshot_guards(
+                mapping_snapshots,
+                list_snapshots,
+                label,
+            )
+        else:
+            _snapshot_guards.extend(
+                ("mapping", original, expected)
+                for original, expected in mapping_snapshots
+            )
+            _snapshot_guards.extend(
+                ("list", original, expected)
+                for original, expected in list_snapshots
+            )
     except EntityRegistryValidationError:
         raise
     except Exception:
@@ -374,6 +396,7 @@ def _snapshot_registry_record(
     *,
     label: str,
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+    _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not isinstance(record, Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
@@ -381,6 +404,7 @@ def _snapshot_registry_record(
         record,
         label=label,
         maximum_bytes=maximum_bytes,
+        _snapshot_guards=_snapshot_guards,
     )
     if type(normalized) is not dict:
         raise EntityRegistryValidationError(f"{label} must be a JSON object")
@@ -901,6 +925,8 @@ def _snapshot_registry_entity_mapping(
         raise EntityRegistryValidationError(f"{label} must be a mapping")
     copied: dict[str, dict[str, Any]] = {}
     aggregate_bytes = 2
+    snapshot_guards: list[tuple[str, Any, Any]] = []
+    original_dict_entries: list[tuple[Any, Any]] = []
     try:
         if isinstance(entities, dict):
             iterator = iter(dict.items(entities))
@@ -922,6 +948,7 @@ def _snapshot_registry_entity_mapping(
                 aggregate_bytes += 1
             if builtin_dict:
                 key, record = entry
+                original_dict_entries.append((key, record))
             else:
                 key, record = entry, None
             if not isinstance(key, str):
@@ -956,6 +983,7 @@ def _snapshot_registry_entity_mapping(
                     _MAX_REGISTRY_RECORD_BYTES,
                     _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes,
                 ),
+                _snapshot_guards=snapshot_guards,
             )
             aggregate_bytes += record_bytes
             descriptor = validate_entity_record(normalized_record)
@@ -965,6 +993,23 @@ def _snapshot_registry_entity_mapping(
                 )
             copied[canonical_key] = normalized_record
             member_index += 1
+        if builtin_dict and not _registry_mapping_matches_snapshot(entities, original_dict_entries):
+            raise EntityRegistryValidationError(
+                f"{label} mapping changed during normalization"
+            )
+        _verify_registry_snapshot_guards(
+            [
+                (original, expected)
+                for kind, original, expected in snapshot_guards
+                if kind == "mapping"
+            ],
+            [
+                (original, expected)
+                for kind, original, expected in snapshot_guards
+                if kind == "list"
+            ],
+            label,
+        )
     except EntityRegistryValidationError:
         raise
     except Exception:
