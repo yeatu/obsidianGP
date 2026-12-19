@@ -1343,7 +1343,7 @@ def test_computation_artifact_payload_apis_reject_bytes_subclasses_before_size_c
 
 
 
-def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_next_item(
+def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_any_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sfra_memory.capture as capture_module
@@ -1368,7 +1368,8 @@ def test_preview_batch_rejects_aggregate_payload_limit_before_hashing_next_item(
     with pytest.raises(CaptureError, match="aggregate payload size limit"):
         capture_module.preview_computation_artifact_batch(artifacts)
 
-    assert visited == [6]
+    # The complete bounded batch is preflighted before any preview/hash callback.
+    assert visited == []
 
 
 
