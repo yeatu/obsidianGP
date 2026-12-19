@@ -370,8 +370,6 @@ def _copy_bounded_json_value(
 
     def copy_item(item: Any, depth: int) -> Any:
         nonlocal item_count, content_bytes
-        if depth > _MAX_WRITE_JSON_DEPTH:
-            raise ValueError(f"{label} exceeds the configured JSON nesting limit")
         if item is None:
             charge(4)
             return None
@@ -407,6 +405,8 @@ def _copy_bounded_json_value(
             return normalized_float
 
         if isinstance(item, Mapping):
+            if depth >= _MAX_WRITE_JSON_DEPTH:
+                raise ValueError(f"{label} exceeds the configured JSON nesting limit")
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON mapping")
@@ -453,6 +453,8 @@ def _copy_bounded_json_value(
             return copied
 
         if isinstance(item, list):
+            if depth >= _MAX_WRITE_JSON_DEPTH:
+                raise ValueError(f"{label} exceeds the configured JSON nesting limit")
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -477,6 +479,8 @@ def _copy_bounded_json_value(
                 active.remove(identity)
 
         if isinstance(item, tuple):
+            if depth >= _MAX_WRITE_JSON_DEPTH:
+                raise ValueError(f"{label} exceeds the configured JSON nesting limit")
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
