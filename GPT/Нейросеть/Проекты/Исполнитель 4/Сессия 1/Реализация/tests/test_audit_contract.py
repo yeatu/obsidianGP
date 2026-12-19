@@ -906,7 +906,7 @@ def test_audit_report_phase_inputs_are_bounded_and_builtin() -> None:
         def __getitem__(self, key):
             return {}
 
-    with pytest.raises(AuditContractError, match="configured item-count limit"):
+    with pytest.raises(AuditContractError, match="phase_counts exceeds the completed phase count"):
         build_audit_report(
             profile,
             snapshot,
