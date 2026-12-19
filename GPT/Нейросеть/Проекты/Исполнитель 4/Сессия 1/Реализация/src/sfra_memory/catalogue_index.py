@@ -33,6 +33,7 @@ LEGACY_INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index-nodes/sha256/"
 INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
 MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
+MAX_INDEX_TREE_HEIGHT = 64
 _MAX_CURSOR_TOKEN_CHARS = 512
 
 
@@ -443,7 +444,16 @@ class PersistentBPlusTree:
         tree._load(root)
         return tree
 
-    def _insert(self, ref: NodeRef, key: int | str, value: str) -> list[NodeRef]:
+    def _insert(
+        self,
+        ref: NodeRef,
+        key: int | str,
+        value: str,
+        *,
+        depth: int = 0,
+    ) -> list[NodeRef]:
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
         node = self._load(ref)
         if node["leaf"]:
             entries = node["entries"]
@@ -469,7 +479,7 @@ class PersistentBPlusTree:
         at = bisect.bisect_left(maxima, key)
         if at == len(children):
             at -= 1
-        replacement = self._insert(children[at], key, value)
+        replacement = self._insert(children[at], key, value, depth=depth + 1)
         updated_children = children[:at] + replacement + children[at + 1:]
         if len(updated_children) <= self.fanout:
             return [self._store_internal(updated_children)]
@@ -616,7 +626,17 @@ class PersistentBPlusTree:
         self._collect(self.root, start, limit, result)
         return result
 
-    def _collect(self, ref: NodeRef, skip: int, remaining: int, out: list[tuple[int | str, str]]) -> None:
+    def _collect(
+        self,
+        ref: NodeRef,
+        skip: int,
+        remaining: int,
+        out: list[tuple[int | str, str]],
+        *,
+        depth: int = 0,
+    ) -> None:
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
         if remaining <= 0 or skip >= ref.count:
             return
         node = self._load(ref)
@@ -630,7 +650,7 @@ class PersistentBPlusTree:
                 skip -= child.count
                 continue
             take_before = len(out)
-            self._collect(child, skip, remaining, out)
+            self._collect(child, skip, remaining, out, depth=depth + 1)
             added = len(out) - take_before
             remaining -= added
             skip = 0
@@ -711,6 +731,8 @@ class PersistentBPlusTree:
         height = 0
         ref = self.root
         while True:
+            if height > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 return height
@@ -725,7 +747,9 @@ class PersistentBPlusTree:
         if root_ref is None:
             raise CatalogueIndexError("requested index root is missing")
 
-        def visit(ref: NodeRef, *, is_root: bool) -> NodeRef:
+        def visit(ref: NodeRef, *, is_root: bool, depth: int = 0) -> NodeRef:
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 entries = node.get("entries")
@@ -796,7 +820,7 @@ class PersistentBPlusTree:
                         or child.minimum > child.maximum
                     ):
                         raise CatalogueIndexError("membership child range is invalid")
-                    actual_child = visit(child, is_root=False)
+                    actual_child = visit(child, is_root=False, depth=depth + 1)
                     if actual_child != child:
                         raise CatalogueIndexError("index child descriptor disagrees with its immutable node")
                     if children:
@@ -1395,7 +1419,7 @@ class PersistentCatalogueIndexReader:
         if start == self.record_count:
             return []
         out: list[tuple[int, str]] = []
-        self._collect_page(self.ordered_root, start, limit, out, is_root=True)
+        self._collect_page(self.ordered_root, start, limit, out, is_root=True, depth=0)
         return out
 
     def _collect_page(
@@ -1406,7 +1430,10 @@ class PersistentCatalogueIndexReader:
         out: list[tuple[int, str]],
         *,
         is_root: bool = False,
+        depth: int = 0,
     ) -> None:
+        if depth > MAX_INDEX_TREE_HEIGHT:
+            raise CatalogueIndexError("index tree exceeds the configured height limit")
         if remaining <= 0 or skip >= ref.count:
             return
         node = self._read_node(ref, "ordered", is_root=is_root)
@@ -1420,7 +1447,7 @@ class PersistentCatalogueIndexReader:
                 skip -= child_ref.count
                 continue
             before = len(out)
-            self._collect_page(child_ref, skip, remaining, out)
+            self._collect_page(child_ref, skip, remaining, out, depth=depth + 1)
             remaining -= len(out) - before
             skip = 0
             if remaining <= 0:
@@ -1431,7 +1458,10 @@ class PersistentCatalogueIndexReader:
         _validate_ref(digest)
         ref = self.membership_root
         is_root = True
+        depth = 0
         while True:
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._read_node(ref, "membership", is_root=is_root)
             if node["leaf"]:
                 keys = node["entries"]
@@ -1444,6 +1474,7 @@ class PersistentCatalogueIndexReader:
                 return False
             ref = child_refs[at]
             is_root = False
+            depth += 1
 
     def cursor(self, next_sequence: int) -> str:
         """Create a continuation token pinned to this exact commit and root descriptor."""
