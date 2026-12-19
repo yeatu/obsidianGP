@@ -382,8 +382,17 @@ def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
 
 def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> None:
     count = 1_000_000
+    # A square fanout layout makes every level full at the million-entry
+    # boundary: 10,000 leaves, 100 full internal nodes and a full 100-child
+    # root. The next append therefore splits the leaf, its parent and root.
+    leaf_capacity = 100
+    fanout = 100
     values = [f"sha256:{number:064x}" for number in range(count)]
-    ordered, membership, root_bytes = build_catalogue_indexes(values)
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
     descriptor = json.loads(root_bytes)
 
     max_ordered_node = max(map(len, ordered.nodes.values()))
@@ -394,8 +403,8 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     # Structural recursive validation is covered on boundary fixtures above.
     # The million-entry proof focuses on bounded height, node count, page size,
     # exact membership lookup and serialized node/root byte limits.
-    assert len(ordered.nodes) < 4_100
-    assert len(membership.nodes) < 4_100
+    assert len(ordered.nodes) < 10_200
+    assert len(membership.nodes) < 10_200
     assert max_ordered_node < 64 * 1024
     assert max_membership_node < 64 * 1024
     assert max_ordered_node < MAX_BLOB_BYTES
@@ -422,12 +431,16 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
 
     ordered_delta = set(ordered.created_nodes) - ordered_nodes_before
     membership_delta = set(membership.created_nodes) - membership_nodes_before
-    # Each level can create the replacement node and, only on split, one
-    # sibling; the root can add at most one new root on a propagated split.
-    assert len(ordered_delta) <= 2 * ordered_height + 1
-    assert len(membership_delta) <= 2 * membership_height + 1
-    assert len(ordered_delta) < 10
-    assert len(membership_delta) < 10
+    # height counts edges, so a root-to-leaf path has height + 1 nodes.
+    # This fixture is full at every level and forces a split at the leaf,
+    # its parent, and the old root, followed by one new root:
+    # two replacement/sibling nodes per level plus the new root.
+    ordered_split_bound = 2 * (ordered_height + 1) + 1
+    membership_split_bound = 2 * (membership_height + 1) + 1
+    assert len(ordered_delta) <= ordered_split_bound
+    assert len(membership_delta) <= membership_split_bound
+    assert len(ordered_delta) == ordered_split_bound == 7
+    assert len(membership_delta) == membership_split_bound == 7
 
     new_root_bytes = index.root_descriptor()
     new_root = json.loads(new_root_bytes)
