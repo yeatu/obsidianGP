@@ -610,3 +610,24 @@ def test_relation_revision_limit_matches_authoritative_v1(monkeypatch):
     with pytest.raises(EntityRegistryStreamAuditError, match="relation revision count exceeds"):
         audit.add_knowledge_record(second)
     assert audit.relation_revision_count == 1
+
+
+
+def test_stream_auditor_snapshots_builtin_dict_with_hostile_str_subclass_key_before_dispatch() -> None:
+    class HostileKey(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined key equality must not run")
+
+        __hash__ = str.__hash__
+
+    source = entity_record("hostile-dict-key", "Hostile Dict Key")
+    supplied = {
+        HostileKey(key) if key == "record_kind" else key: value
+        for key, value in source.items()
+    }
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(supplied)
+
+    assert audit.entity_revision_count == 1
+    assert audit._entities[0].record_id == source["record_id"]
