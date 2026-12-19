@@ -381,12 +381,16 @@ def _bounded_capture_json(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
                     item_count += 1
+                    if captured_items:
+                        total += 1
+                        if total > remaining_bytes:
+                            raise CaptureError(
+                                f"{label} exceeds the configured JSON byte limit"
+                            )
                     captured_items.append(child)
 
                 copied: list[Any] = []
-                for index, child in enumerate(captured_items):
-                    if index:
-                        total += 1
+                for child in captured_items:
                     normalized_child, child_size = copy_value(
                         child,
                         depth + 1,
