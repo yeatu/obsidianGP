@@ -1430,3 +1430,29 @@ def test_related_structural_version_ids_uses_linear_row_reads_for_large_sibling_
 
     assert selected == set(range(5_000))
     assert CountingRow.reads == len(rows) * 5
+
+
+
+def test_related_structural_groups_do_not_merge_duplicate_heading_paths_across_parents():
+    from sfra_search.db import _related_structural_version_ids
+
+    # Identical heading text can appear in separate branches of the same
+    # document. Textual path equality alone is not a structural relationship.
+    rows = [
+        {
+            "version_id": 11,
+            "source_path": "same.md",
+            "node_id": "first-duplicate-heading",
+            "parent_node_id": "first-parent",
+            "heading_path_json": '["Profile"]',
+        },
+        {
+            "version_id": 12,
+            "source_path": "same.md",
+            "node_id": "second-duplicate-heading",
+            "parent_node_id": "second-parent",
+            "heading_path_json": '["Profile"]',
+        },
+    ]
+
+    assert _related_structural_version_ids(rows) == set()

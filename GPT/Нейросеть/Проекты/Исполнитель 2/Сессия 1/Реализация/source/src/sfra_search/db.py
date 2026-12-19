@@ -140,7 +140,7 @@ def _related_structural_groups(
     """Return explicit parent/child, sibling and heading groups in linear time."""
     rows_by_node_id: dict[tuple[str, str], set[int]] = {}
     rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
-    rows_by_heading: dict[tuple[str, str], set[int]] = {}
+    rows_by_heading: dict[tuple[str, str | None, str], set[int]] = {}
 
     for row in rows:
         source_path = str(row["source_path"])
@@ -158,7 +158,11 @@ def _related_structural_groups(
         heading_path = str(row["heading_path_json"])
         if heading_path and heading_path != "[]":
             rows_by_heading.setdefault(
-                (source_path, heading_path),
+                (
+                    source_path,
+                    None if parent_id is None else str(parent_id),
+                    heading_path,
+                ),
                 set(),
             ).add(version_id)
 
