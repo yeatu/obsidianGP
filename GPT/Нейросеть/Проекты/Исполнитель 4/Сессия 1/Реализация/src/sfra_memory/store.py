@@ -47,7 +47,14 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    BranchConflict,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
@@ -68,6 +75,12 @@ from .entity_registry import (
 )
 
 _MAX_RETRIES = 4
+
+# Candidate-v2 catalogue path-copy reads share one invocation budget across
+# ordered/membership indexes and optimistic retries. Root-split admission may
+# scan the full immutable tree, so this must not degrade into unbounded REST GETs.
+MAX_CATALOGUE_INDEX_API_GETS = 4_096
+MAX_CATALOGUE_INDEX_TREE_GETS = 1_024
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
@@ -2848,6 +2861,23 @@ class MemoryStore:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
+        # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
+        # reads. Reuse one pair across both index trees and all fast-forward
+        # retries so one append cannot reset its read ceiling by retrying.
+        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
+            index_api_get_budget = GitHubGetRequestBudget(
+                limit=MAX_CATALOGUE_INDEX_API_GETS,
+                purpose="candidate v2 catalogue index mutation",
+            )
+            index_tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_CATALOGUE_INDEX_TREE_GETS,
+                purpose="candidate v2 catalogue index mutation",
+                parent=index_api_get_budget,
+            )
+        else:
+            index_api_get_budget = None
+            index_tree_get_budget = None
+
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(
@@ -3066,6 +3096,8 @@ class MemoryStore:
                     head,
                     root_bytes,
                     read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
