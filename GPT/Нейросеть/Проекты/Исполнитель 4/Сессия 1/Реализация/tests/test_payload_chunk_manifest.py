@@ -1079,6 +1079,42 @@ def test_payload_manifest_builder_snapshots_custom_part_sequence_once() -> None:
     assert parts.yields == 1
 
 
+def test_payload_manifest_builder_rejects_part_mutation_from_later_sequence_callback() -> None:
+    from collections.abc import Sequence
+
+    first = v2_part("artifacts", digest("01"), 3, FLAT_SHA256_V1)
+    second = v2_part("artifacts", digest("02"), 4, FLAT_SHA256_V1)
+
+    class MutatingParts(Sequence):
+        def __iter__(self):
+            yield first
+            # Frozen dataclasses can still be altered by object.__setattr__.
+            # This callback occurs after the first part has been yielded.
+            object.__setattr__(first, "sha256", digest("ff"))
+            yield second
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = MutatingParts()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest part record changed during snapshot",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=7,
+            parts=parts,
+        )
+
+    assert first.sha256 == digest("ff")
+
+
 def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
