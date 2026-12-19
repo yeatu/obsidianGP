@@ -243,6 +243,46 @@ def _append_args(event_id, record, additional_objects=None):
 
 
 
+def test_v3_direct_append_rejects_nested_builtin_graph_mutation_before_commit() -> None:
+    from collections.abc import Mapping
+
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    record["untrusted_metadata"] = [MutatingMapping(), nested]
+    original_head = port.head
+    original_commits = port.commits
+    original_snapshots = len(port.snapshots)
+
+    with pytest.raises(
+        ValueError,
+        match="record mapping changed during JSON normalization",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-nested-builtin-graph-mutation",
+                record,
+                chunks,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == original_commits
+    assert len(port.snapshots) == original_snapshots
+
+
 def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
     port = _candidate_port()
     store = MemoryStore(port)
