@@ -7,7 +7,11 @@ import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
+    FORMAT_NODE,
+    FORMAT_ROOT,
     INDEX_NODE_PATH_PREFIX,
+    CatalogueIndexPair,
+    PersistentBPlusTree,
     catalogue_index_node_path,
     build_catalogue_indexes,
 )
@@ -1029,7 +1033,12 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
 
 
 
-def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
+def make_v2_fake_port(
+    port=None,
+    *,
+    sharded_catalogue_nodes=False,
+    height_metadata_enabled=True,
+):
     port = port or FakeGitDataPort()
     snapshot = port.snapshots[port.branch_head(BRANCH)]
     families = (
@@ -1040,7 +1049,20 @@ def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     )
     catalogue_indexes = {}
     for family in families:
-        _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        if height_metadata_enabled:
+            _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        else:
+            _ordered = PersistentBPlusTree.bulk_load(
+                "ordered",
+                [],
+                height_metadata_enabled=False,
+            )
+            _membership = PersistentBPlusTree.bulk_load(
+                "membership",
+                [],
+                height_metadata_enabled=False,
+            )
+            root_bytes = CatalogueIndexPair(_ordered, _membership).root_descriptor()
         # Seed the exact initial commit with both empty leaf nodes and the
         # family root descriptor. The lazy writer reads those immutable blobs
         # by digest before it can path-copy them.
@@ -1082,6 +1104,55 @@ def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
         "updated_at": None,
     })
     return port
+
+
+
+
+
+def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    initial_catalogue = json.loads(port.snapshots[port.head][CATALOGUE])
+    for pointer in initial_catalogue["catalogue_indexes"].values():
+        root_bytes = port.snapshots[port.head][pointer["path"]]
+        root = json.loads(root_bytes)
+        assert root["format"] == FORMAT_ROOT
+        assert root["schema_version"] == 2
+
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-legacy-v2-catalogue-root",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    catalogue = json.loads(snapshot[CATALOGUE])
+    for family, pointer in catalogue["catalogue_indexes"].items():
+        root_bytes = snapshot[pointer["path"]]
+        root = json.loads(root_bytes)
+        assert root["format"] == FORMAT_ROOT
+        assert root["schema_version"] == 2
+        assert "height" not in root["ordered_root"]
+        assert "height" not in root["membership_root"]
+
+        pair = CatalogueIndexPair.from_root_descriptor(
+            port,
+            result.commit_sha,
+            root_bytes,
+        )
+        expected_count = 1 if family == "interaction_records" else 0
+        assert pair.validate() == expected_count
+        assert pair.ordered._height_metadata_enabled is False
+        assert pair.membership._height_metadata_enabled is False
+        for tree in (pair.ordered, pair.membership):
+            for raw in tree.nodes.values():
+                node = json.loads(raw)
+                assert node["format"] == FORMAT_NODE
+                assert node["schema_version"] == 2
+                assert "height" not in node
 
 
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
