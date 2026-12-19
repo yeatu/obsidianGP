@@ -2083,6 +2083,79 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             raise ValueError(f"{label} exceeds the configured integer range")
         return int.__int__(value)
 
+    guarded_builtin_ids: set[int] = set()
+    guarded_builtin_visits = 0
+
+    def guard_builtin_graph(value: Any, label: str) -> None:
+        """Capture nested builtin containers before the next custom Mapping callback.
+
+        The values are not copied here: semantic projection below still performs
+        the one authoritative conversion. These guards only preserve the exact
+        list/dict storage returned at this moment and reject later sibling
+        callbacks that mutate it before the projection reaches that field.
+        """
+        nonlocal guarded_builtin_visits
+        pending: list[tuple[Any, int]] = [(value, 0)]
+        while pending:
+            current, depth = pending.pop()
+            if depth > _MAX_FACET_CONTINUITY_TAXONOMY_DEPTH:
+                raise ValueError(
+                    f"{label} exceeds the configured nesting-depth limit"
+                )
+            if not isinstance(current, (dict, list, tuple)):
+                continue
+            identity = id(current)
+            if identity in guarded_builtin_ids:
+                continue
+            guarded_builtin_ids.add(identity)
+
+            if isinstance(current, dict):
+                size = dict.__len__(current)
+                if size > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                    raise ValueError(
+                        f"{label} nested mapping exceeds the configured field-count limit"
+                    )
+                guarded_builtin_visits += size
+                if guarded_builtin_visits > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+                    raise ValueError(
+                        f"{label} exceeds the configured nested item-count limit"
+                    )
+                entries = tuple(dict.items(current))
+                mapping_guards.append((current, entries))
+                for _key, child in reversed(entries):
+                    pending.append((child, depth + 1))
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                if size > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+                    raise ValueError(
+                        f"{label} nested array exceeds the configured item-count limit"
+                    )
+                guarded_builtin_visits += size
+                if guarded_builtin_visits > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+                    raise ValueError(
+                        f"{label} exceeds the configured nested item-count limit"
+                    )
+                items = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                list_guards.append((current, items))
+                for child in reversed(items):
+                    pending.append((child, depth + 1))
+            else:
+                size = tuple.__len__(current)
+                if size > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+                    raise ValueError(
+                        f"{label} nested tuple exceeds the configured item-count limit"
+                    )
+                guarded_builtin_visits += size
+                if guarded_builtin_visits > _MAX_FACET_QUERY_TAXONOMY_ITEMS:
+                    raise ValueError(
+                        f"{label} exceeds the configured nested item-count limit"
+                    )
+                for index in range(size - 1, -1, -1):
+                    pending.append((tuple.__getitem__(current, index), depth + 1))
+
     def mapping_fields(
         value: Any,
         label: str,
@@ -2117,6 +2190,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                         raise ValueError(f"{label} contains duplicate canonical mapping keys")
                     seen.add(canonical_key)
                     if canonical_key in allowed:
+                        guard_builtin_graph(item_value, f"{label}.{canonical_key}")
                         result[canonical_key] = item_value
             else:
                 try:
@@ -2144,9 +2218,11 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                         keys.append(canonical_key)
                 for key in keys:
                     try:
-                        result[key] = value[key]
+                        item_value = value[key]
                     except Exception:
                         raise ValueError(f"{label} mapping lookup failed safely") from None
+                    guard_builtin_graph(item_value, f"{label}.{key}")
+                    result[key] = item_value
             return result
         finally:
             active.remove(identity)

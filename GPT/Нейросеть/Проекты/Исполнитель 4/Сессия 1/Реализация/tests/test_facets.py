@@ -3573,6 +3573,52 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
     assert CountingFacet.parent_reads == count
 
 
+def test_query_taxonomy_guards_nested_builtin_list_before_later_custom_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    raw_taxonomy = taxonomy()
+    raw_facet = raw_taxonomy["facets"][0]
+    raw_scopes = raw_facet["applies_to"]
+    field_order = [
+        "applies_to",
+        "facet_id",
+        "label",
+        "definition",
+        "kind",
+        "value_type",
+        "cardinality",
+        "parent_id",
+        "values",
+    ]
+
+    class MutatingFacet(Mapping):
+        def __iter__(self):
+            return iter(field_order)
+
+        def __len__(self):
+            raise AssertionError("custom facet Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "label":
+                # This callback occurs after applies_to has already been returned.
+                raw_scopes.append("injected-after-snapshot")
+            return raw_facet[key]
+
+    raw_taxonomy["facets"][0] = MutatingFacet()
+    with pytest.raises(
+        ValueError,
+        match="taxonomy array changed during query snapshot",
+    ):
+        filter_candidates_by_facets(
+            [],
+            [{"facet_id": "subject"}],
+            include_descendants=True,
+            taxonomy=raw_taxonomy,
+        )
+
+    assert raw_scopes == ["node", "injected-after-snapshot"]
+
+
 def test_public_facet_descendants_snapshots_custom_taxonomy_and_rejects_hostile_include_self() -> None:
     from collections.abc import Mapping
 
