@@ -106,6 +106,8 @@ def _copy_digest_map(
 ) -> dict[str, str | None]:
     expected_keys = frozenset(keys)
     error_message = f"{label} must contain exactly: {', '.join(keys)}"
+    if isinstance(value, dict) and dict.__len__(value) > len(keys):
+        raise AuditContractError(error_message)
     if not isinstance(value, Mapping):
         raise AuditContractError(error_message)
 
@@ -488,11 +490,14 @@ def _bounded_mapping_keys(
                 raise AuditContractError(
                     f"{label} could not be enumerated safely"
                 ) from None
+            # Validate the one look-ahead key before deciding whether it
+            # is a schema violation or merely a valid key beyond the bound.
+            # Fixed-envelope callers retain their strict unknown-field error.
+            key_validator(key)
             if index >= maximum_items:
                 raise AuditContractError(
                     f"{label} exceeds the configured item-count limit"
                 )
-            key_validator(key)
             if key in seen:
                 raise AuditContractError(f"{label} contains duplicate keys")
             seen.add(key)
