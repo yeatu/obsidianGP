@@ -2114,6 +2114,8 @@ def test_pinned_reader_rejects_child_blob_with_forged_height() -> None:
 
 
 def test_v3_catalogue_nodes_and_root_commit_authenticated_subtree_heights() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
     values = [digest_for(number) for number in range(37)]
     ordered, membership, root_bytes = build_catalogue_indexes(
         values,
