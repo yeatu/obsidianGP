@@ -856,14 +856,23 @@ def facet_descendants(
     facets = {item["facet_id"]: item for item in taxonomy["facets"]}
     if facet_id not in facets:
         raise FacetValidationError("unknown facet ID")
+    # Build the reverse parent index in one pass, then walk only the
+    # reachable subtree. Repeated full scans make a reverse-ordered deep chain
+    # quadratic even though each facet has at most one parent.
+    children_by_parent: dict[str, list[str]] = {}
+    for candidate_id, candidate in facets.items():
+        parent_id = candidate.get("parent_id")
+        if parent_id is not None:
+            children_by_parent.setdefault(parent_id, []).append(candidate_id)
+
     result = {facet_id} if include_self else set()
-    changed = True
-    while changed:
-        changed = False
-        for candidate_id, candidate in facets.items():
-            if candidate.get("parent_id") in result and candidate_id not in result:
-                result.add(candidate_id)
-                changed = True
+    pending = [facet_id]
+    while pending:
+        parent_id = pending.pop()
+        for child_id in children_by_parent.get(parent_id, ()):
+            if child_id not in result:
+                result.add(child_id)
+                pending.append(child_id)
     return frozenset(result)
 
 
