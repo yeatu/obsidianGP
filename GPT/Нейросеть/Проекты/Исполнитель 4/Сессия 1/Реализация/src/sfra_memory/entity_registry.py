@@ -849,6 +849,89 @@ def build_entity_registry(
     return {"entities": latest_entities, "relations": latest_relations}
 
 
+def _snapshot_registry_entity_mapping(
+    entities: Mapping[str, Mapping[str, Any]],
+    *,
+    label: str,
+) -> dict[str, dict[str, Any]]:
+    """Snapshot an entity-ID map with per-record JSON limits and an aggregate byte ceiling."""
+    if not isinstance(entities, Mapping):
+        raise EntityRegistryValidationError(f"{label} must be a mapping")
+    copied: dict[str, dict[str, Any]] = {}
+    aggregate_bytes = 2
+    try:
+        if isinstance(entities, dict):
+            iterator = iter(dict.items(entities))
+            builtin_dict = True
+        else:
+            iterator = iter(entities)
+            builtin_dict = False
+        member_index = 0
+        for entry in iterator:
+            if len(copied) >= _MAX_ENTITIES:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the entity count limit"
+                )
+            if member_index:
+                if aggregate_bytes >= _MAX_REGISTRY_INPUT_BYTES:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured aggregate JSON byte limit"
+                    )
+                aggregate_bytes += 1
+            if builtin_dict:
+                key, record = entry
+            else:
+                key, record = entry, None
+            if not isinstance(key, str):
+                raise EntityRegistryValidationError(
+                    f"{label} contains a non-string entity ID key"
+                )
+            canonical_key = str.__str__(key)
+            if not _ENTITY_ID_RE.fullmatch(canonical_key):
+                raise EntityRegistryValidationError(
+                    f"{label} contains an invalid entity ID key"
+                )
+            if canonical_key in copied:
+                raise EntityRegistryValidationError(
+                    f"{label} contains duplicate entity IDs after normalization"
+                )
+            aggregate_bytes += _registry_json_string_size(
+                canonical_key,
+                _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes,
+                label,
+            )
+            if aggregate_bytes >= _MAX_REGISTRY_INPUT_BYTES:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured aggregate JSON byte limit"
+                )
+            aggregate_bytes += 1
+            if not builtin_dict:
+                record = entities[canonical_key]
+            normalized_record, record_bytes = _snapshot_registry_record(
+                record,
+                label=f"{label} record",
+                maximum_bytes=min(
+                    _MAX_REGISTRY_RECORD_BYTES,
+                    _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes,
+                ),
+            )
+            aggregate_bytes += record_bytes
+            descriptor = validate_entity_record(normalized_record)
+            if descriptor["entity_id"] != canonical_key:
+                raise EntityRegistryValidationError(
+                    f"{label} entity ID key does not match its record identity"
+                )
+            copied[canonical_key] = normalized_record
+            member_index += 1
+    except EntityRegistryValidationError:
+        raise
+    except Exception:
+        raise EntityRegistryValidationError(
+            f"{label} could not be enumerated safely"
+        ) from None
+    return copied
+
+
 def alias_candidates(
     entities: Mapping[str, Mapping[str, Any]],
     query: str,
@@ -859,21 +942,10 @@ def alias_candidates(
     scope: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Return every entity matching a label/alias; never collapse ambiguous matches."""
-    normalized_entities, _ = _snapshot_registry_json_value(
+    normalized_entities = _snapshot_registry_entity_mapping(
         entities,
         label="Entity Registry alias lookup mapping",
-        maximum_bytes=_MAX_REGISTRY_INPUT_BYTES,
     )
-    if type(normalized_entities) is not dict:
-        raise EntityRegistryValidationError("Entity Registry alias lookup input must be an object")
-    if len(normalized_entities) > _MAX_ENTITIES:
-        raise EntityRegistryValidationError("Entity Registry alias lookup exceeds the entity count limit")
-    for entity_id, record in normalized_entities.items():
-        if not _ENTITY_ID_RE.fullmatch(entity_id):
-            raise EntityRegistryValidationError("Entity Registry alias lookup contains an invalid entity ID")
-        descriptor = validate_entity_record(record)
-        if descriptor["entity_id"] != entity_id:
-            raise EntityRegistryValidationError("Entity Registry alias key does not match its record identity")
 
     def normalize_filter(value: str | None, label: str, maximum_length: int) -> str | None:
         if value is None:
