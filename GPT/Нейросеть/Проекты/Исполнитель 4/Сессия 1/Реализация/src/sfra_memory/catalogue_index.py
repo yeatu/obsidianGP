@@ -60,9 +60,13 @@ def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
-def _validate_ref(value: str) -> None:
-    if not isinstance(value, str) or not SHA256_REF_RE.fullmatch(value):
+def _validate_ref(value: str) -> str:
+    if not isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
+    normalized = str.__str__(value)
+    if not SHA256_REF_RE.fullmatch(normalized):
+        raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
+    return normalized
 
 
 def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
@@ -71,7 +75,7 @@ def catalogue_index_node_path(digest: str, *, sharded: bool = True) -> str:
     New nodes use 256 one-byte SHA-256 prefix shards. Flat paths remain
     readable for immutable roots written before sharding.
     """
-    _validate_ref(digest)
+    digest = _validate_ref(digest)
     if type(sharded) is not bool:
         raise CatalogueIndexError("catalogue index node path mode must be boolean")
     hex_digest = digest.split(":", 1)[1]
@@ -499,7 +503,7 @@ class PersistentBPlusTree:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
             raise CatalogueIndexError("append is supported only by the ordered index")
-        _validate_ref(value)
+        value = _validate_ref(value)
         return self.insert(self.root.count, value)
 
     def _planned_root(self, key: int | str, value: str) -> NodeRef:
@@ -513,19 +517,19 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("ordered index keys must be non-negative integer sequences")
             if key > self.root.count:
                 raise CatalogueIndexError("ordered index append would create a sequence gap")
-            _validate_ref(value)
+            value = _validate_ref(value)
         elif self.kind == "membership":
             if not isinstance(key, str):
                 raise CatalogueIndexError("membership index keys must be strings")
-            _validate_ref(key)
-            _validate_ref(value)
+            key = _validate_ref(key)
+            value = _validate_ref(value)
             if key != value:
                 raise CatalogueIndexError("membership index key and value must be the same digest")
         else:
             if not isinstance(key, str):
                 raise CatalogueIndexError("mapping index keys must be SHA-256 references")
-            _validate_ref(key)
-            _validate_ref(value)
+            key = _validate_ref(key)
+            value = _validate_ref(value)
         before = self.root.sha256
         self.root = self._planned_root(key, value)
         return self.root.sha256 != before
@@ -537,7 +541,7 @@ class PersistentBPlusTree:
                     "ordered index keys must be non-negative integer sequences"
                 )
         else:
-            _validate_ref(key)
+            key = _validate_ref(key)
 
         ref = self.root
         while True:
@@ -677,19 +681,19 @@ class PersistentBPlusTree:
                 if key != expected_sequence:
                     raise CatalogueIndexError("ordered bulk-load sequences must be contiguous from zero")
                 expected_sequence += 1
-                _validate_ref(value)
+                value = _validate_ref(value)
             elif kind == "membership":
                 if not isinstance(key, str):
                     raise CatalogueIndexError("membership index keys must be strings")
-                _validate_ref(key)
-                _validate_ref(value)
+                key = _validate_ref(key)
+                value = _validate_ref(value)
                 if key != value:
                     raise CatalogueIndexError("membership index key and value must be the same digest")
             else:
                 if not isinstance(key, str):
                     raise CatalogueIndexError("mapping index keys must be SHA-256 references")
-                _validate_ref(key)
-                _validate_ref(value)
+                key = _validate_ref(key)
+                value = _validate_ref(value)
             if seen and key <= previous:
                 raise CatalogueIndexError("bulk-load keys must be strictly increasing and unique")
             seen = True
@@ -736,7 +740,7 @@ class PersistentBPlusTree:
 
     def validate(self, root_sha: str | None = None) -> NodeRef:
         """Verify hashes, node envelopes, ordering, ranges, fanout, and counts."""
-        root_hash = self.root.sha256 if root_sha is None else root_sha
+        root_hash = self.root.sha256 if root_sha is None else _validate_ref(root_sha)
         root_ref = self.refs.get(root_hash)
         if root_ref is None:
             raise CatalogueIndexError("requested index root is missing")
@@ -835,7 +839,11 @@ class PersistentBPlusTree:
 
     def reachable_node_hashes(self, roots: Sequence[str] | None = None) -> set[str]:
         """Return hashes reachable from current or explicitly retained historical roots."""
-        pending = [self.root.sha256] if roots is None else list(roots)
+        pending = (
+            [self.root.sha256]
+            if roots is None
+            else [_validate_ref(root) for root in roots]
+        )
         reachable: set[str] = set()
         while pending:
             sha = pending.pop()
@@ -937,7 +945,7 @@ class CatalogueIndexPair:
         return paths
 
     def append(self, digest: str) -> bool:
-        _validate_ref(digest)
+        digest = _validate_ref(digest)
         if self.membership.get(digest) is not None:
             return False
 
@@ -1017,20 +1025,19 @@ def build_catalogue_indexes(
     """Build the append-order and uniqueness indexes for synthetic SHA refs."""
     if not isinstance(digests, Sequence):
         raise CatalogueIndexError("digests must be a finite sequence")
-    if any(not isinstance(item, str) or not SHA256_REF_RE.fullmatch(item) for item in digests):
-        raise CatalogueIndexError("catalogue contains an invalid object SHA-256 reference")
-    if len(set(digests)) != len(digests):
+    normalized_digests = [_validate_ref(item) for item in digests]
+    if len(set(normalized_digests)) != len(normalized_digests):
         raise CatalogueIndexError("catalogue contains duplicate object SHA-256 references")
 
     ordered = PersistentBPlusTree.bulk_load(
         "ordered",
-        ((sequence, digest) for sequence, digest in enumerate(digests)),
+        ((sequence, digest) for sequence, digest in enumerate(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
     membership = PersistentBPlusTree.bulk_load(
         "membership",
-        ((digest, digest) for digest in sorted(digests)),
+        ((digest, digest) for digest in sorted(normalized_digests)),
         leaf_capacity=leaf_capacity,
         fanout=fanout,
     )
@@ -1460,7 +1467,7 @@ class PersistentCatalogueIndexReader:
 
     def contains(self, digest: str) -> bool:
         """Check membership by following one root-to-leaf path at the pinned commit."""
-        _validate_ref(digest)
+        digest = _validate_ref(digest)
         ref = self.membership_root
         is_root = True
         while True:
