@@ -2894,3 +2894,70 @@ def test_v2_high_level_interaction_normalizes_canonicalization_value_errors_befo
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_record_writers_reject_torn_nested_json_container_snapshots(
+    writer_version: str,
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        parent: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                parent["already_read"] = "after"
+                return "value"
+
+        parent["mutator"] = Mutator()
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        parent_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                parent_list[0] = "after"
+                return "value"
+
+        parent_list.append(Mutator())
+        parent = {"items": parent_list}
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = parent
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(ValueError, match=expected_message):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-torn-json-snapshot-{container_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-11T12:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0

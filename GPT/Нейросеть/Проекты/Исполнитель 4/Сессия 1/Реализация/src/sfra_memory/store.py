@@ -412,6 +412,11 @@ def _copy_bounded_json_value(
                 raise ValueError(f"{label} contains a circular JSON mapping")
             active.add(identity)
             copied: dict[str, Any] = {}
+            # Builtin dict snapshots retain original key/value identities while
+            # nested values are normalized. A nested custom Mapping can execute
+            # caller code and mutate an already-visited parent field; checking
+            # the parent after traversal prevents a torn, mixed-time copy.
+            expected_entries: list[tuple[str, Any]] = []
             charge(2)
             try:
                 if isinstance(item, dict):
@@ -429,6 +434,7 @@ def _copy_bounded_json_value(
                         charge(1)
                     if is_builtin_dict:
                         key, child = entry
+                        expected_entries.append((key, child))
                     else:
                         key, child = entry, None
                     if not isinstance(key, str):
@@ -448,6 +454,25 @@ def _copy_bounded_json_value(
                         child = item[key]
                     copied[canonical_key] = copy_item(child, depth + 1)
                     member_index += 1
+
+                if is_builtin_dict:
+                    current_by_identity = {
+                        id(key): (key, child)
+                        for key, child in dict.items(item)
+                    }
+                    if (
+                        dict.__len__(item) != len(expected_entries)
+                        or len(current_by_identity) != len(expected_entries)
+                        or any(
+                            id(key) not in current_by_identity
+                            or current_by_identity[id(key)][0] is not key
+                            or current_by_identity[id(key)][1] is not child
+                            for key, child in expected_entries
+                        )
+                    ):
+                        raise ValueError(
+                            f"{label} mapping changed during JSON normalization"
+                        )
             finally:
                 active.remove(identity)
             return copied
@@ -460,6 +485,7 @@ def _copy_bounded_json_value(
             try:
                 size = list.__len__(item)
                 result = []
+                expected_items: list[Any] = []
                 charge(2)
                 for index in range(size):
                     if list.__len__(item) != size:
@@ -469,9 +495,19 @@ def _copy_bounded_json_value(
                         raise ValueError(f"{label} exceeds the configured JSON item-count limit")
                     if index:
                         charge(1)
-                    result.append(copy_item(list.__getitem__(item, index), depth + 1))
-                if list.__len__(item) != size:
-                    raise ValueError(f"{label} array changed size during JSON normalization")
+                    child = list.__getitem__(item, index)
+                    expected_items.append(child)
+                    result.append(copy_item(child, depth + 1))
+                if (
+                    list.__len__(item) != size
+                    or any(
+                        list.__getitem__(item, index) is not child
+                        for index, child in enumerate(expected_items)
+                    )
+                ):
+                    raise ValueError(
+                        f"{label} array changed size or contents during JSON normalization"
+                    )
                 return result
             finally:
                 active.remove(identity)
