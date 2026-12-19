@@ -491,6 +491,7 @@ def verify_payload_chunk_manifest(
         or type(total_size) is not int
         or not 1 <= total_size <= MAX_PAYLOAD_MANIFEST_BYTES
         or type(total_digest) is not str
+        or len(total_digest) != _SHA256_REFERENCE_CHARS
         or _SHA256_REF_RE.fullmatch(total_digest) is None
         or not isinstance(raw_parts, tuple)
     ):
@@ -502,6 +503,7 @@ def verify_payload_chunk_manifest(
         type(namespace) is not str
         or namespace not in PAYLOAD_CHUNK_NAMESPACES
         or type(media_type) is not str
+        or len(media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
         or not media_type.strip()
     ):
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
@@ -534,11 +536,14 @@ def verify_payload_chunk_manifest(
 
         if (
             type(digest) is not str
+            or len(digest) != _SHA256_REFERENCE_CHARS
             or _SHA256_REF_RE.fullmatch(digest) is None
             or type(path) is not str
+            or len(path) > _MAX_MANIFEST_PATH_CHARS
             or type(byte_size) is not int
             or not 1 <= byte_size <= MAX_BLOB_BYTES
             or type(path_scheme) is not str
+            or len(path_scheme) > _MAX_MANIFEST_PATH_SCHEME_CHARS
         ):
             raise PayloadChunkManifestError("parsed payload manifest part metadata is malformed")
         if version == 1 and path_scheme != FLAT_SHA256_V1:
