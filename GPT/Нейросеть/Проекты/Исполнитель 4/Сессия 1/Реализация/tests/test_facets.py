@@ -488,6 +488,91 @@ def test_effective_facet_assignments_rejects_non_mapping_sequence_items() -> Non
     ):
         effective_facet_assignments([assignment(state="confirmed"), "not-an-assignment"])
 
+@pytest.mark.parametrize("sequence_kind", ["list", "tuple"])
+def test_effective_facet_assignments_bypasses_builtin_sequence_subclass_hooks(
+    sequence_kind: str,
+) -> None:
+    first = assignment(state="confirmed")
+    first["assignment_id"] = "sha256:" + "a" * 64
+
+    if sequence_kind == "list":
+        class HostileSequence(list):
+            def __iter__(self):
+                raise AssertionError("caller-defined list iteration must not run")
+
+            def __len__(self):
+                raise AssertionError("caller-defined list length must not run")
+
+            def __getitem__(self, index):
+                raise AssertionError("caller-defined list lookup must not run")
+
+        supplied = HostileSequence([first])
+    else:
+        class HostileSequence(tuple):
+            def __iter__(self):
+                raise AssertionError("caller-defined tuple iteration must not run")
+
+            def __len__(self):
+                raise AssertionError("caller-defined tuple length must not run")
+
+            def __getitem__(self, index):
+                raise AssertionError("caller-defined tuple lookup must not run")
+
+        supplied = HostileSequence((first,))
+
+    result = effective_facet_assignments(supplied)
+
+    assert len(result) == 1
+    assert type(result[0]) is dict
+    assert result[0]["assignment_id"] == first["assignment_id"]
+
+
+@pytest.mark.parametrize("mutation_kind", ["replace", "append"])
+def test_effective_facet_assignments_rejects_builtin_list_mutation_during_mapping_snapshot(
+    mutation_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    original = assignment(state="confirmed")
+    original["assignment_id"] = "sha256:" + "a" * 64
+    replacement = assignment(state="confirmed")
+    replacement["assignment_id"] = "sha256:" + "b" * 64
+    nested_values = assignment(state="proposed")
+    assignments = [original]
+
+    class MutatingMapping(Mapping):
+        def __init__(self) -> None:
+            self.mutated = False
+
+        def __iter__(self):
+            return iter(nested_values)
+
+        def __len__(self):
+            raise AssertionError("caller-defined Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if not self.mutated:
+                self.mutated = True
+                if mutation_kind == "replace":
+                    # Preserve the list length while replacing an already-read
+                    # slot. A length-only check would accept this torn snapshot.
+                    assignments[0] = replacement
+                else:
+                    assignments.append(replacement)
+            return nested_values[key]
+
+    assignments.append(MutatingMapping())
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments sequence changed during snapshot",
+    ):
+        effective_facet_assignments(assignments)
+
+    assert assignments[0] is (replacement if mutation_kind == "replace" else original)
+    assert len(assignments) == (2 if mutation_kind == "replace" else 3)
+
+
 def test_effective_facet_assignments_snapshots_custom_mappings_and_normalizes_controls() -> None:
     from collections.abc import Mapping
 
