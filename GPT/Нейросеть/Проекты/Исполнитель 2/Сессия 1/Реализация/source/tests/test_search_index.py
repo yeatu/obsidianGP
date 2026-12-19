@@ -1456,3 +1456,60 @@ def test_related_structural_groups_do_not_merge_duplicate_heading_paths_across_p
     ]
 
     assert _related_structural_version_ids(rows) == set()
+
+
+def test_partial_fallback_does_not_combine_duplicate_heading_paths_across_parent_branches(index):
+    source_path = "synthetic/sections/duplicate-heading-branches.md"
+    first_parent = node(
+        "first_branch_parent",
+        source_path,
+        "Сведения первой структурной ветви.",
+        heading=["Профиль"],
+    )
+    second_parent = node(
+        "second_branch_parent",
+        source_path,
+        "Сведения второй структурной ветви.",
+        line=5,
+        heading=["Профиль"],
+    )
+    first = node(
+        "first_branch_section",
+        source_path,
+        "Пост Север расположен у моря.",
+        line=2,
+        heading=["Профиль"],
+    )
+    first["parent_node_id"] = "first_branch_parent"
+    second = node(
+        "second_branch_section",
+        source_path,
+        "Температура воздуха остаётся низкой.",
+        line=6,
+        heading=["Профиль"],
+    )
+    second["parent_node_id"] = "second_branch_parent"
+    noise = [
+        node(
+            f"duplicate_heading_noise_{i}",
+            f"synthetic/duplicate-heading-noise/{i}.md",
+            f"Нейтральная заметка номер {i}.",
+        )
+        for i in range(10)
+    ]
+    index.import_nodes([
+        first_parent,
+        first,
+        second_parent,
+        second,
+        *noise,
+    ])
+
+    first_hits = {item["node_id"] for item in results(index, "поста")}
+    second_hits = {item["node_id"] for item in results(index, "температура")}
+    assert "first_branch_section" in first_hits
+    assert "second_branch_section" in second_hits
+
+    # Both terms are individually retrievable, but equal heading text under
+    # different parent branches is not evidence that the sections are related.
+    assert results(index, "поста температура") == []
