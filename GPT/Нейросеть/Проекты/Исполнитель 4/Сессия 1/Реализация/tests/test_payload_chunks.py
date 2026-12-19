@@ -385,6 +385,15 @@ def test_payload_chunk_location_dataclass_subclass_bypasses_attribute_hooks() ->
     assert parsed.path == path
 
 
+def test_payload_chunk_location_json_rejects_empty_text_before_parse() -> None:
+    with pytest.raises(PayloadChunkPathError, match="empty or oversized"):
+        parse_payload_chunk_location_value(
+            "",
+            namespace="interactions",
+            digest="sha256:" + "ab" + "c" * 62,
+        )
+
+
 def test_payload_chunk_location_json_preflights_utf8_bytes_before_encoding() -> None:
     oversized_utf8 = "\u20ac" * 1_500
     with pytest.raises(PayloadChunkPathError, match="empty or oversized"):
