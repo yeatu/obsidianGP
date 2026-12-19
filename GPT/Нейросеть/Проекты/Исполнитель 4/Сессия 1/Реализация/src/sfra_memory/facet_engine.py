@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -578,8 +579,13 @@ def validate_facet_assignment(
             raise FacetValidationError("assignment value is not in the controlled vocabulary")
     elif value_type == "string" and not isinstance(value, str):
         raise FacetValidationError("facet value must be a string")
-    elif value_type == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
-        raise FacetValidationError("facet value must be a number")
+    elif value_type == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise FacetValidationError("facet value must be a number")
+        if isinstance(value, float):
+            value = float.__float__(value)
+            if not math.isfinite(value):
+                raise FacetValidationError("facet value must be a finite number")
     elif value_type == "boolean" and type(value) is not bool:
         raise FacetValidationError("facet value must be boolean")
     elif value_type in {"date", "datetime"} and not isinstance(value, str):
@@ -842,23 +848,77 @@ def validate_assignment_reopen_transition(
             "an assignment can have only one successor"
         )
 
+def _facet_children_by_parent(
+    facets: Mapping[str, Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    """Build the reverse taxonomy index in one pass."""
+    children_by_parent: dict[str, list[str]] = {}
+    for candidate_id, candidate in facets.items():
+        parent_id = candidate.get("parent_id")
+        if parent_id is not None:
+            children_by_parent.setdefault(parent_id, []).append(candidate_id)
+    return children_by_parent
+
+
+def _facet_descendants_from_index(
+    facets: Mapping[str, Mapping[str, Any]],
+    children_by_parent: Mapping[str, Sequence[str]],
+    facet_id: str,
+    *,
+    include_self: bool = True,
+) -> frozenset[str]:
+    if not isinstance(facet_id, str) or str.__len__(facet_id) > _MAX_FACET_QUERY_SCALAR_CHARS:
+        raise FacetValidationError("unknown facet ID")
+    facet_id = str.__str__(facet_id)
+    if facet_id not in facets:
+        raise FacetValidationError("unknown facet ID")
+    result = {facet_id} if include_self else set()
+    pending = [facet_id]
+    while pending:
+        parent_id = pending.pop()
+        for child_id in children_by_parent.get(parent_id, ()):
+            if child_id not in result:
+                result.add(child_id)
+                pending.append(child_id)
+    return frozenset(result)
+
+
 def facet_descendants(
     taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
 ) -> frozenset[str]:
     """Return one facet and all descendants using the taxonomy's parent links."""
     validate_taxonomy(taxonomy)
     facets = {item["facet_id"]: item for item in taxonomy["facets"]}
-    if facet_id not in facets:
-        raise FacetValidationError("unknown facet ID")
-    result = {facet_id} if include_self else set()
-    changed = True
-    while changed:
-        changed = False
-        for candidate_id, candidate in facets.items():
-            if candidate.get("parent_id") in result and candidate_id not in result:
-                result.add(candidate_id)
-                changed = True
-    return frozenset(result)
+    children_by_parent = _facet_children_by_parent(facets)
+    return _facet_descendants_from_index(
+        facets,
+        children_by_parent,
+        facet_id,
+        include_self=include_self,
+    )
+
+
+def facet_descendants(
+    taxonomy: Mapping[str, Any], facet_id: str, *, include_self: bool = True
+) -> frozenset[str]:
+    """Return one facet and all descendants using a bounded taxonomy snapshot."""
+    if type(include_self) is not bool:
+        raise FacetValidationError("include_self must be a boolean")
+    try:
+        normalized_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
+        validate_taxonomy(normalized_taxonomy)
+    except ValueError as exc:
+        if isinstance(exc, FacetValidationError):
+            raise
+        raise FacetValidationError(str(exc)) from exc
+    facets = {item["facet_id"]: item for item in normalized_taxonomy["facets"]}
+    children_by_parent = _facet_children_by_parent(facets)
+    return _facet_descendants_from_index(
+        facets,
+        children_by_parent,
+        facet_id,
+        include_self=include_self,
+    )
 
 
 _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
@@ -1343,7 +1403,10 @@ def _normalize_facet_filter_scalar(value: Any, label: str) -> Any:
             raise ValueError(f"{label} exceeds the configured integer digit limit")
         return normalized
     if isinstance(value, float):
-        return float.__float__(value)
+        normalized = float.__float__(value)
+        if not math.isfinite(normalized):
+            raise ValueError(f"{label} must be a finite JSON number")
+        return normalized
     raise ValueError(f"{label} must be a scalar facet value")
 
 
@@ -1839,6 +1902,54 @@ def filter_candidates_by_facets(
         # methods on the caller-owned Mapping.
         query_taxonomy = _snapshot_facet_query_taxonomy_identity(taxonomy)
 
+    def query_facet_id(query: Mapping[str, Any]) -> str:
+        query_facet = query.get("facet_id")
+        if not isinstance(query_facet, str) or not query_facet:
+            raise ValueError("each facet filter requires facet_id")
+        return query_facet
+
+    required_facet_ids = [query_facet_id(query) for query in required]
+    excluded_facet_ids = [query_facet_id(query) for query in exclude]
+    taxonomy_facets: dict[str, Mapping[str, Any]] | None = None
+    taxonomy_children: dict[str, list[str]] | None = None
+    if include_descendants and has_facet_queries:
+        assert query_taxonomy is not None
+        # Validate the immutable builtin projection and construct the hierarchy
+        # index once for the full query batch.
+        validate_taxonomy(query_taxonomy)
+        taxonomy_facets = {
+            item["facet_id"]: item
+            for item in query_taxonomy["facets"]
+        }
+        taxonomy_children = _facet_children_by_parent(taxonomy_facets)
+
+    def prepare_query(
+        query: Mapping[str, Any],
+        query_facet: str,
+    ) -> tuple[frozenset[str], bool, Any]:
+        if include_descendants:
+            assert taxonomy_facets is not None and taxonomy_children is not None
+            accepted_facets = _facet_descendants_from_index(
+                taxonomy_facets,
+                taxonomy_children,
+                query_facet,
+            )
+        else:
+            accepted_facets = frozenset({query_facet})
+        has_wanted_value = "value" in query
+        return accepted_facets, has_wanted_value, query.get("value")
+
+    # Descendant sets are compiled before candidate enumeration, so the
+    # candidate loop performs no taxonomy traversal or revalidation.
+    prepared_required = [
+        prepare_query(query, query_facet)
+        for query, query_facet in zip(required, required_facet_ids)
+    ]
+    prepared_exclude = [
+        prepare_query(query, query_facet)
+        for query, query_facet in zip(exclude, excluded_facet_ids)
+    ]
+
     def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
         query_facet = query.get("facet_id")
         if not isinstance(query_facet, str) or not query_facet:
@@ -1938,6 +2049,153 @@ def filter_candidates_by_facets(
             )
             and (
                 "value" not in query
+                or _normalize_facet_filter_value(
+                    item.get("value"),
+                    "candidate facet assignment value",
+                ) == wanted_value
+            )
+            for item in assignments
+        )
+    def query_facet_id(query: Mapping[str, Any]) -> str:
+        query_facet = query.get("facet_id")
+        if not isinstance(query_facet, str) or not query_facet:
+            raise ValueError("each facet filter requires facet_id")
+        return query_facet
+
+    required_facet_ids = [query_facet_id(query) for query in required]
+    excluded_facet_ids = [query_facet_id(query) for query in exclude]
+    taxonomy_facets: dict[str, Mapping[str, Any]] | None = None
+    taxonomy_children: dict[str, list[str]] | None = None
+    if include_descendants and has_facet_queries:
+        assert query_taxonomy is not None
+        # Validate the immutable builtin projection and construct the hierarchy
+        # index once for the full query batch.
+        validate_taxonomy(query_taxonomy)
+        taxonomy_facets = {
+            item["facet_id"]: item
+            for item in query_taxonomy["facets"]
+        }
+        taxonomy_children = _facet_children_by_parent(taxonomy_facets)
+
+    def prepare_query(
+        query: Mapping[str, Any],
+        query_facet: str,
+    ) -> tuple[frozenset[str], bool, Any]:
+        if include_descendants:
+            assert taxonomy_facets is not None and taxonomy_children is not None
+            accepted_facets = _facet_descendants_from_index(
+                taxonomy_facets,
+                taxonomy_children,
+                query_facet,
+            )
+        else:
+            accepted_facets = frozenset({query_facet})
+        has_wanted_value = "value" in query
+        return accepted_facets, has_wanted_value, query.get("value")
+
+    # Descendant sets are compiled before candidate enumeration, so the
+    # candidate loop performs no taxonomy traversal or revalidation.
+    prepared_required = [
+        prepare_query(query, query_facet)
+        for query, query_facet in zip(required, required_facet_ids)
+    ]
+    prepared_exclude = [
+        prepare_query(query, query_facet)
+        for query, query_facet in zip(exclude, excluded_facet_ids)
+    ]
+
+    def matches(
+        assignments: list[Mapping[str, Any]],
+        query: tuple[frozenset[str], bool, Any],
+    ) -> bool:
+        accepted_facets, has_wanted_value, wanted_value = query
+        assignment_by_id = {
+            item.get("assignment_id"): item
+            for item in assignments
+            if isinstance(item.get("assignment_id"), str)
+        }
+        consumed_assignment_ids: set[str] = set()
+        for successor in assignments:
+            if not _assignment_is_valid_at(successor, as_of_instant):
+                continue
+            successor_id = successor.get("assignment_id")
+            predecessor_id = successor.get("supersedes")
+            if (
+                successor_id not in validated_successors
+                or not isinstance(predecessor_id, str)
+            ):
+                continue
+            predecessor = assignment_by_id.get(predecessor_id)
+            predecessor_state = (
+                predecessor.get("state")
+                if isinstance(predecessor, Mapping)
+                else None
+            )
+            if (
+                successor.get("state") == "proposed"
+                and predecessor_state in {"confirmed", "disputed"}
+            ):
+                # A proposal is not an owner review decision. Keep an
+                # existing confirmed/disputed assertion effective until
+                # its proposed successor is actually reviewed; otherwise
+                # pending model output could silently remove a search hit.
+                continue
+
+            consumed_assignment_ids.add(predecessor_id)
+
+            if successor.get("state") != "confirmed":
+                continue
+
+            # Approval may follow a chain that included rejected/superseded
+            # proposals. Once the new value is confirmed, retire the nearest
+            # earlier confirmed/disputed ancestor as well. A rejected proposal
+            # by itself never consumes that earlier reviewed assertion.
+            ancestor = predecessor
+            visited_ancestors: set[str] = set()
+            while isinstance(ancestor, Mapping):
+                ancestor_id = ancestor.get("assignment_id")
+                if (
+                    not isinstance(ancestor_id, str)
+                    or ancestor_id in visited_ancestors
+                ):
+                    break
+                visited_ancestors.add(ancestor_id)
+                ancestor_state = ancestor.get("state")
+                if ancestor_state in {"confirmed", "disputed"}:
+                    consumed_assignment_ids.add(ancestor_id)
+                    break
+                if (
+                    ancestor_id not in validated_successors
+                    or ancestor_state not in {"proposed", "rejected", "superseded"}
+                ):
+                    break
+                next_predecessor_id = ancestor.get("supersedes")
+                if not isinstance(next_predecessor_id, str):
+                    break
+                ancestor = assignment_by_id.get(next_predecessor_id)
+        return any(
+            (
+                item.get("supersedes") is None
+                or item.get("assignment_id") in validated_successors
+            )
+            and item.get("assignment_id") not in consumed_assignment_ids
+            and item.get("facet_id") in accepted_facets
+            and item.get("state") in allowed_states
+            and _assignment_is_valid_at(item, as_of_instant)
+            and (
+                item.get("assignment_id") in taxonomy_compatible
+                if taxonomy_compatible is not None
+                else (
+                    query_taxonomy is None
+                    or (
+                        isinstance(item.get("taxonomy"), Mapping)
+                        and item["taxonomy"].get("taxonomy_id") == query_taxonomy.get("taxonomy_id")
+                        and item["taxonomy"].get("version") == query_taxonomy.get("version")
+                    )
+                )
+            )
+            and (
+                not has_wanted_value
                 or _normalize_facet_filter_value(
                     item.get("value"),
                     "candidate facet assignment value",
@@ -2048,11 +2306,11 @@ def filter_candidates_by_facets(
             _MAX_EFFECTIVE_FACET_ASSIGNMENTS - assignment_count,
         )
         assignment_count += len(assignments)
-        checks = [matches(assignments, item) for item in required]
+        checks = [matches(assignments, item) for item in prepared_required]
         include = all(checks) if mode == "all" else (any(checks) if checks else True)
-        if not required:
+        if not prepared_required:
             include = True
-        excluded = any(matches(assignments, item) for item in exclude)
+        excluded = any(matches(assignments, item) for item in prepared_exclude)
         if include and not excluded:
             selected.append(candidate)
     return selected
