@@ -72,7 +72,7 @@ def _has_open_question_cue(text: str) -> bool:
             # immediate negation may contain arbitrary Unicode whitespace, including
             # Markdown line breaks; the remaining patterns explicitly encode an
             # unresolved state such as "пока не решено" and must remain positive.
-            if index < 3 and re.search(r"\\bне\\s*$", text[:match.start()], re.IGNORECASE):
+            if index < 3 and re.search(r"\bне\s*$", text[:match.start()], re.IGNORECASE):
                 continue
             return True
     return False
