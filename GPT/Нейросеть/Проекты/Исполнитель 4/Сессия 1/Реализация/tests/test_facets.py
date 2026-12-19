@@ -2840,6 +2840,46 @@ def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callbac
         filter_candidates_by_facets([], [], include_descendants=HostileFlag())
 
 
+def test_facet_filter_precomputes_descendant_sets_once_per_query(monkeypatch) -> None:
+    import sfra_memory.facet_engine as facet_engine
+
+    original = facet_engine.facet_descendants
+    calls: list[str] = []
+
+    def counted_descendants(taxonomy_value, facet_id, *, include_self=True):
+        calls.append(facet_id)
+        return original(
+            taxonomy_value,
+            facet_id,
+            include_self=include_self,
+        )
+
+    monkeypatch.setattr(facet_engine, "facet_descendants", counted_descendants)
+    candidates = [
+        {
+            "id": f"candidate-{index}",
+            "facet_assignments": [
+                assignment(
+                    state="confirmed",
+                    value="person",
+                ),
+            ],
+        }
+        for index in range(12)
+    ]
+
+    result = filter_candidates_by_facets(
+        candidates,
+        [{"facet_id": "subject"}],
+        exclude=[{"facet_id": "subject", "value": "wizard"}],
+        taxonomy=taxonomy(),
+        include_descendants=True,
+    )
+
+    assert result == candidates
+    assert calls == ["subject", "subject"]
+
+
 @pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
 def test_facet_filter_rejects_non_finite_query_values(non_finite) -> None:
     candidate = {

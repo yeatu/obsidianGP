@@ -1466,7 +1466,9 @@ def filter_candidates_by_facets(
             max_items=_MAX_FACET_QUERY_SET_ITEMS,
         )
 
-    def matches(assignments: list[Mapping[str, Any]], query: Mapping[str, Any]) -> bool:
+    def prepare_query(
+        query: Mapping[str, Any],
+    ) -> tuple[frozenset[str], bool, Any]:
         query_facet = query.get("facet_id")
         if not isinstance(query_facet, str) or not query_facet:
             raise ValueError("each facet filter requires facet_id")
@@ -1477,7 +1479,20 @@ def filter_candidates_by_facets(
             if include_descendants
             else frozenset({query_facet})
         )
-        wanted_value = query.get("value")
+        has_wanted_value = "value" in query
+        return accepted_facets, has_wanted_value, query.get("value")
+
+    # Query filters are immutable normalized inputs. Resolve descendant sets
+    # once before candidate traversal rather than revalidating the same
+    # taxonomy for every candidate/filter pair.
+    prepared_required = [prepare_query(query) for query in required]
+    prepared_exclude = [prepare_query(query) for query in exclude]
+
+    def matches(
+        assignments: list[Mapping[str, Any]],
+        query: tuple[frozenset[str], bool, Any],
+    ) -> bool:
+        accepted_facets, has_wanted_value, wanted_value = query
         assignment_by_id = {
             item.get("assignment_id"): item
             for item in assignments
@@ -1564,7 +1579,7 @@ def filter_candidates_by_facets(
                 )
             )
             and (
-                "value" not in query
+                not has_wanted_value
                 or _normalize_facet_filter_value(
                     item.get("value"),
                     "candidate facet assignment value",
@@ -1675,11 +1690,11 @@ def filter_candidates_by_facets(
             _MAX_EFFECTIVE_FACET_ASSIGNMENTS - assignment_count,
         )
         assignment_count += len(assignments)
-        checks = [matches(assignments, item) for item in required]
+        checks = [matches(assignments, item) for item in prepared_required]
         include = all(checks) if mode == "all" else (any(checks) if checks else True)
-        if not required:
+        if not prepared_required:
             include = True
-        excluded = any(matches(assignments, item) for item in exclude)
+        excluded = any(matches(assignments, item) for item in prepared_exclude)
         if include and not excluded:
             selected.append(candidate)
     return selected
