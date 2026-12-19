@@ -456,26 +456,31 @@ def _build_full_rightmost_tree(
     kind: str,
     depth: int,
     *,
-    extra_left: bool = False,
+    extra_left: int = 0,
 ) -> tuple[PersistentBPlusTree, list[str]]:
-    """Build a locally consistent chain whose rightmost leaf is full."""
-    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
-    total = depth + 2 + int(extra_left)
+    """Build a full-fanout chain whose rightmost leaf is full."""
+    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
+    total = (2 * depth) + 2 + extra_left
     if kind == "ordered":
         values = [digest_for(number) for number in range(total)]
-        right_start = depth + int(extra_left)
         subtree = tree._store_leaf([
-            (right_start, values[right_start]),
-            (right_start + 1, values[right_start + 1]),
+            (total - 2, values[-2]),
+            (total - 1, values[-1]),
         ])
-        for sequence in reversed(range(depth)):
-            if extra_left and sequence == 0:
-                entries = [(0, values[0]), (1, values[1])]
+        for index in reversed(range(depth)):
+            if extra_left and index == 0:
+                left_entries = [
+                    [(0, values[0]), (1, values[1])],
+                    [(2, values[2]), (3, values[3])],
+                ]
             else:
-                value_index = sequence + int(extra_left)
-                entries = [(value_index, values[value_index])]
-            left = tree._store_leaf(entries)
-            subtree = tree._store_internal([left, subtree])
+                first = (2 * index) + extra_left
+                left_entries = [
+                    [(first, values[first])],
+                    [(first + 1, values[first + 1])],
+                ]
+            left = [tree._store_leaf(entries) for entries in left_entries]
+            subtree = tree._store_internal([left[0], left[1], subtree])
     elif kind == "membership":
         values = sorted(digest_for(number) for number in range(total))
         subtree = tree._store_leaf([
@@ -484,12 +489,18 @@ def _build_full_rightmost_tree(
         ])
         for index in reversed(range(depth)):
             if extra_left and index == 0:
-                entries = [(values[0], values[0]), (values[1], values[1])]
+                left_entries = [
+                    [(values[0], values[0]), (values[1], values[1])],
+                    [(values[2], values[2]), (values[3], values[3])],
+                ]
             else:
-                value_index = index + int(extra_left)
-                entries = [(values[value_index], values[value_index])]
-            left = tree._store_leaf(entries)
-            subtree = tree._store_internal([left, subtree])
+                first = (2 * index) + extra_left
+                left_entries = [
+                    [(values[first], values[first])],
+                    [(values[first + 1], values[first + 1])],
+                ]
+            left = [tree._store_leaf(entries) for entries in left_entries]
+            subtree = tree._store_internal([left[0], left[1], subtree])
     else:
         raise AssertionError("unsupported synthetic tree kind")
     tree.root = subtree
@@ -546,7 +557,7 @@ def test_catalogue_index_rejects_root_growth_past_height_cap_and_rolls_back() ->
     ordered_for_pair, _ordered_values = _build_full_rightmost_tree(
         "ordered",
         MAX_INDEX_TREE_HEIGHT - 1,
-        extra_left=True,
+        extra_left=2,
     )
     pair = CatalogueIndexPair(ordered_for_pair, membership)
     assert ordered_for_pair.root.count == membership.root.count
