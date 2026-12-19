@@ -1722,7 +1722,13 @@ class PersistentCatalogueIndexReader:
                 if not is_root:
                     raise CatalogueIndexError("non-root index leaf is empty")
                 minimum, maximum = ((0, 0) if kind == "ordered" else ("", ""))
-            actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
+            actual = NodeRef(
+                ref.sha256,
+                minimum,
+                maximum,
+                len(entries),
+                node_height,
+            )
         else:
             if has_height and node_height < 1:
                 raise CatalogueIndexError("index internal node authenticated height is invalid")
@@ -1788,7 +1794,13 @@ class PersistentCatalogueIndexReader:
                     raise CatalogueIndexError("membership child ranges are invalid or overlapping")
             for child in child_refs:
                 total += child.count
-            actual = NodeRef(ref.sha256, child_refs[0].minimum, child_refs[-1].maximum, total)
+            actual = NodeRef(
+                ref.sha256,
+                child_refs[0].minimum,
+                child_refs[-1].maximum,
+                total,
+                node_height,
+            )
         if actual != ref:
             raise CatalogueIndexError("index node count/range disagrees with its parent descriptor")
         return node
