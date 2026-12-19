@@ -859,12 +859,44 @@ def alias_candidates(
     scope: str | None = None,
 ) -> list[Mapping[str, Any]]:
     """Return every entity matching a label/alias; never collapse ambiguous matches."""
+    normalized_entities, _ = _snapshot_registry_json_value(
+        entities,
+        label="Entity Registry alias lookup mapping",
+        maximum_bytes=_MAX_REGISTRY_INPUT_BYTES,
+    )
+    if type(normalized_entities) is not dict:
+        raise EntityRegistryValidationError("Entity Registry alias lookup input must be an object")
+    if len(normalized_entities) > _MAX_ENTITIES:
+        raise EntityRegistryValidationError("Entity Registry alias lookup exceeds the entity count limit")
+    for entity_id, record in normalized_entities.items():
+        if not _ENTITY_ID_RE.fullmatch(entity_id):
+            raise EntityRegistryValidationError("Entity Registry alias lookup contains an invalid entity ID")
+        descriptor = validate_entity_record(record)
+        if descriptor["entity_id"] != entity_id:
+            raise EntityRegistryValidationError("Entity Registry alias key does not match its record identity")
+
+    def normalize_filter(value: str | None, label: str, maximum_length: int) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise EntityRegistryValidationError(f"{label} must be a string")
+        normalized = str.__str__(value)
+        if len(normalized) > maximum_length or any(ord(char) < 32 for char in normalized):
+            raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
+        return normalized
+
+    entity_type = normalize_filter(entity_type, "entity type filter", 64)
+    namespace = normalize_filter(namespace, "entity namespace filter", 128)
+    language = normalize_filter(language, "entity alias language filter", 35)
+    scope = normalize_filter(scope, "entity alias scope filter", 256)
+    if language is not None:
+        language = language.lower()
     normalized_query = normalize_alias(query)
     if not normalized_query:
         raise EntityRegistryValidationError("entity lookup query is empty")
     selected: list[Mapping[str, Any]] = []
-    for entity_id in sorted(entities):
-        record = entities[entity_id]
+    for entity_id in sorted(normalized_entities):
+        record = normalized_entities[entity_id]
         descriptor = record["body"]["entity"]
         if entity_type is not None and descriptor["entity_type"] != entity_type:
             continue
@@ -881,7 +913,7 @@ def alias_candidates(
         for value, alias_language, alias_scope in candidates:
             if normalize_alias(value) != normalized_query:
                 continue
-            if language is not None and alias_language not in {"", language.lower()}:
+            if language is not None and alias_language not in {"", language}:
                 continue
             if scope is not None and alias_scope not in {"", scope}:
                 continue
