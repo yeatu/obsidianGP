@@ -2845,7 +2845,7 @@ def test_facet_filter_validates_taxonomy_once_and_precomputes_descendants_per_qu
 ) -> None:
     import sfra_memory.facet_engine as facet_engine
 
-    original_validate = facet_engine.validate_taxonomy
+    original_validate = facet_engine._validate_taxonomy_and_build_index
     original_descendants = facet_engine._facet_descendants_from_index
     validations = 0
     calls: list[str] = []
@@ -2864,7 +2864,11 @@ def test_facet_filter_validates_taxonomy_once_and_precomputes_descendants_per_qu
             include_self=include_self,
         )
 
-    monkeypatch.setattr(facet_engine, "validate_taxonomy", counted_validate)
+    monkeypatch.setattr(
+        facet_engine,
+        "_validate_taxonomy_and_build_index",
+        counted_validate,
+    )
     monkeypatch.setattr(
         facet_engine,
         "_facet_descendants_from_index",
@@ -2977,6 +2981,13 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
             self.data = {
                 "facet_id": f"facet-{index}",
                 "parent_id": None if index == 0 else f"facet-{index - 1}",
+                "label": f"Facet {index}",
+                "definition": f"Synthetic facet {index}.",
+                "kind": "classification",
+                "value_type": "string",
+                "cardinality": "many",
+                "applies_to": ["node"],
+                "values": [],
             }
 
         def __iter__(self):
@@ -2993,17 +3004,72 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
                 type(self).parent_reads += 1
             return self.data.get(key, default)
 
-    # The validation boundary is covered independently. The counting mappings
-    # isolate descendant traversal and place children before their parents,
-    # the adversarial order that forces the former repeated-scan algorithm to
-    # walk the entire taxonomy once per depth level.
-    monkeypatch.setattr(facet_engine, "validate_taxonomy", lambda _taxonomy: None)
+    # Place children before their parents, the adversarial order that forces
+    # the former repeated-scan algorithm to revisit each parent link per level.
     facets = [CountingFacet(index) for index in reversed(range(count))]
 
     descendants = facet_engine.facet_descendants(
-        {"facets": facets},
+        {
+            "format": "sfra.facet-taxonomy.v1",
+            "schema_version": 1,
+            "taxonomy_id": "linear-chain",
+            "version": 1,
+            "status": "active",
+            "facets": facets,
+        },
         "facet-0",
     )
 
     assert descendants == frozenset(f"facet-{index}" for index in range(count))
     assert CountingFacet.parent_reads == count
+
+
+@pytest.mark.parametrize("entrypoint", ["filter", "descendants"])
+def test_taxonomy_facets_are_not_reread_after_validation(entrypoint: str) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.facet_engine as facet_engine
+
+    backing = taxonomy()
+    valid_facets = backing["facets"]
+    poisoned_facets = [dict(valid_facets[0])]
+
+    class SwitchingTaxonomy(Mapping):
+        facets_reads = 0
+
+        def __iter__(self):
+            return iter(backing)
+
+        def __len__(self):
+            return len(backing)
+
+        def __getitem__(self, key):
+            if key == "facets":
+                type(self).facets_reads += 1
+                return (
+                    valid_facets
+                    if type(self).facets_reads == 1
+                    else poisoned_facets
+                )
+            return backing[key]
+
+    supplied = SwitchingTaxonomy()
+    if entrypoint == "descendants":
+        result = facet_engine.facet_descendants(supplied, "subject")
+        assert result == frozenset({"subject", "subject.person"})
+    else:
+        candidate = {
+            "id": "taxonomy-snapshot-candidate",
+            "facet_assignments": [
+                assignment(facet_id="subject.person", value="wizard")
+            ],
+        }
+        result = facet_engine.filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject"}],
+            taxonomy=supplied,
+            include_descendants=True,
+        )
+        assert result == [candidate]
+
+    assert SwitchingTaxonomy.facets_reads == 1
+
