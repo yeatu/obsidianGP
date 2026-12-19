@@ -1579,7 +1579,7 @@ def test_project_task_status_intent_retrieves_open_question_cues_without_assigni
 
     found = results(
         index,
-        "Какие актуальные задачи проекта указаны в заметках и каков их текущий статус?",
+        "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
     )
     found_by_id = {item["node_id"]: item for item in found}
     expected = {item["node_id"] for item in targets}
