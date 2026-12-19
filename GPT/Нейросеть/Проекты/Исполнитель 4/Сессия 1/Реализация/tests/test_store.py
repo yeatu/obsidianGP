@@ -3,6 +3,8 @@ import sqlite3
 
 import pytest
 
+import sfra_memory.store as store_module
+
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
@@ -144,6 +146,7 @@ class FakeGitDataPort:
         }
         self.commits = 0
         self.force_used = False
+        self.budgeted_reads = []
 
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
@@ -155,9 +158,21 @@ class FakeGitDataPort:
     def read_file_streaming(self, commit_sha, path):
         return self.read_file(commit_sha, path)
 
-    def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
-        # This in-memory fixture performs no network Tree GET. It implements
-        # the explicit budget-aware capability without charging a fictitious request.
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        # This in-memory fixture has no directory Tree GETs, but each immutable
+        # node blob read still consumes the shared API request budget.
+        self.budgeted_reads.append(
+            (commit_sha, path, tree_get_budget, request_budget)
+        )
+        if request_budget is not None:
+            request_budget.consume()
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
@@ -1091,6 +1106,48 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
 
     assert result.sequence == 1
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _, path in calls)
+    assert port.budgeted_reads
+
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
+    assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
+    assert tree_budget.parent is api_budget
+    assert api_budget.used == len(port.budgeted_reads)
+
+
+def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(store_module, "MAX_CATALOGUE_INDEX_API_GETS", 1)
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="lazy path-copy validation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-26-index-read-budget",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.budgeted_reads) == 2
+    api_budget = port.budgeted_reads[0][3]
+    assert api_budget is not None
+    assert all(item[3] is api_budget for item in port.budgeted_reads)
+    assert api_budget.used == 1
 
 
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
@@ -1276,6 +1333,13 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     )
     assert result.sequence == 1
     assert len(port.snapshots) == 2
+    assert len(port.budgeted_reads) >= 4
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    api_budget = next(iter(api_budgets.values()))
+    assert api_budget.used == len(port.budgeted_reads)
 
 
 @pytest.mark.parametrize(
