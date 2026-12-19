@@ -223,14 +223,12 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
 
     assert 'python-version: "3.11.18"' in workflow
     assert 'python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"' in workflow
-    assert (
-        "PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/"
-        "Исполнитель 3/Сессия 1/Реализация/Этап W1/requirements-w1.constraints.txt"
-    ) in workflow
-    assert (
-        "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/"
-        "Исполнитель 3/Сессия 1/Реализация/Этап W1/build-w1.constraints.txt"
-    ) in workflow
+    assert "PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt" in workflow
+    assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt" in workflow
+    assert 'constraints = Path(".github/constraints/w1-runtime.constraints.txt")' in workflow
+    worker_sparse = workflow.split("sparse-checkout: |", maxsplit=1)[1]
+    worker_sparse = worker_sparse.split("\n\n      - name: Assert exact event checkout", maxsplit=1)[0]
+    assert ".github/constraints" in worker_sparse
     assert "python -m pip check" in workflow
     assert "W1_RUNTIME_DEPENDENCY_VERSIONS=VERIFIED" in workflow
 
@@ -238,8 +236,9 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
         root / ".github" / "workflows" / "sfra-web-adapter-w1-tests.yml"
     ).read_text(encoding="utf-8")
     assert 'python-version: "3.11.18"' in fixture_workflow
-    assert "PIP_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
-    assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/GPT/Нейросеть/Проекты/" in fixture_workflow
+    assert "PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt" in fixture_workflow
+    assert "PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt" in fixture_workflow
+    assert 'constraints = Path(".github/constraints/w1-runtime.constraints.txt")' in fixture_workflow
     fixture_sparse = fixture_workflow.split("sparse-checkout: |", maxsplit=1)[1]
     fixture_sparse = fixture_sparse.split("\n      sparse-checkout-cone-mode:", maxsplit=1)[0]
     assert ".github/constraints" in fixture_sparse

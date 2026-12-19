@@ -137,10 +137,7 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
 
-          constraints = Path(
-              "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/"
-              "Этап W1/requirements-w1.constraints.txt"
-          )
+          constraints = Path(".github/constraints/w1-runtime.constraints.txt")
           for raw_line in constraints.read_text(encoding="utf-8").splitlines():
               line = raw_line.strip()
               if not line or line.startswith("#"):
