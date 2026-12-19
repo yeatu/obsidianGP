@@ -34,6 +34,36 @@ _OPEN_QUESTION_CUE_INDEX_TERMS = (
 _MAX_OPEN_QUESTION_INTENT_CANDIDATES = 64
 _MIN_OPEN_QUESTION_INTENT_CANDIDATES = 8
 
+_MAX_EMPTY_NODE_METADATA_CANDIDATES = 64
+_MIN_EMPTY_NODE_METADATA_CANDIDATES = 8
+
+_EMPTY_NODE_METADATA_QUERY_ALIAS_RULES = (
+    (("пуст", "empty", "blank"), frozenset({"empty", "blank"})),
+    (("корнев", "root"), frozenset({"root"})),
+    (("заметк", "note"), frozenset({"note"})),
+)
+
+
+def _empty_node_metadata_query_alias_groups(
+    query: str,
+    morphology: Morphology,
+) -> list[frozenset[str]]:
+    """Return bounded bilingual aliases for queries about empty structural notes."""
+    normalized_terms = {
+        morphology.normalize_word(term) or term
+        for term in _non_numeric_query_tokens(query)
+    }
+    groups: list[frozenset[str]] = []
+    for prefixes, aliases in _EMPTY_NODE_METADATA_QUERY_ALIAS_RULES:
+        if any(
+            term.startswith(prefix)
+            for term in normalized_terms
+            for prefix in prefixes
+        ):
+            groups.append(aliases)
+    return groups
+
+
 _OPEN_QUESTION_CUE_PATTERNS = (
     re.compile(
         r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
@@ -1434,6 +1464,80 @@ class SFRAIndex:
                     item["tiers"].append(6)
                     if item["bm25"] is None or cue_row["bm25_rank"] < item["bm25"]:
                         item["bm25"] = cue_row["bm25_rank"]
+
+            # Empty structural nodes have no lexical body to match. For the
+            # narrow, explicitly recognized empty/root/note concepts, search
+            # FTS-indexed source-path aliases first, then verify every concept
+            # against current-node metadata. Never synthesize source text or
+            # admit non-empty nodes.
+            metadata_alias_groups = _empty_node_metadata_query_alias_groups(
+                query,
+                self.morphology,
+            )
+            empty_alias_group = next(
+                (
+                    group for group in metadata_alias_groups
+                    if group.intersection({"empty", "blank"})
+                ),
+                None,
+            )
+            if empty_alias_group is not None and len(metadata_alias_groups) >= 2:
+                metadata_path_query = " OR ".join(
+                    f'path_original : "{term}"'
+                    for term in sorted(empty_alias_group)
+                )
+                active_document_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM documents WHERE state='active'"
+                    ).fetchone()[0]
+                )
+                metadata_candidate_limit = min(
+                    _MAX_EMPTY_NODE_METADATA_CANDIDATES,
+                    max(
+                        _MIN_EMPTY_NODE_METADATA_CANDIDATES,
+                        active_document_count // 12 + _MIN_EMPTY_NODE_METADATA_CANDIDATES,
+                    ),
+                )
+                metadata_rows = conn.execute(
+                    f"{fts_sql} ORDER BY bm25_rank ASC, "
+                    "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                    (metadata_path_query, metadata_candidate_limit),
+                ).fetchall()
+
+                for row in metadata_rows:
+                    raw_text = row["raw_text"]
+                    if not isinstance(raw_text, str) or raw_text.strip():
+                        continue
+                    metadata_tokens = set(tokenize(" ".join(
+                        str(row[field] or "")
+                        for field in (
+                            "node_id",
+                            "source_path",
+                            "node_type",
+                            "title_original",
+                            "path_original",
+                            "heading_original",
+                        )
+                    )))
+                    if not all(
+                        aliases.intersection(metadata_tokens)
+                        for aliases in metadata_alias_groups
+                    ):
+                        continue
+                    version_id = int(row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    item["reasons"].add("empty_node_metadata_alias")
+                    item["tiers"].append(6)
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not
