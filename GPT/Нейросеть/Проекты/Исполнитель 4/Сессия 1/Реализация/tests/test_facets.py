@@ -3175,6 +3175,9 @@ def test_public_facet_descendants_snapshots_the_validated_taxonomy_observation()
     result = facet_descendants(supplied, "subject")
     assert result == frozenset({"subject", "subject.person"})
     assert SwitchingTaxonomy.facets_reads == 1
+    assert facet_descendants(raw, "subject", include_self=False) == frozenset({
+        "subject.person",
+    })
 
     class HostileFlag:
         def __bool__(self):
