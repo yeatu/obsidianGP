@@ -574,7 +574,7 @@ class PersistentBPlusTree:
         tree.root = root
         tree._maximum_height_cache = None
         # Verify only the root envelope now; inserts lazily load each path they touch.
-        tree._load(root)
+        tree._load(root, is_root=True)
         return tree
 
     def _insert(
