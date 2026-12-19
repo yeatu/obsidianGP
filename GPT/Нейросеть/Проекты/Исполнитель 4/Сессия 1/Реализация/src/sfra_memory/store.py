@@ -243,7 +243,7 @@ def _copy_bounded_write_mapping(
                 key, item_value = entry
             else:
                 key, item_value = entry, None
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             remaining_aggregate = (
                 None if maximum_key_bytes is None
@@ -431,7 +431,7 @@ def _copy_bounded_json_value(
                         key, child = entry
                     else:
                         key, child = entry, None
-                    if not isinstance(key, str):
+                    if type(key) is not str:
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     remaining = content_limit - content_bytes
                     content_bytes += _bounded_utf8_string_size(key, remaining, label)
