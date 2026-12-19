@@ -1490,3 +1490,39 @@ def test_audit_profile_rejects_oversized_phase_tuple_before_set_construction() -
     )
     with pytest.raises(AuditContractError, match="exceeds the supported phase count"):
         AuditProfile(required_phases=too_many_phases)
+
+
+def test_audit_report_custom_mapping_extension_keeps_strict_schema_error() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=AuditProfile().required_phases,
+    )
+
+    class ExtendedReport(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __iter__(self):
+            for key in report:
+                self.reads += 1
+                yield key
+            self.reads += 1
+            yield "unreviewed_extension"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            return report[key]
+
+    supplied = ExtendedReport()
+    with pytest.raises(
+        AuditContractError,
+        match="report fields do not match the strict v1 envelope",
+    ):
+        validate_audit_report(supplied)
+
+    assert supplied.reads == len(report) + 1
