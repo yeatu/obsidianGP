@@ -14,6 +14,7 @@ from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
     PersistentCatalogueIndexReader,
     MAX_BLOB_BYTES,
+    MAX_INDEX_HEIGHT_SCAN_NODE_VISITS,
     MAX_INDEX_TREE_HEIGHT,
     MAX_PAGE_ENTRIES,
     NodeRef,
@@ -492,28 +493,35 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     assert persisted_pair.ordered.created_nodes == {}
     assert persisted_pair.membership.created_nodes == {}
 
-    # A persisted root does not carry an authenticated maximum-height field.
-    # A root split therefore needs a full sibling scan before it can safely
-    # publish a deeper root. The immutable inventory has 10,101 nodes per tree,
-    # above the 8,192-node admission ceiling, so this path must fail closed.
+    # V3 roots carry authenticated relative heights in every node and child
+    # descriptor. The persisted append must therefore visit only the selected
+    # paths, not scan the 10,101-node immutable inventory in either tree.
     persisted_port.calls.clear()
-    with pytest.raises(
-        CatalogueIndexError,
-        match="configured structural node bound",
-    ):
-        persisted_pair.append(next_digest)
-    assert persisted_pair.ordered.root == old_ordered_root
-    assert persisted_pair.membership.root == old_membership_root
-    assert persisted_pair.created_nodes == {}
-    assert len(persisted_port.calls) <= (
-        MAX_INDEX_HEIGHT_SCAN_NODE_VISITS + 2 * MAX_INDEX_TREE_HEIGHT + 4
-    )
+    assert persisted_pair.append(next_digest) is True
+    assert len(persisted_pair.ordered.created_nodes) == ordered_split_bound
+    assert len(persisted_pair.membership.created_nodes) == membership_split_bound
+    assert len(persisted_pair.ordered.created_nodes) == 7
+    assert len(persisted_pair.membership.created_nodes) == 7
+    assert 0 < len(persisted_port.calls) <= 24
     assert {commit for commit, _path in persisted_port.calls} == {
         persisted_commit_sha
     }
 
-    # The exact prior persisted root remains independently readable and
-    # cannot contain the digest from the refused append.
+    persisted_new_root = persisted_pair.root_descriptor()
+    persisted_new_files = dict(persisted_files)
+    persisted_new_files.update(persisted_pair.created_node_paths)
+    reopened_new = CatalogueIndexPair.from_root_descriptor(
+        InMemoryPinnedReadPort(persisted_new_files),
+        "f" * 40,
+        persisted_new_root,
+    )
+    assert reopened_new.ordered.root.count == count + 1
+    assert reopened_new.membership.root.count == count + 1
+    assert reopened_new.ordered.page(count, 1) == [(count, next_digest)]
+    assert reopened_new.membership.get(next_digest) == next_digest
+
+    # The exact prior persisted root remains independently readable and does
+    # not contain the digest appended under the new root.
     reopened_old = CatalogueIndexPair.from_root_descriptor(
         InMemoryPinnedReadPort(persisted_files),
         persisted_commit_sha,
@@ -1111,8 +1119,9 @@ def _build_deep_synthetic_tree(
     kind: str,
     depth: int,
 ) -> tuple[PersistentBPlusTree, list[str]]:
-    """Build a hash/count/range-consistent but deliberately unbalanced tree."""
+    """Build a hash/count/range-consistent but deliberately unbalanced legacy tree."""
     tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
     if kind == "ordered":
         values = [digest_for(number) for number in range(depth + 1)]
         subtree = tree._store_leaf([(depth, values[depth])])
@@ -1156,6 +1165,8 @@ def _build_full_rightmost_tree(
     if type(rightmost_leaf_entries) is not int or rightmost_leaf_entries not in {1, 2}:
         raise AssertionError("rightmost_leaf_entries must be 1 or 2")
     tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
+    # This fixture deliberately builds an uneven legacy chain.
+    tree._height_metadata_enabled = False
     total = (2 * depth) + rightmost_leaf_entries + extra_left
     if kind == "ordered":
         values = [digest_for(number) for number in range(total)]
@@ -1235,6 +1246,7 @@ def _maximum_leaf_depth(tree: PersistentBPlusTree) -> int:
 
 def test_catalogue_index_rejects_root_split_that_would_overflow_an_untouched_sibling_branch() -> None:
     tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
     deep_values = [digest_for(number) for number in range(1, 129)]
     subtree = tree._store_leaf([
         (127, deep_values[126]),
@@ -1276,6 +1288,7 @@ def test_persisted_root_split_scans_all_branches_once_and_caches_maximum_height(
     from sfra_memory.catalogue_index import catalogue_index_node_path
 
     tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
     deep_values = [digest_for(number) for number in range(1, 129)]
     subtree = tree._store_leaf([
         (127, deep_values[126]),
@@ -1477,7 +1490,7 @@ def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() 
 
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.page(depth, 1)
-    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+    with pytest.raises(CatalogueIndexError, match="uniform depth"):
         tree.validate()
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.get(depth)
@@ -1838,6 +1851,7 @@ def test_catalogue_index_validation_rejects_mixed_leaf_depths() -> None:
 
 def test_catalogue_index_validation_rejects_single_child_non_root_internal_nodes() -> None:
     tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    tree._height_metadata_enabled = False
     first = tree._store_leaf([(0, digest_for(0))])
     second = tree._store_leaf([(1, digest_for(1))])
     with pytest.raises(CatalogueIndexError, match="internal node fanout"):
@@ -1858,7 +1872,7 @@ def test_catalogue_index_validation_rejects_single_child_non_root_internal_nodes
 
     with pytest.raises(
         CatalogueIndexError,
-        match="index internal fanout is invalid",
+        match="index internal node fanout is invalid",
     ):
         tree.validate()
 
