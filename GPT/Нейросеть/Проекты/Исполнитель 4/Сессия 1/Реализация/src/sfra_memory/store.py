@@ -359,6 +359,10 @@ def _copy_bounded_json_value(
     content_bytes = 0
     lower_bound_bytes = 0
     active: set[int] = set()
+    mapping_snapshot_guards: list[
+        tuple[dict[str, Any], tuple[tuple[str, Any], ...]]
+    ] = []
+    list_snapshot_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
 
     def charge(amount: int) -> None:
         nonlocal lower_bound_bytes
@@ -473,6 +477,12 @@ def _copy_bounded_json_value(
                         raise ValueError(
                             f"{label} mapping changed during JSON normalization"
                         )
+                    # Keep the guard alive until the complete recursive copy
+                    # finishes. A later custom Mapping may mutate this dict
+                    # after its own local traversal has already returned.
+                    mapping_snapshot_guards.append(
+                        (item, tuple(expected_entries))
+                    )
             finally:
                 active.remove(identity)
             return copied
@@ -508,6 +518,10 @@ def _copy_bounded_json_value(
                     raise ValueError(
                         f"{label} array changed size or contents during JSON normalization"
                     )
+                # Defer one final identity check until all caller-controlled
+                # nested Mapping reads have completed. A later sibling can
+                # mutate this list without changing its parent reference.
+                list_snapshot_guards.append((item, tuple(expected_items)))
                 return result
             finally:
                 active.remove(identity)
@@ -533,8 +547,45 @@ def _copy_bounded_json_value(
                 active.remove(identity)
         raise ValueError(f"{label} contains a value that is not JSON-compatible")
 
+    def verify_recursive_snapshot_guards() -> None:
+        # A builtin container may be visited, copied and locally validated
+        # before a later custom Mapping runs caller code that mutates it. Keep
+        # bounded identity snapshots for every builtin dict/list and validate
+        # all of them only after the entire recursive normalization completes.
+        for original, expected_entries in mapping_snapshot_guards:
+            current_by_identity = {
+                id(key): (key, child)
+                for key, child in dict.items(original)
+            }
+            if (
+                dict.__len__(original) != len(expected_entries)
+                or len(current_by_identity) != len(expected_entries)
+                or any(
+                    id(key) not in current_by_identity
+                    or current_by_identity[id(key)][0] is not key
+                    or current_by_identity[id(key)][1] is not child
+                    for key, child in expected_entries
+                )
+            ):
+                raise ValueError(
+                    f"{label} mapping changed during JSON normalization"
+                )
+        for original, expected_items in list_snapshot_guards:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise ValueError(
+                    f"{label} array changed size or contents during JSON normalization"
+                )
+
     try:
-        return copy_item(value, 0)
+        normalized = copy_item(value, 0)
+        verify_recursive_snapshot_guards()
+        return normalized
     except ValueError:
         raise
     except Exception:
