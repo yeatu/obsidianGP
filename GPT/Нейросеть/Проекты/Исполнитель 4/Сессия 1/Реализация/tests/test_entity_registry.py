@@ -754,6 +754,161 @@ def test_alias_entity_map_revalidates_earlier_records_after_later_mapping_callba
         )
 
 
+def test_entity_registry_text_preflight_rejects_oversized_string_subclasses_before_copy() -> None:
+    import tracemalloc
+    from sfra_memory.entity_registry import _required_text, normalize_alias
+
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined string iteration must not run")
+
+    oversized = HostileText("x" * 4_000_000)
+
+    def peak_delta(call) -> int:
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+        baseline, _ = tracemalloc.get_traced_memory()
+        try:
+            with pytest.raises(EntityRegistryValidationError):
+                call()
+            _current, peak = tracemalloc.get_traced_memory()
+            return max(0, peak - baseline)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    assert peak_delta(lambda: _required_text(oversized, "synthetic field")) < 1_000_000
+    assert peak_delta(lambda: normalize_alias(oversized)) < 1_000_000
+
+
+def test_relation_qualifier_mapping_rejects_oversized_key_before_lookup() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+    oversized = HostileText("k" * 4_000_000)
+
+    class OversizedKeyMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+
+        def __iter__(self):
+            yield oversized
+
+        def __len__(self):
+            raise AssertionError("caller-defined Mapping length must not run")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("oversized qualifier key must be rejected before lookup")
+
+    qualifiers = OversizedKeyMapping()
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="relation qualifier key must be a bounded, trimmed string",
+        ):
+            relation_id_for(
+                "member_of",
+                "ent:" + "a" * 64,
+                "ent:" + "b" * 64,
+                qualifiers,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert qualifiers.lookups == 0
+
+
+def test_relation_qualifier_mapping_rejects_oversized_value_before_copy() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined string iteration must not run")
+
+    oversized = HostileText("v" * 4_000_000)
+
+    class OversizedValueMapping(Mapping):
+        def __init__(self) -> None:
+            self.lookups = 0
+
+        def __iter__(self):
+            yield "description"
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return oversized
+
+    qualifiers = OversizedValueMapping()
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            EntityRegistryValidationError,
+            match="relation qualifier text is outside the allowed bounds",
+        ):
+            relation_id_for(
+                "member_of",
+                "ent:" + "a" * 64,
+                "ent:" + "b" * 64,
+                qualifiers,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert qualifiers.lookups == 1
+
+
+def test_alias_candidates_rejects_oversized_query_and_filter_before_copy() -> None:
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+    oversized = HostileText("q" * 4_000_000)
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="alias value exceeds the configured 512-character limit",
+    ):
+        alias_candidates({}, oversized)
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="entity type filter is outside the allowed bounds",
+    ):
+        alias_candidates({}, "synthetic", entity_type=oversized)
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
