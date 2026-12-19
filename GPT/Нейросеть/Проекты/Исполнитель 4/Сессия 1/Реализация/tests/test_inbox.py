@@ -201,3 +201,24 @@ def test_rejection_oversized_integer_json_token_is_normalized(tmp_path):
             build_inbox_plan(root)
     finally:
         sys.set_int_max_str_digits(previous_limit)
+
+
+def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
+    root = _make_root(tmp_path, ["one"])
+    expected_entry = root / "requests" / "one.json"
+    original_rglob = type(root).rglob
+
+    def failing_tree_scan(self, pattern):
+        if self == root and pattern == "*":
+            yield expected_entry
+            raise PermissionError("private filesystem path")
+        yield from original_rglob(self, pattern)
+
+    monkeypatch.setattr(type(root), "rglob", failing_tree_scan)
+    with pytest.raises(
+        InboxPlanError,
+        match="inbox tree could not be enumerated safely",
+    ) as exc:
+        build_inbox_plan(root)
+
+    assert "private filesystem path" not in str(exc.value)
