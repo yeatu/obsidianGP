@@ -2894,3 +2894,33 @@ def test_v2_high_level_interaction_normalizes_canonicalization_value_errors_befo
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> None:
+    from sfra_memory.store import (
+        _MAX_WRITE_JSON_DEPTH,
+        _copy_bounded_json_value,
+        _iter_canonical_json_bytes,
+    )
+
+    # The streaming serializer accepts 64 container levels (depth 0..63)
+    # and a scalar at depth 64. Preflight must accept the same shape.
+    accepted: object = "leaf"
+    for _ in range(_MAX_WRITE_JSON_DEPTH):
+        accepted = {"value": accepted}
+    normalized = _copy_bounded_json_value(
+        accepted,
+        label="depth-boundary value",
+    )
+    encoded = b"".join(_iter_canonical_json_bytes(normalized))
+    assert encoded.startswith(b'{"value":')
+
+    # Add a 65th container at depth 64. It is rejected by both preflight and
+    # the streaming serializer, even when that deepest container is empty.
+    rejected: object = {}
+    for _ in range(_MAX_WRITE_JSON_DEPTH):
+        rejected = {"value": rejected}
+    with pytest.raises(ValueError, match="configured JSON nesting limit"):
+        _copy_bounded_json_value(rejected, label="over-depth value")
+    with pytest.raises(ValueError, match="JSON nesting exceeds the configured streaming depth limit"):
+        list(_iter_canonical_json_bytes(rejected))
