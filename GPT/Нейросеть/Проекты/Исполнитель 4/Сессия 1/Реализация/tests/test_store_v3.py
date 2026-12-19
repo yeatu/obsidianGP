@@ -2189,3 +2189,66 @@ def test_v3_direct_record_append_rejects_torn_nested_json_container_snapshots(
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_v3_direct_record_append_rejects_in_place_mutation_of_previously_copied_containers(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    if container_kind == "mapping":
+        earlier: dict[str, object] = {"already_read": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier["already_read"] = "after"
+                return "value"
+
+        expected_message = "record mapping changed during JSON normalization"
+    else:
+        earlier_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "nested"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                earlier_list[0] = "after"
+                return "value"
+
+        earlier = earlier_list
+        expected_message = "record array changed size or contents during JSON normalization"
+
+    record = sample_interaction(content="bounded in-place torn-snapshot regression")
+    record["untrusted_metadata"] = {
+        "previously_copied": earlier,
+        "later_callback": Mutator(),
+    }
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(MemoryStoreError, match=expected_message):
+        MemoryStore(port).append_record_v3(
+            record,
+            record_kind="interaction_record",
+            event_id=f"store-v3-in-place-json-snapshot-{container_kind}",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=record["created_at"],
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
