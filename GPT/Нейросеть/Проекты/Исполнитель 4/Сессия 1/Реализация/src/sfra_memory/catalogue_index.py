@@ -1023,11 +1023,12 @@ def build_catalogue_indexes(
 
 
 def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
-    if not isinstance(commit_sha, str):
+    if not isinstance(commit_sha, str) or str.__len__(commit_sha) != 40:
         raise CatalogueIndexError("cursor commit SHA is invalid")
-    if not isinstance(root_sha, str):
+    if not isinstance(root_sha, str) or str.__len__(root_sha) != 71:
         raise CatalogueIndexError("cursor root SHA is invalid")
-    # Normalize accepted str subclasses before regex, comparison or JSON work.
+    # Check fixed lengths through builtin descriptors before copying any
+    # caller-owned str subclass, then normalize before regex or JSON work.
     commit_sha = str.__str__(commit_sha)
     root_sha = str.__str__(root_sha)
     if not GIT_SHA_RE.fullmatch(commit_sha):
@@ -1052,14 +1053,20 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
 
 
 def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
-    if not isinstance(expected_commit_sha, str):
+    if not isinstance(expected_commit_sha, str) or str.__len__(expected_commit_sha) != 40:
         raise CatalogueIndexError("expected cursor commit SHA is invalid")
-    if not isinstance(expected_root_sha, str):
+    if not isinstance(expected_root_sha, str) or str.__len__(expected_root_sha) != 71:
         raise CatalogueIndexError("expected cursor root SHA is invalid")
     if not isinstance(token, str):
         raise CatalogueIndexError("cursor token is empty")
-    # Treat a str subclass as untrusted input. Normalize before truthiness,
-    # length, concatenation, equality or hashing can invoke caller overrides.
+    # Measure through builtin descriptors before copying caller-owned string
+    # subclasses. The encoded cursor has a small fixed schema, so oversized
+    # input is rejected before normalization, base64 decoding or JSON parsing.
+    token_length = str.__len__(token)
+    if token_length == 0:
+        raise CatalogueIndexError("cursor token is empty")
+    if token_length > _MAX_CURSOR_TOKEN_CHARS:
+        raise CatalogueIndexError("cursor token exceeds the configured length limit")
     expected_commit_sha = str.__str__(expected_commit_sha)
     expected_root_sha = str.__str__(expected_root_sha)
     token = str.__str__(token)
@@ -1067,12 +1074,6 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
         raise CatalogueIndexError("expected cursor commit SHA is invalid")
     if not SHA256_REF_RE.fullmatch(expected_root_sha):
         raise CatalogueIndexError("expected cursor root SHA is invalid")
-    if not token:
-        raise CatalogueIndexError("cursor token is empty")
-    # The encoded cursor has a small fixed schema. Reject oversized input
-    # before base64 decoding or JSON parsing to keep transient memory bounded.
-    if len(token) > _MAX_CURSOR_TOKEN_CHARS:
-        raise CatalogueIndexError("cursor token exceeds the configured length limit")
 
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
