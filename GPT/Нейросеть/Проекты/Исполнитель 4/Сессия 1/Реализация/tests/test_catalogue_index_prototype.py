@@ -421,6 +421,8 @@ def test_one_million_synthetic_entries_keep_every_blob_and_root_bounded() -> Non
     old_root = json.loads(index.root_descriptor())
     ordered_height = ordered.height
     membership_height = membership.height
+    ordered_split_bound = 2 * (ordered_height + 1) + 1
+    membership_split_bound = 2 * (membership_height + 1) + 1
     ordered_nodes_before = set(ordered.created_nodes)
     membership_nodes_before = set(membership.created_nodes)
     old_ordered_root = ordered.root
