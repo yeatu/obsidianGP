@@ -1281,42 +1281,45 @@ def _snapshot_facet_taxonomy_for_continuity(
         if type(normalized) is not dict:
             raise ValueError(f"{label} must be an object")
 
-        # Re-read custom Mappings only after all nested copy callbacks have
-        # completed. Builtin dict/list storage can then be checked without
-        # invoking user-defined methods or allocating from caller iteration.
+        # Re-read every caller-controlled custom Mapping only after all
+        # recursive copy callbacks have completed. A custom lookup can mutate
+        # an earlier builtin dict/list, so builtin guards must run in a
+        # separate final phase after all custom Mapping callbacks have ended.
         for kind, original, entries in mapping_guards:
-            if kind == "mapping":
-                try:
-                    iterator = iter(original)
-                    current_keys: list[str] = []
-                    for index in range(_MAX_FACET_CONTINUITY_MAPPING_FIELDS + 1):
-                        try:
-                            key = next(iterator)
-                        except StopIteration:
-                            break
-                        except Exception:
-                            raise ValueError(
-                                f"{label} changed during continuity snapshot"
-                            ) from None
-                        if index >= _MAX_FACET_CONTINUITY_MAPPING_FIELDS or type(key) is not str:
-                            raise ValueError(f"{label} changed during continuity snapshot")
-                        current_keys.append(str.__str__(key))
-                    expected_keys = [key for key, _item in entries]
-                    if (
-                        len(current_keys) != len(expected_keys)
-                        or set(current_keys) != set(expected_keys)
-                    ):
+            if kind != "mapping":
+                continue
+            try:
+                iterator = iter(original)
+                current_keys: list[str] = []
+                for index in range(_MAX_FACET_CONTINUITY_MAPPING_FIELDS + 1):
+                    try:
+                        key = next(iterator)
+                    except StopIteration:
+                        break
+                    except Exception:
+                        raise ValueError(
+                            f"{label} changed during continuity snapshot"
+                        ) from None
+                    if index >= _MAX_FACET_CONTINUITY_MAPPING_FIELDS or type(key) is not str:
                         raise ValueError(f"{label} changed during continuity snapshot")
-                    for key, expected_value in entries:
-                        if original[key] is not expected_value:
-                            raise ValueError(f"{label} changed during continuity snapshot")
-                except ValueError:
-                    raise
-                except Exception:
-                    raise ValueError(f"{label} changed during continuity snapshot") from None
-            else:
-                if not _facet_builtin_dict_matches_snapshot(original, entries):
+                    current_keys.append(str.__str__(key))
+                expected_keys = [key for key, _item in entries]
+                if (
+                    len(current_keys) != len(expected_keys)
+                    or set(current_keys) != set(expected_keys)
+                ):
                     raise ValueError(f"{label} changed during continuity snapshot")
+                for key, expected_value in entries:
+                    if original[key] is not expected_value:
+                        raise ValueError(f"{label} changed during continuity snapshot")
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError(f"{label} changed during continuity snapshot") from None
+
+        for kind, original, entries in mapping_guards:
+            if kind == "dict" and not _facet_builtin_dict_matches_snapshot(original, entries):
+                raise ValueError(f"{label} changed during continuity snapshot")
 
         for original, expected_items in list_guards:
             if (
