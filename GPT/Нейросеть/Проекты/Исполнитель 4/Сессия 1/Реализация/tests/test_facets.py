@@ -2919,3 +2919,15 @@ def test_validate_facet_assignment_rejects_non_finite_numeric_values(non_finite)
         match="facet value must be a finite number",
     ):
         validate_facet_assignment(candidate, numeric_taxonomy)
+
+
+def test_validate_facet_assignment_normalizes_float_subclass_without_hooks() -> None:
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined float conversion must not run")
+
+    numeric_taxonomy = taxonomy()
+    numeric_taxonomy["facets"][0]["value_type"] = "number"
+    candidate = assignment(value=HostileFloat(7.5))
+
+    validate_facet_assignment(candidate, numeric_taxonomy)
