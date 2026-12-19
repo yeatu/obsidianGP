@@ -258,12 +258,14 @@ def _snapshot_registry_json_value(
     _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
     _preflighted_builtin_ids: set[int] | None = None,
     _preflighted_builtin_item_budget: list[int] | None = None,
+    _aggregate_snapshot_item_budget: list[int] | None = None,
 ) -> tuple[Any, int]:
     """Snapshot untrusted JSON-like values into builtin containers/scalars under hard bounds."""
     if type(maximum_bytes) is not int or maximum_bytes < 0:
         raise EntityRegistryValidationError("registry JSON byte limit is invalid")
     total_bytes = 0
     item_count = 0
+    aggregate_snapshot_items = _aggregate_snapshot_item_budget
     active_containers: set[int] = set()
     container_snapshots: list[tuple[str, Any, Any]] = []
     guarded_builtin_ids = (
@@ -387,6 +389,12 @@ def _snapshot_registry_json_value(
             )
         capture_builtin_graph(item, depth)
         item_count += 1
+        if aggregate_snapshot_items is not None:
+            aggregate_snapshot_items[0] += 1
+            if aggregate_snapshot_items[0] > _MAX_REGISTRY_INPUT_ITEMS:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured aggregate JSON item-count limit"
+                )
         if item_count > _MAX_REGISTRY_JSON_ITEMS:
             raise EntityRegistryValidationError(
                 f"{label} exceeds the configured JSON item-count limit"
@@ -602,6 +610,7 @@ def _snapshot_registry_record(
     _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
     _preflighted_builtin_ids: set[int] | None = None,
     _preflighted_builtin_item_budget: list[int] | None = None,
+    _aggregate_snapshot_item_budget: list[int] | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not isinstance(record, Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
@@ -612,6 +621,7 @@ def _snapshot_registry_record(
         _snapshot_guards=_snapshot_guards,
         _preflighted_builtin_ids=_preflighted_builtin_ids,
         _preflighted_builtin_item_budget=_preflighted_builtin_item_budget,
+        _aggregate_snapshot_item_budget=_aggregate_snapshot_item_budget,
     )
     if type(normalized) is not dict:
         raise EntityRegistryValidationError(f"{label} must be a JSON object")
@@ -634,6 +644,7 @@ def _snapshot_registry_record_sequence(
     snapshot_guards: list[tuple[str, Any, Any]] = []
     preflighted_builtin_ids: set[int] = set()
     preflight_item_budget = [0]
+    aggregate_snapshot_item_budget = [0]
     try:
         if isinstance(records, list):
             size = list.__len__(records)
@@ -701,6 +712,7 @@ def _snapshot_registry_record_sequence(
                 _snapshot_guards=snapshot_guards,
                 _preflighted_builtin_ids=preflighted_builtin_ids,
                 _preflighted_builtin_item_budget=preflight_item_budget,
+                _aggregate_snapshot_item_budget=aggregate_snapshot_item_budget,
             )
             aggregate_bytes += byte_size
             copied.append(normalized)
