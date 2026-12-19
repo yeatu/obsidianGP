@@ -34,6 +34,22 @@ INDEX_NODE_PATH_PREFIX = "memory/v1/catalogue/index/sha256/"
 MAX_CATALOGUE_NODE_FILES_PER_SHARD = 20_000
 MAX_PAGE_ENTRIES = 256
 _MAX_CURSOR_TOKEN_CHARS = 512
+_MAX_CURSOR_JSON_BYTES = (_MAX_CURSOR_TOKEN_CHARS // 4) * 3
+_CURSOR_FIXED_JSON_BYTES = len(
+    canonical_json_bytes(
+        {
+            "format": FORMAT_CURSOR,
+            "memory_commit_sha": "0" * 40,
+            "next_sequence": 0,
+            "root_sha256": "sha256:" + "0" * 64,
+            "schema_version": 2,
+        }
+    )
+)
+_MAX_CURSOR_SEQUENCE_DIGITS = (
+    _MAX_CURSOR_JSON_BYTES - _CURSOR_FIXED_JSON_BYTES + 1
+)
+_MAX_CURSOR_SEQUENCE_VALUE = 10 ** _MAX_CURSOR_SEQUENCE_DIGITS - 1
 
 
 class CatalogueIndexError(ValueError):
@@ -1037,6 +1053,14 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
         raise CatalogueIndexError("cursor root SHA is invalid")
     if type(next_sequence) is not int or next_sequence < 0:
         raise CatalogueIndexError("cursor sequence is invalid")
+    # Compare against a small precomputed integer bound before JSON encoding.
+    # This rejects enormous caller-owned integers without materializing their
+    # decimal representation. The bound is derived from the exact fixed cursor
+    # envelope and the maximum decoded size of a 512-character base64url token.
+    if next_sequence > _MAX_CURSOR_SEQUENCE_VALUE:
+        raise CatalogueIndexError(
+            "cursor sequence exceeds the configured token payload limit"
+        )
     payload = canonical_json_bytes(
         {
             "format": FORMAT_CURSOR,

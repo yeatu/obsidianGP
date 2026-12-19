@@ -409,8 +409,39 @@ def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
         )
 
     # A generated token must obey the same limit as externally supplied tokens.
-    with pytest.raises(CatalogueIndexError, match="configured length limit"):
+    with pytest.raises(CatalogueIndexError, match="configured token payload limit"):
         encode_cursor(commit_sha, root_sha, 10 ** 600)
+
+
+def test_cursor_sequence_preflight_accepts_exact_maximum_and_rejects_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    maximum = catalogue_index._MAX_CURSOR_SEQUENCE_VALUE
+    token = encode_cursor(commit_sha, root_sha, maximum)
+    assert len(token) == catalogue_index._MAX_CURSOR_TOKEN_CHARS
+    assert decode_cursor(
+        token,
+        expected_commit_sha=commit_sha,
+        expected_root_sha=root_sha,
+    ) == maximum
+
+    # Allocate the hostile integer before any memory observation and ensure
+    # the encoder rejects it without invoking canonical JSON serialization.
+    oversized = 1 << 10_000_000
+
+    def unexpected_serialization(_value):
+        raise AssertionError("oversized cursor sequence reached JSON serialization")
+
+    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_serialization)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="cursor sequence exceeds the configured token payload limit",
+    ):
+        encode_cursor(commit_sha, root_sha, oversized)
 
 
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
