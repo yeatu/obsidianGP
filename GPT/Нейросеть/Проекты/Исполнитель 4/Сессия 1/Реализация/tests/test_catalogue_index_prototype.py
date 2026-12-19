@@ -1382,3 +1382,232 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
                 leaf_capacity=2,
                 fanout=2,
             )
+
+
+
+def test_catalogue_digest_public_inputs_normalize_hostile_string_subclasses() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    class HostileDigest(str):
+        def __len__(self):
+            raise AssertionError("caller-defined digest length must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined digest stringification must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined digest hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined digest equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined digest inequality must not run")
+
+        def split(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined digest split must not run")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller-defined digest slicing must not run")
+
+    digest = digest_for(5)
+    supplied = HostileDigest(digest)
+
+    assert catalogue_index_node_path(supplied) == (
+        INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1][:2]
+        + "/" + digest.split(":", 1)[1][2:] + ".json"
+    )
+
+    ordered = PersistentBPlusTree("ordered")
+    assert ordered.append(HostileDigest(digest)) is True
+    assert list(ordered.iter_items()) == [(0, digest)]
+    assert type(list(ordered.iter_items())[0][1]) is str
+
+    membership = PersistentBPlusTree("membership")
+    assert membership.insert(HostileDigest(digest), HostileDigest(digest)) is True
+    assert membership.get(HostileDigest(digest)) == digest
+
+    mapping = PersistentBPlusTree("mapping")
+    mapping_value = digest_for(10)
+    assert mapping.insert(HostileDigest(digest), HostileDigest(mapping_value)) is True
+    assert mapping.get(HostileDigest(digest)) == mapping_value
+
+    directly_loaded_ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(0, HostileDigest(digest))],
+    )
+    directly_loaded_membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(HostileDigest(digest), HostileDigest(digest))],
+    )
+    assert list(directly_loaded_ordered.iter_items()) == [(0, digest)]
+    assert list(directly_loaded_membership.iter_items()) == [(digest, digest)]
+
+    assert ordered.validate(HostileDigest(ordered.root.sha256)).count == 1
+    reachable = ordered.reachable_node_hashes([HostileDigest(ordered.root.sha256)])
+    assert ordered.root.sha256 in reachable
+
+    pair = CatalogueIndexPair(
+        PersistentBPlusTree("ordered"),
+        PersistentBPlusTree("membership"),
+    )
+    assert pair.append(HostileDigest(digest)) is True
+    assert pair.validate() == 1
+
+    built_ordered, built_membership, _root = build_catalogue_indexes(
+        [HostileDigest(digest), HostileDigest(digest_for(6))]
+    )
+    assert list(built_ordered.iter_items()) == [(0, digest), (1, digest_for(6))]
+    assert built_membership.get(HostileDigest(digest)) == digest
+
+    values, _ordered, _membership, _root_bytes, _port, reader = make_pinned_reader(20)
+    assert reader.contains(HostileDigest(values[5])) is True
+
+
+
+def test_catalogue_builder_rejects_duplicate_hostile_digest_text_after_normalization() -> None:
+    class HostileDigest(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined digest hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined digest equality must not run")
+
+    digest = digest_for(9)
+    with pytest.raises(
+        CatalogueIndexError,
+        match="duplicate object SHA-256 references",
+    ):
+        build_catalogue_indexes([HostileDigest(digest), HostileDigest(digest)])
+
+
+
+def test_cursor_helpers_normalize_hostile_string_subclasses_before_string_operations() -> None:
+    class HostileString(str):
+        def __bool__(self):
+            raise AssertionError("caller-controlled string truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled string length must not run")
+
+        def __add__(self, other):
+            raise AssertionError("caller-controlled string concatenation must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hashing must not run")
+
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    encoded = encode_cursor(
+        HostileString(commit_sha),
+        HostileString(root_sha),
+        256,
+    )
+    assert decode_cursor(
+        HostileString(encoded),
+        expected_commit_sha=HostileString(commit_sha),
+        expected_root_sha=HostileString(root_sha),
+    ) == 256
+
+
+
+def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+
+    with pytest.raises(CatalogueIndexError, match="configured length limit"):
+        decode_cursor(
+            "A" * 513,
+            expected_commit_sha=commit_sha,
+            expected_root_sha=root_sha,
+        )
+
+    # A generated token must obey the same limit as externally supplied tokens.
+    with pytest.raises(CatalogueIndexError, match="configured token payload limit"):
+        encode_cursor(commit_sha, root_sha, 10 ** 600)
+
+
+
+def test_cursor_sequence_preflight_accepts_exact_maximum_and_rejects_before_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    maximum = catalogue_index._MAX_CURSOR_SEQUENCE_VALUE
+    token = encode_cursor(commit_sha, root_sha, maximum)
+    assert len(token) == catalogue_index._MAX_CURSOR_TOKEN_CHARS
+    assert decode_cursor(
+        token,
+        expected_commit_sha=commit_sha,
+        expected_root_sha=root_sha,
+    ) == maximum
+
+    # Allocate the hostile integer before any memory observation and ensure
+    # the encoder rejects it without invoking canonical JSON serialization.
+    import tracemalloc
+
+    oversized = 1 << 10_000_000
+
+    def unexpected_serialization(_value):
+        raise AssertionError("oversized cursor sequence reached JSON serialization")
+
+    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_serialization)
+    tracing_before = tracemalloc.is_tracing()
+    if not tracing_before:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            CatalogueIndexError,
+            match="cursor sequence exceeds the configured token payload limit",
+        ):
+            encode_cursor(commit_sha, root_sha, oversized)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not tracing_before:
+            tracemalloc.stop()
+
+
+
+def test_cursor_normalizes_canonical_json_failures_to_catalogue_index_error() -> None:
+    import base64
+    import json
+    from sfra_memory.catalogue_index import (
+        CatalogueIndexError,
+        FORMAT_CURSOR,
+        decode_cursor,
+    )
+
+    value = {
+        "extension": "é",
+        "format": FORMAT_CURSOR,
+        "memory_commit_sha": "a" * 40,
+        "next_sequence": 7,
+        "root_sha256": "sha256:" + "b" * 64,
+        "schema_version": 2,
+    }
+    # This is syntactically valid, compact, sorted UTF-8 JSON, but it contains
+    # decomposed Unicode and therefore cannot be represented as SFRA canonical
+    # JSON. decode_cursor must not leak CanonicalizationError to its caller.
+    raw = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    with pytest.raises(CatalogueIndexError, match="cursor token is malformed"):
+        decode_cursor(
+            token,
+            expected_commit_sha="a" * 40,
+            expected_root_sha="sha256:" + "b" * 64,
+        )
