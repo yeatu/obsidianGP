@@ -290,11 +290,13 @@ def validate_taxonomy_activation_preserves_review_snapshot(
             decision_reviewed_at, str
         ):
             raise ValueError
-        proposal_time = datetime.fromisoformat(
-            proposal_created_at.replace("Z", "+00:00")
+        proposal_time = _parse_facet_datetime(
+            proposal_created_at,
+            "taxonomy.created_at",
         )
-        decision_time = datetime.fromisoformat(
-            decision_reviewed_at.replace("Z", "+00:00")
+        decision_time = _parse_facet_datetime(
+            decision_reviewed_at,
+            "taxonomy.review.reviewed_at",
         )
         if (
             proposal_time.tzinfo is None

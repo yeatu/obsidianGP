@@ -2328,6 +2328,24 @@ def test_taxonomy_activation_uses_full_review_metadata_snapshot() -> None:
 
     validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
 
+    lowercase_z_reviewed = {
+        **reviewed,
+        "created_at": "2026-12-19T10:00:00z",
+    }
+    lowercase_z_active = {
+        **lowercase_z_reviewed,
+        "status": "active",
+        "review": {
+            "outcome": "approved",
+            "reviewed_at": "2026-12-19T10:01:00z",
+            "reviewer": "owner",
+        },
+    }
+    validate_taxonomy_activation_preserves_review_snapshot(
+        lowercase_z_reviewed,
+        lowercase_z_active,
+    )
+
     changed = {
         **active,
         "custom_review_context": {
