@@ -911,7 +911,7 @@ def _snapshot_report_phase_counters(
             raise AuditContractError(
                 "report phase_counters changed during snapshot"
             )
-        for phase in completed:
+        for phase in SUPPORTED_AUDIT_PHASES:
             current = (
                 dict.__getitem__(counters, phase)
                 if isinstance(counters, dict)
