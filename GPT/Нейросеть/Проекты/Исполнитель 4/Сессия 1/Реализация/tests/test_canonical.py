@@ -310,6 +310,59 @@ def test_canonical_json_accounts_for_object_and_array_separators() -> None:
     )
 
 
+def test_logical_record_id_snapshots_nested_values_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    nested = {"state": ["before"]}
+
+    class MutatingRecord(Mapping):
+        def __iter__(self):
+            return iter(("nested", "trigger"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be used")
+
+        def __getitem__(self, key):
+            if key == "nested":
+                return nested
+            if key == "trigger":
+                nested["state"].append("after")
+                return "trigger"
+            raise KeyError(key)
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="mapping changed during canonical JSON snapshot|array changed during canonical JSON snapshot",
+    ):
+        logical_record_id(MutatingRecord(), "record_id")
+
+
+def test_logical_record_id_applies_one_aggregate_budget_to_custom_mapping_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.canonical as canonical_module
+
+    monkeypatch.setattr(canonical_module, "MAX_CANONICAL_JSON_BYTES", 64)
+
+    class Record(Mapping):
+        def __iter__(self):
+            return iter(("first", "second"))
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            if key == "first":
+                return "a" * 24
+            if key == "second":
+                return "b" * 24
+            raise KeyError(key)
+
+    with pytest.raises(CanonicalizationError, match="canonical JSON byte limit"):
+        logical_record_id(Record(), "record_id")
+
+
 def test_logical_record_id_bounds_custom_mapping_key_enumeration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

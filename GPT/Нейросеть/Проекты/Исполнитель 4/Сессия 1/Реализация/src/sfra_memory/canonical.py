@@ -70,19 +70,87 @@ def _canonical_json_string_size(
     return size
 
 
-def _check_unicode(value: Any, path: str = "$") -> Any:
+def _verify_builtin_json_snapshots(
+    mapping_guards: list[
+        tuple[dict[Any, Any], int, list[tuple[str, Any]]]
+    ],
+    list_guards: list[tuple[list[Any], list[Any]]],
+) -> None:
+    """Revalidate detached snapshots after caller-controlled callbacks."""
+    for original, expected_size, expected_entries in mapping_guards:
+        if dict.__len__(original) != expected_size or len(expected_entries) != expected_size:
+            raise CanonicalizationError(
+                "mapping changed during canonical JSON snapshot"
+            )
+        try:
+            for key, expected_value in expected_entries:
+                if dict.__getitem__(original, key) is not expected_value:
+                    raise CanonicalizationError(
+                        "mapping changed during canonical JSON snapshot"
+                    )
+        except CanonicalizationError:
+            raise
+        except Exception as exc:
+            raise CanonicalizationError(
+                "mapping changed during canonical JSON snapshot"
+            ) from exc
+
+    for original, expected_items in list_guards:
+        if list.__len__(original) != len(expected_items):
+            raise CanonicalizationError(
+                "array changed during canonical JSON snapshot"
+            )
+        for index, expected_item in enumerate(expected_items):
+            if list.__getitem__(original, index) is not expected_item:
+                raise CanonicalizationError(
+                    "array changed during canonical JSON snapshot"
+                )
+
+
+def _check_unicode(
+    value: Any,
+    path: str = "$",
+    *,
+    budget: list[int] | None = None,
+    initial_depth: int = 0,
+    mapping_guards: list[tuple[dict[Any, Any], int, list[tuple[str, Any]]]] | None = None,
+    list_guards: list[tuple[list[Any], list[Any]]] | None = None,
+) -> Any:
     """Build the exact bounded builtin graph that will be canonically encoded.
 
     Container subclass overrides are deliberately bypassed. The validator and
     JSON encoder must observe the same values; validating a custom .items() or
     __iter__ view and then encoding a container's underlying storage is unsafe.
     """
+    if (
+        type(initial_depth) is not int
+        or not 0 <= initial_depth <= MAX_CANONICAL_JSON_DEPTH
+    ):
+        raise CanonicalizationError("value exceeds the configured canonical JSON nesting depth")
+    if budget is None:
+        budget = [0, 0]
+    if (
+        type(budget) is not list
+        or len(budget) != 2
+        or type(budget[0]) is not int
+        or type(budget[1]) is not int
+        or not 0 <= budget[0] <= MAX_CANONICAL_JSON_ITEMS
+        or not 0 <= budget[1] <= MAX_CANONICAL_JSON_BYTES
+    ):
+        raise CanonicalizationError("canonical JSON shared budget is invalid")
+    if mapping_guards is None:
+        mapping_guards = []
+    if list_guards is None:
+        list_guards = []
+    mapping_guard_start = len(mapping_guards)
+    list_guard_start = len(list_guards)
+
     root: list[Any] = [None]
     pending: list[tuple[Any, ...]] = [
-        ("value", value, path, 0, root, 0)
+        ("value", value, path, initial_depth, root, 0)
     ]
-    visited = 0
-    serialized_bytes = 0
+    visited = budget[0]
+    serialized_bytes = budget[1]
 
     def charge_bytes(amount: int) -> None:
         nonlocal serialized_bytes
@@ -358,43 +426,19 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
 
         parent[parent_key] = current
 
-    # Revalidate every mutable source only after the detached graph is complete.
-    # Builtin accessors bypass dict/list subclass overrides in this final pass.
-    for original, expected_size, expected_entries in mapping_guards:
-        if dict.__len__(original) != expected_size or len(expected_entries) != expected_size:
-            raise CanonicalizationError(
-                "mapping changed during canonical JSON snapshot"
-            )
-        try:
-            for key, expected_value in expected_entries:
-                if dict.__getitem__(original, key) is not expected_value:
-                    raise CanonicalizationError(
-                        "mapping changed during canonical JSON snapshot"
-                    )
-        except CanonicalizationError:
-            raise
-        except Exception as exc:
-            raise CanonicalizationError(
-                "mapping changed during canonical JSON snapshot"
-            ) from exc
-
-    for original, expected_items in list_guards:
-        if list.__len__(original) != len(expected_items):
-            raise CanonicalizationError(
-                "array changed during canonical JSON snapshot"
-            )
-        for index, expected_item in enumerate(expected_items):
-            if list.__getitem__(original, index) is not expected_item:
-                raise CanonicalizationError(
-                    "array changed during canonical JSON snapshot"
-                )
-
+    # Revalidate every mutable source created by this snapshot. Callers may
+    # retain the guard lists and revalidate them after later user callbacks.
+    _verify_builtin_json_snapshots(
+        mapping_guards[mapping_guard_start:],
+        list_guards[list_guard_start:],
+    )
+    budget[0] = visited
+    budget[1] = serialized_bytes
     return root[0]
 
 
-def canonical_json_bytes(value: Any) -> bytes:
-    """Serialize JSON deterministically without normalizing authored strings."""
-    snapshot = _check_unicode(value)
+def _encode_canonical_json_snapshot(snapshot: Any) -> bytes:
+    """Encode an already detached, bounded builtin JSON graph."""
     try:
         return json.dumps(
             snapshot,
@@ -405,6 +449,11 @@ def canonical_json_bytes(value: Any) -> bytes:
         ).encode("utf-8", errors="strict")
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
+
+
+def canonical_json_bytes(value: Any) -> bytes:
+    """Serialize JSON deterministically without normalizing authored strings."""
+    return _encode_canonical_json_snapshot(_check_unicode(value))
 
 
 def content_digest(payload: bytes) -> str:
@@ -450,8 +499,17 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                 raise CanonicalizationError("record changed during logical ID snapshot")
     else:
         original_values: dict[str, Any] = {}
+        original_value_refs: dict[str, Any] = {}
         original_keys: list[str] = []
         seen_keys: set[str] = set()
+        # The outer unsigned object and every value share one aggregate budget.
+        # Snapshot each value before requesting the next key: a later custom
+        # Mapping callback must not be able to mutate an earlier nested dict/list.
+        snapshot_budget = [1, 2]  # outer object item plus opening/closing braces
+        nested_mapping_guards: list[
+            tuple[dict[Any, Any], int, list[tuple[str, Any]]]
+        ] = []
+        nested_list_guards: list[tuple[list[Any], list[Any]]] = []
         try:
             iterator = iter(record)
             for index in range(MAX_CANONICAL_JSON_ITEMS + 1):
@@ -471,8 +529,38 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                     raise CanonicalizationError("record contains duplicate mapping keys")
                 seen_keys.add(key)
                 original_keys.append(key)
-                if key != id_field:
-                    original_values[key] = record[key]
+                if key == id_field:
+                    continue
+
+                if original_values:
+                    if snapshot_budget[1] >= MAX_CANONICAL_JSON_BYTES:
+                        raise CanonicalizationError(
+                            "value exceeds the configured canonical JSON byte limit"
+                        )
+                    snapshot_budget[1] += 1  # comma between object members
+                remaining = MAX_CANONICAL_JSON_BYTES - snapshot_budget[1] - 1
+                key_size = _canonical_json_string_size(
+                    key,
+                    "$.<key>",
+                    remaining,
+                )
+                snapshot_budget[1] += key_size + 1  # key plus colon
+                snapshot_budget[0] += 1  # object member
+                if snapshot_budget[0] > MAX_CANONICAL_JSON_ITEMS:
+                    raise CanonicalizationError(
+                        "value exceeds the configured canonical JSON item limit"
+                    )
+
+                original = record[key]
+                original_value_refs[key] = original
+                original_values[key] = _check_unicode(
+                    original,
+                    "$.<value>",
+                    budget=snapshot_budget,
+                    initial_depth=1,
+                    mapping_guards=nested_mapping_guards,
+                    list_guards=nested_list_guards,
+                )
             else:
                 raise CanonicalizationError(
                     "record exceeds the configured canonical JSON item limit"
@@ -502,9 +590,13 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                 )
             if final_seen != seen_keys or len(final_keys) != len(original_keys):
                 raise CanonicalizationError("record changed during logical ID snapshot")
-            for key, original in original_values.items():
+            for key, original in original_value_refs.items():
                 if record[key] is not original:
                     raise CanonicalizationError("record changed during logical ID snapshot")
+            _verify_builtin_json_snapshots(
+                nested_mapping_guards,
+                nested_list_guards,
+            )
         except CanonicalizationError:
             raise
         except Exception as exc:
@@ -512,5 +604,6 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                 "record could not be snapshotted safely"
             ) from exc
         unsigned_source = original_values
+        return content_digest(_encode_canonical_json_snapshot(unsigned_source))
 
     return content_digest(canonical_json_bytes(unsigned_source))
