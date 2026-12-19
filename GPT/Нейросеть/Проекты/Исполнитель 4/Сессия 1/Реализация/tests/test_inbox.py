@@ -156,3 +156,22 @@ def test_rejection_reason_code_rejects_non_string_json_values(tmp_path, reason_c
 
     with pytest.raises(InboxPlanError, match="reason_code is unsupported"):
         build_inbox_plan(root)
+
+
+
+def test_plan_validates_bounded_tree_in_deterministic_path_order(tmp_path, monkeypatch):
+    root = _make_root(tmp_path, ["one"])
+    unexpected_directory = root / "a-unexpected"
+    unexpected_directory.mkdir()
+    unexpected_file = root / "z-unexpected.txt"
+    unexpected_file.touch()
+    original_rglob = type(root).rglob
+
+    def reverse_tree_entries(self, pattern):
+        if self == root and pattern == "*":
+            return iter([unexpected_file, unexpected_directory])
+        return original_rglob(self, pattern)
+
+    monkeypatch.setattr(type(root), "rglob", reverse_tree_entries)
+    with pytest.raises(InboxPlanError, match="unexpected directory"):
+        build_inbox_plan(root)
