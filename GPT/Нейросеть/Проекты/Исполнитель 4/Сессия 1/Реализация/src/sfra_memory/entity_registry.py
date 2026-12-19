@@ -94,11 +94,73 @@ def _registry_json_string_size(value: str, remaining_bytes: int, label: str) -> 
     return size
 
 
+def _registry_mapping_matches_snapshot(
+    original: dict[Any, Any],
+    expected_entries: list[tuple[Any, Any]],
+) -> bool:
+    """Compare builtin dict storage by object identity without caller equality hooks."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+    current_by_identity: dict[int, tuple[Any, Any]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, child = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, child)
+    except RuntimeError:
+        return False
+    if dict.__len__(original) != expected_count or len(current_by_identity) != expected_count:
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and current_by_identity[id(key)][1] is child
+        for key, child in expected_entries
+    )
+
+
+def _registry_list_matches_snapshot(
+    original: list[Any],
+    expected_items: list[Any],
+) -> bool:
+    return (
+        list.__len__(original) == len(expected_items)
+        and all(
+            list.__getitem__(original, index) is child
+            for index, child in enumerate(expected_items)
+        )
+    )
+
+
+def _verify_registry_snapshot_guards(
+    guards: list[tuple[str, Any, Any]],
+    label: str,
+) -> None:
+    """Revalidate all mutable builtin containers after every caller callback has returned."""
+    for kind, original, expected in guards:
+        if kind == "mapping":
+            unchanged = _registry_mapping_matches_snapshot(original, expected)
+        else:
+            unchanged = _registry_list_matches_snapshot(original, expected)
+        if not unchanged:
+            message = "mapping changed" if kind == "mapping" else "array changed"
+            raise EntityRegistryValidationError(
+                f"{label} {message} during normalization"
+            )
+
+
 def _snapshot_registry_json_value(
     value: Any,
     *,
     label: str,
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+    _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
 ) -> tuple[Any, int]:
     """Snapshot untrusted JSON-like values into builtin containers/scalars under hard bounds."""
     if type(maximum_bytes) is not int or maximum_bytes < 0:
@@ -106,6 +168,7 @@ def _snapshot_registry_json_value(
     total_bytes = 0
     item_count = 0
     active_containers: set[int] = set()
+    container_snapshots: list[tuple[str, Any, Any]] = []
 
     def charge(amount: int) -> None:
         nonlocal total_bytes
@@ -171,12 +234,16 @@ def _snapshot_registry_json_value(
             return normalized
 
         if isinstance(item, Mapping):
+            if depth >= _MAX_REGISTRY_JSON_DEPTH:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON mapping")
             active_containers.add(identity)
             copied: dict[str, Any] = {}
-            original_signature: list[tuple[int, int]] = []
+            original_signature: list[tuple[Any, Any]] = []
             charge(2)
             try:
                 if isinstance(item, dict):
@@ -219,30 +286,16 @@ def _snapshot_registry_json_value(
                                 f"{label} exceeds the configured JSON item-count limit"
                             )
                         child = item[canonical_key]
-                    original_signature.append((id(key), id(child)))
+                    original_signature.append((key, child))
                     copied[canonical_key] = snapshot(child, depth + 1)
                     member_index += 1
 
                 if builtin_dict:
-                    try:
-                        current_signature: list[tuple[int, int]] = []
-                        for key, child in dict.items(item):
-                            if len(current_signature) >= _MAX_REGISTRY_JSON_ITEMS:
-                                raise EntityRegistryValidationError(
-                                    f"{label} exceeds the configured JSON item-count limit"
-                                )
-                            current_signature.append((id(key), id(child)))
-                    except RuntimeError:
-                        raise EntityRegistryValidationError(
-                            f"{label} mapping changed during normalization"
-                        ) from None
-                    if (
-                        dict.__len__(item) != len(original_signature)
-                        or current_signature != original_signature
-                    ):
+                    if not _registry_mapping_matches_snapshot(item, original_signature):
                         raise EntityRegistryValidationError(
                             f"{label} mapping changed during normalization"
                         )
+                    container_snapshots.append(("mapping", item, original_signature))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -254,6 +307,10 @@ def _snapshot_registry_json_value(
             return copied
 
         if isinstance(item, list):
+            if depth >= _MAX_REGISTRY_JSON_DEPTH:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON array")
@@ -273,16 +330,11 @@ def _snapshot_registry_json_value(
                     child = list.__getitem__(item, index)
                     original_items.append(child)
                     copied_list.append(snapshot(child, depth + 1))
-                if (
-                    list.__len__(item) != size
-                    or any(
-                        list.__getitem__(item, index) is not child
-                        for index, child in enumerate(original_items)
-                    )
-                ):
+                if not _registry_list_matches_snapshot(item, original_items):
                     raise EntityRegistryValidationError(
                         f"{label} array changed during normalization"
                     )
+                container_snapshots.append(("list", item, original_items))
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -294,6 +346,10 @@ def _snapshot_registry_json_value(
             return copied_list
 
         if isinstance(item, tuple):
+            if depth >= _MAX_REGISTRY_JSON_DEPTH:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON array")
@@ -320,6 +376,10 @@ def _snapshot_registry_json_value(
 
     try:
         normalized = snapshot(value, 0)
+        if _snapshot_guards is None:
+            _verify_registry_snapshot_guards(container_snapshots, label)
+        else:
+            _snapshot_guards.extend(container_snapshots)
     except EntityRegistryValidationError:
         raise
     except Exception:
@@ -332,6 +392,7 @@ def _snapshot_registry_record(
     *,
     label: str,
     maximum_bytes: int = _MAX_REGISTRY_RECORD_BYTES,
+    _snapshot_guards: list[tuple[str, Any, Any]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     if not isinstance(record, Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
@@ -339,6 +400,7 @@ def _snapshot_registry_record(
         record,
         label=label,
         maximum_bytes=maximum_bytes,
+        _snapshot_guards=_snapshot_guards,
     )
     if type(normalized) is not dict:
         raise EntityRegistryValidationError(f"{label} must be a JSON object")
@@ -349,12 +411,16 @@ def _snapshot_registry_record_sequence(
     records: Sequence[Mapping[str, Any]],
     *,
     label: str,
+    maximum_bytes: int = _MAX_REGISTRY_INPUT_BYTES,
 ) -> list[dict[str, Any]]:
     """Copy a caller-owned record sequence under aggregate count and byte limits."""
     if not isinstance(records, Sequence) or isinstance(records, (str, bytes, bytearray)):
         raise EntityRegistryValidationError(f"{label} must be a bounded sequence")
+    if type(maximum_bytes) is not int or not 0 <= maximum_bytes <= _MAX_REGISTRY_INPUT_BYTES:
+        raise EntityRegistryValidationError(f"{label} aggregate byte limit is invalid")
     copied: list[dict[str, Any]] = []
     aggregate_bytes = 0
+    snapshot_guards: list[tuple[str, Any, Any]] = []
     try:
         if isinstance(records, list):
             size = list.__len__(records)
@@ -384,7 +450,7 @@ def _snapshot_registry_record_sequence(
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured record-count limit"
                 )
-            remaining = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+            remaining = maximum_bytes - aggregate_bytes
             if remaining <= 0:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured aggregate JSON byte limit"
@@ -393,6 +459,7 @@ def _snapshot_registry_record_sequence(
                 item,
                 label=f"{label} record",
                 maximum_bytes=min(_MAX_REGISTRY_RECORD_BYTES, remaining),
+                _snapshot_guards=snapshot_guards,
             )
             aggregate_bytes += byte_size
             copied.append(normalized)
@@ -407,6 +474,7 @@ def _snapshot_registry_record_sequence(
             raise EntityRegistryValidationError(f"{label} changed during normalization")
         if builtin_kind == "tuple" and tuple.__len__(records) != size:
             raise EntityRegistryValidationError(f"{label} changed during normalization")
+        _verify_registry_snapshot_guards(snapshot_guards, label)
     except EntityRegistryValidationError:
         raise
     except Exception:
@@ -416,6 +484,11 @@ def _snapshot_registry_record_sequence(
 
 def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
     if isinstance(value, str):
+        # Reject oversized subclasses before allocating a builtin copy.
+        if str.__len__(value) > max_length:
+            raise EntityRegistryValidationError(
+                f"{label} must be a bounded, trimmed string"
+            )
         # Normalize subclasses before strip/length/iteration so their overrides
         # cannot change validation behavior.
         value = str.__str__(value)
@@ -431,9 +504,11 @@ def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
 
 
 def normalize_alias(value: str) -> str:
-    """Normalize display aliases for lookup only; never use this as entity identity."""
+    """Normalize bounded display aliases for lookup only; never use this as entity identity."""
     if not isinstance(value, str):
         raise EntityRegistryValidationError("alias value must be a string")
+    if str.__len__(value) > 512:
+        raise EntityRegistryValidationError("alias value must be a bounded string")
     value = str.__str__(value)
     normalized = unicodedata.normalize("NFKC", value)
     return " ".join(normalized.split()).casefold()
@@ -572,7 +647,7 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                     "relation qualifier keys must be bounded strings"
                 )
             canonical_key = _required_text(
-                str.__str__(key),
+                key,
                 "relation qualifier key",
                 max_length=64,
             )
@@ -584,6 +659,11 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                 # The custom Mapping sees only the normalized builtin key.
                 item_value = value[canonical_key]
             if isinstance(item_value, str):
+                # Qualifier values are bounded to 512 characters; reject before copying.
+                if str.__len__(item_value) > 512:
+                    raise EntityRegistryValidationError(
+                        "relation qualifier text is outside the allowed bounds"
+                    )
                 item_value = str.__str__(item_value)
             elif isinstance(item_value, int) and type(item_value) is not bool:
                 item_value = int.__int__(item_value)
@@ -849,6 +929,132 @@ def build_entity_registry(
     return {"entities": latest_entities, "relations": latest_relations}
 
 
+def _snapshot_registry_entity_mapping(
+    entities: Mapping[str, Mapping[str, Any]],
+    *,
+    label: str,
+) -> dict[str, dict[str, Any]]:
+    """Snapshot an entity-ID map and its records under one aggregate bound."""
+    if not isinstance(entities, Mapping):
+        raise EntityRegistryValidationError(f"{label} must be a mapping")
+
+    canonical_keys: list[str] = []
+    seen_keys: set[str] = set()
+    raw_records: list[Any] = []
+    builtin_dict = isinstance(entities, dict)
+    expected_entries: list[tuple[Any, Any]] = []
+
+    try:
+        if builtin_dict:
+            actual_count = dict.__len__(entities)
+            if actual_count > _MAX_ENTITIES:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the entity count limit"
+                )
+            iterator = iter(dict.items(entities))
+        else:
+            iterator = iter(entities)
+
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise EntityRegistryValidationError(
+                    f"{label} could not be enumerated safely"
+                ) from None
+
+            if len(canonical_keys) >= _MAX_ENTITIES:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the entity count limit"
+                )
+            if builtin_dict:
+                key, record = entry
+            else:
+                key, record = entry, None
+            if not isinstance(key, str):
+                raise EntityRegistryValidationError(
+                    f"{label} contains a non-string entity ID key"
+                )
+            if str.__len__(key) > 68:
+                raise EntityRegistryValidationError(
+                    f"{label} contains an invalid entity ID key"
+                )
+            canonical_key = str.__str__(key)
+            if not _ENTITY_ID_RE.fullmatch(canonical_key):
+                raise EntityRegistryValidationError(
+                    f"{label} contains an invalid entity ID key"
+                )
+            if canonical_key in seen_keys:
+                raise EntityRegistryValidationError(
+                    f"{label} contains duplicate entity IDs after normalization"
+                )
+            seen_keys.add(canonical_key)
+            canonical_keys.append(canonical_key)
+            if builtin_dict:
+                raw_records.append(record)
+                expected_entries.append((key, record))
+
+        if not builtin_dict:
+            # Resolve all custom-Mapping values before normalizing any record.
+            # Later __getitem__ callbacks therefore cannot mutate an already
+            # normalized record; the bounded record sequence starts afterward.
+            for canonical_key in canonical_keys:
+                try:
+                    raw_records.append(entities[canonical_key])
+                except Exception:
+                    raise EntityRegistryValidationError(
+                        f"{label} record lookup failed safely"
+                    ) from None
+    except EntityRegistryValidationError:
+        raise
+    except Exception:
+        raise EntityRegistryValidationError(
+            f"{label} could not be enumerated safely"
+        ) from None
+
+    aggregate_bytes = 2
+    for index, key in enumerate(canonical_keys):
+        if index:
+            aggregate_bytes += 1
+        remaining = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+        if remaining <= 0:
+            raise EntityRegistryValidationError(
+                f"{label} exceeds the configured aggregate JSON byte limit"
+            )
+        aggregate_bytes += _registry_json_string_size(key, remaining, label)
+        aggregate_bytes += 1  # colon between the entity ID and its record value
+    remaining_record_bytes = _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes
+    if remaining_record_bytes <= 0:
+        raise EntityRegistryValidationError(
+            f"{label} exceeds the configured aggregate JSON byte limit"
+        )
+
+    normalized_records = _snapshot_registry_record_sequence(
+        raw_records,
+        label=f"{label} records",
+        maximum_bytes=remaining_record_bytes,
+    )
+    if builtin_dict and not _registry_mapping_matches_snapshot(
+        entities,
+        expected_entries,
+    ):
+        raise EntityRegistryValidationError(
+            f"{label} mapping changed during normalization"
+        )
+
+    copied: dict[str, dict[str, Any]] = {}
+    for key, record in zip(canonical_keys, normalized_records):
+        descriptor = validate_entity_record(record)
+        if descriptor["entity_id"] != key:
+            raise EntityRegistryValidationError(
+                f"{label} entity ID key does not match its record identity"
+            )
+        copied[key] = record
+    return copied
+
+
 def alias_candidates(
     entities: Mapping[str, Mapping[str, Any]],
     query: str,
@@ -862,9 +1068,37 @@ def alias_candidates(
     normalized_query = normalize_alias(query)
     if not normalized_query:
         raise EntityRegistryValidationError("entity lookup query is empty")
+
+    def normalize_filter(
+        value: str | None,
+        label: str,
+        maximum_length: int,
+    ) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise EntityRegistryValidationError(f"{label} must be a string")
+        if str.__len__(value) > maximum_length:
+            raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
+        normalized = str.__str__(value)
+        if any(ord(char) < 32 for char in normalized):
+            raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
+        return normalized
+
+    entity_type = normalize_filter(entity_type, "entity type filter", 64)
+    namespace = normalize_filter(namespace, "entity namespace filter", 128)
+    language = normalize_filter(language, "entity alias language filter", 35)
+    scope = normalize_filter(scope, "entity alias scope filter", 256)
+    if language is not None:
+        language = language.lower()
+
+    normalized_entities = _snapshot_registry_entity_mapping(
+        entities,
+        label="Entity Registry alias lookup mapping",
+    )
     selected: list[Mapping[str, Any]] = []
-    for entity_id in sorted(entities):
-        record = entities[entity_id]
+    for entity_id in sorted(normalized_entities):
+        record = normalized_entities[entity_id]
         descriptor = record["body"]["entity"]
         if entity_type is not None and descriptor["entity_type"] != entity_type:
             continue
@@ -881,7 +1115,7 @@ def alias_candidates(
         for value, alias_language, alias_scope in candidates:
             if normalize_alias(value) != normalized_query:
                 continue
-            if language is not None and alias_language not in {"", language.lower()}:
+            if language is not None and alias_language not in {"", language}:
                 continue
             if scope is not None and alias_scope not in {"", scope}:
                 continue
