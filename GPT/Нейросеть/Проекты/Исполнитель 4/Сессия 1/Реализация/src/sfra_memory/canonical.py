@@ -164,11 +164,6 @@ def _check_unicode(
         remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
         charge_bytes(_canonical_json_string_size(value, path, remaining))
 
-    mapping_guards: list[
-        tuple[dict[Any, Any], int, list[tuple[str, Any]]]
-    ] = []
-    list_guards: list[tuple[list[Any], list[Any]]] = []
-
     while pending:
         task = pending.pop()
         kind = task[0]
