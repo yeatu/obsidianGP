@@ -74,7 +74,19 @@ class EntityRegistryStreamAudit:
         if isinstance(record, dict):
             # Parsed V1 EventLedger records are builtin dictionaries. Keep the
             # unrelated-Knowledge fast-skip without invoking caller overrides.
-            record_kind_hint = dict.get(record, "record_kind")
+            record_kind_hint = None
+            try:
+                # A base dict lookup can still invoke equality hooks on a
+                # stored str-subclass key. Walk builtin storage and compare
+                # through str.__eq__ before the bounded snapshot.
+                for key, value in dict.items(record):
+                    if isinstance(key, str) and str.__eq__(key, "record_kind") is True:
+                        record_kind_hint = value
+                        break
+            except Exception:
+                raise EntityRegistryStreamAuditError(
+                    "knowledge record kind could not be read safely"
+                ) from None
             if not isinstance(record_kind_hint, str):
                 return
             record_kind_hint = str.__str__(record_kind_hint)
