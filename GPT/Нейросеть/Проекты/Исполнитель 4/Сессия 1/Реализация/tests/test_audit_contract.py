@@ -1654,4 +1654,4 @@ def test_serialize_audit_report_encodes_the_snapshot_captured_before_nested_call
     # already-validated snapshot, never the later mutation.
     assert report["snapshot"]["memory_commit_sha"] == "b" * 40
     assert decoded["snapshot"]["memory_commit_sha"] == original_commit
-    validate_audit_report(report) is None
+    assert validate_audit_report(report) is None
