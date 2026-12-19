@@ -5,7 +5,11 @@ import json
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
-from sfra_memory.entity_registry import entity_id_for, relation_id_for
+from sfra_memory.entity_registry import (
+    EntityRegistryValidationError,
+    entity_id_for,
+    relation_id_for,
+)
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import MemorySchemaError, MemoryStore
 from sfra_memory.github_gitdata import BranchConflict
@@ -215,6 +219,100 @@ def _append(store, record, event_id, target_type):
         created_at=CREATED_AT,
         target_type=target_type,
     )
+
+
+def test_relation_id_uses_builtin_keys_and_values_for_custom_qualifier_mapping() -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("qualifier key hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("qualifier key equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("qualifier key inequality override must not run")
+
+    class HostileValue(str):
+        def __len__(self):
+            raise AssertionError("qualifier value length override must not run")
+
+        def __iter__(self):
+            raise AssertionError("qualifier value iteration override must not run")
+
+    class HostileQualifiers(Mapping):
+        def __init__(self) -> None:
+            self.key = HostileKey("confidence")
+            self.lookups = []
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            # Deliberately under-report: the bounded snapshot must count iteration.
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            assert key == "confidence"
+            self.lookups.append(key)
+            return HostileValue("high")
+
+    qualifiers = HostileQualifiers()
+    observed = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        qualifiers,
+    )
+    expected = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        {"confidence": "high"},
+    )
+
+    assert observed == expected
+    assert qualifiers.lookups == ["confidence"]
+    assert type(qualifiers.lookups[0]) is str
+
+
+def test_relation_id_bounds_actual_qualifier_iteration_not_mapping_length(monkeypatch) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    monkeypatch.setattr(entity_module, "_MAX_QUALIFIERS", 2)
+
+    class UnderreportedQualifiers(Mapping):
+        def __init__(self) -> None:
+            self.lookups = []
+
+        def __iter__(self):
+            yield "first"
+            yield "second"
+            yield "third"
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            return "synthetic"
+
+    qualifiers = UnderreportedQualifiers()
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="relation qualifiers must be a bounded object",
+    ):
+        relation_id_for(
+            "member_of",
+            "ent:" + "a" * 64,
+            "ent:" + "b" * 64,
+            qualifiers,
+        )
+
+    assert qualifiers.lookups == ["first", "second"]
 
 
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
