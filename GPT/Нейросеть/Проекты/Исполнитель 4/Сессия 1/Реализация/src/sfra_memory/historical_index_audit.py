@@ -36,6 +36,7 @@ from .event_ledger import (
     EventLedgerIndexPair,
     event_id_key,
     event_ledger_root_path,
+    event_sequence_key,
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -720,17 +721,30 @@ def _verify_current_root_anchors(
                     "empty current EventLedger HEAD has non-empty tail metadata"
                 )
         else:
+            previous_event_sha256 = event_head.get("previous_event_sha256")
+            if event_head["event_count"] == 1 and previous_event_sha256 is not None:
+                raise HistoricalIndexAuditError(
+                    "first current EventLedger event must have a null previous-event digest"
+                )
+            if event_head["event_count"] > 1 and previous_event_sha256 is None:
+                raise HistoricalIndexAuditError(
+                    "non-first current EventLedger event must have a previous-event digest"
+                )
             if (
                 not isinstance(event_head.get("event_id_key"), str)
                 or not SHA256_REF_RE.fullmatch(event_head["event_id_key"])
                 or not isinstance(event_head.get("event_sha256"), str)
                 or not SHA256_REF_RE.fullmatch(event_head["event_sha256"])
                 or (
-                    event_head.get("previous_event_sha256") is not None
+                    previous_event_sha256 is not None
                     and (
-                        not isinstance(event_head["previous_event_sha256"], str)
-                        or not SHA256_REF_RE.fullmatch(event_head["previous_event_sha256"])
+                        not isinstance(previous_event_sha256, str)
+                        or not SHA256_REF_RE.fullmatch(previous_event_sha256)
                     )
+                )
+                or (
+                    previous_event_sha256 is not None
+                    and previous_event_sha256 == event_head["event_sha256"]
                 )
             ):
                 raise HistoricalIndexAuditError(
@@ -751,6 +765,58 @@ def _verify_current_root_anchors(
             raise HistoricalIndexAuditError(
                 "current EventLedger event_count disagrees with its immutable root descriptor"
             )
+
+        if event_head["event_count"] > 0:
+            event_root_raw = _read_exact(
+                port,
+                commit_sha,
+                root_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=network_backed,
+            )
+            if (
+                event_root_raw is None
+                or content_digest(event_root_raw) != root_sha
+            ):
+                raise HistoricalIndexAuditError(
+                    "current EventLedger root descriptor cannot be read back by its exact digest"
+                )
+            node_port = _SQLiteNodePort(
+                connection,
+                commit_sha,
+                "event_ledger",
+                EVENT_NODE_PREFIXES,
+            )
+            try:
+                event_trees, indexed_event_count = _event_ledger_trees(
+                    node_port,
+                    commit_sha,
+                    event_root_raw,
+                )
+                ordered_tree, event_id_tree, event_digest_tree, _payload_chunk_tree = event_trees
+                tail_sequence = event_head["event_count"]
+                tail_digest = event_head["event_sha256"]
+                sequence_reference = event_sequence_key(tail_sequence)
+                if (
+                    indexed_event_count != tail_sequence
+                    or ordered_tree.get(tail_sequence - 1) != tail_digest
+                    or event_id_tree.get(event_head["event_id_key"]) != tail_digest
+                    or event_digest_tree.get(tail_digest) != sequence_reference
+                    or (
+                        tail_sequence > 1
+                        and ordered_tree.get(tail_sequence - 2) != previous_event_sha256
+                    )
+                ):
+                    raise HistoricalIndexAuditError(
+                        "current EventLedger HEAD tail does not match its immutable index roots"
+                    )
+            except HistoricalIndexAuditError:
+                raise
+            except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError):
+                raise HistoricalIndexAuditError(
+                    "current EventLedger HEAD cannot be reconciled with its immutable index roots"
+                ) from None
 
     if catalogue is not None:
         catalogue_event_head = catalogue.get("event_head")
