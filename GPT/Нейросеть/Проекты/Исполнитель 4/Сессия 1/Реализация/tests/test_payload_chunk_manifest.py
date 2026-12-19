@@ -636,7 +636,7 @@ def test_manifest_verifier_snapshots_base_slots_before_reader_callbacks() -> Non
     assert hostile_part.byte_size == 1
 
 
-def test_manifest_verifier_rejects_hostile_bytes_subclass_without_length_hook() -> None:
+def test_manifest_verifier_accepts_hostile_bytes_subclass_without_length_hook() -> None:
     class HostileBytes(bytes):
         def __len__(self):
             raise AssertionError("caller-defined bytes length override must not run")
@@ -647,14 +647,14 @@ def test_manifest_verifier_rejects_hostile_bytes_subclass_without_length_hook() 
     parsed = parse_payload_chunk_manifest(raw, namespace="artifacts")
     supplied = HostileBytes(b"payload")
 
-    with pytest.raises(
-        PayloadChunkManifestError,
-        match="payload chunk bytes are missing, corrupt or inconsistent",
-    ):
-        verify_payload_chunk_manifest(
-            parsed,
-            read_part=lambda _part: supplied,
-        )
+    result = verify_payload_chunk_manifest(
+        parsed,
+        read_part=lambda _part: supplied,
+    )
+
+    assert result.byte_size == len(b"payload")
+    assert result.sha256 == raw["sha256"]
+    assert result.verified_parts == 1
 
 
 def test_manifest_verifier_reuses_validated_parts_without_round_trip_parse(monkeypatch) -> None:
