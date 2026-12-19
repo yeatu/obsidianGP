@@ -534,7 +534,10 @@ class PersistentBPlusTree:
             _validate_ref(key)
 
         ref = self.root
+        depth = 0
         while True:
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
                 entries = node["entries"]
@@ -573,6 +576,7 @@ class PersistentBPlusTree:
                 child["max"],
                 child["count"],
             )
+            depth += 1
 
     def iter_items(
         self,
