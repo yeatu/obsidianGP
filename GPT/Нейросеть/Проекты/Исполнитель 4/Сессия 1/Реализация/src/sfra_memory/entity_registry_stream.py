@@ -69,11 +69,19 @@ class EntityRegistryStreamAudit:
                 "cannot append Entity Registry records after final validation"
             )
         try:
-            record_kind_hint = record.get("record_kind")
+            if isinstance(record, dict):
+                record_kind_hint = dict.get(record, "record_kind")
+            elif isinstance(record, Mapping):
+                record_kind_hint = record["record_kind"]
+            else:
+                raise TypeError("knowledge record must be a mapping")
         except Exception:
             raise EntityRegistryStreamAuditError(
                 "knowledge record kind could not be read safely"
             ) from None
+        if not isinstance(record_kind_hint, str):
+            return
+        record_kind_hint = str.__str__(record_kind_hint)
         if record_kind_hint not in {"entity", "relation"}:
             return
         try:
