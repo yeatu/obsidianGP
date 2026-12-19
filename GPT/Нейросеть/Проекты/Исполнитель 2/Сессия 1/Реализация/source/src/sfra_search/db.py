@@ -134,6 +134,53 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_candidate_origin
 """
 
 
+def _related_structural_version_ids(
+    rows: Iterable[sqlite3.Row],
+) -> set[int]:
+    """Collect IDs in explicit structural groups in linear time."""
+    rows_by_node_id: dict[tuple[str, str], set[int]] = {}
+    rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
+    rows_by_heading: dict[tuple[str, str], set[int]] = {}
+
+    for row in rows:
+        source_path = str(row["source_path"])
+        version_id = int(row["version_id"])
+        node_id = str(row["node_id"])
+        rows_by_node_id.setdefault((source_path, node_id), set()).add(version_id)
+
+        parent_id = row["parent_node_id"]
+        if parent_id is not None:
+            rows_by_parent_id.setdefault(
+                (source_path, str(parent_id)),
+                set(),
+            ).add(version_id)
+
+        heading_path = str(row["heading_path_json"])
+        if heading_path and heading_path != "[]":
+            rows_by_heading.setdefault(
+                (source_path, heading_path),
+                set(),
+            ).add(version_id)
+
+    preferred: set[int] = set()
+    for parent_key, child_ids in rows_by_parent_id.items():
+        # Shared-parent siblings form an explicit group even if the parent row
+        # itself did not qualify for the FTS fallback.
+        if len(child_ids) >= 2:
+            preferred.update(child_ids)
+
+        parent_ids = rows_by_node_id.get(parent_key, set())
+        if parent_ids and child_ids:
+            preferred.update(parent_ids)
+            preferred.update(child_ids)
+
+    for heading_ids in rows_by_heading.values():
+        if len(heading_ids) >= 2:
+            preferred.update(heading_ids)
+
+    return preferred
+
+
 class SFRAIndex:
     """Local lexical and entity index. Search results always contain original text."""
 
@@ -1107,51 +1154,12 @@ class SFRAIndex:
                                 and str(row["node_type"]).casefold() != "document"
                             ]
 
-                            # Build explicit structural groups in linear time:
-                            # parent/child, shared parent, and shared non-empty heading.
-                            rows_by_node_id: dict[tuple[str, str], set[int]] = {}
-                            rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
-                            rows_by_heading: dict[tuple[str, str], set[int]] = {}
-                            for row in structural_rows:
-                                source_path = str(row["source_path"])
-                                version_id = int(row["version_id"])
-                                rows_by_node_id.setdefault(
-                                    (source_path, str(row["node_id"])), set()
-                                ).add(version_id)
-                                parent_id = row["parent_node_id"]
-                                if parent_id is not None:
-                                    rows_by_parent_id.setdefault(
-                                        (source_path, str(parent_id)), set()
-                                    ).add(version_id)
-                                heading_path = str(row["heading_path_json"])
-                                if heading_path and heading_path != "[]":
-                                    rows_by_heading.setdefault(
-                                        (source_path, heading_path), set()
-                                    ).add(version_id)
-
-                            preferred_structural_ids: set[int] = set()
-                            for candidate in structural_rows:
-                                source_path = str(candidate["source_path"])
-                                candidate_id = int(candidate["version_id"])
-                                related = {candidate_id}
-                                parent_id = candidate["parent_node_id"]
-                                if parent_id is not None:
-                                    parent_key = (source_path, str(parent_id))
-                                    related.update(rows_by_node_id.get(parent_key, set()))
-                                    related.update(rows_by_parent_id.get(parent_key, set()))
-                                related.update(
-                                    rows_by_parent_id.get(
-                                        (source_path, str(candidate["node_id"])),
-                                        set(),
-                                    )
-                                )
-                                heading_path = str(candidate["heading_path_json"])
-                                if heading_path and heading_path != "[]":
-                                    related.update(
-                                        rows_by_heading.get((source_path, heading_path), set())
-                                    )
-                                if len(related) >= 2:
-                                    preferred_structural_ids.update(related)
+                            # Each explicit group is unioned once. In particular,
+                            # thousands of siblings sharing one parent must not cause
+                            # each candidate to re-copy the entire sibling set.
+                            preferred_structural_ids = _related_structural_version_ids(
+                                structural_rows
+                            )
 
                             preferred_paths = {
                                 row["source_path"]
