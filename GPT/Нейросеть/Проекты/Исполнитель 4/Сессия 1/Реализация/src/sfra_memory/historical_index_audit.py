@@ -49,6 +49,7 @@ from .facet_assignment_lineage import (
 from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
+    MEMORY_BRANCH,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
