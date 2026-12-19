@@ -84,11 +84,78 @@ def _capture_string_json_size(value: str, remaining_bytes: int, label: str) -> i
     return size
 
 
+_CaptureMappingSnapshots = list[
+    tuple[dict[str, Any], list[tuple[Any, Any]]]
+]
+_CaptureListSnapshots = list[tuple[list[Any], tuple[Any, ...]]]
+_CaptureSnapshotGuards = tuple[_CaptureMappingSnapshots, _CaptureListSnapshots]
+
+
+def _capture_mapping_matches_snapshot(
+    original: dict[Any, Any],
+    expected_entries: list[tuple[Any, Any]],
+) -> bool:
+    """Compare builtin dict storage by identity without caller equality hooks."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+    current_by_identity: dict[int, tuple[Any, Any]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, child = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, child)
+    except RuntimeError:
+        return False
+    if (
+        dict.__len__(original) != expected_count
+        or len(current_by_identity) != expected_count
+    ):
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and current_by_identity[id(key)][1] is child
+        for key, child in expected_entries
+    )
+
+
+def _verify_capture_snapshot_guards(
+    mapping_snapshots: _CaptureMappingSnapshots,
+    list_snapshots: _CaptureListSnapshots,
+    *,
+    label: str,
+) -> None:
+    """Verify all mutable builtin containers captured across one normalization unit."""
+    for original, expected_entries in mapping_snapshots:
+        if not _capture_mapping_matches_snapshot(original, expected_entries):
+            raise CaptureError(
+                f"{label} mapping changed during JSON normalization"
+            )
+    for original, expected_items in list_snapshots:
+        if (
+            list.__len__(original) != len(expected_items)
+            or any(
+                list.__getitem__(original, index) is not child
+                for index, child in enumerate(expected_items)
+            )
+        ):
+            raise CaptureError(
+                f"{label} array changed size or contents during JSON normalization"
+            )
+
+
 def _bounded_capture_json(
     value: Any,
     *,
     label: str,
     maximum_bytes: int,
+    _snapshot_guards: _CaptureSnapshotGuards | None = None,
 ) -> tuple[Any, bytes]:
     """Normalize JSON data and prove its exact canonical size before encoding."""
     if type(maximum_bytes) is not int or maximum_bytes < 1:
@@ -100,36 +167,6 @@ def _bounded_capture_json(
     builtin_mapping_guards: list[tuple[dict[str, Any], list[tuple[Any, Any]]]] = []
     builtin_list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
     guarded_builtin_items = 0
-
-    def mapping_matches_snapshot(
-        original: dict[Any, Any],
-        expected_entries: list[tuple[Any, Any]],
-    ) -> bool:
-        """Compare a dict snapshot without enumerating beyond its bounded size."""
-        expected_count = len(expected_entries)
-        if dict.__len__(original) != expected_count:
-            return False
-        current_by_identity: dict[int, tuple[Any, Any]] = {}
-        try:
-            iterator = iter(dict.items(original))
-            while True:
-                try:
-                    key, child = next(iterator)
-                except StopIteration:
-                    break
-                if len(current_by_identity) >= expected_count:
-                    return False
-                current_by_identity[id(key)] = (key, child)
-        except RuntimeError:
-            return False
-        if dict.__len__(original) != expected_count or len(current_by_identity) != expected_count:
-            return False
-        return all(
-            id(key) in current_by_identity
-            and current_by_identity[id(key)][0] is key
-            and current_by_identity[id(key)][1] is child
-            for key, child in expected_entries
-        )
 
     def capture_builtin_graph(item: Any, depth: int) -> None:
         """Retain bounded identity snapshots of reachable builtin containers."""
@@ -209,22 +246,11 @@ def _bounded_capture_json(
 
     def verify_builtin_graph() -> None:
         """Reject mutations anywhere in the builtin subgraph captured by the preflight."""
-        for original, expected_entries in builtin_mapping_guards:
-            if not mapping_matches_snapshot(original, expected_entries):
-                raise CaptureError(
-                    f"{label} mapping changed during JSON normalization"
-                )
-        for original, expected_items in builtin_list_guards:
-            if (
-                list.__len__(original) != len(expected_items)
-                or any(
-                    list.__getitem__(original, index) is not child
-                    for index, child in enumerate(expected_items)
-                )
-            ):
-                raise CaptureError(
-                    f"{label} array changed size or contents during JSON normalization"
-                )
+        _verify_capture_snapshot_guards(
+            builtin_mapping_guards,
+            builtin_list_guards,
+            label=label,
+        )
 
     def copy_value(item: Any, depth: int, remaining_bytes: int) -> tuple[Any, int]:
         nonlocal item_count
@@ -393,7 +419,7 @@ def _bounded_capture_json(
                     total += child_size
                     copied[normalized_key] = normalized_child
 
-                if is_builtin_dict and not mapping_matches_snapshot(item, expected_entries):
+                if is_builtin_dict and not _capture_mapping_matches_snapshot(item, expected_entries):
                     raise CaptureError(
                         f"{label} mapping changed during JSON normalization"
                     )
@@ -519,6 +545,9 @@ def _bounded_capture_json(
 
     normalized, measured_bytes = copy_value(value, 0, maximum_bytes)
     verify_builtin_graph()
+    if _snapshot_guards is not None:
+        _snapshot_guards[0].extend(builtin_mapping_guards)
+        _snapshot_guards[1].extend(builtin_list_guards)
     try:
         payload = canonical_json_bytes(normalized)
     except (TypeError, ValueError, RecursionError, UnicodeError):
@@ -744,6 +773,8 @@ def build_computation_artifact_request(
 def preview_computation_artifact(
     request: Mapping[str, Any],
     payload_bytes: bytes,
+    *,
+    _snapshot_guards: _CaptureSnapshotGuards | None = None,
 ) -> dict[str, Any]:
     """Validate a computation request and return metadata without writing or networking.
 
@@ -761,6 +792,7 @@ def preview_computation_artifact(
         request,
         label="write request",
         maximum_bytes=MAX_REQUEST_BYTES - 1,
+        _snapshot_guards=_snapshot_guards,
     )
     try:
         Draft202012Validator(
@@ -845,6 +877,7 @@ def preview_computation_artifact_batch(
     batch_items: list[Any] = []
     entries: list[tuple[Any, bytes]] = []
     pair_snapshots: list[tuple[list[Any], Any, Any]] = []
+    request_snapshot_guards: _CaptureSnapshotGuards = ([], [])
     total_payload_bytes = 0
 
     def capture_entry(index: int, item: Any) -> None:
@@ -934,7 +967,11 @@ def preview_computation_artifact_batch(
     request_ids: set[str] = set()
     counts: dict[str, int] = {}
     for request, payload in entries:
-        report = preview_computation_artifact(request, payload)
+        report = preview_computation_artifact(
+            request,
+            payload,
+            _snapshot_guards=request_snapshot_guards,
+        )
         request_id = report["request_id"]
         if request_id in request_ids:
             raise CaptureError("artifact batch contains duplicate request IDs")
@@ -958,6 +995,14 @@ def preview_computation_artifact_batch(
         for pair, request, payload in pair_snapshots
     ):
         raise CaptureError("artifact batch item changed during preview")
+
+    # A later request callback can mutate builtin descendants captured from an
+    # earlier request. Keep all request guards until the whole batch is done.
+    _verify_capture_snapshot_guards(
+        request_snapshot_guards[0],
+        request_snapshot_guards[1],
+        label="capture preview batch",
+    )
 
     reports, canonical_items = _bounded_capture_json(
         reports,

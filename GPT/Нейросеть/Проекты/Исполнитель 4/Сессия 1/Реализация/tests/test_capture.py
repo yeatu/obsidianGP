@@ -1351,7 +1351,7 @@ def test_preview_batch_preflights_aggregate_payload_limit_before_hashing_any_ite
     monkeypatch.setattr(capture_module, "_MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 10)
     visited: list[int] = []
 
-    def fake_preview(request, payload):
+    def fake_preview(request, payload, *, _snapshot_guards=None):
         visited.append(bytes.__len__(payload))
         return {
             "request_id": request["request_id"],
@@ -2072,3 +2072,67 @@ def test_bounded_capture_json_caps_builtin_graph_revalidation_after_callback_gro
         monkeypatch.undo()
 
 
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_preview_artifact_batch_rejects_later_request_mutating_earlier_nested_snapshot(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    payload_one = b"first batch artifact payload"
+    payload_two = b"second batch artifact payload"
+    first = build_computation_artifact_request(
+        request_id=f"batch-cross-request-first-{container_kind}",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=payload_one,
+        media_type="application/octet-stream",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id=f"batch-cross-request-second-{container_kind}",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=payload_two,
+        media_type="application/octet-stream",
+    )
+
+    if container_kind == "mapping":
+        earlier = first["record"]["producer"]
+
+        def mutate() -> None:
+            earlier["version"] = "mutated-after-first-preview"
+
+        expected_message = "mapping changed during JSON normalization"
+    else:
+        first["record"]["facet_assignments"] = ["sha256:" + "a" * 64]
+        earlier = first["record"]["facet_assignments"]
+
+        def mutate() -> None:
+            earlier[0] = "sha256:" + "b" * 64
+
+        expected_message = "array changed size or contents during JSON normalization"
+
+    class MutatingRequest(Mapping):
+        def __init__(self) -> None:
+            self.mutated = False
+
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            return len(second_backing)
+
+        def __getitem__(self, key):
+            if not self.mutated:
+                self.mutated = True
+                mutate()
+            return second_backing[key]
+
+    with pytest.raises(CaptureError, match=expected_message):
+        preview_computation_artifact_batch([
+            (first, payload_one),
+            (MutatingRequest(), payload_two),
+        ])
