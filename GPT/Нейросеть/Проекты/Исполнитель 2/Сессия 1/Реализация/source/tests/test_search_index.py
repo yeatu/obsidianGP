@@ -876,13 +876,17 @@ def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_p
     assert "cedar_decoy" not in by_id
 
 
-def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections(index):
+def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections(tmp_path):
+    import hashlib
+    import json
+    from pathlib import Path
+
     source_path = "synthetic/entities/aylin-profile.md"
     full_document = (
-        "# Карточка оператора\n"
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\n"
-        "В записях смены её иногда обозначают как «Лин В.».\n"
-        "Основная специализация: оптические датчики и контроль дрейфа.\n"
+        "# Карточка оператора\\n"
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
+        "В записях смены её иногда обозначают как «Лин В.».\\n"
+        "Основная специализация: оптические датчики и контроль дрейфа.\\n"
     )
     root = node(
         "aylin_profile_root",
@@ -894,8 +898,8 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
     identity = node(
         "aylin_identity",
         source_path,
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\n"
-        "В записях смены её иногда обозначают как «Лин В.».\n",
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
+        "В записях смены её иногда обозначают как «Лин В.».\\n",
         line=2,
         heading=["Карточка оператора"],
     )
@@ -904,23 +908,58 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
     specialty = node(
         "aylin_specialty",
         source_path,
-        "Основная специализация: оптические датчики и контроль дрейфа.\n",
+        "Основная специализация: оптические датчики и контроль дрейфа.\\n",
         line=4,
         heading=["Карточка оператора"],
     )
     specialty["parent_node_id"] = "aylin_identity"
 
-    noise = [
-        node(
-            f"neutral_{number}",
-            f"synthetic/neutral/{number}.md",
-            f"Нейтральная заметка номер {number} без дополнительных сведений.",
-        )
-        for number in range(40)
-    ]
-    index.import_nodes([root, identity, specialty, *noise])
+    corpus_relative = Path(
+        "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/corpus.v1.json"
+    )
+    repository_root = next(
+        parent for parent in Path(__file__).resolve().parents
+        if (parent / corpus_relative).is_file()
+    )
+    corpus_bytes = (repository_root / corpus_relative).read_bytes()
+    assert "sha256:" + hashlib.sha256(corpus_bytes).hexdigest() == (
+        "sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068"
+    )
+    corpus = json.loads(corpus_bytes.decode("utf-8"))
+    managed_paths = [document["source_path"] for document in corpus["documents"]]
+    all_nodes = []
+    for document in corpus["documents"]:
+        for source_node in document["nodes"]:
+            prepared = dict(source_node)
+            prepared["source_path"] = document["source_path"]
+            all_nodes.append(prepared)
 
-    found = {item["node_id"] for item in results(index, "Лин В. оптические датчики")}
+    isolated_index = SFRAIndex(tmp_path / "search-with-document-root.sqlite3")
+    try:
+        isolated_index.import_nodes(
+            all_nodes,
+            manifest={
+                "schema": "sfra-node-batch/v1",
+                "mode": "full_snapshot",
+                "managed_source_paths": managed_paths,
+                "deleted_node_ids": [],
+            },
+        )
+        isolated_index.import_nodes(
+            [root, identity, specialty],
+            manifest={
+                "schema": "sfra-node-batch/v1",
+                "mode": "delta",
+                "deleted_node_ids": [],
+            },
+        )
+
+        found = {
+            item["node_id"]
+            for item in results(isolated_index, "Лин В. оптические датчики")
+        }
+    finally:
+        isolated_index.close()
 
     assert {"aylin_identity", "aylin_specialty"} <= found
     assert "aylin_profile_root" not in found
