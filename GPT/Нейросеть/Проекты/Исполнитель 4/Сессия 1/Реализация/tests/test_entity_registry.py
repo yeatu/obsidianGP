@@ -315,6 +315,48 @@ def test_relation_id_bounds_actual_qualifier_iteration_not_mapping_length(monkey
     assert qualifiers.lookups == ["first", "second"]
 
 
+def test_relation_id_normalizes_integer_and_float_subclass_qualifier_values() -> None:
+    from collections.abc import Mapping
+
+    class HostileInteger(int):
+        def __int__(self):
+            raise AssertionError("integer subclass conversion override must not run")
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("float subclass conversion override must not run")
+
+    class NumericQualifiers(Mapping):
+        def __iter__(self):
+            yield "count"
+            yield "weight"
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            if key == "count":
+                return HostileInteger(7)
+            if key == "weight":
+                return HostileFloat(1.25)
+            raise KeyError(key)
+
+    observed = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        NumericQualifiers(),
+    )
+    expected = relation_id_for(
+        "member_of",
+        "ent:" + "a" * 64,
+        "ent:" + "b" * 64,
+        {"count": 7, "weight": 1.25},
+    )
+    assert observed == expected
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
