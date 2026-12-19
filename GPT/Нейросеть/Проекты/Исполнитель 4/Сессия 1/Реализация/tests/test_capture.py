@@ -15,6 +15,7 @@ from sfra_memory.capture import (
     build_b1_context_pack_request,
     build_computation_artifact_request,
     preview_computation_artifact_batch,
+    preview_computation_artifact,
     build_e1_index_snapshot_request,
     build_e2_index_snapshot_request,
     build_e2_retrieval_result_request,
@@ -2136,3 +2137,32 @@ def test_preview_artifact_batch_rejects_later_request_mutating_earlier_nested_sn
             (first, payload_one),
             (MutatingRequest(), payload_two),
         ])
+
+
+def test_preview_computation_artifact_rejects_hostile_snapshot_guard_collector() -> None:
+    payload = b"synthetic capture payload"
+    request = build_computation_artifact_request(
+        request_id="capture-hostile-snapshot-collector",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    class HostileCollector(list):
+        def extend(self, values):
+            raise AssertionError("caller-defined snapshot collector extend must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined snapshot collector iteration must not run")
+
+    with pytest.raises(
+        CaptureError,
+        match="snapshot guard collector must be a built-in list",
+    ):
+        preview_computation_artifact(
+            request,
+            payload,
+            _snapshot_guards=HostileCollector(),
+        )
