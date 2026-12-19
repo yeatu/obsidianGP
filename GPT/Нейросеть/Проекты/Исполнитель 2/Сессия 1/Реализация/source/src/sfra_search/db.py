@@ -808,6 +808,7 @@ class SFRAIndex:
         try:
             candidates: dict[int, dict[str, Any]] = {}
             identity_anchor_selected = [False]
+            has_numeric_query = bool(extract_numbers(query))
 
             fts_sql = """SELECT v.*, bm25(node_fts,8.0,2.0,6.0,1.0,6.0,4.0,1.0) AS bm25_rank
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
@@ -1138,7 +1139,7 @@ class SFRAIndex:
                     return
                 try:
                     exact_rows = fetch_fts_rows(match_query)
-                    if " AND " in match_query and not required_number_keys:
+                    if " AND " in match_query and not has_numeric_query:
                         # Numeric queries have a separate, stricter sibling-coverage
                         # policy below; do not let lexical root preference override it.
                         document_paths = {
