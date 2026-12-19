@@ -3076,6 +3076,73 @@ def test_record_writers_bound_revalidation_after_nested_mapping_growth(
 
 @pytest.mark.parametrize("writer_version", ["v1", "v2"])
 @pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_record_writers_reject_nested_builtin_graph_mutation(
+    writer_version: str,
+    mutation_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    nested = {"state": "original"}
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            nested["state"] = "changed"
+            return "nested value"
+
+    if mutation_kind == "builtin-list-child":
+        untrusted = [MutatingMapping(), nested]
+    else:
+        class ParentMapping(Mapping):
+            def __len__(self):
+                return 2
+
+            def __iter__(self):
+                yield "a"
+                yield "b"
+
+            def __getitem__(self, key):
+                return nested if key == "a" else MutatingMapping()
+
+        untrusted = ParentMapping()
+
+    record = sample_interaction()
+    record["untrusted_metadata"] = untrusted
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        ValueError,
+        match="record mapping changed during JSON normalization",
+    ):
+        arguments = {
+            "record": record,
+            "record_kind": "interaction_record",
+            "event_id": f"{writer_version}-nested-builtin-graph-{mutation_kind}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-19T00:00:00Z",
+            "target_type": "interaction",
+        }
+        if writer_version == "v1":
+            MemoryStore(port).append_record(**arguments)
+        else:
+            MemoryStore(port).append_record_v2(**arguments)
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+@pytest.mark.parametrize("writer_version", ["v1", "v2"])
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+
+
 def test_record_writers_reject_deep_mutation_of_revisited_json_containers(
     writer_version: str,
     container_kind: str,

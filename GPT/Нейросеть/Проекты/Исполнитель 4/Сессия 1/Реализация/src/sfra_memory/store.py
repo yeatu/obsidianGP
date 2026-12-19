@@ -359,9 +359,93 @@ def _copy_bounded_json_value(
     content_bytes = 0
     lower_bound_bytes = 0
     active: set[int] = set()
-    # Keep shallow identities for every mutable builtin container. A later
-    # custom Mapping lookup can mutate a container that was already copied.
+    # The per-container snapshots below detect changes after a container was
+    # visited. These graph guards additionally capture builtin descendants
+    # before a sibling custom Mapping callback can mutate them.
     container_snapshots: list[tuple[str, Any, list[Any]]] = []
+    guarded_builtin_ids: set[int] = set()
+    builtin_mapping_guards: list[tuple[dict[str, Any], tuple[tuple[Any, Any], ...]]] = []
+    builtin_list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+    guarded_builtin_items = 0
+
+    def capture_builtin_graph(item: Any, depth: int) -> None:
+        """Retain bounded identity snapshots of reachable builtin containers."""
+        nonlocal guarded_builtin_items
+        pending = [(item, depth)]
+        while pending:
+            current, current_depth = pending.pop()
+            if current_depth > _MAX_WRITE_JSON_DEPTH:
+                continue
+            if not isinstance(current, (dict, list, tuple)):
+                # Custom Mapping/Sequence objects stay opaque until the normal
+                # bounded copy obtains values through their public contract.
+                continue
+            identity = id(current)
+            if identity in guarded_builtin_ids:
+                continue
+            guarded_builtin_ids.add(identity)
+
+            if isinstance(current, dict):
+                entries = tuple(dict.items(current))
+                guarded_builtin_items += len(entries)
+                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                    raise ValueError(f"{label} exceeds the configured JSON item-count limit")
+                builtin_mapping_guards.append((current, entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in entries
+                )
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                guarded_builtin_items += size
+                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                    raise ValueError(f"{label} exceeds the configured JSON item-count limit")
+                children = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                builtin_list_guards.append((current, children))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current)
+                guarded_builtin_items += size
+                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                    raise ValueError(f"{label} exceeds the configured JSON item-count limit")
+                children = tuple(
+                    tuple.__getitem__(current, index)
+                    for index in range(size)
+                )
+                pending.extend((child, current_depth + 1) for child in children)
+
+    def verify_builtin_graph() -> None:
+        """Reject mutations in every builtin dict/list captured by preflight."""
+        for original, expected_entries in builtin_mapping_guards:
+            current_by_identity = {
+                id(key): (key, child)
+                for key, child in dict.items(original)
+            }
+            if (
+                dict.__len__(original) != len(expected_entries)
+                or len(current_by_identity) != len(expected_entries)
+                or any(
+                    id(key) not in current_by_identity
+                    or current_by_identity[id(key)][0] is not key
+                    or current_by_identity[id(key)][1] is not child
+                    for key, child in expected_entries
+                )
+            ):
+                raise ValueError(f"{label} mapping changed during JSON normalization")
+        for original, expected_items in builtin_list_guards:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise ValueError(
+                    f"{label} array changed size or contents during JSON normalization"
+                )
 
     def charge(amount: int) -> None:
         nonlocal lower_bound_bytes
@@ -404,6 +488,7 @@ def _copy_bounded_json_value(
 
     def copy_item(item: Any, depth: int) -> Any:
         nonlocal item_count, content_bytes
+        capture_builtin_graph(item, depth)
         if item is None:
             charge(4)
             return None
@@ -562,6 +647,7 @@ def _copy_bounded_json_value(
 
     try:
         normalized = copy_item(value, 0)
+        verify_builtin_graph()
         # Recheck all mutable containers only after the entire recursive copy.
         # This catches in-place changes to an earlier child made by a later
         # custom Mapping callback, which per-container checks cannot see.
