@@ -16,6 +16,83 @@ from .normalize import Morphology, alias_key, build_fts_query, build_morph_fts_q
 
 SCHEMA_VERSION = 2
 
+_OPEN_TASK_INTENT_TERMS = ("задача", "задание", "вопрос", "проект")
+_OPEN_STATUS_INTENT_TERMS = ("статус", "состояние", "актуальный", "текущий")
+_OPEN_QUESTION_CUE_INDEX_TERMS = (
+    "ответить",
+    "продумать",
+    "составить",
+    "определить",
+    "уточнить",
+    "проверить",
+    "решение",
+    "определение",
+    "уточнение",
+    "проверка",
+    "открытый",
+)
+_MAX_OPEN_QUESTION_INTENT_CANDIDATES = 64
+_MIN_OPEN_QUESTION_INTENT_CANDIDATES = 8
+
+_MAX_EMPTY_NODE_METADATA_CANDIDATES = 64
+_MIN_EMPTY_NODE_METADATA_CANDIDATES = 8
+
+_EMPTY_NODE_METADATA_QUERY_ALIAS_RULES = (
+    (("пуст", "empty", "blank"), frozenset({"empty", "blank"})),
+    (("корнев", "root"), frozenset({"root"})),
+    (("заметк", "note"), frozenset({"note"})),
+)
+
+
+def _empty_node_metadata_query_alias_groups(
+    query: str,
+    morphology: Morphology,
+) -> list[frozenset[str]]:
+    """Return bounded bilingual aliases for queries about empty structural notes."""
+    normalized_terms = {
+        morphology.normalize_word(term) or term
+        for term in _non_numeric_query_tokens(query)
+    }
+    groups: list[frozenset[str]] = []
+    for prefixes, aliases in _EMPTY_NODE_METADATA_QUERY_ALIAS_RULES:
+        if any(
+            term.startswith(prefix)
+            for term in normalized_terms
+            for prefix in prefixes
+        ):
+            groups.append(aliases)
+    return groups
+
+
+_OPEN_QUESTION_CUE_PATTERNS = (
+    re.compile(
+        r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
+        r"определ\w*|уточн\w*|провер\w*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!не )\b(?:ещ[её]\s+)?треб(?:ует|уют)\s+"
+        r"(?:отдельн\w+\s+)?(?:решени\w+|определени\w+|"
+        r"уточнени\w+|проверки)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<!не )\bпредстоит\s+(?:отдельно\s+)?"
+        r"(?:определить|уточнить|решить)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:пока\s+|ещ[её]\s+)?не\s+"
+        r"(?:решен\w+|определен\w+|уточнен\w+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bоста[её]тся\s+(?:определить|уточнить|открыт\w+\s+вопрос\w+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bоткрыт\w+\s+вопрос\w+\b", re.IGNORECASE),
+)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -1089,11 +1166,13 @@ class SFRAIndex:
                         and left["parent_node_id"] == right["parent_node_id"]
                     ):
                         return True
-                    # E1 can emit several top-level structural sections under one
-                    # explicit Markdown heading without parent IDs. Treat only a
-                    # shared, non-empty heading path in the same source document
-                    # as an explicit group; empty headings and different sections
-                    # remain isolated.
+                    # Repeated headings in different parent branches do
+                    # not establish a shared structural group. The preceding
+                    # checks already admitted direct parent/child and shared
+                    # non-null-parent sibling relationships; this fallback is
+                    # reserved for top-level sections with the same heading.
+                    if left["parent_node_id"] != right["parent_node_id"]:
+                        return False
                     left_heading = left["heading_path_json"]
                     right_heading = right["heading_path_json"]
                     return (
@@ -1291,6 +1370,174 @@ class SFRAIndex:
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
             if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
+
+            # A broad task/status query needs a dedicated, deliberately low-priority
+            # path: project notes often express unresolved work as design questions
+            # ("needs definition", "remains to be decided") without reusing the
+            # query's generic task/status vocabulary. This path is only enabled when
+            # both task and status intent are explicit, and it admits only known
+            # open-question formulations, never generic "need to do" instructions.
+            query_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _non_numeric_query_tokens(query)
+            }
+            task_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_TASK_INTENT_TERMS
+            }
+            status_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_STATUS_INTENT_TERMS
+            }
+            if (
+                not extract_numbers(query)
+                and query_lemmas.intersection(task_intent_lemmas)
+                and query_lemmas.intersection(status_intent_lemmas)
+            ):
+                cue_queries = list(dict.fromkeys(
+                    cue_query
+                    for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS
+                    if (cue_query := build_morph_fts_query(cue_term, self.morphology))
+                ))
+                if cue_queries:
+                    cue_match_query = " OR ".join(
+                        f"({cue_query})" for cue_query in cue_queries
+                    )
+                    active_document_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM documents WHERE state='active'"
+                        ).fetchone()[0]
+                    )
+                    cue_candidate_limit = min(
+                        _MAX_OPEN_QUESTION_INTENT_CANDIDATES,
+                        max(
+                            _MIN_OPEN_QUESTION_INTENT_CANDIDATES,
+                            active_document_count // 12 + _MIN_OPEN_QUESTION_INTENT_CANDIDATES,
+                        ),
+                    )
+                    # Query the combined cue vocabulary once and cap rows in SQL
+                    # before Python builds a candidate map or applies regexes.
+                    cue_rows = conn.execute(
+                        f"{fts_sql} ORDER BY bm25_rank ASC, "
+                        "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                        (cue_match_query, cue_candidate_limit),
+                    ).fetchall()
+                else:
+                    cue_rows = []
+
+                matched_open_rows: list[sqlite3.Row] = []
+                for cue_row in cue_rows:
+                    cue_text = " ".join(
+                        str(cue_row[field] or "")
+                        for field in ("title_original", "heading_original", "raw_text")
+                    )
+                    if any(pattern.search(cue_text) for pattern in _OPEN_QUESTION_CUE_PATTERNS):
+                        matched_open_rows.append(cue_row)
+
+                # If both the aggregate document root and focused sections carry
+                # open-question cues, prefer the sections and keep the root only
+                # where no focused child has such evidence.
+                focused_open_paths = {
+                    row["source_path"]
+                    for row in matched_open_rows
+                    if str(row["node_type"]).casefold() != "document"
+                }
+                for cue_row in matched_open_rows:
+                    if (
+                        str(cue_row["node_type"]).casefold() == "document"
+                        and cue_row["source_path"] in focused_open_paths
+                    ):
+                        continue
+                    version_id = int(cue_row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": cue_row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": cue_row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    item["reasons"].add("project_task_open_question_cue")
+                    item["tiers"].append(6)
+                    if item["bm25"] is None or cue_row["bm25_rank"] < item["bm25"]:
+                        item["bm25"] = cue_row["bm25_rank"]
+
+            # Empty structural nodes have no lexical body to match. For the
+            # narrow, explicitly recognized empty/root/note concepts, search
+            # FTS-indexed source-path aliases first, then verify every concept
+            # against current-node metadata. Never synthesize source text or
+            # admit non-empty nodes.
+            metadata_alias_groups = _empty_node_metadata_query_alias_groups(
+                query,
+                self.morphology,
+            )
+            empty_alias_group = next(
+                (
+                    group for group in metadata_alias_groups
+                    if group.intersection({"empty", "blank"})
+                ),
+                None,
+            )
+            if empty_alias_group is not None and len(metadata_alias_groups) >= 2:
+                metadata_path_query = " OR ".join(
+                    f'path_original : "{term}"'
+                    for term in sorted(empty_alias_group)
+                )
+                active_document_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM documents WHERE state='active'"
+                    ).fetchone()[0]
+                )
+                metadata_candidate_limit = min(
+                    _MAX_EMPTY_NODE_METADATA_CANDIDATES,
+                    max(
+                        _MIN_EMPTY_NODE_METADATA_CANDIDATES,
+                        active_document_count // 12 + _MIN_EMPTY_NODE_METADATA_CANDIDATES,
+                    ),
+                )
+                metadata_rows = conn.execute(
+                    f"{fts_sql} ORDER BY bm25_rank ASC, "
+                    "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                    (metadata_path_query, metadata_candidate_limit),
+                ).fetchall()
+
+                for row in metadata_rows:
+                    raw_text = row["raw_text"]
+                    if not isinstance(raw_text, str) or raw_text.strip():
+                        continue
+                    metadata_tokens = set(tokenize(" ".join(
+                        str(row[field] or "")
+                        for field in (
+                            "node_id",
+                            "source_path",
+                            "node_type",
+                            "title_original",
+                            "path_original",
+                            "heading_original",
+                        )
+                    )))
+                    if not all(
+                        aliases.intersection(metadata_tokens)
+                        for aliases in metadata_alias_groups
+                    ):
+                        continue
+                    version_id = int(row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    item["reasons"].add("empty_node_metadata_alias")
+                    item["tiers"].append(6)
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not

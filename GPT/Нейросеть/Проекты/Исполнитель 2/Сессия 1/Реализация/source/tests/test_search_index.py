@@ -1456,3 +1456,247 @@ def test_related_structural_groups_do_not_merge_duplicate_heading_paths_across_p
     ]
 
     assert _related_structural_version_ids(rows) == set()
+
+
+def test_partial_fallback_does_not_combine_duplicate_heading_paths_across_parent_branches(index):
+    source_path = "synthetic/sections/duplicate-heading-branches.md"
+    first_parent = node(
+        "first_branch_parent",
+        source_path,
+        "Сведения первой структурной ветви.",
+        heading=["Профиль"],
+    )
+    second_parent = node(
+        "second_branch_parent",
+        source_path,
+        "Сведения второй структурной ветви.",
+        line=5,
+        heading=["Профиль"],
+    )
+    first = node(
+        "first_branch_section",
+        source_path,
+        "Пост Север расположен у моря.",
+        line=2,
+        heading=["Профиль"],
+    )
+    first["parent_node_id"] = "first_branch_parent"
+    second = node(
+        "second_branch_section",
+        source_path,
+        "Температура воздуха остаётся низкой.",
+        line=6,
+        heading=["Профиль"],
+    )
+    second["parent_node_id"] = "second_branch_parent"
+    noise = [
+        node(
+            f"duplicate_heading_noise_{i}",
+            f"synthetic/duplicate-heading-noise/{i}.md",
+            f"Нейтральная заметка номер {i}.",
+        )
+        for i in range(10)
+    ]
+    index.import_nodes([
+        first_parent,
+        first,
+        second_parent,
+        second,
+        *noise,
+    ])
+
+    first_hits = {item["node_id"] for item in results(index, "поста")}
+    second_hits = {item["node_id"] for item in results(index, "температура")}
+    assert "first_branch_section" in first_hits
+    assert "second_branch_section" in second_hits
+
+    # Both terms are individually retrievable, but equal heading text under
+    # different parent branches is not evidence that the sections are related.
+    assert results(index, "поста температура") == []
+
+
+
+def test_project_task_status_intent_retrieves_open_question_cues_without_assigning_status(index):
+    source_path = "synthetic/open-questions/project.md"
+    targets = [
+        node(
+            "open_policy",
+            source_path,
+            "Нужно ответить, каким образом магическая аристократия может перехватывать сферы влияния.",
+            line=1,
+            heading=["Открытый вопрос", "Политика"],
+        ),
+        node(
+            "open_student_trial",
+            source_path,
+            "Остаётся определить, сохраняются ли после пробуждения приобретённые привычки и практические навыки. Также не решено, какой объём учебных знаний остаётся доступен.",
+            line=3,
+            heading=["Испытание", "Состояние учеников"],
+        ),
+        node(
+            "open_space_tattoos",
+            source_path,
+            "Нужно продумать, насколько пространственные татуировки доступны и какие ограничения по количеству и нагрузке действуют.",
+            line=5,
+            heading=["Пространственная магия", "Доступность"],
+        ),
+        node(
+            "open_ritual_inventory",
+            source_path,
+            "Нужно составить перечень магических и ритуальных объектов Великобритании после реформы.",
+            line=7,
+            heading=["История", "Объекты Великобритании"],
+        ),
+        node(
+            "open_magic_limits",
+            source_path,
+            "Для нескольких дисциплин предстоит определить возможности и ограничения. Безопасное воздействие на чужую цель и механика извлечения воды пока не определены.",
+            line=9,
+            heading=["Система магии", "Открытые ограничения"],
+        ),
+    ]
+    decoys = [
+        node(
+            "completed_task_decoy",
+            "synthetic/open-questions/completed.md",
+            "Работа выполнена, решение принято, проект завершён.",
+            heading=["Завершённые дела"],
+        ),
+        node(
+            "generic_need_decoy",
+            "synthetic/open-questions/generic.md",
+            "Нужно посетить занятие, соблюдать правила и обновить список литературы.",
+            heading=["Обычные инструкции"],
+        ),
+        node(
+            "negated_need_decoy",
+            "synthetic/open-questions/negated.md",
+            "Не нужно продумывать отдельный механизм: решение уже принято.",
+            heading=["Утверждённое решение"],
+        ),
+    ]
+    index.import_nodes([*targets, *decoys])
+
+    found = results(
+        index,
+        "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+    )
+    found_by_id = {item["node_id"]: item for item in found}
+    expected = {item["node_id"] for item in targets}
+    forbidden = {item["node_id"] for item in decoys}
+
+    assert expected <= set(found_by_id)
+    assert forbidden.isdisjoint(found_by_id)
+    for node_id in expected:
+        assert "project_task_open_question_cue" in found_by_id[node_id]["match_reasons"]
+        assert "status" not in found_by_id[node_id]
+        assert "task_status" not in found_by_id[node_id]
+
+
+def test_project_task_open_question_channel_requires_both_task_and_status_intent(index):
+    index.import_nodes([
+        node(
+            "open_question_without_task_status_intent",
+            "synthetic/open-questions/no-intent.md",
+            "Нужно определить способ безопасного перемещения через портал.",
+        )
+    ])
+
+    assert results(index, "текущий статус") == []
+    assert results(index, "как распределены проектные задачи") == []
+
+
+
+def test_open_question_candidate_discovery_is_bounded_before_result_projection(index):
+    index.import_nodes([
+        node(
+            f"open_question_{number:02d}",
+            f"synthetic/open-question-candidates/{number:02d}.md",
+            f"Нужно определить отдельный параметр ритуала номер {number}.",
+            heading=["Открытый вопрос"],
+        )
+        for number in range(12)
+    ])
+
+    query = "Какие задачи проекта имеют текущий статус?"
+    first = index.search(query, limit=200)["results"]
+    second = index.search(query, limit=200)["results"]
+
+    # Twelve active documents produce a nine-row cue-candidate allowance:
+    # max(8, floor(12 / 12) + 8). The Python candidate set must not expand it.
+    assert len(first) == 9
+    assert [item["node_id"] for item in first] == [
+        item["node_id"] for item in second
+    ]
+
+
+
+def test_empty_structural_root_is_retrieved_from_bounded_russian_metadata_aliases(index):
+    empty_root = node(
+        "empty_root",
+        "synthetic/empty/blank-note.md",
+        "",
+    )
+    empty_root["node_type"] = "section"
+    index.import_nodes([empty_root])
+
+    found = results(index, "проверить пустую корневую заметку")
+    by_id = {item["node_id"]: item for item in found}
+
+    assert "empty_root" in by_id
+    assert by_id["empty_root"]["source_path"] == "synthetic/empty/blank-note.md"
+    assert "empty_node_metadata_alias" in by_id["empty_root"]["match_reasons"]
+
+    connection = index._connect()
+    try:
+        stored = connection.execute(
+            "SELECT raw_text FROM node_versions WHERE node_id = ? "
+            "ORDER BY version_id DESC LIMIT 1",
+            ("empty_root",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert stored is not None
+    assert stored["raw_text"] == ""
+
+
+def test_empty_node_metadata_alias_does_not_promote_non_empty_or_unrelated_nodes(index):
+    non_empty = node(
+        "empty_root_with_content",
+        "synthetic/empty/blank-note-content.md",
+        "Техническое описание общего назначения без совпадающих слов.",
+    )
+    unrelated = node(
+        "unrelated_empty_section",
+        "synthetic/empty/other.md",
+        "",
+    )
+    unrelated["node_type"] = "section"
+    index.import_nodes([non_empty, unrelated])
+
+    found = {item["node_id"] for item in results(index, "проверить пустую корневую заметку")}
+
+    assert "empty_root_with_content" not in found
+    assert "unrelated_empty_section" not in found
+
+
+def test_empty_node_metadata_alias_candidates_are_bounded_and_deterministic(index):
+    index.import_nodes([
+        node(
+            f"empty_candidate_{number:02d}",
+            f"synthetic/empty/blank/root-note/{number:02d}.md",
+            "",
+            heading=["Открытый раздел"],
+        )
+        for number in range(12)
+    ])
+
+    query = "проверить пустую корневую заметку"
+    first = index.search(query, limit=200)["results"]
+    second = index.search(query, limit=200)["results"]
+
+    # Twelve active documents receive a nine-row metadata candidate allowance.
+    assert len(first) == 9
+    assert [item["node_id"] for item in first] == [
+        item["node_id"] for item in second
+    ]
