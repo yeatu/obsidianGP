@@ -1342,3 +1342,93 @@ def test_audit_report_validator_revalidates_earlier_builtin_metric_dicts_after_l
         match="report phase metric mapping changed during snapshot",
     ):
         validate_audit_report(report)
+
+
+def test_audit_report_validator_snapshots_all_outer_mappings_without_get_or_items() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": 3}},
+    )
+
+    class ReadOnlyMapping(Mapping):
+        def __init__(self, value):
+            self.value = value
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(tuple(self.value.keys()))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return self.value[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run")
+
+        def items(self):
+            raise AssertionError("caller Mapping.items must not run")
+
+    report["audit_profile"] = ReadOnlyMapping(report["audit_profile"])
+    report["phase_coverage"] = ReadOnlyMapping(report["phase_coverage"])
+    report["snapshot"] = ReadOnlyMapping(report["snapshot"])
+    external = ReadOnlyMapping(report)
+
+    validate_audit_report(external)
+    serialized = serialize_audit_report(external)
+
+    assert json.loads(serialized)["phase_counters"]["events"]["records"] == 3
+    assert external.lookups > 0
+    assert report["audit_profile"].lookups > 0
+    assert report["phase_coverage"].lookups > 0
+    assert report["snapshot"].lookups > 0
+
+
+def test_audit_report_validator_rejects_cross_envelope_mutation_during_snapshot() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+    )
+    profile = dict(report["audit_profile"])
+    coverage_values = dict(report["phase_coverage"])
+
+    class MutatingCoverage(Mapping):
+        def __iter__(self):
+            return iter(tuple(coverage_values.keys()))
+
+        def __len__(self):
+            raise AssertionError("caller phase coverage length must not run")
+
+        def __getitem__(self, key):
+            if key == "completed":
+                # This callback occurs after audit_profile was copied. The
+                # outer-envelope guard must catch the torn report snapshot.
+                profile["page_size"] = 1234567
+            return coverage_values[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller phase coverage get must not run")
+
+        def items(self):
+            raise AssertionError("caller phase coverage items must not run")
+
+    report["audit_profile"] = profile
+    report["phase_coverage"] = MutatingCoverage(coverage_values)
+
+    with pytest.raises(
+        AuditContractError,
+        match="report Mapping changed during snapshot",
+    ):
+        validate_audit_report(report)
+
+    assert profile["page_size"] == 1234567
