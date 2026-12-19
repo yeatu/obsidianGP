@@ -491,24 +491,42 @@ def test_manifest_verifier_rejects_forged_duplicate_chunk_references() -> None:
             read_part=lambda _part: pytest.fail("duplicate metadata must fail before reading bytes"),
         )
 
-class OversizedManifestParts(Sequence[PayloadChunkManifestPart]):
-    def __len__(self) -> int:
-        return MAX_PAYLOAD_MANIFEST_PARTS + 1
+def test_manifest_v2_builder_rejects_oversized_custom_sequence_after_one_lookahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "MAX_PAYLOAD_MANIFEST_PARTS",
+        2,
+    )
+    part = v2_part("interactions", digest("ff"), 1, FLAT_SHA256_V1)
 
-    def __getitem__(self, index):
-        raise AssertionError("builder must reject the count before iterating parts")
+    class OversizedManifestParts(Sequence[PayloadChunkManifestPart]):
+        def __init__(self) -> None:
+            self.reads = 0
 
+        def __iter__(self):
+            for _ in range(10):
+                self.reads += 1
+                yield part
 
-def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> None:
+        def __len__(self) -> int:
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = OversizedManifestParts()
     with pytest.raises(PayloadChunkManifestError, match="maximum part-count bound"):
         build_payload_chunk_manifest_v2(
             namespace="interactions",
             media_type=INTERACTION_MEDIA,
             sha256=digest("ff"),
             byte_size=1,
-            parts=OversizedManifestParts(),
+            parts=parts,
         )
 
+    assert parts.reads == 3
 
 
 @pytest.mark.parametrize(
@@ -1243,6 +1261,8 @@ def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
         2,
     )
 
+    valid_part = v2_part("artifacts", digest("ee"), 5, FLAT_SHA256_V1)
+
     class UnboundedParts(Sequence):
         def __init__(self) -> None:
             self.reads = 0
@@ -1250,7 +1270,7 @@ def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
         def __iter__(self):
             for _ in range(10):
                 self.reads += 1
-                yield object()
+                yield valid_part
 
         def __len__(self):
             raise AssertionError("caller Sequence.__len__ must not be trusted")
