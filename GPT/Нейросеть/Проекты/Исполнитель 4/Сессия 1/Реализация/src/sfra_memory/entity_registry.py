@@ -339,7 +339,7 @@ def _snapshot_registry_json_value(
                 )
             elif isinstance(current, list):
                 size = list.__len__(current)
-                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                if size > guarded_builtin_item_limit - guarded_builtin_items[0]:
                     raise EntityRegistryValidationError(
                         f"{label} exceeds the configured JSON item-count limit"
                     )
@@ -357,12 +357,12 @@ def _snapshot_registry_json_value(
                     raise EntityRegistryValidationError(
                         f"{label} array changed during normalization"
                     )
-                guarded_builtin_items += size
+                guarded_builtin_items[0] += size
                 container_snapshots.append(("list", current, list(children)))
                 pending.extend((child, current_depth + 1) for child in children)
             else:
                 size = tuple.__len__(current)
-                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                if size > guarded_builtin_item_limit - guarded_builtin_items[0]:
                     raise EntityRegistryValidationError(
                         f"{label} exceeds the configured JSON item-count limit"
                     )
@@ -370,7 +370,7 @@ def _snapshot_registry_json_value(
                     tuple.__getitem__(current, index)
                     for index in range(size)
                 )
-                guarded_builtin_items += size
+                guarded_builtin_items[0] += size
                 pending.extend((child, current_depth + 1) for child in children)
 
     def charge(amount: int) -> None:
