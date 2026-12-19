@@ -590,3 +590,43 @@ def test_interaction_payload_integer_conversion_limit_is_normalized(tmp_path):
         )
 
     assert store.calls == []
+
+
+
+def test_write_request_sensitive_scan_rejects_flat_item_overflow(tmp_path):
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "wide-record-1",
+        "record_kind": "knowledge_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "knowledge_note",
+        "record": {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "created_at": "2026-12-09T12:00:00Z",
+            "nested": [None] * 100_010,
+        },
+    }
+    root = tmp_path / "inbox" / "v1"
+    (root / "requests").mkdir(parents=True)
+    path = root / "requests" / "wide-record-1.json"
+    raw = json.dumps(request, separators=(",", ":"))
+    path.write_text(raw, encoding="utf-8")
+    store = FakeStore()
+
+    assert path.stat().st_size <= 512 * 1024
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="sensitive-data scan item limit",
+    ):
+        process_write_request(
+            path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert store.calls == []
