@@ -7,6 +7,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Iterable
 
 WORD_RE = re.compile(r"[^\W_]+(?:['’ʼ-][^\W_]+)*", re.UNICODE)
+MAX_SEARCH_QUERY_CHARS = 4_096
+MAX_SEARCH_ENTITY_NAMES = 32
+MAX_SEARCH_ENTITY_CHARS = 256
 SUBWORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 # Grouped integer or decimal. Spaces are permitted only as 3-digit group separators.
 NUMBER_RE = re.compile(
@@ -132,3 +135,53 @@ def build_morph_fts_query(text: str, morphology: Morphology) -> str:
         quoted = f'"{part.replace(chr(34), chr(34) * 2)}"'
         clauses.append("(" + " OR ".join(f"{column} : {quoted}" for column in columns) + ")")
     return " AND ".join(clauses)
+
+
+
+def validate_search_request(
+    query: object,
+    entities: Iterable[str] | None = None,
+) -> list[str]:
+    """Validate and bound user-controlled lexical query and entity filters.
+
+    Entity iterables are consumed only up to the configured maximum plus one
+    item, so an oversized or unbounded iterator cannot be materialized before
+    the search starts.
+    """
+    if type(query) is not str:
+        raise TypeError("query must be a built-in string")
+    if len(query) > MAX_SEARCH_QUERY_CHARS:
+        raise ValueError(
+            f"query exceeds the {MAX_SEARCH_QUERY_CHARS}-character search limit"
+        )
+
+    if entities is None:
+        return []
+    if isinstance(entities, (str, bytes, bytearray)):
+        raise TypeError("entities must be an iterable of entity-name strings, not text")
+
+    try:
+        iterator = iter(entities)
+    except TypeError:
+        raise TypeError("entities must be an iterable of entity-name strings") from None
+
+    names: list[str] = []
+    for _ in range(MAX_SEARCH_ENTITY_NAMES + 1):
+        try:
+            name = next(iterator)
+        except StopIteration:
+            break
+        if len(names) >= MAX_SEARCH_ENTITY_NAMES:
+            raise ValueError(
+                f"entities exceeds the {MAX_SEARCH_ENTITY_NAMES}-name search limit"
+            )
+        if type(name) is not str:
+            raise TypeError("each entity name must be a built-in string")
+        if not name.strip():
+            raise ValueError("entity names must be non-empty")
+        if len(name) > MAX_SEARCH_ENTITY_CHARS:
+            raise ValueError(
+                f"entity name exceeds the {MAX_SEARCH_ENTITY_CHARS}-character search limit"
+            )
+        names.append(name)
+    return names
