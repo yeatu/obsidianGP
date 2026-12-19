@@ -573,6 +573,57 @@ def test_effective_facet_assignments_rejects_builtin_list_mutation_during_mappin
     assert len(assignments) == (2 if mutation_kind == "replace" else 3)
 
 
+def test_effective_facet_assignments_rejects_prior_mapping_mutation_by_later_mapping() -> None:
+    from collections.abc import Mapping
+
+    original = assignment(state="confirmed")
+    original_id = "sha256:" + "a" * 64
+    original["assignment_id"] = original_id
+    later_values = assignment(state="proposed")
+    assignments = [original]
+
+    class MutatingMapping(Mapping):
+        def __iter__(self):
+            return iter(later_values)
+
+        def __len__(self):
+            raise AssertionError("caller-defined Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            # The first assignment has already been copied. Changing the
+            # original dict in-place keeps the Sequence slot identity stable.
+            original["state"] = "disputed"
+            return later_values[key]
+
+    assignments.append(MutatingMapping())
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] mapping changed during snapshot",
+    ):
+        effective_facet_assignments(assignments)
+
+    assert original["state"] == "disputed"
+
+
+def test_effective_facet_assignments_rejects_non_string_control_values() -> None:
+    class HostileControl:
+        def __eq__(self, other):
+            raise AssertionError("untrusted assignment control equality must not run")
+
+        def __hash__(self):
+            raise AssertionError("untrusted assignment control hashing must not run")
+
+    candidate = assignment(state="confirmed")
+    candidate["state"] = HostileControl()
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] field 'state' must be a string or null",
+    ):
+        effective_facet_assignments([candidate])
+
+
 def test_effective_facet_assignments_snapshots_custom_mappings_and_normalizes_controls() -> None:
     from collections.abc import Mapping
 
