@@ -1,6 +1,6 @@
 {
-  "benchmark_version": "1.1.0",
-  "description": "Synthetic-only Russian lexical search corpus. No Vault excerpts, private document names or real source paths. Version 1.1 adds a synthetic hierarchical retrieval-granularity diagnostic; the canonical E2→E3→B1 gold corpus is separate and unchanged.",
+  "benchmark_version": "1.6.0",
+  "description": "Synthetic-only, deterministic Russian lexical search corpus. Version 1.6.0 gates unresolved design-question and explicitly in-progress task-status discovery while excluding completed tasks with direct and descriptive wording.",
   "documents": [
     {
       "node_id": "bench_morph_target",
@@ -157,6 +157,102 @@
       "parent_node_id": null,
       "heading_path": [],
       "raw_text": "Изолированная система полномочий описана в единой самостоятельной записи."
+    },
+    {
+      "node_id": "bench_open_task_policy",
+      "source_path": "synthetic/open-questions/policy.md",
+      "node_type": "section",
+      "heading_path": [
+        "Открытый вопрос",
+        "Политика"
+      ],
+      "raw_text": "Нужно ответить, каким образом магическая аристократия может перехватывать сферы влияния. В заметке перечислены возможные стратегии, но конкретный вариант ещё не выбран."
+    },
+    {
+      "node_id": "bench_open_task_student_trial",
+      "source_path": "synthetic/open-questions/student-trial.md",
+      "node_type": "section",
+      "heading_path": [
+        "Испытание",
+        "Состояние учеников"
+      ],
+      "raw_text": "Остаётся определить, сохраняются ли после пробуждения приобретённые привычки, автоматические реакции и практические навыки. Также не решено, какой объём учебных знаний остаётся доступен и что именно знают участники о цели испытания."
+    },
+    {
+      "node_id": "bench_open_task_space_tattoos",
+      "source_path": "synthetic/open-questions/space-tattoos.md",
+      "node_type": "section",
+      "heading_path": [
+        "Пространственная магия",
+        "Доступность"
+      ],
+      "raw_text": "Нужно продумать, насколько пространственные татуировки доступны в государстве. Возможные ограничения связаны с иерархией школы, количеством размещаемых знаков и пределами нагрузки."
+    },
+    {
+      "node_id": "bench_open_task_ritual_inventory",
+      "source_path": "synthetic/open-questions/ritual-inventory.md",
+      "node_type": "section",
+      "heading_path": [
+        "История",
+        "Объекты Великобритании"
+      ],
+      "raw_text": "Нужно составить перечень магических и ритуальных объектов Великобритании после реформы. Состав и критерии включения в перечень ещё не определены."
+    },
+    {
+      "node_id": "bench_open_task_magic_limits",
+      "source_path": "synthetic/open-questions/magic-limits.md",
+      "node_type": "section",
+      "heading_path": [
+        "Система магии",
+        "Открытые ограничения"
+      ],
+      "raw_text": "Для нескольких дисциплин ещё предстоит определить возможности, ограничения, цену и условия применения. Требуют уточнения безопасное воздействие на чужую цель, пределы телекинеза и механика извлечения воды."
+    },
+    {
+      "node_id": "bench_open_task_completed_decoy",
+      "source_path": "synthetic/open-questions/completed.md",
+      "node_type": "section",
+      "heading_path": [
+        "Завершённые дела"
+      ],
+      "raw_text": "Задача выполнена, результат утверждён, текущий статус: завершено."
+    },
+    {
+      "node_id": "bench_open_task_generic_need_decoy",
+      "source_path": "synthetic/open-questions/generic.md",
+      "node_type": "section",
+      "heading_path": [
+        "Обычные инструкции"
+      ],
+      "raw_text": "Нужно посетить занятие, соблюдать правила и обновить список литературы."
+    },
+    {
+      "node_id": "bench_open_task_negated_need_decoy",
+      "source_path": "synthetic/open-questions/negated.md",
+      "node_type": "section",
+      "heading_path": [
+        "Утверждённое решение"
+      ],
+      "raw_text": "Не нужно продумывать отдельный механизм: решение уже принято."
+    },
+    {
+      "node_id": "bench_open_task_in_progress",
+      "source_path": "synthetic/open-questions/in-progress.md",
+      "node_type": "section",
+      "heading_path": [
+        "Текущая работа"
+      ],
+      "raw_text": "Задача не выполнена, текущий статус: в работе."
+    },
+    {
+      "node_id": "bench_open_task_completed_descriptor_decoy",
+      "source_path": "synthetic/open-questions/completed-descriptor.md",
+      "node_type": "section",
+      "heading_path": [
+        "Завершённые работы",
+        "Подготовка пилота"
+      ],
+      "raw_text": "Задача по подготовке пилота полностью выполнена. Дополнительных действий не требуется."
     }
   ],
   "cases": [
@@ -297,6 +393,28 @@
       "k": 1,
       "gate": true,
       "notes": "A single self-contained document remains a valid result when no focused child nodes exist."
+    },
+    {
+      "id": "open-design-task-status-intent-diagnostic",
+      "category": "project-task-discovery",
+      "query": "Какие актуальные задачи проекта указаны в заметках ГП и каков их текущий статус?",
+      "expected_node_ids": [
+        "bench_open_task_policy",
+        "bench_open_task_student_trial",
+        "bench_open_task_space_tattoos",
+        "bench_open_task_ritual_inventory",
+        "bench_open_task_magic_limits",
+        "bench_open_task_in_progress"
+      ],
+      "k": 10,
+      "gate": true,
+      "notes": "Synthetic gated query for broad project task/status intent. Retrieve unresolved design questions and explicitly in-progress tasks; exclude completed tasks with matching query vocabulary, ordinary instructions and negated requirements. Do not invent status, assignee or due-date fields.",
+      "forbidden_node_ids": [
+        "bench_open_task_completed_decoy",
+        "bench_open_task_generic_need_decoy",
+        "bench_open_task_negated_need_decoy",
+        "bench_open_task_completed_descriptor_decoy"
+      ]
     }
   ]
 }

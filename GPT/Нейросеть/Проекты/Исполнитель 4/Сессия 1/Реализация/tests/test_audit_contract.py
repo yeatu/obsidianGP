@@ -13,6 +13,7 @@ from sfra_memory.audit_contract import (
     AuditSnapshot,
     build_audit_report,
     serialize_audit_report,
+    validate_audit_report,
 )
 
 D1 = "sha256:" + "1" * 64
@@ -727,3 +728,617 @@ def test_v3_payload_map_bound_fits_complete_manifest_descriptor_chunk_inventory(
         max_items_per_invocation=MAX_AUDIT_ITEMS_PER_INVOCATION,
     )
     assert profile.max_items_per_invocation == 300_000
+
+
+
+class _SpoofedEqualityString(str):
+    """A str subclass that lies during equality-based protocol checks."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+def test_profile_rejects_str_subclasses_in_phases_and_identifiers() -> None:
+    with pytest.raises(AuditContractError, match="non-string value"):
+        AuditProfile(
+            required_phases=(
+                "events",
+                "index_reconciliation",
+                _SpoofedEqualityString("unsupported_phase"),
+            )
+        )
+
+    profile = AuditProfile()
+    with pytest.raises(AuditContractError, match="stable lowercase identifier"):
+        AuditProfile(
+            auditor_contract=_SpoofedEqualityString(profile.auditor_contract)
+        )
+    with pytest.raises(AuditContractError, match="stable lowercase identifier"):
+        AuditProfile(
+            path_traversal_contract=_SpoofedEqualityString(
+                profile.path_traversal_contract
+            )
+        )
+
+
+def test_snapshot_rejects_str_subclasses_in_identity_and_digest_fields() -> None:
+    invalid_values = (
+        ("repository", "yeatu/obsidianGP", "owner/name"),
+        ("memory_commit_sha", COMMIT, "lowercase 40-character Git SHA"),
+        ("event_head_sha256", D1, "lowercase sha256 reference"),
+        ("event_root_sha256", D2, "lowercase sha256 reference"),
+    )
+    for field, value, message in invalid_values:
+        with pytest.raises(AuditContractError, match=message):
+            make_snapshot(**{field: _SpoofedEqualityString(value)})
+
+
+
+def test_build_audit_report_rejects_str_subclasses_in_phases_and_metric_names() -> None:
+    profile = AuditProfile()
+    with pytest.raises(AuditContractError, match="non-string value"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=(
+                "events",
+                _SpoofedEqualityString("not-a-supported-phase"),
+            ),
+        )
+
+    with pytest.raises(AuditContractError, match="invalid metric name"):
+        build_audit_report(
+            profile,
+            make_snapshot(),
+            completed_phases=profile.required_phases,
+            phase_counts={
+                "events": {
+                    _SpoofedEqualityString("count"): 1,
+                }
+            },
+        )
+
+
+def test_report_validation_rejects_str_subclasses_in_envelope_and_coverage() -> None:
+    profile = AuditProfile()
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["format"] = _SpoofedEqualityString(report["format"])
+    with pytest.raises(AuditContractError, match="format is unsupported"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"] = dict(report["audit_profile"])
+    report["audit_profile"]["format"] = _SpoofedEqualityString(
+        report["audit_profile"]["format"]
+    )
+    with pytest.raises(AuditContractError, match="audit_profile format is unsupported"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["audit_profile"] = dict(report["audit_profile"])
+    report["audit_profile"]["supported_phases"] = list(
+        report["audit_profile"]["supported_phases"]
+    )
+    report["audit_profile"]["supported_phases"][0] = _SpoofedEqualityString(
+        report["audit_profile"]["supported_phases"][0]
+    )
+    with pytest.raises(AuditContractError, match="supported_phases are unsupported"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["completion_status"] = _SpoofedEqualityString(
+        report["completion_status"]
+    )
+    with pytest.raises(AuditContractError, match="completion_status is invalid"):
+        serialize_audit_report(report)
+
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=profile.required_phases,
+    )
+    report["phase_coverage"] = dict(report["phase_coverage"])
+    report["phase_coverage"]["completed"] = [
+        "events",
+        _SpoofedEqualityString("index_reconciliation"),
+    ]
+    with pytest.raises(AuditContractError, match="contains a non-string"):
+        serialize_audit_report(report)
+
+
+def test_audit_report_phase_inputs_are_bounded_and_builtin() -> None:
+    from collections.abc import Mapping, Sequence
+
+    profile = AuditProfile()
+    snapshot = make_snapshot()
+    completed_limit = len(profile.required_phases)
+
+    class ExtraPhaseSequence(Sequence):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __iter__(self):
+            for _ in range(completed_limit + 5):
+                self.reads += 1
+                yield "events"
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    phases = ExtraPhaseSequence()
+    with pytest.raises(AuditContractError, match="exceeds the audit profile phase limit"):
+        build_audit_report(profile, snapshot, completed_phases=phases)
+    assert phases.reads == completed_limit + 1
+
+    class ExtraPhaseMapping(Mapping):
+        def __iter__(self):
+            yield from profile.required_phases
+            yield "unexpected-extra"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            return {}
+
+    with pytest.raises(AuditContractError, match="phase_counts exceeds the completed phase count"):
+        build_audit_report(
+            profile,
+            snapshot,
+            completed_phases=profile.required_phases,
+            phase_counts=ExtraPhaseMapping(),
+        )
+
+
+def test_audit_report_bounds_inner_metric_mappings_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.audit_contract import MAX_AUDIT_METRICS_PER_PHASE
+
+    class ExcessMetrics(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for index in range(MAX_AUDIT_METRICS_PER_PHASE + 10):
+                self.reads += 1
+                yield f"metric_{index}"
+
+        def __len__(self):
+            raise AssertionError("caller metric Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("metric values must not be read after overflow is proven")
+
+        def items(self):
+            raise AssertionError("caller metric Mapping.items must not be trusted")
+
+    metrics = ExcessMetrics()
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts.events exceeds the configured item-count limit",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": metrics},
+        )
+    assert metrics.reads == MAX_AUDIT_METRICS_PER_PHASE + 1
+    assert metrics.lookups == 0
+
+
+def test_audit_report_snapshots_outer_and_inner_custom_mappings_without_get_or_items() -> None:
+    from collections.abc import Mapping
+
+    profile = AuditProfile()
+    counts = {"events": {"records": 3, "pages": 2}}
+
+    class MetricMapping(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records", "pages"))
+
+        def __len__(self):
+            raise AssertionError("metric Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return counts["events"][key]
+
+        def items(self):
+            raise AssertionError("metric Mapping.items must not be called")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("metric Mapping.get must not be called")
+
+    metric_mapping = MetricMapping()
+
+    class PhaseCounts(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("events",))
+
+        def __len__(self):
+            raise AssertionError("outer phase_counts.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return metric_mapping
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("outer phase_counts.get must not be called")
+
+        def items(self):
+            raise AssertionError("outer phase_counts.items must not be called")
+
+    outer = PhaseCounts()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts=outer,
+    )
+
+    assert report["phase_counters"]["events"] == counts["events"]
+    assert outer.lookups == 2  # initial snapshot plus identity revalidation
+    assert metric_mapping.lookups == 4  # values read once, then revalidated
+
+
+def test_audit_report_rejects_counter_values_outside_the_bounded_integer_range() -> None:
+    with pytest.raises(
+        AuditContractError,
+        match="exceeds the configured integer bit limit",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": {"records": 1 << 64}},
+        )
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": (1 << 64) - 1}},
+    )
+    assert report["phase_counters"]["events"]["records"] == (1 << 64) - 1
+
+
+def test_audit_report_rejects_custom_metric_mapping_mutation_during_snapshot() -> None:
+    from collections.abc import Mapping
+
+    class MutatingMetrics(Mapping):
+        def __init__(self):
+            self.value = 1
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            if self.lookups == 2:
+                self.value = 2
+            return self.value
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts.events changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": MutatingMetrics()},
+        )
+
+
+def test_audit_report_validator_bounds_phase_counter_mappings() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": 3}},
+    )
+    source = dict(report["phase_counters"])
+
+    class HostileMetricMapping(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            raise AssertionError("metric __len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return 3
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("metric get must not be called")
+
+        def items(self):
+            raise AssertionError("metric items must not be called")
+
+    metric_mapping = HostileMetricMapping()
+    source["events"] = metric_mapping
+
+    class HostilePhaseCounterEnvelope(Mapping):
+        def __init__(self, values):
+            self.values = values
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(SUPPORTED_AUDIT_PHASES)
+
+        def __len__(self):
+            raise AssertionError("phase counter __len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return self.values[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("phase counter get must not be called")
+
+        def items(self):
+            raise AssertionError("phase counter items must not be called")
+
+    outer = HostilePhaseCounterEnvelope(source)
+    report["phase_counters"] = outer
+
+    validate_audit_report(report)
+
+    assert outer.lookups == 2 * len(SUPPORTED_AUDIT_PHASES)
+    assert metric_mapping.lookups == 2
+
+
+def test_audit_report_validator_rejects_unbounded_phase_counter_mapping() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+    )
+
+    class ExcessPhaseCounters(Mapping):
+        def __init__(self):
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for phase in (*SUPPORTED_AUDIT_PHASES, "unexpected"):
+                self.reads += 1
+                yield phase
+
+        def __len__(self):
+            raise AssertionError("phase counter __len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("values must not be read after overflow is proven")
+
+    counters = ExcessPhaseCounters()
+    report["phase_counters"] = counters
+    with pytest.raises(
+        AuditContractError,
+        match="report phase_counters exceeds the configured item-count limit",
+    ):
+        validate_audit_report(report)
+    assert counters.reads == len(SUPPORTED_AUDIT_PHASES) + 1
+    assert counters.lookups == 0
+
+
+def test_audit_report_rejects_hostile_mapping_keys_and_list_subclasses() -> None:
+    from collections.abc import Mapping
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("hostile string hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("hostile string equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("hostile string inequality must not run")
+
+    class HostilePhaseCounts(Mapping):
+        def __iter__(self):
+            yield HostileString("events")
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise AssertionError("phase mapping value lookup must not run")
+
+    with pytest.raises(AuditContractError, match="non-string phase key"):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts=HostilePhaseCounts(),
+        )
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+    )
+
+    class HostileList(list):
+        def __iter__(self):
+            raise AssertionError("hostile list iteration must not run")
+
+    hostile_profile = dict(report)
+    hostile_profile["audit_profile"] = dict(report["audit_profile"])
+    hostile_profile["audit_profile"]["required_phases"] = HostileList(
+        report["audit_profile"]["required_phases"]
+    )
+    with pytest.raises(AuditContractError, match="required_phases must be an array"):
+        validate_audit_report(hostile_profile)
+
+    hostile_coverage = dict(report)
+    hostile_coverage["phase_coverage"] = dict(report["phase_coverage"])
+    hostile_coverage["phase_coverage"]["completed"] = HostileList(
+        report["phase_coverage"]["completed"]
+    )
+    with pytest.raises(AuditContractError, match="phase_coverage.completed must be an array"):
+        validate_audit_report(hostile_coverage)
+
+
+def test_audit_report_validator_bounds_inner_metric_mapping_before_lookup() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.audit_contract import MAX_AUDIT_METRICS_PER_PHASE
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+    )
+
+    class ExcessMetrics(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for index in range(MAX_AUDIT_METRICS_PER_PHASE + 4):
+                self.reads += 1
+                yield f"metric_{index}"
+
+        def __len__(self):
+            raise AssertionError("metric __len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("metric values must not be read after overflow is proven")
+
+        def items(self):
+            raise AssertionError("metric .items() must not be called")
+
+    metrics = ExcessMetrics()
+    report["phase_counters"] = {
+        **report["phase_counters"],
+        "events": metrics,
+    }
+
+    with pytest.raises(
+        AuditContractError,
+        match="report phase_counters.events exceeds the configured item-count limit",
+    ):
+        validate_audit_report(report)
+
+    assert metrics.reads == MAX_AUDIT_METRICS_PER_PHASE + 1
+    assert metrics.lookups == 0
+
+
+def test_audit_report_revalidates_earlier_builtin_metric_dicts_after_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    earlier_metrics = {"records": 1}
+
+    class LaterMetricMapping(Mapping):
+        def __iter__(self):
+            yield "rows"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier_metrics["records"] = 2
+            return 5
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase metric mapping changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts={
+                "events": earlier_metrics,
+                "index_reconciliation": LaterMetricMapping(),
+            },
+        )
+
+
+def test_audit_report_validator_revalidates_earlier_builtin_metric_dicts_after_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events", "index_reconciliation"),
+        phase_counts={
+            "events": {"records": 1},
+            "index_reconciliation": {"rows": 1},
+        },
+    )
+    phase_counters = dict(report["phase_counters"])
+    earlier_metrics = phase_counters["events"]
+
+    class LaterMetricMapping(Mapping):
+        def __iter__(self):
+            yield "rows"
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            earlier_metrics["records"] = 2
+            return 5
+
+    phase_counters["index_reconciliation"] = LaterMetricMapping()
+    report["phase_counters"] = phase_counters
+
+    with pytest.raises(
+        AuditContractError,
+        match="report phase metric mapping changed during snapshot",
+    ):
+        validate_audit_report(report)
