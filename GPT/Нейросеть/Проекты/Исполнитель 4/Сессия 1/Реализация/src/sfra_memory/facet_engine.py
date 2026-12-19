@@ -1129,6 +1129,7 @@ def effective_facet_assignments(
 
 
 _MAX_FACET_QUERY_FILTERS = 128
+_MAX_FACET_QUERY_CANDIDATES = 5_000
 
 
 def _copy_facet_filter_mapping(
@@ -1448,12 +1449,66 @@ def filter_candidates_by_facets(
             for item in assignments
         )
 
-    selected: list[Mapping[str, Any]] = []
-    for candidate in candidates:
-        raw = candidate.get("facet_assignments", [])
+    def candidate_assignments(candidate: Any, index: int, remaining: int) -> list[Mapping[str, Any]]:
+        if not isinstance(candidate, Mapping):
+            raise ValueError(f"candidates[{index}] must be an object")
+        if isinstance(candidate, dict):
+            # Bypass a dict subclass's caller-defined get/lookup hooks.
+            raw = dict.get(candidate, "facet_assignments", [])
+        else:
+            try:
+                raw = candidate["facet_assignments"]
+            except KeyError:
+                raw = []
+            except Exception:
+                raise ValueError(
+                    f"candidates[{index}] facet_assignments lookup failed safely"
+                ) from None
         if not isinstance(raw, list):
             raise ValueError("candidate facet_assignments must be a list")
-        assignments = [item for item in raw if isinstance(item, Mapping)]
+        try:
+            raw_count = list.__len__(raw)
+        except Exception:
+            raise ValueError(
+                f"candidates[{index}] facet_assignments could not be counted safely"
+            ) from None
+        if raw_count > remaining:
+            raise ValueError(
+                "facet query exceeds the configured total assignment-count limit"
+            )
+        return _snapshot_effective_facet_assignments(raw)
+
+    if (
+        isinstance(candidates, (str, bytes, bytearray))
+        or not isinstance(candidates, Iterable)
+    ):
+        raise ValueError("candidates must be an iterable of objects")
+    try:
+        candidate_iterator = iter(candidates)
+    except Exception:
+        raise ValueError("candidates could not be enumerated safely") from None
+
+    selected: list[Mapping[str, Any]] = []
+    candidate_count = 0
+    assignment_count = 0
+    while True:
+        try:
+            candidate = next(candidate_iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError("candidates could not be enumerated safely") from None
+
+        if candidate_count >= _MAX_FACET_QUERY_CANDIDATES:
+            raise ValueError("candidates exceeds the configured item-count limit")
+        candidate_index = candidate_count
+        candidate_count += 1
+        assignments = candidate_assignments(
+            candidate,
+            candidate_index,
+            _MAX_EFFECTIVE_FACET_ASSIGNMENTS - assignment_count,
+        )
+        assignment_count += len(assignments)
         checks = [matches(assignments, item) for item in required]
         include = all(checks) if mode == "all" else (any(checks) if checks else True)
         if not required:
