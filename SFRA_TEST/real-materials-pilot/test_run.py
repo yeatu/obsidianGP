@@ -722,6 +722,78 @@ def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin
 
 
 
+def test_scan_node_id_collisions_rejects_line_explosion_before_markdown_parse(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "overlong.md"
+    source_file.write_text("synthetic", encoding="utf-8")
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, _relative: (
+        "\\n" * (_RUNNER_NAMESPACE["_MAX_MARKDOWN_LINES_PER_DOCUMENT"] + 1)
+    )
+
+    def unexpected_parse(*_args, **_kwargs):
+        raise AssertionError("line-count limit must run before Markdown parsing")
+
+    indexer.parse_markdown = unexpected_parse
+    indexer.source_address_node_ids = unexpected_parse
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_parse
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    with pytest.raises(PilotFailure, match="line-count limit"):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+
+def test_scan_node_id_collisions_caps_nodes_in_one_document_before_identity_maps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "many-nodes.md"
+    source_file.write_text("# bounded\\n", encoding="utf-8")
+    node_limit = _RUNNER_NAMESPACE["_MAX_NODES_PER_DOCUMENT"]
+    observed = {"yielded": 0}
+
+    class ParsedDocument:
+        def iter_nodes(self):
+            for index in range(node_limit + 1):
+                observed["yielded"] += 1
+                yield SimpleNamespace(local_key=f"synthetic-{index}")
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, _relative: "# bounded\\n"
+    indexer.parse_markdown = lambda _text, _relative: ParsedDocument()
+
+    def unexpected_identity(*_args, **_kwargs):
+        raise AssertionError("node-count limit must run before identity map construction")
+
+    indexer.source_address_node_ids = unexpected_identity
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_identity
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    with pytest.raises(PilotFailure, match="structural-node limit"):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+    assert observed["yielded"] == node_limit + 1
+
+
 def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     monkeypatch, tmp_path: Path
 ) -> None:
