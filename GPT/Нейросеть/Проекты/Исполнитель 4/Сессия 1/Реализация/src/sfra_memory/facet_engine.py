@@ -858,6 +858,7 @@ _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
 _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
 _MAX_FACET_QUERY_SCALAR_CHARS = 512
 _MAX_FACET_QUERY_INTEGER_DECIMAL_DIGITS = 512
+_MAX_FACET_QUERY_CANDIDATE_KEY_CHARS = 128
 _EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
     "assignment_id", "supersedes", "state", "facet_id", "valid_from", "valid_until",
 })
@@ -1572,6 +1573,8 @@ def filter_candidates_by_facets(
                 key, item_value = entry, None
             if not isinstance(key, str):
                 raise ValueError(f"{label} contains a non-string field key")
+            if str.__len__(key) > _MAX_FACET_QUERY_CANDIDATE_KEY_CHARS:
+                raise ValueError(f"{label} contains an oversized field key")
             canonical_key = str.__str__(key)
             if not canonical_key or canonical_key in seen_fields:
                 raise ValueError(f"{label} contains an empty or duplicate canonical field key")
