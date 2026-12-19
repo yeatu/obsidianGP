@@ -284,7 +284,10 @@ def process_write_request(
             if payload_ref.get("media_type") != expected_media:
                 raise MemoryWriteRequestError("interaction transcript media type is invalid")
             try:
-                entries = json.loads(payload.decode("utf-8", errors="strict"))
+                entries = json.loads(
+                    payload.decode("utf-8", errors="strict"),
+                    object_pairs_hook=_reject_duplicate_pairs,
+                )
             except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
                 raise MemoryWriteRequestError("interaction transcript payload is not valid JSON") from None
             if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
