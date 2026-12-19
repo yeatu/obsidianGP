@@ -259,8 +259,14 @@ def validate_taxonomy_activation_preserves_review_snapshot(
     must therefore be byte-semantically identical to the preceding review
     snapshot after normalizing only the status and review-decision fields.
     """
-    reviewed = _mapping(review_snapshot, "review taxonomy snapshot")
-    active = _mapping(active_snapshot, "active taxonomy snapshot")
+    reviewed = _snapshot_facet_taxonomy_for_continuity(
+        review_snapshot,
+        label="review taxonomy",
+    )
+    active = _snapshot_facet_taxonomy_for_continuity(
+        active_snapshot,
+        label="active taxonomy",
+    )
     if reviewed.get("status") != "review" or reviewed.get("review") is not None:
         raise FacetValidationError(
             "taxonomy activation predecessor is not an undecided review snapshot"
@@ -362,10 +368,16 @@ def validate_facet_taxonomy_continuity(
     assignment_value: Any,
 ) -> None:
     """Prove that a stable facet meaning survives one exact taxonomy edge."""
-    previous = _mapping(previous_taxonomy, "previous taxonomy")
-    current = _mapping(current_taxonomy, "current taxonomy")
-    validate_taxonomy(previous)
-    validate_taxonomy(current)
+    previous = _snapshot_facet_taxonomy_for_continuity(
+        previous_taxonomy,
+        label="previous taxonomy",
+    )
+    current = _snapshot_facet_taxonomy_for_continuity(
+        current_taxonomy,
+        label="current taxonomy",
+    )
+    _validate_taxonomy_and_build_index(previous)
+    _validate_taxonomy_and_build_index(current)
     if (
         not isinstance(previous_sha256, str)
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha256)
