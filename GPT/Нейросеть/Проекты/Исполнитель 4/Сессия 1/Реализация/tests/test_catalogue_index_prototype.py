@@ -1732,3 +1732,35 @@ def test_cursor_normalizes_canonical_json_failures_to_catalogue_index_error() ->
             expected_commit_sha="a" * 40,
             expected_root_sha="sha256:" + "b" * 64,
         )
+
+
+
+def test_catalogue_index_validation_rejects_mixed_leaf_depths() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    shallow = tree._store_leaf([(0, digest_for(0))])
+    deep_left = tree._store_leaf([(1, digest_for(1))])
+    deep_right = tree._store_leaf([(2, digest_for(2))])
+    deep_branch = tree._store_internal([deep_left, deep_right])
+    tree.root = tree._store_internal([shallow, deep_branch])
+
+    # Every descriptor, digest, key range and count is internally consistent.
+    # Only the B+ invariant that all leaves share one depth makes this invalid.
+    with pytest.raises(
+        CatalogueIndexError,
+        match="index leaves are not at a uniform depth",
+    ):
+        tree.validate()
+
+
+def test_catalogue_index_validation_rejects_single_child_non_root_internal_nodes() -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    first = tree._store_leaf([(0, digest_for(0))])
+    second = tree._store_leaf([(1, digest_for(1))])
+    unary_branch = tree._store_internal([first])
+    tree.root = tree._store_internal([unary_branch, second])
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="index internal fanout is invalid",
+    ):
+        tree.validate()
