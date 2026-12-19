@@ -417,9 +417,9 @@ def _copy_bounded_json_value(
                 )
             elif isinstance(current, list):
                 size = list.__len__(current)
-                guarded_builtin_items += size
-                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(f"{label} exceeds the configured JSON item-count limit")
+                guarded_builtin_items += size
                 children = tuple(
                     list.__getitem__(current, index)
                     for index in range(size)
@@ -428,9 +428,9 @@ def _copy_bounded_json_value(
                 pending.extend((child, current_depth + 1) for child in children)
             else:
                 size = tuple.__len__(current)
-                guarded_builtin_items += size
-                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(f"{label} exceeds the configured JSON item-count limit")
+                guarded_builtin_items += size
                 children = tuple(
                     tuple.__getitem__(current, index)
                     for index in range(size)
