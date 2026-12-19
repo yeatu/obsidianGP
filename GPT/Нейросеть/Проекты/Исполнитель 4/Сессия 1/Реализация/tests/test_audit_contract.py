@@ -1345,7 +1345,9 @@ def test_audit_report_validator_revalidates_earlier_builtin_metric_dicts_after_l
 
 
 @pytest.mark.parametrize("outer_kind", ["builtin", "custom"])
-def test_audit_report_revalidates_outer_phase_counts_after_nested_mapping_callbacks(outer_kind):
+def test_audit_report_revalidates_outer_phase_counts_after_nested_mapping_callbacks(
+    outer_kind,
+):
     from collections.abc import Mapping
 
     backing = {}
