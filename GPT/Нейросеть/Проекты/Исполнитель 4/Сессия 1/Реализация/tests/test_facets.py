@@ -488,6 +488,145 @@ def test_effective_facet_assignments_rejects_non_mapping_sequence_items() -> Non
     ):
         effective_facet_assignments([assignment(state="confirmed"), "not-an-assignment"])
 
+def test_effective_facet_assignments_snapshots_custom_mappings_and_normalizes_controls() -> None:
+    from collections.abc import Mapping
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined assignment ID hashing must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined assignment ID equality must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller-defined assignment ID inequality must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined assignment ID stringification must not run")
+
+    class SingleReadMapping(Mapping):
+        def __init__(self, values):
+            self.values = values
+            self.lookups = {}
+
+        def __iter__(self):
+            return iter(HostileString(key) for key in self.values)
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            self.lookups[key] = self.lookups.get(key, 0) + 1
+            if self.lookups[key] > 1:
+                raise AssertionError("assignment Mapping values must be read only once")
+            return self.values[key]
+
+        def get(self, key, default=None):
+            raise AssertionError("caller-defined assignment Mapping.get must not run")
+
+    predecessor = assignment(state="confirmed")
+    predecessor["state"] = HostileString("confirmed")
+    predecessor_id = HostileString("sha256:" + "a" * 64)
+    predecessor["assignment_id"] = predecessor_id
+
+    successor = assignment(state="superseded")
+    successor["state"] = HostileString("superseded")
+    successor_id = HostileString("sha256:" + "b" * 64)
+    successor["assignment_id"] = successor_id
+    successor["supersedes"] = predecessor_id
+
+    predecessor_mapping = SingleReadMapping(predecessor)
+    successor_mapping = SingleReadMapping(successor)
+
+    result = effective_facet_assignments(
+        [predecessor_mapping, successor_mapping],
+        validated_successor_assignment_ids=(successor_id for _ in range(1)),
+    )
+
+    assert len(result) == 1
+    assert type(result[0]) is dict
+    assert result[0]["assignment_id"] == str.__str__(successor_id)
+    assert result[0]["supersedes"] == str.__str__(predecessor_id)
+    assert result[0]["state"] == "superseded"
+    assert type(result[0]["assignment_id"]) is str
+    assert type(result[0]["state"]) is str
+    assert all(count == 1 for count in predecessor_mapping.lookups.values())
+    assert all(count == 1 for count in successor_mapping.lookups.values())
+
+
+def test_effective_facet_assignments_bounds_and_rejects_duplicate_mapping_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.facet_engine as facet_engine
+
+    monkeypatch.setattr(facet_engine, "_MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS", 2)
+
+    class OversizedMapping(Mapping):
+        def __iter__(self):
+            return iter(("assignment_id", "state", "supersedes"))
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return {
+                "assignment_id": "sha256:" + "a" * 64,
+                "state": "confirmed",
+                "supersedes": None,
+            }[key]
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] exceeds the configured field-count limit",
+    ):
+        effective_facet_assignments([OversizedMapping()])
+
+    class DuplicateCanonicalKey(Mapping):
+        def __iter__(self):
+            return iter(("assignment_id", "assignment_id"))
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            return "sha256:" + "a" * 64
+
+    monkeypatch.setattr(facet_engine, "_MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS", 32)
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] contains duplicate canonical keys",
+    ):
+        effective_facet_assignments([DuplicateCanonicalKey()])
+
+
+@pytest.mark.parametrize("failure_phase", ["iter", "lookup"])
+def test_effective_facet_assignments_normalizes_mapping_snapshot_failures(
+    failure_phase: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class BrokenMapping(Mapping):
+        def __iter__(self):
+            if failure_phase == "iter":
+                raise RuntimeError("caller mapping iterator setup failed")
+            return iter(("assignment_id",))
+
+        def __len__(self):
+            raise AssertionError("caller mapping __len__ must not run")
+
+        def __getitem__(self, key):
+            raise RuntimeError("caller mapping lookup failed")
+
+    expected = (
+        "facet assignments\\[0\\] mapping could not be enumerated safely"
+        if failure_phase == "iter"
+        else "facet assignments\\[0\\] mapping lookup failed safely"
+    )
+    with pytest.raises(ValueError, match=expected):
+        effective_facet_assignments([BrokenMapping()])
+
+
 def test_model_cannot_confirm_without_review():
     value = taxonomy()
     candidate = assignment()

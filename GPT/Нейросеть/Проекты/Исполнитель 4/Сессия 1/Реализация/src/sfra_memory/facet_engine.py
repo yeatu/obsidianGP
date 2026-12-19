@@ -854,6 +854,64 @@ def facet_descendants(
 
 
 _MAX_EFFECTIVE_FACET_ASSIGNMENTS = 5_000
+_MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS = 32
+_MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS = 128
+_EFFECTIVE_ASSIGNMENT_STRING_FIELDS = frozenset({
+    "assignment_id", "supersedes", "state", "valid_from", "valid_until",
+})
+
+
+def _snapshot_effective_facet_assignment(
+    value: Mapping[str, Any],
+    index: int,
+) -> dict[str, Any]:
+    """Copy one assignment Mapping once, using bounded canonical builtin keys."""
+    label = f"facet assignments[{index}]"
+    is_builtin_dict = isinstance(value, dict)
+    try:
+        iterator = iter(dict.items(value) if is_builtin_dict else value)
+    except Exception:
+        raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+    copied: dict[str, Any] = {}
+    while True:
+        try:
+            entry = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+        if len(copied) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+            raise ValueError(f"{label} exceeds the configured field-count limit")
+        if is_builtin_dict:
+            key, item_value = entry
+        else:
+            key, item_value = entry, None
+        if not isinstance(key, str):
+            raise ValueError(f"{label} contains a non-string key")
+        canonical_key = str.__str__(key)
+        if (
+            not canonical_key
+            or str.__len__(canonical_key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS
+        ):
+            raise ValueError(f"{label} contains an invalid key")
+        if canonical_key in copied:
+            raise ValueError(f"{label} contains duplicate canonical keys")
+        if not is_builtin_dict:
+            try:
+                # The Mapping contract is keyed by the normalized field name.
+                # Never look up a caller-owned str subclass.
+                item_value = value[canonical_key]
+            except Exception:
+                raise ValueError(f"{label} mapping lookup failed safely") from None
+        if (
+            canonical_key in _EFFECTIVE_ASSIGNMENT_STRING_FIELDS
+            and isinstance(item_value, str)
+        ):
+            item_value = str.__str__(item_value)
+        copied[canonical_key] = item_value
+    return copied
 
 
 def _snapshot_effective_facet_assignments(
@@ -883,7 +941,7 @@ def _snapshot_effective_facet_assignments(
             raise ValueError("facet assignments exceed the configured item-count limit")
         if not isinstance(item, Mapping):
             raise ValueError("facet assignments must contain mapping objects")
-        snapshot.append(item)
+        snapshot.append(_snapshot_effective_facet_assignment(item, len(snapshot)))
     return snapshot
 
 
