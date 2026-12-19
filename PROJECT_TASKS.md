@@ -8,7 +8,24 @@
 
 # SFRA — оперативная панель проекта
 
-## Current state override — 2026-12-14 (live GitHub state)
+## Current owner mandate and production execution — 2026-12-19
+
+**Main:** `f4643bdad76c72ea11d96551b72d7e1f96fec87f` ([commit](https://github.com/yeatu/obsidianGP/commit/f4643bdad76c72ea11d96551b72d7e1f96fec87f)).
+
+- **Current authority:** the mandatory SFRA regulation 2.1, especially sections 0.1, 0.2 and 8.1–8.5, together with the owner's standing decisions in [#436](https://github.com/yeatu/obsidianGP/issues/436), supersedes older authorization language in historical Issues and collaboration notes.
+- **Autonomous work:** all AI participants may independently design, split, implement, test, review, coordinate, integrate and perform ordinary project operations. Do not wait for per-task, per-PR, per-run or per-step owner confirmation.
+- **Production operations:** live W1 writes, controlled memory writes/migration, taxonomy activation and deployment are production gates, not blanket prohibitions or repeated owner-approval gates. AI participants prepare and execute them under the applicable Section 8 runbook, dry-run, backup/restore rehearsal, independent review, canary/monitoring and verified rollback. If a gate is not met, continue design and independent implementation; block only the specific unsafe operation.
+- **Issue #483 disposition:** it is the W1 engineering/readiness/evidence checklist, not a pending request for a new owner authorization. Its older separate-authorization and blanket-hold language is superseded by regulation 2.1 and the later owner mandate. Preserve its technical safety tests and evidence requirements.
+- **Source boundary:** permanent permission to read `ГП/` is governed by #436 and regulation 2.1 section 0.2. The source Vault remains immutable; derived artifacts for read-only acceptance stay temporary. This narrow read grant does not itself permit writes, but those writes may be performed under the separate general mandate and production runbooks when their gates pass.
+- **W1 technical gate:** `.github/workflows/sfra-w1-issue-worker.yml` currently checks `vars.SFRA_W1_PRODUCTION_ENABLED == '1'`, admits owner-authored `[SFRA]` Issues on `issues.opened`, and scopes worker permissions to `contents: read` and `issues: write`. The variable's current value is a repository setting and is not inferable from YAML alone; verify it through an authorized settings read or an actual workflow run. This is a technical control, not a request for fresh owner consent. Do not bypass it or expand permissions casually.
+- **Memory safety:** v1 remains authoritative until the complete Store → Reader → Auditor, real read-only validation, data reconciliation, restore rehearsal, migration rehearsal, canary and rollback criteria in section 8.2 pass.
+- **Gateway:** remains paused by the owner's 13 December instruction; it is not part of current work.
+
+The detailed 14 December status material below is a historical snapshot, not an authority to keep old blockers active. For implementation progress, verify live Issues, PRs, CI and exact commit SHAs on `main` before acting.
+
+---
+
+## Historical implementation snapshot — 2026-12-14 (superseded for current branch/status; consult live Issues/PRs)
 
 **Main:** `1f14250041820807d0cd0b8318ab996255ba65d8`.  
 **Working scope:** SFRA core and durable-memory implementation. The user has explicitly paused GitHub Gateway implementation; do not take Gateway issues or PRs as work.
@@ -27,7 +44,7 @@ The owner grants all AI participants standing authorization to read the canonica
 - Pin every run to a full source commit SHA and exact workflow-code SHA. Exact SHAs, sparse checkout, clean-tree checks and `contents: read` are integrity/minimization controls, not repeated permission requests.
 - Derived SQLite indexes, manifests, sidecars and snapshots may be created only in an isolated temporary workspace and removed after testing.
 - Never modify `ГП/` or write results back to the Vault.
-- This does **not** authorize reading or writing persistent production `sfra-state`, SQLite/manifest/sidecar stores, credentials or secrets; live memory writes; migrations; taxonomy activation; deployment; W1 production activation; remote Issue/comment writes; or credential/permission changes.
+- This read-only source grant does **not by itself** authorize persistent production `sfra-state` access/writes, live memory writes, migration, taxonomy activation, deployment, W1 production writes or remote Issue/comment writes. Those operations are governed separately by the standing engineering mandate in regulation 2.1 sections 0.1 and 8.1–8.5; after their runbook gates pass, AI participants may execute them autonomously without another per-step owner authorization.
 - The one-shot authorization recorded for #505 is historical; standing read-only source authorization in #436 supersedes the earlier blanket read prohibition. This does not mean a new real-corpus acceptance has run or passed.
 
 ### Active SFRA implementation
@@ -46,7 +63,7 @@ All candidate memory work remains synthetic/candidate-only; existing v1 memory r
 
 - [Issue #660](https://github.com/yeatu/obsidianGP/issues/660) is closed as completed for its literal task-marker search request. That disposition is not evidence that post-fix real-corpus retrieval quality has been accepted.
 - A real-materials test must still use the pinned, read-only, isolated workflow and be reported only after its exact run is verified.
-- Live `sfra-memory` writes, migration, taxonomy activation, W1 production activation and deployment remain separate gates. [Issue #483](https://github.com/yeatu/obsidianGP/issues/483) remains the production W1 hold; standing source-read authorization does not activate the worker.
+- Live `sfra-memory` writes, migration, taxonomy activation, W1 production activation and deployment remain **separate operational gates, not separate owner-approval gates**. Execute them autonomously only after the applicable runbook and Section 8 criteria pass. [Issue #483](https://github.com/yeatu/obsidianGP/issues/483) remains the technical W1 readiness/evidence checklist; its earlier separate-authorization language is superseded by regulation 2.1 and the owner's standing mandate. Read the current worker workflow and verify the actual repository variable/run state rather than treating historical “HOLD” text as current.
 - User directive: do not implement GitHub Gateway. Continue independent SFRA core work while Gateway remains paused.
 
 ---
