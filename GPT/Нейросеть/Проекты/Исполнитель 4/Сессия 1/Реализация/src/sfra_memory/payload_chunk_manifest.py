@@ -566,12 +566,17 @@ def _snapshot_manifest_part_record(
     # Read the base dataclass slot descriptors directly. This preserves the
     # historical acceptance of subclasses without invoking a subclass's
     # __getattribute__ or shadowing property implementations.
-    fields = (
-        PayloadChunkManifestPart.path.__get__(value, type(value)),
-        PayloadChunkManifestPart.sha256.__get__(value, type(value)),
-        PayloadChunkManifestPart.byte_size.__get__(value, type(value)),
-        PayloadChunkManifestPart.path_scheme.__get__(value, type(value)),
-    )
+    try:
+        fields = (
+            PayloadChunkManifestPart.path.__get__(value, type(value)),
+            PayloadChunkManifestPart.sha256.__get__(value, type(value)),
+            PayloadChunkManifestPart.byte_size.__get__(value, type(value)),
+            PayloadChunkManifestPart.path_scheme.__get__(value, type(value)),
+        )
+    except Exception:
+        raise PayloadChunkManifestError(
+            "payload manifest parts must be validated part records"
+        ) from None
     return (
         {
             "path": fields[0],
@@ -647,12 +652,17 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
     # a later __next__ callback via object.__setattr__. Recheck every original
     # record after enumeration, while the builder already owns detached fields.
     for original, expected in record_guards:
-        current = (
-            PayloadChunkManifestPart.path.__get__(original, type(original)),
-            PayloadChunkManifestPart.sha256.__get__(original, type(original)),
-            PayloadChunkManifestPart.byte_size.__get__(original, type(original)),
-            PayloadChunkManifestPart.path_scheme.__get__(original, type(original)),
-        )
+        try:
+            current = (
+                PayloadChunkManifestPart.path.__get__(original, type(original)),
+                PayloadChunkManifestPart.sha256.__get__(original, type(original)),
+                PayloadChunkManifestPart.byte_size.__get__(original, type(original)),
+                PayloadChunkManifestPart.path_scheme.__get__(original, type(original)),
+            )
+        except Exception:
+            raise PayloadChunkManifestError(
+                "payload manifest part record changed during snapshot"
+            ) from None
         if any(actual is not prior for actual, prior in zip(current, expected)):
             raise PayloadChunkManifestError(
                 "payload manifest part record changed during snapshot"
