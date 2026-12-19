@@ -533,3 +533,16 @@ def test_one_shot_runtime_rejects_invalid_limit_before_reading_source(tmp_path):
 
     with pytest.raises(TypeError, match="built-in integer"):
         search_structural_database(missing_source, "query", limit="20")
+
+
+
+def test_one_shot_runtime_rejects_hostile_integer_limit_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.runtime import search_structural_database
+
+    class HostileInt(int):
+        def __int__(self):
+            raise AssertionError("custom __int__ must never be invoked")
+
+    with pytest.raises(TypeError, match="built-in integer"):
+        search_structural_database(missing_source, "query", limit=HostileInt(20))
