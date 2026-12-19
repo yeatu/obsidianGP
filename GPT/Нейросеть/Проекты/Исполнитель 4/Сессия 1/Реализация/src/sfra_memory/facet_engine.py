@@ -923,12 +923,70 @@ def _snapshot_effective_facet_assignments(
         or not isinstance(assignments, Sequence)
     ):
         raise ValueError("facet assignments must be a finite sequence")
+
+    snapshot: list[Mapping[str, Any]] = []
+
+    def snapshot_item(item: Any, index: int) -> None:
+        if not isinstance(item, Mapping):
+            raise ValueError("facet assignments must contain mapping objects")
+        snapshot.append(_snapshot_effective_facet_assignment(item, index))
+
+    # Builtin lists are mutable and may be changed by a custom Mapping while
+    # one of its assignment fields is being read. Use builtin accessors to
+    # bypass list-subclass hooks, retain original item identities, and verify
+    # the complete list only after every nested Mapping has been normalized.
+    # The final check must happen after Mapping reads, not immediately after
+    # list enumeration, because those reads execute caller-controlled code.
+    if isinstance(assignments, list):
+        try:
+            size = list.__len__(assignments)
+            if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+                raise ValueError("facet assignments exceed the configured item-count limit")
+            original_items: list[Any] = []
+            for index in range(size):
+                if list.__len__(assignments) != size:
+                    raise ValueError("facet assignments sequence changed during snapshot")
+                item = list.__getitem__(assignments, index)
+                original_items.append(item)
+                snapshot_item(item, index)
+            if (
+                list.__len__(assignments) != size
+                or any(
+                    list.__getitem__(assignments, index) is not item
+                    for index, item in enumerate(original_items)
+                )
+            ):
+                raise ValueError("facet assignments sequence changed during snapshot")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("facet assignments could not be enumerated safely") from None
+        return snapshot
+
+    # Tuples cannot change their stored elements, but a tuple subclass can
+    # override iteration, length and indexing. Use the immutable tuple storage
+    # directly so its contents, rather than user-defined hooks, define the
+    # snapshot. As with lists, reject oversized input before reading elements.
+    if isinstance(assignments, tuple):
+        try:
+            size = tuple.__len__(assignments)
+            if size > _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+                raise ValueError("facet assignments exceed the configured item-count limit")
+            for index in range(size):
+                snapshot_item(tuple.__getitem__(assignments, index), index)
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("facet assignments could not be enumerated safely") from None
+        return snapshot
+
+    # General Sequence implementations keep the public single-pass contract:
+    # do not consult caller-controlled __len__, and never read an item twice.
     try:
         iterator = iter(assignments)
     except Exception:
         raise ValueError("facet assignments could not be enumerated safely") from None
 
-    snapshot: list[Mapping[str, Any]] = []
     while True:
         try:
             item = next(iterator)
@@ -939,9 +997,7 @@ def _snapshot_effective_facet_assignments(
 
         if len(snapshot) >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
             raise ValueError("facet assignments exceed the configured item-count limit")
-        if not isinstance(item, Mapping):
-            raise ValueError("facet assignments must contain mapping objects")
-        snapshot.append(_snapshot_effective_facet_assignment(item, len(snapshot)))
+        snapshot_item(item, len(snapshot))
     return snapshot
 
 
