@@ -124,14 +124,18 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     requests: dict[str, str] = {}
     rejection_paths: dict[str, Path] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
-    entries_seen = 0
+    tree_entries: list[Path] = []
     for path in root.rglob("*"):
-        entries_seen += 1
-        if entries_seen > _MAX_INBOX_TREE_ENTRIES:
+        if len(tree_entries) >= _MAX_INBOX_TREE_ENTRIES:
             raise InboxPlanError(
                 "inbox tree entry count exceeds the bounded per-run limit of "
                 f"{_MAX_INBOX_TREE_ENTRIES}"
             )
+        tree_entries.append(path)
+
+    # Bound materialization first, then sort only the bounded inventory so
+    # validation errors and the resulting plan remain deterministic.
+    for path in sorted(tree_entries):
         relative = path.relative_to(root).as_posix()
         if path.is_symlink():
             raise InboxPlanError("inbox tree contains a symlink")
