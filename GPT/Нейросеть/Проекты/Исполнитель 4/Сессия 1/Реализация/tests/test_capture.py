@@ -628,6 +628,110 @@ def test_bounded_capture_mapping_looks_up_values_with_builtin_normalized_keys() 
     assert type(next(iter(result))) is str
 
 
+def test_bounded_capture_json_rejects_torn_builtin_dict_snapshot() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    parent = {}
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            assert key == "trigger"
+            parent["later"] = "changed"
+            return "nested value"
+
+    parent["later"] = "original"
+    parent["nested"] = MutatingMapping()
+
+    with pytest.raises(
+        CaptureError,
+        match="mapping changed during JSON normalization",
+    ):
+        capture_module._bounded_capture_json(
+            parent,
+            label="caller_mapping",
+            maximum_bytes=1024,
+        )
+
+
+def test_bounded_capture_json_rejects_torn_builtin_list_snapshot() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    parent = []
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            assert key == "trigger"
+            parent[1] = "changed"
+            return "nested value"
+
+    parent.extend([MutatingMapping(), "original"])
+
+    with pytest.raises(
+        CaptureError,
+        match="array changed size or contents",
+    ):
+        capture_module._bounded_capture_json(
+            parent,
+            label="caller_sequence",
+            maximum_bytes=1024,
+        )
+
+
+def test_bounded_capture_json_snapshots_custom_sequence_before_nested_normalization() -> None:
+    from collections.abc import Sequence, Mapping
+    import sfra_memory.capture as capture_module
+
+    supplied_values = []
+
+    class MutatingMapping(Mapping):
+        def __len__(self) -> int:
+            return 1
+
+        def __iter__(self):
+            yield "trigger"
+
+        def __getitem__(self, key):
+            assert key == "trigger"
+            supplied_values[1] = "changed"
+            return "nested value"
+
+    class SinglePassSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("caller-defined sequence __len__ must not run")
+
+        def __getitem__(self, index):
+            if index < len(supplied_values):
+                return supplied_values[index]
+            raise IndexError
+
+        def __iter__(self):
+            return iter(supplied_values)
+
+    supplied_values.extend([MutatingMapping(), "original"])
+    normalized, _payload = capture_module._bounded_capture_json(
+        SinglePassSequence(),
+        label="custom_sequence",
+        maximum_bytes=1024,
+    )
+
+    assert normalized == [{"trigger": "nested value"}, "original"]
+    assert supplied_values[1] == "changed"
+
+
 def test_e2_retrieval_result_rejects_failed_integrity():
     report = {"runtime": "one-shot-memory", "integrity": {"ok": False}, "search": {"results": []}}
     with pytest.raises(CaptureError, match="integrity"):

@@ -176,6 +176,11 @@ def _bounded_capture_json(
                     ) from None
 
                 pairs: list[tuple[str, int, Any, bool]] = []
+                # Keep the exact builtin dict entries observed during the first
+                # pass. Nested custom mappings can execute caller code while
+                # child values are normalized and mutate an already-read
+                # parent value without changing the dictionary size.
+                expected_entries: list[tuple[str, Any]] = []
                 seen: set[str] = set()
                 key_total = 2
                 if key_total > remaining_bytes:
@@ -199,6 +204,7 @@ def _bounded_capture_json(
                         )
                     if is_builtin_dict:
                         key, child = entry
+                        expected_entries.append((key, child))
                     else:
                         key, child = entry, None
                     if not isinstance(key, str):
@@ -231,6 +237,12 @@ def _bounded_capture_json(
                 pairs.sort(key=lambda pair: pair[0])
                 total = key_total
                 copied: dict[str, Any] = {}
+
+                # Resolve every custom-Mapping value before recursively
+                # normalizing any child. A nested child may execute caller code;
+                # it must not be able to change a sibling value before that
+                # sibling has been captured into this mapping snapshot.
+                resolved_pairs: list[tuple[str, Any]] = []
                 for normalized_key, _key_size, child, requires_lookup in pairs:
                     if requires_lookup:
                         try:
@@ -244,6 +256,9 @@ def _bounded_capture_json(
                             raise CaptureError(
                                 f"{label} mapping value could not be retrieved safely"
                             ) from None
+                    resolved_pairs.append((normalized_key, child))
+
+                for normalized_key, child in resolved_pairs:
                     normalized_child, child_size = copy_value(
                         child,
                         depth + 1,
@@ -251,6 +266,28 @@ def _bounded_capture_json(
                     )
                     total += child_size
                     copied[normalized_key] = normalized_child
+
+                if is_builtin_dict:
+                    # Compare builtin storage directly. This detects both a
+                    # replaced value and a delete/reinsert of an equal key,
+                    # without invoking dict-subclass hooks or caller equality.
+                    current_by_identity = {
+                        id(key): (key, value)
+                        for key, value in dict.items(item)
+                    }
+                    if (
+                        dict.__len__(item) != len(expected_entries)
+                        or len(current_by_identity) != len(expected_entries)
+                        or any(
+                            id(key) not in current_by_identity
+                            or current_by_identity[id(key)][0] is not key
+                            or current_by_identity[id(key)][1] is not value
+                            for key, value in expected_entries
+                        )
+                    ):
+                        raise CaptureError(
+                            f"{label} mapping changed during JSON normalization"
+                        )
                 return copied, total
             finally:
                 active.remove(identity)
@@ -270,16 +307,20 @@ def _bounded_capture_json(
                 total = 2
                 if total > remaining_bytes:
                     raise CaptureError(f"{label} exceeds the configured JSON byte limit")
+                # Capture every child reference before recursively normalizing
+                # any nested value. A nested Mapping can otherwise replace a
+                # later list slot after earlier slots have already been copied.
+                expected_items = [
+                    list.__getitem__(item, index)
+                    if is_list
+                    else tuple.__getitem__(item, index)
+                    for index in range(size)
+                ]
                 copied: list[Any] = []
-                for index in range(size):
+                for index, child in enumerate(expected_items):
                     item_count += 1
                     if index:
                         total += 1
-                    child = (
-                        list.__getitem__(item, index)
-                        if is_list
-                        else tuple.__getitem__(item, index)
-                    )
                     normalized_child, child_size = copy_value(
                         child,
                         depth + 1,
@@ -287,6 +328,17 @@ def _bounded_capture_json(
                     )
                     total += child_size
                     copied.append(normalized_child)
+
+                if is_list and (
+                    list.__len__(item) != size
+                    or any(
+                        list.__getitem__(item, index) is not child
+                        for index, child in enumerate(expected_items)
+                    )
+                ):
+                    raise CaptureError(
+                        f"{label} array changed size or contents during JSON normalization"
+                    )
                 return copied, total
             finally:
                 active.remove(identity)
@@ -304,7 +356,7 @@ def _bounded_capture_json(
                 total = 2
                 if total > remaining_bytes:
                     raise CaptureError(f"{label} exceeds the configured JSON byte limit")
-                copied: list[Any] = []
+                captured_items: list[Any] = []
                 try:
                     iterator = iter(item)
                 except CaptureError:
@@ -329,7 +381,11 @@ def _bounded_capture_json(
                             f"{label} exceeds the configured JSON item-count limit"
                         )
                     item_count += 1
-                    if copied:
+                    captured_items.append(child)
+
+                copied: list[Any] = []
+                for index, child in enumerate(captured_items):
+                    if index:
                         total += 1
                     normalized_child, child_size = copy_value(
                         child,
