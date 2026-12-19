@@ -95,9 +95,7 @@ def _snapshot_manifest_mapping(
     if isinstance(value, dict):
         expected_size = dict.__len__(value)
         if expected_size > len(allowed_fields):
-            raise PayloadChunkManifestError(
-                f"{label} exceeds the configured field-count limit"
-            )
+            raise PayloadChunkManifestError(invalid_message)
         expected_entries: list[tuple[str, Any]] = []
         try:
             iterator = iter(dict.items(value))
@@ -669,13 +667,28 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
     if isinstance(parts, (str, bytes, bytearray)) or not isinstance(parts, Sequence):
         raise PayloadChunkManifestError(error_message)
 
-    snapshots: list[dict[str, Any]] = []
+    snapshots: list[dict[str, Any] | None] = []
     record_guards: list[
         tuple[PayloadChunkManifestPart, tuple[Any, Any, Any, Any]]
     ] = []
+    deferred_invalid_record: str | None = None
 
-    def capture(value: object, index: int) -> None:
-        record, fields = _snapshot_manifest_part_record(value)
+    def capture(
+        value: object,
+        index: int,
+        *,
+        defer_invalid: bool = False,
+    ) -> None:
+        nonlocal deferred_invalid_record
+        try:
+            record, fields = _snapshot_manifest_part_record(value)
+        except PayloadChunkManifestError as exc:
+            if not defer_invalid:
+                raise
+            if deferred_invalid_record is None:
+                deferred_invalid_record = str(exc)
+            snapshots.append(None)
+            return
         snapshots.append(record)
         record_guards.append((value, fields))
 
@@ -700,6 +713,18 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
         for index in range(size):
             capture(tuple.__getitem__(parts, index), index)
     else:
+        # A Sequence length is only an advisory upper-bound hint. If the
+        # caller's implementation raises or is unusable, bounded iteration
+        # below remains authoritative; a claimed over-limit length can be
+        # rejected before invoking __iter__/__getitem__.
+        try:
+            reported_size = len(parts)
+        except Exception:
+            reported_size = None
+        if reported_size is not None and reported_size > MAX_PAYLOAD_MANIFEST_PARTS:
+            raise PayloadChunkManifestError(
+                "payload manifest exceeds the maximum part-count bound"
+            )
         try:
             iterator = iter(parts)
             while True:
@@ -711,7 +736,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
                     raise PayloadChunkManifestError(
                         "payload manifest exceeds the maximum part-count bound"
                     )
-                capture(part, len(snapshots))
+                capture(part, len(snapshots), defer_invalid=True)
         except PayloadChunkManifestError:
             raise
         except Exception:
@@ -720,6 +745,9 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
             ) from None
         if not snapshots:
             raise PayloadChunkManifestError(error_message)
+
+    if deferred_invalid_record is not None:
+        raise PayloadChunkManifestError(deferred_invalid_record)
 
     # A custom Sequence may mutate a previously yielded frozen dataclass from
     # a later __next__ callback via object.__setattr__. Recheck every original
@@ -740,7 +768,8 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
             raise PayloadChunkManifestError(
                 "payload manifest part record changed during snapshot"
             )
-    return snapshots
+    # Invalid placeholders are impossible after the deferred-error check.
+    return [record for record in snapshots if record is not None]
 
 
 def build_payload_chunk_manifest_v2(
