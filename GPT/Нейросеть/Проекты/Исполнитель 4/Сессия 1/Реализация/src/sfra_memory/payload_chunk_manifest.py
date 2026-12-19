@@ -573,7 +573,7 @@ def verify_payload_chunk_manifest(
         )
         chunk = read_part(read_descriptor)
         if (
-            type(chunk) is not bytes
+            not isinstance(chunk, bytes)
             or bytes.__len__(chunk) != byte_size
             or "sha256:" + hashlib.sha256(chunk).hexdigest() != digest
         ):
