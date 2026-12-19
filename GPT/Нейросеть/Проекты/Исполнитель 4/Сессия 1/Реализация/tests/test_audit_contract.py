@@ -797,12 +797,31 @@ def test_build_audit_report_rejects_string_subclasses_before_phase_and_metric_op
             completed_phases=(_HostileHashString("events"),),
         )
 
+    from collections.abc import Mapping
+
+    class SingleEntryMapping(Mapping):
+        def __init__(self, key, value):
+            self.key = key
+            self.value = value
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            return self.value
+
     with pytest.raises(AuditContractError, match="non-string phase key"):
         build_audit_report(
             AuditProfile(),
             make_snapshot(),
             completed_phases=("events", "index_reconciliation"),
-            phase_counts={_HostileHashString("events"): {"event_count": 1}},
+            phase_counts=SingleEntryMapping(
+                _HostileHashString("events"),
+                {"event_count": 1},
+            ),
         )
 
     with pytest.raises(AuditContractError, match="invalid metric name"):
@@ -811,7 +830,7 @@ def test_build_audit_report_rejects_string_subclasses_before_phase_and_metric_op
             make_snapshot(),
             completed_phases=("events", "index_reconciliation"),
             phase_counts={
-                "events": {_HostileHashString("event_count"): 1},
+                "events": SingleEntryMapping(_HostileHashString("event_count"), 1),
                 "index_reconciliation": {},
             },
         )
@@ -844,8 +863,18 @@ def test_validate_audit_report_rejects_string_subclasses_in_phase_and_metric_fie
 
     hostile_metric = dict(report)
     hostile_metric["phase_counters"] = dict(report["phase_counters"])
-    hostile_metric["phase_counters"]["events"] = {
-        _HostileHashString("event_count"): 1,
-    }
+    from collections.abc import Mapping
+
+    class HostileMetricMapping(Mapping):
+        def __iter__(self):
+            yield _HostileHashString("event_count")
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            return 1
+
+    hostile_metric["phase_counters"]["events"] = HostileMetricMapping()
     with pytest.raises(AuditContractError, match="invalid metric name"):
         validate_audit_report(hostile_metric)
