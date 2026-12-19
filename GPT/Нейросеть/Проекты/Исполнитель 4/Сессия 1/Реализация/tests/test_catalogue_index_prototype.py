@@ -449,6 +449,18 @@ def _persist_deep_catalogue_pair(depth: int):
     return ordered, membership, ordered_values, port, reader
 
 
+def test_catalogue_index_accepts_exact_maximum_height() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
+    membership, membership_values = _build_deep_synthetic_tree("membership", depth)
+    assert sorted(ordered_values) == membership_values
+
+    assert ordered.page(depth, 1) == [(depth, ordered_values[-1])]
+    assert ordered.validate().count == depth + 1
+    assert list(ordered.iter_items())[-1] == (depth, ordered_values[-1])
+    assert membership.get(membership_values[-1]) == membership_values[-1]
+
+
 def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
     depth = MAX_INDEX_TREE_HEIGHT + 1
     tree, values = _build_deep_synthetic_tree("ordered", depth)
@@ -458,7 +470,9 @@ def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() 
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.validate()
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
-        _ = tree.height
+        list(tree.iter_items())
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.reachable_node_hashes()
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.append(digest_for(depth + 1))
 
@@ -472,11 +486,13 @@ def test_persisted_catalogue_reader_rejects_excessive_page_and_membership_depth(
 
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         reader.page(depth, 1)
-    with pytest.raises(CatalogueIndexError, match="configured height limit"):
-        reader.contains(values[-1])
-
     # The pinned Reader must stop after the configured path bound rather than
     # consuming an attacker-controlled chain all the way to its leaf.
+    assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
+
+    port.calls.clear()
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        reader.contains(values[-1])
     assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
 
 
