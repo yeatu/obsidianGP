@@ -937,6 +937,19 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
+        elif canonical_key == "value" and (
+            item_value is None
+            or type(item_value) is bool
+            or isinstance(item_value, (str, int, float))
+        ):
+            # Normalize supported scalar values before any equality test.
+            # Structured values are normalized only when the query actually
+            # filters by value, so unrelated entity-reference objects remain
+            # usable for facet-only filtering.
+            item_value = _normalize_facet_filter_scalar(
+                item_value,
+                f"{label} field 'value'",
+            )
         elif canonical_key == "taxonomy":
             if not isinstance(item_value, Mapping):
                 raise ValueError(f"{label}.taxonomy must be an object")
