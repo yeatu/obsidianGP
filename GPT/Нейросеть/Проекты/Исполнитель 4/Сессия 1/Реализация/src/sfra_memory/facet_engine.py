@@ -362,17 +362,17 @@ def validate_facet_taxonomy_continuity(
     assignment_value: Any,
 ) -> None:
     """Prove that a stable facet meaning survives one exact taxonomy edge."""
-    previous = _mapping(previous_taxonomy, "previous taxonomy")
-    current = _mapping(current_taxonomy, "current taxonomy")
-    validate_taxonomy(previous)
-    validate_taxonomy(current)
+    # Materialize both revisions once. All identity, parent-link and facet
+    # comparisons below must use these exact bounded copies, not caller Mappings.
+    previous = _snapshot_and_validate_taxonomy(previous_taxonomy)
+    current = _snapshot_and_validate_taxonomy(current_taxonomy)
     if (
-        not isinstance(previous_sha256, str)
+        type(previous_sha256) is not str
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha256)
-        or not isinstance(current_sha256, str)
+        or type(current_sha256) is not str
         or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_sha256)
         or previous.get("taxonomy_id") != current.get("taxonomy_id")
-        or not isinstance(facet_id, str)
+        or type(facet_id) is not str
         or not facet_id
     ):
         raise FacetValidationError("assignment taxonomy continuity identity is invalid")
@@ -391,11 +391,12 @@ def validate_facet_taxonomy_continuity(
         raise FacetValidationError("assignment taxonomy continuity must follow every intermediate version")
     parent = current.get("parent_taxonomy")
     if (
-        not isinstance(parent, Mapping)
+        type(parent) is not dict
         or set(parent) != {"taxonomy_id", "version", "sha256"}
         or parent.get("taxonomy_id") != previous.get("taxonomy_id")
         or type(parent.get("version")) is not int
         or parent.get("version") != old_version
+        or type(parent.get("sha256")) is not str
         or parent.get("sha256") != previous_sha256
         or previous.get("status") not in {"draft", "active"}
         or current.get("status") not in {"review", "active"}
@@ -1655,6 +1656,8 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         value: Any,
         label: str,
         allowed: frozenset[str],
+        *,
+        reject_unknown: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(value, Mapping):
             raise ValueError(f"{label} must be an object")
@@ -1684,6 +1687,8 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     if not canonical_key or canonical_key in seen:
                         raise ValueError(f"{label} contains duplicate canonical mapping keys")
                     seen.add(canonical_key)
+                    if canonical_key not in allowed and reject_unknown:
+                        raise ValueError(f"{label} contains an unsupported field")
                     if canonical_key in allowed:
                         result[canonical_key] = item_value
             else:
@@ -1708,6 +1713,8 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     if not canonical_key or canonical_key in seen:
                         raise ValueError(f"{label} contains duplicate canonical mapping keys")
                     seen.add(canonical_key)
+                    if canonical_key not in allowed and reject_unknown:
+                        raise ValueError(f"{label} contains an unsupported field")
                     if canonical_key in allowed:
                         keys.append(canonical_key)
                 for key in keys:
@@ -1833,10 +1840,30 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         finally:
             active.remove(identity)
 
+    def copy_parent_taxonomy(value: Any) -> dict[str, Any]:
+        label = "taxonomy.parent_taxonomy"
+        fields = mapping_fields(
+            value,
+            label,
+            frozenset({"taxonomy_id", "version", "sha256"}),
+            reject_unknown=True,
+        )
+        result: dict[str, Any] = {}
+        if "taxonomy_id" in fields:
+            result["taxonomy_id"] = copy_text(
+                fields["taxonomy_id"],
+                f"{label}.taxonomy_id",
+            )
+        if "version" in fields:
+            result["version"] = copy_int(fields["version"], f"{label}.version")
+        if "sha256" in fields:
+            result["sha256"] = copy_text(fields["sha256"], f"{label}.sha256")
+        return result
+
     fields = mapping_fields(
         taxonomy,
         "taxonomy",
-        frozenset({"format", "schema_version", "taxonomy_id", "version", "status", "facets"}),
+        frozenset({"format", "schema_version", "taxonomy_id", "version", "status", "facets", "parent_taxonomy"}),
     )
     result: dict[str, Any] = {}
     for key in ("format", "taxonomy_id", "status"):
@@ -1847,6 +1874,8 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             result[key] = copy_int(fields[key], f"taxonomy.{key}")
     if "facets" in fields:
         result["facets"] = copy_facet_list(fields["facets"])
+    if "parent_taxonomy" in fields:
+        result["parent_taxonomy"] = copy_parent_taxonomy(fields["parent_taxonomy"])
 
     # Caller-controlled Mapping lookups can mutate any previously visited
     # builtin object, including a sibling facet or an earlier value list.
