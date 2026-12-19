@@ -1158,8 +1158,11 @@ def test_alias_candidates_rejects_builtin_entity_map_mutated_by_record_callback(
             entities[second_id] = replacement
             return "captured"
 
-    first["body"]["metadata"] = Mutator()
+    # Compute the content-addressed ID for the normalized JSON value first,
+    # then replace its container with a Mapping that snapshots to that value.
+    first["body"]["metadata"] = {"trigger": "captured"}
     first["record_id"] = logical_record_id(first, "record_id")
+    first["body"]["metadata"] = Mutator()
 
     with pytest.raises(
         EntityRegistryValidationError,
