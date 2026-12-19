@@ -3096,6 +3096,56 @@ def test_effective_facet_assignments_guards_builtin_dict_before_next_custom_sequ
 
 
 
+def test_facet_filter_rejects_custom_interval_mutation_between_endpoint_reads() -> None:
+    from collections.abc import Mapping
+
+    original_start = "2026-12-01T00:00:00Z"
+    original_end = "2026-12-10T00:00:00Z"
+    backing = {
+        "start": original_start,
+        "end": original_end,
+    }
+
+    class MutatingInterval(Mapping):
+        def __iter__(self):
+            return iter(("start", "end"))
+
+        def __len__(self):
+            raise AssertionError("caller interval Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            current = backing[key]
+            if key == "end":
+                # Reading the second endpoint changes the first after it was read.
+                backing["start"] = "2026-12-20T00:00:00Z"
+            return current
+
+    candidate = {
+        "id": "mutating-interval-snapshot",
+        "facet_assignments": [
+            assignment(
+                state="confirmed",
+                facet_id="subject",
+                value=MutatingInterval(),
+            ),
+        ],
+    }
+
+    with pytest.raises(ValueError):
+        filter_candidates_by_facets(
+            [candidate],
+            [{
+                "facet_id": "subject",
+                "value": {
+                    "start": original_start,
+                    "end": original_end,
+                },
+            }],
+        )
+
+    assert backing["start"] == "2026-12-20T00:00:00Z"
+
+
 def test_facet_filter_snapshots_opaque_custom_interval_before_later_assignment_callbacks() -> None:
     from collections.abc import Mapping
 

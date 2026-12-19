@@ -1071,6 +1071,26 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
 
     allowed = frozenset({"start", "end"})
     raw_entries: list[tuple[str, Any]] = []
+    custom_keys: list[str] | None = None
+
+    def snapshot_scalar(item: Any) -> Any:
+        if item is None or type(item) is bool:
+            return item
+        if isinstance(item, str):
+            if str.__len__(item) > _MAX_FACET_QUERY_SCALAR_CHARS:
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+            return str.__str__(item)
+        if isinstance(item, int):
+            if int.bit_length(item) > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+            return int.__int__(item)
+        if isinstance(item, float):
+            normalized = float.__float__(item)
+            if not math.isfinite(normalized):
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+            return normalized
+        return _DEFERRED_INVALID_FACET_FILTER_VALUE
+
     try:
         if isinstance(value, dict):
             iterator = iter(dict.items(value))
@@ -1107,6 +1127,7 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
                 if normalized_key not in allowed or normalized_key in keys:
                     return _DEFERRED_INVALID_FACET_FILTER_VALUE
                 keys.append(normalized_key)
+            custom_keys = keys
             for key in keys:
                 item = value[key]
                 raw_entries.append((key, item))
@@ -1118,25 +1139,50 @@ def _snapshot_opaque_facet_filter_mapping(value: Any) -> Any:
 
     detached: dict[str, Any] = {}
     for key, item in raw_entries:
-        if item is None or type(item) is bool:
-            detached[key] = item
-        elif isinstance(item, str):
-            if str.__len__(item) > _MAX_FACET_QUERY_SCALAR_CHARS:
-                return _DEFERRED_INVALID_FACET_FILTER_VALUE
-            detached[key] = str.__str__(item)
-        elif isinstance(item, int):
-            if int.bit_length(item) > _MAX_FACET_QUERY_INTEGER_BIT_LENGTH:
-                return _DEFERRED_INVALID_FACET_FILTER_VALUE
-            detached[key] = int.__int__(item)
-        elif isinstance(item, float):
-            normalized = float.__float__(item)
-            if not math.isfinite(normalized):
-                return _DEFERRED_INVALID_FACET_FILTER_VALUE
-            detached[key] = normalized
-        else:
+        normalized = snapshot_scalar(item)
+        if normalized is _DEFERRED_INVALID_FACET_FILTER_VALUE:
             # A mutable/non-scalar interval endpoint is invalid if queried.
             # Do not keep its reference alive in the deferred projection.
             return _DEFERRED_INVALID_FACET_FILTER_VALUE
+        detached[key] = normalized
+
+    if custom_keys is not None:
+        # A later endpoint lookup can mutate an earlier endpoint while the
+        # detached pair is being assembled. Re-enumerate the bounded inventory
+        # and re-read values in reverse order so changes made by later initial
+        # callbacks are observed before accepting the projection.
+        try:
+            iterator = iter(value)
+            current_keys: list[str] = []
+            current_key_set: set[str] = set()
+            while True:
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_keys) >= len(allowed):
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                if not isinstance(key, str) or str.__len__(key) > 5:
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                normalized_key = str.__str__(key)
+                if normalized_key not in allowed or normalized_key in current_key_set:
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+                current_keys.append(normalized_key)
+                current_key_set.add(normalized_key)
+            if current_key_set != set(custom_keys) or len(current_keys) != len(custom_keys):
+                return _DEFERRED_INVALID_FACET_FILTER_VALUE
+
+            for key, original in reversed(raw_entries):
+                current = snapshot_scalar(value[key])
+                if (
+                    current is _DEFERRED_INVALID_FACET_FILTER_VALUE
+                    or type(current) is not type(detached[key])
+                    or current != detached[key]
+                ):
+                    return _DEFERRED_INVALID_FACET_FILTER_VALUE
+        except Exception:
+            return _DEFERRED_INVALID_FACET_FILTER_VALUE
+
     return detached
 
 
