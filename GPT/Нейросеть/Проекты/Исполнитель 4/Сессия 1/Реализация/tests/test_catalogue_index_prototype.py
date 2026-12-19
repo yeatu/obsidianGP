@@ -414,7 +414,10 @@ def test_cursor_helpers_bound_token_length_before_base64_decode() -> None:
         encode_cursor(commit_sha, root_sha, 10 ** 600)
 
 
-def _build_deep_synthetic_tree(kind: str, depth: int) -> tuple[PersistentBPlusTree, list[str]]:
+def _build_deep_synthetic_tree(
+    kind: str,
+    depth: int,
+) -> tuple[PersistentBPlusTree, list[str]]:
     """Build a hash/count/range-consistent but deliberately unbalanced tree."""
     tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
     if kind == "ordered":
@@ -483,8 +486,10 @@ def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() 
         list(tree.iter_items())
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.reachable_node_hashes()
+    original_root = tree.root
     with pytest.raises(CatalogueIndexError, match="configured height limit"):
         tree.append(digest_for(depth + 1))
+    assert tree.root is original_root
 
     assert tree.root.count == depth + 1
     assert values[-1] == digest_for(depth)
