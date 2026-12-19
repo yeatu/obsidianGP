@@ -51,6 +51,8 @@ _MAX_RELATIONS = 5000
 _MAX_ALIASES = 100
 _MAX_QUALIFIERS = 32
 _MAX_QUALIFIER_INTEGER_DECIMAL_DIGITS = 512
+# 10**512 is below 2**1701; larger bit lengths cannot fit the decimal digit cap.
+_MAX_QUALIFIER_INTEGER_BIT_LENGTH = 1_701
 _MAX_REGISTRY_JSON_DEPTH = 64
 _MAX_REGISTRY_JSON_ITEMS = 50_000
 _MAX_REGISTRY_RECORD_BYTES = 512 * 1024
@@ -770,17 +772,20 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                 # Reject huge integer scalars before int.__int__ can allocate a
                 # builtin copy. 0.30103 safely overestimates log10(2).
                 bit_length = int.bit_length(item_value)
-                decimal_bound = (
-                    1 if bit_length == 0
-                    else (bit_length * 30103) // 100000 + 1
-                )
-                if int.__lt__(item_value, 0):
-                    decimal_bound += 1
-                if decimal_bound > _MAX_QUALIFIER_INTEGER_DECIMAL_DIGITS:
+                if bit_length > _MAX_QUALIFIER_INTEGER_BIT_LENGTH:
                     raise EntityRegistryValidationError(
                         "relation qualifier integer is outside the allowed bounds"
                     )
-                item_value = int.__int__(item_value)
+                # At most 1,701 bits can reach this point, so builtin decimal
+                # conversion is small and safe. Check the exact digit count at
+                # the boundary rather than rejecting valid 512-digit values.
+                normalized_integer = int.__int__(item_value)
+                decimal_text = int.__str__(normalized_integer)
+                if len(decimal_text.lstrip("-")) > _MAX_QUALIFIER_INTEGER_DECIMAL_DIGITS:
+                    raise EntityRegistryValidationError(
+                        "relation qualifier integer is outside the allowed bounds"
+                    )
+                item_value = normalized_integer
             elif isinstance(item_value, float):
                 item_value = float.__float__(item_value)
             copied[canonical_key] = item_value
