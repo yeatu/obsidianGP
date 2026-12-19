@@ -1615,15 +1615,3 @@ def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> No
             byte_size=1,
             parts=OversizedManifestParts(),
         )
-
-
-
-@pytest.mark.parametrize(
-    ("changes", "message"),
-    [
-        ({"namespace": "unknown"}, "metadata is malformed"),
-        ({"media_type": "   "}, "metadata is malformed"),
-        ({"byte_size": 999}, "do not equal the aggregate manifest size"),
-        ({"byte_size": 1}, "exceed the aggregate manifest size"),
-    ],
-)
