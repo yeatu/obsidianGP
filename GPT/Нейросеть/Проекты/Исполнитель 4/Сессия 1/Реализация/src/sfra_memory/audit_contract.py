@@ -823,10 +823,13 @@ def _snapshot_fixed_audit_mapping(
     label: str,
     allowed_key_sets: tuple[frozenset[str], ...],
     invalid_message: str,
+    non_mapping_message: str | None = None,
 ) -> dict[str, Any]:
     """Copy one small fixed-schema Mapping without trusting its len/items/get."""
     if not isinstance(value, Mapping):
-        raise AuditContractError(f"{label} must be a mapping")
+        raise AuditContractError(
+            non_mapping_message or f"{label} must be a mapping"
+        )
     allowed_keys: set[str] = set()
     for key_set in allowed_key_sets:
         allowed_keys.update(key_set)
@@ -896,6 +899,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         label="report",
         allowed_key_sets=(required_report_keys,),
         invalid_message="report fields do not match the strict v1 envelope",
+        non_mapping_message="report must be a mapping",
     )
     if type(report.get("format")) is not str or report.get("format") != AUDIT_REPORT_FORMAT:
         raise AuditContractError("report format is unsupported")
@@ -922,6 +926,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         label="report audit_profile",
         allowed_key_sets=(profile_keys, phase_profile_keys),
         invalid_message="report audit_profile does not match the strict v1 profile",
+        non_mapping_message="report audit_profile does not match the strict v1 profile",
     )
     if type(profile_payload.get("format")) is not str or profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
         raise AuditContractError("report audit_profile format is unsupported")
@@ -991,6 +996,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         label="report phase_coverage",
         allowed_key_sets=(coverage_keys,),
         invalid_message="report phase_coverage fields are invalid",
+        non_mapping_message="report phase_coverage fields are invalid",
     )
 
     def phase_list(value: object, label: str) -> tuple[str, ...]:
@@ -1055,6 +1061,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         label="report snapshot",
         allowed_key_sets=(snapshot_keys,),
         invalid_message="report snapshot fields do not match the strict v1 envelope",
+        non_mapping_message="report snapshot fields do not match the strict v1 envelope",
     )
     try:
         parsed_snapshot = AuditSnapshot(**snapshot)
