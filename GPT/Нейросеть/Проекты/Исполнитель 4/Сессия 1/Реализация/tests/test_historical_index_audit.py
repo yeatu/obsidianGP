@@ -1179,7 +1179,7 @@ def test_historical_tree_walk_rejects_excessive_depth_before_loading_child(
 
     with pytest.raises(
         HistoricalIndexAuditError,
-        match="historical B\+ traversal exceeded its configured tree-height limit",
+        match=r"historical B\+ traversal exceeded its configured tree-height limit",
     ):
         _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
 
@@ -1197,7 +1197,7 @@ def test_historical_tree_walk_rejects_nonuniform_leaf_depth(
 
     with pytest.raises(
         HistoricalIndexAuditError,
-        match="historical B\+ tree leaves are not at a uniform depth",
+        match=r"historical B\+ tree leaves are not at a uniform depth",
     ):
         _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
 
