@@ -244,6 +244,82 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
 
 
+def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
+    root = _make_root(tmp_path, ["one"])
+    expected_entry = root / "requests" / "one.json"
+    original_rglob = type(root).rglob
+
+    def failing_tree_scan(self, pattern):
+        if self == root and pattern == "*":
+            yield expected_entry
+            raise PermissionError("private filesystem path")
+        yield from original_rglob(self, pattern)
+
+    monkeypatch.setattr(type(root), "rglob", failing_tree_scan)
+    with pytest.raises(
+        InboxPlanError,
+        match="inbox tree could not be enumerated safely",
+    ) as exc:
+        build_inbox_plan(root)
+
+    assert "private filesystem path" not in str(exc.value)
+
+
+def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    original_bytes = path.read_bytes()
+    original_stat = path.stat()
+    mutated_bytes = original_bytes.replace(b'"good"', b'"evil"')
+    assert len(mutated_bytes) == len(original_bytes)
+
+    original_read = os.read
+    read_sizes: list[int] = []
+    mutated = False
+    same_inode = False
+
+    def mutate_after_first_read(descriptor, size):
+        nonlocal mutated, same_inode
+        read_sizes.append(size)
+        chunk = original_read(descriptor, size)
+        if chunk and not mutated:
+            mutated = True
+            path.write_bytes(mutated_bytes)
+            current = path.stat()
+            same_inode = (
+                current.st_dev == original_stat.st_dev
+                and current.st_ino == original_stat.st_ino
+            )
+            # Make the mtime difference observable even on filesystems with
+            # coarse timestamp resolution; the content size and inode remain
+            # unchanged by the in-place rewrite.
+            os.utime(
+                path,
+                ns=(current.st_atime_ns, current.st_mtime_ns + 2_000_000_000),
+            )
+        return chunk
+
+    monkeypatch.setattr(inbox_module.os, "read", mutate_after_first_read)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record changed during bounded read",
+    ):
+        build_inbox_plan(root)
+
+    assert mutated is True
+    assert same_inode is True
+    assert path.stat().st_size == len(original_bytes)
+    assert read_sizes
+    assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+
+
 def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
     tmp_path,
     monkeypatch,

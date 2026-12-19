@@ -48,7 +48,16 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _read_bounded_rejection_text(path: Path) -> str:
-    """Read one rejection record with a hard descriptor-level byte ceiling."""
+    """Read one rejection record with a hard byte ceiling and stable file identity."""
+    def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+        return (
+            value.st_dev,
+            value.st_ino,
+            value.st_mode,
+            value.st_size,
+            value.st_mtime_ns,
+            value.st_ctime_ns,
+        )
     if path.is_symlink() or not path.is_file():
         raise InboxPlanError("rejection record must be a regular file")
 
@@ -81,6 +90,14 @@ def _read_bounded_rejection_text(path: Path) -> str:
             or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
         ):
             raise InboxPlanError("rejection record must be a regular file")
+        if named.st_size <= 0 or named.st_size > _MAX_REJECTION_BYTES:
+            raise InboxPlanError(
+                "rejection record size is outside the configured limit"
+            )
+        if named.st_size != opened.st_size:
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            )
 
         raw = bytearray()
         while len(raw) <= _MAX_REJECTION_BYTES:
@@ -95,6 +112,28 @@ def _read_bounded_rejection_text(path: Path) -> str:
         if not raw or len(raw) > _MAX_REJECTION_BYTES:
             raise InboxPlanError(
                 "rejection record size is outside the configured limit"
+            )
+
+        # A writer may modify the same inode while this descriptor is being
+        # read. Recheck both the open descriptor and the current path before
+        # decoding; the planner must never accept a mixed-time rejection
+        # snapshot even when the replacement has the same byte length.
+        try:
+            opened_after = os.fstat(descriptor)
+            named_after = path.lstat()
+        except OSError:
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
+            ) from None
+        if (
+            not stat.S_ISREG(named_after.st_mode)
+            or stat.S_ISLNK(named_after.st_mode)
+            or metadata_signature(opened_after) != metadata_signature(opened)
+            or metadata_signature(named_after) != metadata_signature(opened)
+            or len(raw) != opened.st_size
+        ):
+            raise InboxPlanError(
+                "rejection record changed during bounded read"
             )
         try:
             return bytes(raw).decode("utf-8")
@@ -180,10 +219,23 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     rejection_paths: dict[str, Path] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
     tree_entries: list[Path] = []
-    for path in root.rglob("*"):
-        # The v1 layout has exactly two relative components at most:
-        # one allowlisted directory and one file. Reject deeper paths as soon
-        # as they are yielded, before recursively walking their descendants.
+    try:
+        tree_iterator = iter(root.rglob("*"))
+    except OSError:
+        raise InboxPlanError("inbox tree could not be enumerated safely") from None
+    while True:
+        try:
+            path = next(tree_iterator)
+        except StopIteration:
+            break
+        except OSError:
+            # Directory traversal is lazy. Normalize failures raised after
+            # earlier entries have already been observed; do not sort or
+            # publish a partial inbox plan.
+            raise InboxPlanError("inbox tree could not be enumerated safely") from None
+        # The v1 layout has at most one allowlisted directory and one file.
+        # Reject the first over-depth entry before retaining it or requesting
+        # the iterator's next item (which would descend further).
         if len(path.relative_to(root).parts) > 2:
             raise InboxPlanError(
                 "inbox tree exceeds the configured directory-depth limit of 2"
