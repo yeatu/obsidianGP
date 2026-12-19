@@ -1902,6 +1902,56 @@ def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
     assert len(port.calls) <= 3 + MAX_INDEX_TREE_HEIGHT + 2
 
 
+def test_pinned_reader_rejects_underfull_nonroot_internal_node_at_larger_fanout() -> None:
+    from sfra_memory.canonical import canonical_json_bytes
+    from sfra_memory.catalogue_index import (
+        PersistentBPlusTree,
+        PersistentCatalogueIndexReader,
+        catalogue_index_node_path,
+    )
+
+    values = [digest_for(number) for number in range(5)]
+    _valid_ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=2,
+        fanout=5,
+    )
+
+    ordered = PersistentBPlusTree(
+        "ordered",
+        leaf_capacity=2,
+        fanout=5,
+    )
+    leaves = [
+        ordered._store_leaf([(sequence, digest)])
+        for sequence, digest in enumerate(values)
+    ]
+    # Build a deliberately underfull child using the root allowance, then
+    # place it below a valid two-child root. A non-root node at fanout 5
+    # requires at least three children.
+    underfull_child = ordered._store_internal(leaves[:2], is_root=True)
+    full_child = ordered._store_internal(leaves[2:])
+    ordered.root = ordered._store_internal(
+        [underfull_child, full_child],
+        is_root=True,
+    )
+
+    root = json.loads(root_bytes)
+    root["ordered_root"] = ordered.root.as_json()
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    reader = PersistentCatalogueIndexReader(
+        InMemoryPinnedReadPort(files),
+        "c" * 40,
+        canonical_json_bytes(root),
+    )
+    with pytest.raises(CatalogueIndexError, match="index internal node fanout is invalid"):
+        reader.page(0, len(values))
+
+
 def test_pinned_reader_accepts_two_child_root_at_larger_fanout() -> None:
     from sfra_memory.catalogue_index import catalogue_index_node_path
 
