@@ -915,6 +915,161 @@ def test_audit_report_phase_inputs_are_bounded_and_builtin() -> None:
         )
 
 
+def test_audit_report_bounds_inner_metric_mappings_before_value_lookup() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.audit_contract import MAX_AUDIT_METRICS_PER_PHASE
+
+    class ExcessMetrics(Mapping):
+        def __init__(self) -> None:
+            self.reads = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            for index in range(MAX_AUDIT_METRICS_PER_PHASE + 10):
+                self.reads += 1
+                yield f"metric_{index}"
+
+        def __len__(self):
+            raise AssertionError("caller metric Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            raise AssertionError("metric values must not be read after overflow is proven")
+
+        def items(self):
+            raise AssertionError("caller metric Mapping.items must not be trusted")
+
+    metrics = ExcessMetrics()
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts.events exceeds the configured item-count limit",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": metrics},
+        )
+    assert metrics.reads == MAX_AUDIT_METRICS_PER_PHASE + 1
+    assert metrics.lookups == 0
+
+
+def test_audit_report_snapshots_outer_and_inner_custom_mappings_without_get_or_items() -> None:
+    from collections.abc import Mapping
+
+    profile = AuditProfile()
+    counts = {"events": {"records": 3, "pages": 2}}
+
+    class MetricMapping(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records", "pages"))
+
+        def __len__(self):
+            raise AssertionError("metric Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return counts["events"][key]
+
+        def items(self):
+            raise AssertionError("metric Mapping.items must not be called")
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("metric Mapping.get must not be called")
+
+    metric_mapping = MetricMapping()
+
+    class PhaseCounts(Mapping):
+        def __init__(self):
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("events",))
+
+        def __len__(self):
+            raise AssertionError("outer phase_counts.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups += 1
+            return metric_mapping
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("outer phase_counts.get must not be called")
+
+        def items(self):
+            raise AssertionError("outer phase_counts.items must not be called")
+
+    outer = PhaseCounts()
+    report = build_audit_report(
+        profile,
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts=outer,
+    )
+
+    assert report["phase_counters"]["events"] == counts["events"]
+    assert outer.lookups == 2  # initial snapshot plus identity revalidation
+    assert metric_mapping.lookups == 4  # values read once, then revalidated
+
+
+def test_audit_report_rejects_counter_values_outside_the_bounded_integer_range() -> None:
+    with pytest.raises(
+        AuditContractError,
+        match="exceeds the configured integer bit limit",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": {"records": 1 << 64}},
+        )
+
+    report = build_audit_report(
+        AuditProfile(),
+        make_snapshot(),
+        completed_phases=("events",),
+        phase_counts={"events": {"records": (1 << 64) - 1}},
+    )
+    assert report["phase_counters"]["events"]["records"] == (1 << 64) - 1
+
+
+def test_audit_report_rejects_custom_metric_mapping_mutation_during_snapshot() -> None:
+    from collections.abc import Mapping
+
+    class MutatingMetrics(Mapping):
+        def __init__(self):
+            self.value = 1
+            self.lookups = 0
+
+        def __iter__(self):
+            return iter(("records",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            self.lookups += 1
+            if self.lookups == 2:
+                self.value = 2
+            return self.value
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts.events changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events",),
+            phase_counts={"events": MutatingMetrics()},
+        )
+
+
 def test_audit_report_rejects_hostile_mapping_keys_and_list_subclasses() -> None:
     from collections.abc import Mapping
 

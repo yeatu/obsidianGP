@@ -71,6 +71,8 @@ MAX_AUDIT_ITEMS_PER_INVOCATION = (
 )
 MAX_AUDIT_TREE_ENTRIES = 250_000
 MAX_AUDIT_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_AUDIT_METRICS_PER_PHASE = 128
+MAX_AUDIT_COUNTER_BITS = 64
 MAX_AUDIT_EVENT_PAGES_PER_INVOCATION = 100_000
 MAX_AUDIT_EVENT_WORK_PAGES_PER_INVOCATION = 100_000
 _EVENT_LEDGER_AUDITOR_CONTRACT = "sfra.memory.event-ledger-stream-audit.v1"
@@ -392,6 +394,245 @@ def _validate_profile_snapshot_binding(
             )
 
 
+def _bounded_mapping_keys(
+    value: Mapping[str, Any],
+    *,
+    label: str,
+    maximum_items: int,
+    key_validator,
+) -> list[str]:
+    """Collect a bounded Mapping key inventory without trusting caller len/items."""
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    if isinstance(value, dict):
+        expected_size = dict.__len__(value)
+        if expected_size > maximum_items:
+            raise AuditContractError(
+                f"{label} exceeds the configured item-count limit"
+            )
+        try:
+            for key, _item in dict.items(value):
+                key_validator(key)
+                if key in seen:
+                    raise AuditContractError(f"{label} contains duplicate keys")
+                seen.add(key)
+                keys.append(key)
+        except AuditContractError:
+            raise
+        except Exception:
+            raise AuditContractError(
+                f"{label} could not be enumerated safely"
+            ) from None
+        if dict.__len__(value) != expected_size or len(keys) != expected_size:
+            raise AuditContractError(f"{label} changed during snapshot")
+        return keys
+
+    try:
+        iterator = iter(value)
+        for index in range(maximum_items + 1):
+            try:
+                key = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise AuditContractError(
+                    f"{label} could not be enumerated safely"
+                ) from None
+            if index >= maximum_items:
+                raise AuditContractError(
+                    f"{label} exceeds the configured item-count limit"
+                )
+            key_validator(key)
+            if key in seen:
+                raise AuditContractError(f"{label} contains duplicate keys")
+            seen.add(key)
+            keys.append(key)
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            f"{label} could not be enumerated safely"
+        ) from None
+    return keys
+
+
+def _validate_audit_metric_key(key: object, *, label: str) -> None:
+    if type(key) is not str or not _METRIC_RE.fullmatch(key):
+        raise AuditContractError(f"{label} contains an invalid metric name")
+
+
+def _validate_audit_counter(value: object, *, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise AuditContractError(f"{label} must be a non-negative integer")
+    if int.bit_length(value) > MAX_AUDIT_COUNTER_BITS:
+        raise AuditContractError(
+            f"{label} exceeds the configured integer bit limit"
+        )
+    return value
+
+
+def _snapshot_phase_metric_mapping(
+    raw_counts: object,
+    *,
+    phase: str,
+) -> dict[str, int]:
+    label = f"phase_counts.{phase}"
+    if not isinstance(raw_counts, Mapping):
+        raise AuditContractError(f"{label} must be a mapping")
+
+    def validate_key(key: object) -> None:
+        _validate_audit_metric_key(key, label=label)
+
+    if isinstance(raw_counts, dict):
+        expected_size = dict.__len__(raw_counts)
+        if expected_size > MAX_AUDIT_METRICS_PER_PHASE:
+            raise AuditContractError(
+                f"{label} exceeds the configured metric-count limit"
+            )
+        metrics: dict[str, int] = {}
+        original_values: dict[str, int] = {}
+        try:
+            for metric, count in dict.items(raw_counts):
+                validate_key(metric)
+                normalized_count = _validate_audit_counter(
+                    count,
+                    label=f"{label}.{metric}",
+                )
+                metrics[metric] = normalized_count
+                original_values[metric] = count
+        except AuditContractError:
+            raise
+        except Exception:
+            raise AuditContractError(f"{label} could not be snapshotted safely") from None
+        if dict.__len__(raw_counts) != expected_size or len(metrics) != expected_size:
+            raise AuditContractError(f"{label} changed during snapshot")
+        for metric, original in original_values.items():
+            try:
+                current = dict.__getitem__(raw_counts, metric)
+            except Exception:
+                raise AuditContractError(f"{label} changed during snapshot") from None
+            if type(current) is not int or current != original:
+                raise AuditContractError(f"{label} changed during snapshot")
+        return metrics
+
+    keys = _bounded_mapping_keys(
+        raw_counts,
+        label=label,
+        maximum_items=MAX_AUDIT_METRICS_PER_PHASE,
+        key_validator=validate_key,
+    )
+    metrics = {}
+    try:
+        for metric in keys:
+            count = raw_counts[metric]
+            metrics[metric] = _validate_audit_counter(
+                count,
+                label=f"{label}.{metric}",
+            )
+        final_keys = _bounded_mapping_keys(
+            raw_counts,
+            label=label,
+            maximum_items=MAX_AUDIT_METRICS_PER_PHASE,
+            key_validator=validate_key,
+        )
+        if final_keys != keys:
+            raise AuditContractError(f"{label} changed during snapshot")
+        for metric, original in metrics.items():
+            current = raw_counts[metric]
+            if type(current) is not int or current != original:
+                raise AuditContractError(f"{label} changed during snapshot")
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(f"{label} could not be snapshotted safely") from None
+    return metrics
+
+
+def _snapshot_audit_phase_counts(
+    phase_counts: Mapping[str, Mapping[str, int]],
+    *,
+    completed: tuple[str, ...],
+) -> dict[str, dict[str, int]]:
+    allowed_phases = set(completed)
+
+    def validate_phase_key(key: object) -> None:
+        if type(key) is not str:
+            raise AuditContractError(
+                "phase_counts contains a non-string phase key"
+            )
+        if key not in allowed_phases:
+            raise AuditContractError(
+                "phase_counts may contain completed phases only"
+            )
+
+    if isinstance(phase_counts, dict):
+        expected_size = dict.__len__(phase_counts)
+        if expected_size > len(completed):
+            raise AuditContractError(
+                "phase_counts exceeds the completed phase count"
+            )
+        raw_by_phase: dict[str, object] = {}
+        try:
+            for phase, raw_counts in dict.items(phase_counts):
+                validate_phase_key(phase)
+                raw_by_phase[phase] = raw_counts
+        except AuditContractError:
+            raise
+        except Exception:
+            raise AuditContractError(
+                "phase_counts could not be enumerated safely"
+            ) from None
+        if dict.__len__(phase_counts) != expected_size or len(raw_by_phase) != expected_size:
+            raise AuditContractError("phase_counts changed during snapshot")
+    else:
+        keys = _bounded_mapping_keys(
+            phase_counts,
+            label="phase_counts",
+            maximum_items=len(completed),
+            key_validator=validate_phase_key,
+        )
+        raw_by_phase = {}
+        try:
+            for phase in keys:
+                raw_by_phase[phase] = phase_counts[phase]
+            final_keys = _bounded_mapping_keys(
+                phase_counts,
+                label="phase_counts",
+                maximum_items=len(completed),
+                key_validator=validate_phase_key,
+            )
+            if final_keys != keys:
+                raise AuditContractError("phase_counts changed during snapshot")
+            for phase, original in raw_by_phase.items():
+                if phase_counts[phase] is not original:
+                    raise AuditContractError("phase_counts changed during snapshot")
+        except AuditContractError:
+            raise
+        except Exception:
+            raise AuditContractError(
+                "phase_counts could not be snapshotted safely"
+            ) from None
+
+    normalized: dict[str, dict[str, int]] = {}
+    for phase, raw_counts in raw_by_phase.items():
+        normalized[phase] = _snapshot_phase_metric_mapping(
+            raw_counts,
+            phase=phase,
+        )
+
+    if isinstance(phase_counts, dict):
+        for phase, original in raw_by_phase.items():
+            try:
+                current = dict.__getitem__(phase_counts, phase)
+            except Exception:
+                raise AuditContractError("phase_counts changed during snapshot") from None
+            if current is not original:
+                raise AuditContractError("phase_counts changed during snapshot")
+
+    return normalized
+
+
 def build_audit_report(
     profile: AuditProfile,
     snapshot: AuditSnapshot,
@@ -455,49 +696,10 @@ def build_audit_report(
         phase_counts = {}
     if not isinstance(phase_counts, Mapping):
         raise AuditContractError("phase_counts must be a mapping")
-    phase_count_keys = 0
-    try:
-        iterator = iter(phase_counts)
-        while True:
-            try:
-                phase = next(iterator)
-            except StopIteration:
-                break
-            phase_count_keys += 1
-            if phase_count_keys > len(completed):
-                raise AuditContractError(
-                    "phase_counts exceeds the completed phase count"
-                )
-            if type(phase) is not str:
-                raise AuditContractError(
-                    "phase_counts contains a non-string phase key"
-                )
-            if phase not in completed:
-                raise AuditContractError(
-                    "phase_counts may contain completed phases only"
-                )
-    except AuditContractError:
-        raise
-    except Exception:
-        raise AuditContractError(
-            "phase_counts could not be enumerated safely"
-        ) from None
-
-    normalized_counts: dict[str, dict[str, int]] = {}
-    for phase in completed:
-        raw_counts = phase_counts.get(phase, {})
-        if not isinstance(raw_counts, Mapping):
-            raise AuditContractError(f"phase_counts.{phase} must be a mapping")
-        metrics: dict[str, int] = {}
-        for metric, count in raw_counts.items():
-            if type(metric) is not str or not _METRIC_RE.fullmatch(metric):
-                raise AuditContractError(f"phase_counts.{phase} contains an invalid metric name")
-            if type(count) is not int or count < 0:
-                raise AuditContractError(
-                    f"phase_counts.{phase}.{metric} must be a non-negative integer"
-                )
-            metrics[metric] = count
-        normalized_counts[phase] = metrics
+    normalized_counts = _snapshot_audit_phase_counts(
+        phase_counts,
+        completed=completed,
+    )
 
     required = list(profile.required_phases)
     completed_list = list(completed)
