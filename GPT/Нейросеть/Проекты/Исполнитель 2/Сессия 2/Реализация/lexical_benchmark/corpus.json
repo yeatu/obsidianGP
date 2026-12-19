@@ -1,6 +1,6 @@
 {
-  "benchmark_version": "1.3.0",
-  "description": "Synthetic-only, deterministic Russian lexical search corpus. No Vault excerpts, private document names or real source paths. Version 1.3.0 gates the project task/status intent channel using open-question cue phrases and explicit negative controls.",
+  "benchmark_version": "1.4.0",
+  "description": "Synthetic-only, deterministic Russian lexical search corpus. Version 1.4.0 strengthens the gated project task/status intent case with a completed task that shares the query vocabulary.",
   "documents": [
     {
       "node_id": "bench_morph_target",
@@ -213,9 +213,9 @@
       "source_path": "synthetic/open-questions/completed.md",
       "node_type": "section",
       "heading_path": [
-        "Завершённые дела"
+        "Завершённые работы"
       ],
-      "raw_text": "Работа выполнена, решение принято, проект завершён."
+      "raw_text": "Задача выполнена, результат утверждён, текущий статус: завершено."
     },
     {
       "node_id": "bench_open_task_generic_need_decoy",
@@ -388,7 +388,7 @@
       ],
       "k": 10,
       "gate": true,
-      "notes": "Synthetic-only gated retrieval contract for broad project task/status intent. Retrieve notes with explicit unresolved-design cues; do not promote completed items, ordinary instructions or negated requirements. The index must not invent workflow status, assignee or due date fields.",
+      "notes": "Gated synthetic-only query for broad project task/status intent. Retrieve notes with explicit unresolved-design cues; exclude a completed task that shares the query vocabulary, ordinary instructions and negated requirements. The index must not invent workflow status, assignee or due date fields.",
       "forbidden_node_ids": [
         "bench_open_task_completed_decoy",
         "bench_open_task_generic_need_decoy",
