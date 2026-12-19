@@ -29,10 +29,18 @@ _RFC3339_DATETIME_RE = re.compile(
 )
 
 
+_MAX_FACET_DATETIME_CHARS = 512
+
+
 def _parse_facet_datetime(value: Any, label: str) -> datetime:
-    """Parse one RFC3339 instant and normalize it to UTC."""
+    """Parse one bounded RFC3339 instant and normalize it to UTC."""
     if not isinstance(value, str):
         raise FacetValidationError(f"{label} must be a timezone-aware RFC3339 date-time")
+    # Bound the caller-owned string before a builtin copy or regex scan.
+    if str.__len__(value) > _MAX_FACET_DATETIME_CHARS:
+        raise FacetValidationError(
+            f"{label} must be a timezone-aware RFC3339 date-time within the configured length limit"
+        )
     # Treat a caller-owned str subclass as untrusted. All parsing, slicing and
     # suffix handling below must operate on an exact builtin string, never on
     # an override of __getitem__, endswith, replace or __str__.
