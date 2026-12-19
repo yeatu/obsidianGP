@@ -846,6 +846,10 @@ class PersistentBPlusTree:
         level = leaves
         tree_height = 0
         while len(level) > 1:
+            if tree_height >= MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueIndexError(
+                    "index tree exceeds the configured height limit"
+                )
             next_level: list[NodeRef] = []
             group_count = (len(level) + fanout - 1) // fanout
             base_size, remainder = divmod(len(level), group_count)
