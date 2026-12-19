@@ -90,10 +90,14 @@ def parse_payload_chunk_manifest(
     Mixed v2 flat/sharded parts are accepted because each path is independently
     re-derived from its namespace, digest and declared scheme.
     """
-    if not isinstance(namespace, str) or namespace not in PAYLOAD_CHUNK_NAMESPACES:
+    if type(namespace) is not str or namespace not in PAYLOAD_CHUNK_NAMESPACES:
         raise PayloadChunkManifestError("payload manifest namespace is unsupported")
     if not isinstance(manifest, Mapping):
         raise PayloadChunkManifestError("payload manifest must be a mapping")
+    if any(type(key) is not str for key in manifest.keys()):
+        raise PayloadChunkManifestError("payload manifest field names must be built-in strings")
+    if expected_media_type is not None and type(expected_media_type) is not str:
+        raise PayloadChunkManifestError("expected payload media type must be a built-in string")
     if (
         type(max_total_bytes) is not int
         or max_total_bytes < 1
@@ -113,7 +117,8 @@ def parse_payload_chunk_manifest(
     has_version_marker = "format" in manifest or "schema_version" in manifest
     if has_version_marker:
         if (
-            manifest.get("format") != PAYLOAD_CHUNK_MANIFEST_V2_FORMAT
+            type(manifest.get("format")) is not str
+            or manifest.get("format") != PAYLOAD_CHUNK_MANIFEST_V2_FORMAT
             or type(manifest.get("schema_version")) is not int
             or manifest.get("schema_version") != 2
         ):
@@ -134,10 +139,10 @@ def parse_payload_chunk_manifest(
     total_size = manifest.get("byte_size")
     parts = manifest.get("parts")
     if (
-        not isinstance(media_type, str)
+        type(media_type) is not str
         or not media_type.strip()
         or (expected_media_type is not None and media_type != expected_media_type)
-        or not isinstance(total_digest, str)
+        or type(total_digest) is not str
         or _SHA256_REF_RE.fullmatch(total_digest) is None
         or type(total_size) is not int
         or not 1 <= total_size <= max_total_bytes
@@ -153,7 +158,9 @@ def parse_payload_chunk_manifest(
     observed_total = 0
 
     for part in parts:
-        if not isinstance(part, Mapping) or set(part.keys()) != expected_part_fields:
+        if not isinstance(part, Mapping):
+            raise PayloadChunkManifestError("payload chunk part contains missing or unknown fields")
+        if any(type(key) is not str for key in part.keys()) or set(part.keys()) != expected_part_fields:
             raise PayloadChunkManifestError("payload chunk part contains missing or unknown fields")
         digest = part.get("sha256")
         path = part.get("path")
@@ -161,14 +168,14 @@ def parse_payload_chunk_manifest(
         path_scheme = FLAT_SHA256_V1 if version == 1 else part.get("path_scheme")
 
         if (
-            not isinstance(digest, str)
+            type(digest) is not str
             or _SHA256_REF_RE.fullmatch(digest) is None
-            or not isinstance(path, str)
+            or type(path) is not str
             or type(byte_size) is not int
             or not 1 <= byte_size <= max_part_bytes
         ):
             raise PayloadChunkManifestError("payload chunk part digest, path or byte size is invalid")
-        if not isinstance(path_scheme, str) or path_scheme not in _SUPPORTED_PATH_SCHEMES:
+        if type(path_scheme) is not str or path_scheme not in _SUPPORTED_PATH_SCHEMES:
             raise PayloadChunkManifestError("payload chunk part path scheme is unknown")
 
         try:
@@ -241,7 +248,7 @@ def verify_payload_chunk_manifest(
         or manifest.version not in {1, 2}
         or type(manifest.byte_size) is not int
         or not 1 <= manifest.byte_size <= MAX_PAYLOAD_MANIFEST_BYTES
-        or not isinstance(manifest.sha256, str)
+        or type(manifest.sha256) is not str
         or _SHA256_REF_RE.fullmatch(manifest.sha256) is None
         or not isinstance(manifest.parts, tuple)
         or not manifest.parts
@@ -255,9 +262,9 @@ def verify_payload_chunk_manifest(
     # preserves all parser guarantees while keeping only the original parts
     # tuple plus the duplicate-detection sets alive during verification.
     if (
-        not isinstance(manifest.namespace, str)
+        type(manifest.namespace) is not str
         or manifest.namespace not in PAYLOAD_CHUNK_NAMESPACES
-        or not isinstance(manifest.media_type, str)
+        or type(manifest.media_type) is not str
         or not manifest.media_type.strip()
     ):
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
@@ -269,12 +276,12 @@ def verify_payload_chunk_manifest(
         if not isinstance(part, PayloadChunkManifestPart):
             raise PayloadChunkManifestError("parsed payload manifest contains an invalid part record")
         if (
-            not isinstance(part.sha256, str)
+            type(part.sha256) is not str
             or _SHA256_REF_RE.fullmatch(part.sha256) is None
-            or not isinstance(part.path, str)
+            or type(part.path) is not str
             or type(part.byte_size) is not int
             or not 1 <= part.byte_size <= MAX_BLOB_BYTES
-            or not isinstance(part.path_scheme, str)
+            or type(part.path_scheme) is not str
         ):
             raise PayloadChunkManifestError("parsed payload manifest part metadata is malformed")
         if manifest.version == 1 and part.path_scheme != FLAT_SHA256_V1:
@@ -347,6 +354,12 @@ def build_payload_chunk_manifest_v2(
     expected_media_type: str | None = None,
 ) -> dict[str, Any]:
     """Build a v2 JSON mapping and validate it before returning."""
+    if type(namespace) is not str:
+        raise PayloadChunkManifestError("payload manifest namespace must be a built-in string")
+    if type(media_type) is not str or type(sha256) is not str:
+        raise PayloadChunkManifestError("payload manifest media type and digest must be built-in strings")
+    if expected_media_type is not None and type(expected_media_type) is not str:
+        raise PayloadChunkManifestError("expected payload media type must be a built-in string")
     if (
         not isinstance(parts, Sequence)
         or isinstance(parts, (str, bytes))
