@@ -112,6 +112,68 @@ def test_entity_revision_chains_and_relation_endpoints_are_audited_with_compact_
     assert all(not hasattr(item, "body") for item in audit._relations)
 
 
+@pytest.mark.parametrize("record_kind", ["entity", "relation"])
+def test_stream_auditor_snapshots_hostile_record_mappings_before_retaining_metadata(
+    record_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller key hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller key equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller key inequality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileKey(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    first = entity_record("stream-hostile-first", "Synthetic First")
+    second = entity_record("stream-hostile-second", "Synthetic Second")
+    if record_kind == "entity":
+        supplied = first
+        expected_id = first["record_id"]
+    else:
+        supplied = relation_record(
+            first["body"]["entity"]["entity_id"],
+            second["body"]["entity"]["entity_id"],
+        )
+        expected_id = supplied["record_id"]
+
+    body = dict(supplied["body"])
+    hostile_body = HostileMapping(body)
+    hostile_record = HostileMapping({**supplied, "body": hostile_body})
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(hostile_record)
+
+    assert all(type(key) is str for key in hostile_record.lookups)
+    assert all(type(key) is str for key in hostile_body.lookups)
+    if record_kind == "entity":
+        assert audit.entity_revision_count == 1
+        assert audit._entities[0].record_id == expected_id
+    else:
+        assert audit.relation_revision_count == 1
+        assert audit._relations[0].record_id == expected_id
+
+
 def test_entity_revision_requires_one_complete_linear_history():
     root = entity_record("person-1", "Root")
     child = entity_record("person-1", "Child", supersedes=root["record_id"])
