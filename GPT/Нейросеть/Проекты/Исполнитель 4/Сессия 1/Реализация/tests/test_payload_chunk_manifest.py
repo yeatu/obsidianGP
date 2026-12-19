@@ -1014,4 +1014,116 @@ def test_payload_manifest_rejects_parts_list_mutation_from_custom_part_callback(
     ):
         parse_payload_chunk_manifest(raw, namespace="interactions")
 
+def test_payload_manifest_rejects_duplicate_keys_from_custom_mapping() -> None:
+    from collections.abc import Mapping
+
+    class DuplicateKeyMapping(Mapping):
+        def __iter__(self):
+            yield "media_type"
+            yield "media_type"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("duplicate keys must fail before value lookup")
+
+    raw = v1_manifest()
+    raw["parts"] = [raw["parts"][0]]
+    raw["sha256"] = digest("ff")
+    raw["byte_size"] = 7
+    # A custom Mapping cannot expose duplicate keys through an ordinary dict,
+    # but it can yield duplicates from its public iteration protocol.
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload manifest contains missing or unknown fields",
+    ):
+        parse_payload_chunk_manifest(
+            DuplicateKeyMapping(),
+            namespace="interactions",
+        )
+
+
+def test_payload_manifest_builder_snapshots_custom_part_sequence_once() -> None:
+    from collections.abc import Sequence
+
+    part = v2_part("artifacts", digest("12"), 5, SHA256_PREFIX_2_V1)
+
+    class SinglePassParts(Sequence):
+        def __init__(self) -> None:
+            self.iterations = 0
+            self.yields = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            self.yields += 1
+            yield part
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = SinglePassParts()
+    built = build_payload_chunk_manifest_v2(
+        namespace="artifacts",
+        media_type="application/octet-stream",
+        sha256=digest("ee"),
+        byte_size=5,
+        parts=parts,
+    )
+
+    assert built["parts"] == [{
+        "path": part.path,
+        "sha256": part.sha256,
+        "byte_size": part.byte_size,
+        "path_scheme": part.path_scheme,
+    }]
+    assert parts.iterations == 1
+    assert parts.yields == 1
+
+
+def test_payload_manifest_builder_bounds_custom_part_sequence_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+
+    monkeypatch.setattr(
+        payload_chunk_manifest_module,
+        "MAX_PAYLOAD_MANIFEST_PARTS",
+        2,
+    )
+
+    class UnboundedParts(Sequence):
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __iter__(self):
+            for _ in range(10):
+                self.reads += 1
+                yield object()
+
+        def __len__(self):
+            raise AssertionError("caller Sequence.__len__ must not be trusted")
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence.__getitem__ must not be used")
+
+    parts = UnboundedParts()
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="maximum part-count bound",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=5,
+            parts=parts,
+        )
+
+    assert parts.reads == 3
+
+
 
