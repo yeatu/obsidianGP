@@ -817,11 +817,70 @@ def _snapshot_report_phase_counters(
     return normalized
 
 
+def _snapshot_fixed_audit_mapping(
+    value: object,
+    *,
+    label: str,
+    allowed_key_sets: tuple[frozenset[str], ...],
+    invalid_message: str,
+) -> dict[str, Any]:
+    """Copy one small fixed-schema Mapping without trusting its len/items/get."""
+    if not isinstance(value, Mapping):
+        raise AuditContractError(f"{label} must be a mapping")
+    allowed_keys: set[str] = set()
+    for key_set in allowed_key_sets:
+        allowed_keys.update(key_set)
+    maximum_items = max(len(key_set) for key_set in allowed_key_sets)
+
+    def validate_key(key: object) -> None:
+        if type(key) is not str or key not in allowed_keys:
+            raise AuditContractError(invalid_message)
+
+    keys = _bounded_mapping_keys(
+        value,
+        label=label,
+        maximum_items=maximum_items,
+        key_validator=validate_key,
+    )
+    if frozenset(keys) not in allowed_key_sets:
+        raise AuditContractError(invalid_message)
+
+    snapshot: dict[str, Any] = {}
+    try:
+        for key in keys:
+            snapshot[key] = (
+                dict.__getitem__(value, key)
+                if isinstance(value, dict)
+                else value[key]
+            )
+        final_keys = _bounded_mapping_keys(
+            value,
+            label=label,
+            maximum_items=maximum_items,
+            key_validator=validate_key,
+        )
+        if final_keys != keys:
+            raise AuditContractError(f"{label} changed during snapshot")
+        for key, original in snapshot.items():
+            current = (
+                dict.__getitem__(value, key)
+                if isinstance(value, dict)
+                else value[key]
+            )
+            if current is not original:
+                raise AuditContractError(f"{label} changed during snapshot")
+    except AuditContractError:
+        raise
+    except Exception:
+        raise AuditContractError(
+            f"{label} could not be snapshotted safely"
+        ) from None
+    return snapshot
+
+
 def validate_audit_report(report: Mapping[str, Any]) -> None:
     """Reject incomplete, inconsistent, or extended report envelopes."""
-    if not isinstance(report, Mapping):
-        raise AuditContractError("report must be a mapping")
-    required_report_keys = {
+    required_report_keys = frozenset({
         "audit_profile",
         "auditor_contract",
         "audit_profile_sha256",
@@ -831,16 +890,19 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "phase_coverage",
         "schema_version",
         "snapshot",
-    }
-    if set(report) != required_report_keys:
-        raise AuditContractError("report fields do not match the strict v1 envelope")
+    })
+    report = _snapshot_fixed_audit_mapping(
+        report,
+        label="report",
+        allowed_key_sets=(required_report_keys,),
+        invalid_message="report fields do not match the strict v1 envelope",
+    )
     if type(report.get("format")) is not str or report.get("format") != AUDIT_REPORT_FORMAT:
         raise AuditContractError("report format is unsupported")
     if type(report.get("schema_version")) is not int or report["schema_version"] != 1:
         raise AuditContractError("report schema_version is unsupported")
     _require_identifier(report.get("auditor_contract"), "auditor_contract")
-    profile_payload = report.get("audit_profile")
-    profile_keys = {
+    profile_keys = frozenset({
         "auditor_contract",
         "format",
         "max_event_pages_per_invocation",
@@ -853,13 +915,14 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "required_phases",
         "schema_version",
         "supported_phases",
-    }
+    })
     phase_profile_keys = profile_keys | {"max_phase_items_per_invocation"}
-    if not isinstance(profile_payload, Mapping) or set(profile_payload) not in (
-        profile_keys,
-        phase_profile_keys,
-    ):
-        raise AuditContractError("report audit_profile does not match the strict v1 profile")
+    profile_payload = _snapshot_fixed_audit_mapping(
+        report.get("audit_profile"),
+        label="report audit_profile",
+        allowed_key_sets=(profile_keys, phase_profile_keys),
+        invalid_message="report audit_profile does not match the strict v1 profile",
+    )
     if type(profile_payload.get("format")) is not str or profile_payload.get("format") != AUDIT_PROFILE_FORMAT:
         raise AuditContractError("report audit_profile format is unsupported")
     if (
@@ -870,16 +933,30 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     supported_phases = profile_payload.get("supported_phases")
     if (
         type(supported_phases) is not list
-        or any(type(phase) is not str for phase in supported_phases)
-        or supported_phases != list(SUPPORTED_AUDIT_PHASES)
+        or list.__len__(supported_phases) != len(SUPPORTED_AUDIT_PHASES)
+        or any(
+            type(list.__getitem__(supported_phases, index)) is not str
+            for index in range(len(SUPPORTED_AUDIT_PHASES))
+        )
+        or tuple(
+            list.__getitem__(supported_phases, index)
+            for index in range(len(SUPPORTED_AUDIT_PHASES))
+        ) != SUPPORTED_AUDIT_PHASES
     ):
         raise AuditContractError("report audit_profile supported_phases are unsupported")
     profile_phases = profile_payload.get("required_phases")
-    if type(profile_phases) is not list:
+    if (
+        type(profile_phases) is not list
+        or list.__len__(profile_phases) > len(SUPPORTED_AUDIT_PHASES)
+    ):
         raise AuditContractError("report audit_profile required_phases must be an array")
+    profile_phase_values = tuple(
+        list.__getitem__(profile_phases, index)
+        for index in range(list.__len__(profile_phases))
+    )
     try:
         report_profile = AuditProfile(
-            required_phases=tuple(profile_phases),
+            required_phases=profile_phase_values,
             page_size=profile_payload["page_size"],
             max_items_per_invocation=profile_payload["max_items_per_invocation"],
             max_tree_entries=profile_payload["max_tree_entries"],
@@ -908,15 +985,24 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
     ) not in {"partial", "complete"}:
         raise AuditContractError("report completion_status is invalid")
 
-    coverage = report.get("phase_coverage")
-    coverage_keys = {"completed", "incomplete", "not_requested", "required"}
-    if not isinstance(coverage, Mapping) or set(coverage) != coverage_keys:
-        raise AuditContractError("report phase_coverage fields are invalid")
+    coverage_keys = frozenset({"completed", "incomplete", "not_requested", "required"})
+    coverage = _snapshot_fixed_audit_mapping(
+        report.get("phase_coverage"),
+        label="report phase_coverage",
+        allowed_key_sets=(coverage_keys,),
+        invalid_message="report phase_coverage fields are invalid",
+    )
 
     def phase_list(value: object, label: str) -> tuple[str, ...]:
-        if type(value) is not list:
+        if (
+            type(value) is not list
+            or list.__len__(value) > len(SUPPORTED_AUDIT_PHASES)
+        ):
             raise AuditContractError(f"report phase_coverage.{label} must be an array")
-        phases = tuple(value)
+        phases = tuple(
+            list.__getitem__(value, index)
+            for index in range(list.__len__(value))
+        )
         if any(type(phase) is not str for phase in phases):
             raise AuditContractError(f"report phase_coverage.{label} contains a non-string")
         if len(set(phases)) != len(phases):
@@ -954,8 +1040,7 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         completed=completed,
     )
 
-    snapshot = report.get("snapshot")
-    snapshot_keys = {
+    snapshot_keys = frozenset({
         "catalogue_descriptor_sha256",
         "catalogue_family_root_sha256",
         "event_head_sha256",
@@ -964,11 +1049,15 @@ def validate_audit_report(report: Mapping[str, Any]) -> None:
         "facet_assignment_lineage_root_sha256",
         "memory_commit_sha",
         "repository",
-    }
-    if not isinstance(snapshot, Mapping) or set(snapshot) != snapshot_keys:
-        raise AuditContractError("report snapshot fields do not match the strict v1 envelope")
+    })
+    snapshot = _snapshot_fixed_audit_mapping(
+        report.get("snapshot"),
+        label="report snapshot",
+        allowed_key_sets=(snapshot_keys,),
+        invalid_message="report snapshot fields do not match the strict v1 envelope",
+    )
     try:
-        parsed_snapshot = AuditSnapshot(**dict(snapshot))
+        parsed_snapshot = AuditSnapshot(**snapshot)
     except TypeError as exc:
         raise AuditContractError("report snapshot fields are malformed") from exc
     _validate_profile_snapshot_binding(report_profile, parsed_snapshot)
