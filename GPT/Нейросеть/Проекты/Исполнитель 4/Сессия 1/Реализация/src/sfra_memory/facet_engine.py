@@ -2005,6 +2005,7 @@ def _snapshot_facet_query_taxonomy_identity(
         except Exception:
             raise ValueError("taxonomy mapping could not be enumerated safely") from None
         seen: set[str] = set()
+        observed_keys: list[str] = []
         found: set[str] = set()
         count = 0
         while True:
@@ -2023,6 +2024,7 @@ def _snapshot_facet_query_taxonomy_identity(
             if not canonical_key or canonical_key in seen:
                 raise ValueError("taxonomy contains duplicate canonical mapping keys")
             seen.add(canonical_key)
+            observed_keys.append(canonical_key)
             if canonical_key in {"taxonomy_id", "version"}:
                 found.add(canonical_key)
 
@@ -2045,6 +2047,49 @@ def _snapshot_facet_query_taxonomy_identity(
         raise ValueError("taxonomy_id must be a non-empty string")
     if type(version) is not int or version < 1:
         raise ValueError("taxonomy version must be a positive integer")
+
+    if not isinstance(taxonomy, dict):
+        # The two scalar reads above are caller-controlled Mapping callbacks.
+        # Revalidate the bounded key inventory and both selected values after
+        # those callbacks so a version lookup cannot silently replace the ID
+        # that was read earlier in the same identity snapshot.
+        try:
+            iterator = iter(taxonomy)
+            current_keys: list[str] = []
+            current_key_set: set[str] = set()
+            while True:
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_keys) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                    raise ValueError("taxonomy Mapping changed during identity snapshot")
+                if not isinstance(key, str) or str.__len__(key) > 128:
+                    raise ValueError("taxonomy Mapping changed during identity snapshot")
+                canonical_key = str.__str__(key)
+                if not canonical_key or canonical_key in current_key_set:
+                    raise ValueError("taxonomy Mapping changed during identity snapshot")
+                current_keys.append(canonical_key)
+                current_key_set.add(canonical_key)
+            if (
+                len(current_keys) != len(observed_keys)
+                or current_key_set != set(observed_keys)
+            ):
+                raise ValueError("taxonomy Mapping changed during identity snapshot")
+            current_taxonomy_id = taxonomy["taxonomy_id"]
+            current_version = taxonomy["version"]
+            if (
+                not isinstance(current_taxonomy_id, str)
+                or str.__str__(current_taxonomy_id) != taxonomy_id
+                or type(current_version) is not int
+                or current_version != version
+            ):
+                raise ValueError("taxonomy Mapping changed during identity snapshot")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("taxonomy Mapping changed during identity snapshot") from None
+
     return {"taxonomy_id": taxonomy_id, "version": int.__int__(version)}
 
 
