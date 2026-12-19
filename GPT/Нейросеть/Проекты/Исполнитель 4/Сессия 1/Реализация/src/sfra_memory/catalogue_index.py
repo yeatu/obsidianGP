@@ -195,8 +195,14 @@ class PersistentBPlusTree:
             len(normalized),
         )
 
-    def _store_internal(self, children: Sequence[NodeRef]) -> NodeRef:
-        if not 2 <= len(children) <= self.fanout:
+    def _store_internal(
+        self,
+        children: Sequence[NodeRef],
+        *,
+        is_root: bool = False,
+    ) -> NodeRef:
+        minimum_children = 2 if is_root else (self.fanout + 1) // 2
+        if not minimum_children <= len(children) <= self.fanout:
             raise CatalogueIndexError("internal node fanout is outside the configured bounds")
         for previous, current in zip(children, children[1:]):
             if previous.maximum >= current.minimum:
@@ -248,7 +254,7 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError(
                         "index tree exceeds the configured structural node bound"
                     )
-                node = self._load(ref)
+                node = self._load(ref, is_root=(ref == root))
                 if node["leaf"]:
                     maximum_depth = max(maximum_depth, depth)
                     if maximum_depth >= MAX_INDEX_TREE_HEIGHT:
@@ -307,7 +313,14 @@ class PersistentBPlusTree:
             self._maximum_height_cache = None
 
 
-    def _load(self, ref: NodeRef) -> dict[str, Any]:
+    def _load(
+        self,
+        ref: NodeRef,
+        *,
+        is_root: bool | None = None,
+    ) -> dict[str, Any]:
+        if is_root is None:
+            is_root = ref == self.root
         raw = self.nodes.get(ref.sha256)
         requested_path: str | None = None
         if raw is None and self._read_port is not None and self._read_commit_sha is not None:
@@ -433,9 +446,10 @@ class PersistentBPlusTree:
             actual_count = len(entries)
         else:
             children_json = value["children"]
+            minimum_children = 2 if is_root else (self.fanout + 1) // 2
             if (
                 not isinstance(children_json, list)
-                or not max(1, (self.fanout + 1) // 2) <= len(children_json) <= self.fanout
+                or not minimum_children <= len(children_json) <= self.fanout
             ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
             total = 0
@@ -570,13 +584,14 @@ class PersistentBPlusTree:
         value: str,
         *,
         depth: int = 0,
+        is_root: bool = False,
         deepest_path_depth: list[int] | None = None,
     ) -> list[NodeRef]:
         if depth > MAX_INDEX_TREE_HEIGHT:
             raise CatalogueIndexError("index tree exceeds the configured height limit")
         if deepest_path_depth is not None and depth > deepest_path_depth[0]:
             deepest_path_depth[0] = depth
-        node = self._load(ref)
+        node = self._load(ref, is_root=is_root)
         if node["leaf"]:
             entries = node["entries"]
             keys = entries if self.kind == "membership" else [item[0] for item in entries]
@@ -606,11 +621,12 @@ class PersistentBPlusTree:
             key,
             value,
             depth=depth + 1,
+            is_root=False,
             deepest_path_depth=deepest_path_depth,
         )
         updated_children = children[:at] + replacement + children[at + 1:]
         if len(updated_children) <= self.fanout:
-            return [self._store_internal(updated_children)]
+            return [self._store_internal(updated_children, is_root=is_root)]
         middle = len(updated_children) // 2
         return [
             self._store_internal(updated_children[:middle]),
@@ -632,6 +648,7 @@ class PersistentBPlusTree:
             self.root,
             key,
             value,
+            is_root=True,
             deepest_path_depth=deepest_path_depth,
         )
         if len(result) == 1:
@@ -643,7 +660,7 @@ class PersistentBPlusTree:
         previous_maximum_height = self._maximum_tree_height()
         if previous_maximum_height >= MAX_INDEX_TREE_HEIGHT:
             raise CatalogueIndexError("index tree would exceed the configured height limit")
-        return self._store_internal(result), previous_maximum_height + 1
+        return self._store_internal(result, is_root=True), previous_maximum_height + 1
     def insert(self, key: int | str, value: str) -> bool:
         """Insert one key/value pair; return False for an exact replay."""
         if self.kind == "ordered":
@@ -693,7 +710,7 @@ class PersistentBPlusTree:
         while True:
             if depth > MAX_INDEX_TREE_HEIGHT:
                 raise CatalogueIndexError("index tree exceeds the configured height limit")
-            node = self._load(ref)
+            node = self._load(ref, is_root=(depth == 0))
             if node["leaf"]:
                 entries = node["entries"]
                 if self.kind == "membership":
@@ -750,7 +767,7 @@ class PersistentBPlusTree:
             ref, depth = pending.pop()
             if depth > MAX_INDEX_TREE_HEIGHT:
                 raise CatalogueIndexError("index tree exceeds the configured height limit")
-            node = self._load(ref)
+            node = self._load(ref, is_root=(depth == 0))
             if node["leaf"]:
                 if self.kind == "membership":
                     entries = tuple((digest, digest) for digest in node["entries"])
@@ -798,7 +815,7 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("index tree exceeds the configured height limit")
         if remaining <= 0 or skip >= ref.count:
             return
-        node = self._load(ref)
+        node = self._load(ref, is_root=(depth == 0))
         if node["leaf"]:
             for key, value in node["entries"][skip:skip + remaining]:
                 out.append((key, value))
@@ -875,7 +892,12 @@ class PersistentBPlusTree:
             offset = 0
             for group_index in range(group_count):
                 group_size = base_size + (1 if group_index < remainder else 0)
-                next_level.append(tree._store_internal(level[offset:offset + group_size]))
+                next_level.append(
+                    tree._store_internal(
+                        level[offset:offset + group_size],
+                        is_root=(group_count == 1),
+                    )
+                )
                 offset += group_size
             level = next_level
             tree_height += 1
@@ -897,7 +919,7 @@ class PersistentBPlusTree:
         while True:
             if height > MAX_INDEX_TREE_HEIGHT:
                 raise CatalogueIndexError("index tree exceeds the configured height limit")
-            node = self._load(ref)
+            node = self._load(ref, is_root=(height == 0))
             if node["leaf"]:
                 return height
             first = node["children"][0]
@@ -916,7 +938,7 @@ class PersistentBPlusTree:
             nonlocal expected_leaf_depth
             if depth > MAX_INDEX_TREE_HEIGHT:
                 raise CatalogueIndexError("index tree exceeds the configured height limit")
-            node = self._load(ref)
+            node = self._load(ref, is_root=is_root)
             if node["leaf"]:
                 if expected_leaf_depth is None:
                     expected_leaf_depth = depth
@@ -959,13 +981,12 @@ class PersistentBPlusTree:
                 actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
             else:
                 children_json = node.get("children")
+                minimum_children = 2 if is_root else (self.fanout + 1) // 2
                 if (
                     not isinstance(children_json, list)
-                    or not max(1, (self.fanout + 1) // 2) <= len(children_json) <= self.fanout
+                    or not minimum_children <= len(children_json) <= self.fanout
                 ):
                     raise CatalogueIndexError("index internal fanout is invalid")
-                if is_root and len(children_json) < 2:
-                    raise CatalogueIndexError("index root must have at least two children")
                 children: list[NodeRef] = []
                 total = 0
                 for item in children_json:
