@@ -1090,7 +1090,96 @@ class SFRAIndex:
                 if not match_query:
                     return
                 try:
-                    count = collect_fts(match_query, reason, tier)
+                    exact_rows = fetch_fts_rows(match_query)
+                    if " AND " in match_query:
+                        document_paths = {
+                            row["source_path"]
+                            for row in exact_rows
+                            if str(row["node_type"]).casefold() == "document"
+                        }
+                        if document_paths:
+                            fallback_query = match_query.replace(" AND ", " OR ")
+                            fallback_rows = fetch_fts_rows(fallback_query)
+                            allowed_versions = qualifying_partial_versions(fallback_rows, channel)
+                            structural_rows = [
+                                row for row in fallback_rows
+                                if int(row["version_id"]) in allowed_versions
+                                and str(row["node_type"]).casefold() != "document"
+                            ]
+
+                            def explicitly_related(left: sqlite3.Row, right: sqlite3.Row) -> bool:
+                                if left["source_path"] != right["source_path"]:
+                                    return False
+                                if left["version_id"] == right["version_id"]:
+                                    return True
+                                if left["node_id"] == right["parent_node_id"]:
+                                    return True
+                                if right["node_id"] == left["parent_node_id"]:
+                                    return True
+                                if (
+                                    left["parent_node_id"] is not None
+                                    and left["parent_node_id"] == right["parent_node_id"]
+                                ):
+                                    return True
+                                left_heading = left["heading_path_json"]
+                                right_heading = right["heading_path_json"]
+                                return (
+                                    bool(left_heading)
+                                    and left_heading != "[]"
+                                    and left_heading == right_heading
+                                )
+
+                            # Replace a broad document-root AND hit only when a
+                            # group of at least two independently qualifying,
+                            # explicitly related structural nodes exists in the
+                            # same source document. Otherwise retain the root.
+                            preferred_structural_ids: set[int] = set()
+                            for candidate in structural_rows:
+                                related = {
+                                    int(other["version_id"])
+                                    for other in structural_rows
+                                    if explicitly_related(candidate, other)
+                                }
+                                if len(related) >= 2:
+                                    preferred_structural_ids.update(related)
+
+                            preferred_paths = {
+                                row["source_path"]
+                                for row in structural_rows
+                                if int(row["version_id"]) in preferred_structural_ids
+                                and row["source_path"] in document_paths
+                            }
+                            if preferred_paths:
+                                masked_document_ids = {
+                                    int(row["version_id"])
+                                    for row in exact_rows
+                                    if (
+                                        str(row["node_type"]).casefold() == "document"
+                                        and row["source_path"] in preferred_paths
+                                    )
+                                }
+                                if masked_document_ids:
+                                    identity_anchor_selected[0] = True
+                                    exact_rows = [
+                                        row for row in exact_rows
+                                        if int(row["version_id"]) not in masked_document_ids
+                                    ]
+                                    collect_fts(
+                                        match_query,
+                                        reason,
+                                        tier,
+                                        rows=exact_rows,
+                                    )
+                                    collect_fts(
+                                        fallback_query,
+                                        reason + "_or_fallback",
+                                        6,
+                                        rows=fallback_rows,
+                                        allowed_version_ids=preferred_structural_ids,
+                                    )
+                                    return
+
+                    count = collect_fts(match_query, reason, tier, rows=exact_rows)
                     if count == 0 and " AND " in match_query:
                         fallback_query = match_query.replace(" AND ", " OR ")
                         fallback_rows = fetch_fts_rows(fallback_query)
