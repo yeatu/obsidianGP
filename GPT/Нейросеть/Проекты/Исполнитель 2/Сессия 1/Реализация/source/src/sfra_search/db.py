@@ -900,7 +900,8 @@ class SFRAIndex:
                 for term in _OPEN_STATUS_INTENT_TERMS
             }
             is_project_task_status_query = (
-                not has_numeric_query
+                not entities
+                and not has_numeric_query
                 and bool(normalized_intent_terms.intersection(task_intent_lemmas))
                 and bool(normalized_intent_terms.intersection(status_intent_lemmas))
             )
@@ -1380,7 +1381,7 @@ class SFRAIndex:
             # query's generic task/status vocabulary. This path is only enabled when
             # both task and status intent are explicit, and it admits only known
             # open-question formulations, never generic "need to do" instructions.
-            if is_project_task_status_query:
+            if is_project_task_status_query and not identity_anchor_selected[0]:
                 cue_queries = list(dict.fromkeys(
                     cue_query
                     for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS
@@ -1721,7 +1722,7 @@ class SFRAIndex:
             # explicitly marked complete. Keep mixed notes that also contain a
             # genuine unresolved-design cue, since they may document both history
             # and an outstanding question.
-            if is_project_task_status_query:
+            if is_project_task_status_query and not identity_anchor_selected[0]:
                 for version_id, item in list(candidates.items()):
                     row = item["row"]
                     candidate_text = " ".join(
