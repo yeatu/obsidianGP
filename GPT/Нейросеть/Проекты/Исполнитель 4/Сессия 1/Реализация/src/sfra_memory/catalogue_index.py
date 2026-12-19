@@ -902,11 +902,20 @@ class PersistentBPlusTree:
         if root_ref is None:
             raise CatalogueIndexError("requested index root is missing")
 
+        expected_leaf_depth: int | None = None
+
         def visit(ref: NodeRef, *, is_root: bool, depth: int = 0) -> NodeRef:
+            nonlocal expected_leaf_depth
             if depth > MAX_INDEX_TREE_HEIGHT:
                 raise CatalogueIndexError("index tree exceeds the configured height limit")
             node = self._load(ref)
             if node["leaf"]:
+                if expected_leaf_depth is None:
+                    expected_leaf_depth = depth
+                elif depth != expected_leaf_depth:
+                    raise CatalogueIndexError(
+                        "index leaves are not at a uniform depth"
+                    )
                 entries = node.get("entries")
                 if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
                     raise CatalogueIndexError("index leaf entry count is invalid")
@@ -942,7 +951,10 @@ class PersistentBPlusTree:
                 actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
             else:
                 children_json = node.get("children")
-                if not isinstance(children_json, list) or len(children_json) > self.fanout:
+                if (
+                    not isinstance(children_json, list)
+                    or not 2 <= len(children_json) <= self.fanout
+                ):
                     raise CatalogueIndexError("index internal fanout is invalid")
                 if is_root and len(children_json) < 2:
                     raise CatalogueIndexError("index root must have at least two children")
