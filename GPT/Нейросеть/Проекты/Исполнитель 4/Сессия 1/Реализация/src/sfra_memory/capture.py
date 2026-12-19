@@ -84,11 +84,76 @@ def _capture_string_json_size(value: str, remaining_bytes: int, label: str) -> i
     return size
 
 
+_CaptureContainerSnapshots = list[tuple[str, Any, list[Any]]]
+
+
+def _capture_mapping_matches_snapshot(
+    original: dict[Any, Any],
+    expected_entries: list[tuple[Any, Any]],
+) -> bool:
+    """Verify a builtin dict without scanning beyond its bounded original size."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+    current_by_identity: dict[int, tuple[Any, Any]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, child = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, child)
+    except RuntimeError:
+        return False
+    if (
+        dict.__len__(original) != expected_count
+        or len(current_by_identity) != expected_count
+    ):
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and current_by_identity[id(key)][1] is child
+        for key, child in expected_entries
+    )
+
+
+def _verify_capture_container_snapshots(
+    snapshots: _CaptureContainerSnapshots,
+    *,
+    label: str,
+) -> None:
+    """Revalidate mutable builtin JSON containers under their captured bounds."""
+    for container_kind, original, expected in snapshots:
+        if container_kind == "mapping":
+            unchanged = _capture_mapping_matches_snapshot(original, expected)
+        else:
+            expected_items = expected
+            unchanged = (
+                list.__len__(original) == len(expected_items)
+                and all(
+                    list.__getitem__(original, index) is child
+                    for index, child in enumerate(expected_items)
+                )
+            )
+        if not unchanged:
+            message = (
+                "mapping changed during JSON normalization"
+                if container_kind == "mapping"
+                else "array changed size or contents during JSON normalization"
+            )
+            raise CaptureError(f"{label} {message}")
+
+
 def _bounded_capture_json(
     value: Any,
     *,
     label: str,
     maximum_bytes: int,
+    _snapshot_guards: _CaptureContainerSnapshots | None = None,
 ) -> tuple[Any, bytes]:
     """Normalize JSON data and prove its exact canonical size before encoding."""
     if type(maximum_bytes) is not int or maximum_bytes < 1:
@@ -99,36 +164,6 @@ def _bounded_capture_json(
     # Keep bounded shallow identities for mutable builtin containers. Later
     # custom Mapping lookups can mutate values that were already normalized.
     container_snapshots: list[tuple[str, Any, list[Any]]] = []
-
-    def mapping_matches_snapshot(
-        original: dict[Any, Any],
-        expected_entries: list[tuple[Any, Any]],
-    ) -> bool:
-        """Compare a dict snapshot without enumerating beyond its bounded size."""
-        expected_count = len(expected_entries)
-        if dict.__len__(original) != expected_count:
-            return False
-        current_by_identity: dict[int, tuple[Any, Any]] = {}
-        try:
-            iterator = iter(dict.items(original))
-            while True:
-                try:
-                    key, child = next(iterator)
-                except StopIteration:
-                    break
-                if len(current_by_identity) >= expected_count:
-                    return False
-                current_by_identity[id(key)] = (key, child)
-        except RuntimeError:
-            return False
-        if dict.__len__(original) != expected_count or len(current_by_identity) != expected_count:
-            return False
-        return all(
-            id(key) in current_by_identity
-            and current_by_identity[id(key)][0] is key
-            and current_by_identity[id(key)][1] is child
-            for key, child in expected_entries
-        )
 
     def copy_value(item: Any, depth: int, remaining_bytes: int) -> tuple[Any, int]:
         nonlocal item_count
@@ -389,28 +424,11 @@ def _bounded_capture_json(
         raise CaptureError(f"{label} contains a value that is not JSON-compatible")
 
     normalized, measured_bytes = copy_value(value, 0, maximum_bytes)
-    # Callbacks in later custom mappings can mutate earlier builtin dict/list
-    # objects in place. Validate every shallow snapshot only after the full
-    # recursive copy so such mixed-time inputs fail closed.
-    for container_kind, original, expected in container_snapshots:
-        if container_kind == "mapping":
-            expected_entries = expected
-            if not mapping_matches_snapshot(original, expected_entries):
-                raise CaptureError(
-                    f"{label} mapping changed during JSON normalization"
-                )
-        else:
-            expected_items = expected
-            if (
-                list.__len__(original) != len(expected_items)
-                or any(
-                    list.__getitem__(original, index) is not child
-                    for index, child in enumerate(expected_items)
-                )
-            ):
-                raise CaptureError(
-                    f"{label} array changed size or contents during JSON normalization"
-                )
+    # Preserve the per-request check, then optionally export the bounded source
+    # references so a caller can revalidate across several requests as one unit.
+    _verify_capture_container_snapshots(container_snapshots, label=label)
+    if _snapshot_guards is not None:
+        _snapshot_guards.extend(container_snapshots)
     try:
         payload = canonical_json_bytes(normalized)
     except (TypeError, ValueError, RecursionError, UnicodeError):
@@ -636,6 +654,8 @@ def build_computation_artifact_request(
 def preview_computation_artifact(
     request: Mapping[str, Any],
     payload_bytes: bytes,
+    *,
+    _snapshot_guards: _CaptureContainerSnapshots | None = None,
 ) -> dict[str, Any]:
     """Validate a computation request and return metadata without writing or networking.
 
@@ -653,6 +673,7 @@ def preview_computation_artifact(
         request,
         label="write request",
         maximum_bytes=MAX_REQUEST_BYTES - 1,
+        _snapshot_guards=_snapshot_guards,
     )
     try:
         Draft202012Validator(
@@ -737,6 +758,7 @@ def preview_computation_artifact_batch(
     batch_items: list[Any] = []
     entries: list[tuple[Any, bytes]] = []
     pair_snapshots: list[tuple[list[Any], Any, Any]] = []
+    request_snapshot_guards: _CaptureContainerSnapshots = []
     total_payload_bytes = 0
 
     def capture_entry(index: int, item: Any) -> None:
@@ -826,7 +848,11 @@ def preview_computation_artifact_batch(
     request_ids: set[str] = set()
     counts: dict[str, int] = {}
     for request, payload in entries:
-        report = preview_computation_artifact(request, payload)
+        report = preview_computation_artifact(
+            request,
+            payload,
+            _snapshot_guards=request_snapshot_guards,
+        )
         request_id = report["request_id"]
         if request_id in request_ids:
             raise CaptureError("artifact batch contains duplicate request IDs")
@@ -850,6 +876,13 @@ def preview_computation_artifact_batch(
         for pair, request, payload in pair_snapshots
     ):
         raise CaptureError("artifact batch item changed during preview")
+
+    # A Mapping callback in a later request can mutate an earlier request's
+    # nested containers after that request's local normalization completed.
+    _verify_capture_container_snapshots(
+        request_snapshot_guards,
+        label="capture preview batch",
+    )
 
     reports, canonical_items = _bounded_capture_json(
         reports,
