@@ -385,6 +385,85 @@ def test_relation_id_normalizes_hostile_endpoint_string_subclasses() -> None:
     assert observed == expected
 
 
+def test_entity_registry_preflights_oversized_string_subclasses_before_copy() -> None:
+    import tracemalloc
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-defined string length must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined string iterator must not run")
+
+        def strip(self, *args, **kwargs):
+            raise AssertionError("caller-defined string strip must not run")
+
+    # Allocate the caller-owned input before tracing: the regression measures
+    # only work performed by validation, not construction of its input.
+    oversized = HostileText("x" * 4_000_000)
+
+    class Qualifiers(Mapping):
+        def __init__(self, key: str, value: str) -> None:
+            self.key = key
+            self.value = value
+
+        def __iter__(self):
+            yield self.key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            return self.value
+
+    def peak_for(call) -> int:
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+        baseline, _peak = tracemalloc.get_traced_memory()
+        try:
+            with pytest.raises(EntityRegistryValidationError):
+                call()
+            _current, peak = tracemalloc.get_traced_memory()
+            return max(0, peak - baseline)
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+    # Keys must be rejected before str.__str__ creates a full builtin copy.
+    key_peak = peak_for(
+        lambda: relation_id_for(
+            "member_of",
+            "ent:" + "a" * 64,
+            "ent:" + "b" * 64,
+            Qualifiers(oversized, "value"),
+        )
+    )
+    assert key_peak < 1_000_000
+
+    # Qualifier values have the same 512-character contract and must be
+    # size-checked before copying the supplied str subclass.
+    value_peak = peak_for(
+        lambda: relation_id_for(
+            "member_of",
+            "ent:" + "a" * 64,
+            "ent:" + "b" * 64,
+            Qualifiers("confidence", oversized),
+        )
+    )
+    assert value_peak < 1_000_000
+
+    # Alias queries also pass through the public normalizer; oversized user
+    # input is rejected before NFKC/case-fold creates another large string.
+    alias_peak = peak_for(lambda: registry_module.alias_candidates({}, oversized))
+    assert alias_peak < 1_000_000
+
+
 def test_entity_identity_is_stable_across_label_and_alias_revisions():
     first_id = entity_id_for("sfra", "person", "fixture/person/001")
     second_id = entity_id_for("sfra", "person", "fixture/person/001")
