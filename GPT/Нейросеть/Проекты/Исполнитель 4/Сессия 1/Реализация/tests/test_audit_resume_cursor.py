@@ -756,3 +756,101 @@ def test_cursor_has_no_paths_semantic_state_or_authentication_material() -> None
     assert "semantic_state" not in payload
     assert "signature" not in payload
     assert "key_id" not in payload
+
+
+
+class _SpoofedEqualityString(str):
+    """A str subclass that lies during equality-based protocol checks."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+def test_audit_cursor_rejects_str_subclasses_in_protocol_fields() -> None:
+    profile = profile_with("orphan_event_records")
+    snapshot = make_snapshot()
+    good = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=5,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    fields = (
+        "audit_profile_sha256",
+        "auditor_contract",
+        "phase",
+        "checkpoint_mode",
+    )
+
+    for field in fields:
+        values = {
+            "snapshot": snapshot,
+            "event_count": good.event_count,
+            "audit_profile_sha256": good.audit_profile_sha256,
+            "auditor_contract": good.auditor_contract,
+            "page_size": good.page_size,
+            "phase": good.phase,
+            "phase_position": good.phase_position,
+            "checkpoint_mode": good.checkpoint_mode,
+        }
+        values[field] = _SpoofedEqualityString(values[field])
+        with pytest.raises(AuditResumeCursorError):
+            AuditResumeCursor(**values)
+
+
+def test_audit_replay_step_rejects_str_subclass_phase() -> None:
+    with pytest.raises(AuditResumeCursorError, match="phase is unsupported"):
+        AuditReplayStep(_SpoofedEqualityString("unknown-phase"), None)
+
+
+def test_audit_cursor_create_rejects_str_subclass_phase_before_membership() -> None:
+    profile = profile_with("orphan_event_records")
+    with pytest.raises(AuditResumeCursorError, match="built-in string"):
+        AuditResumeCursor.create(
+            profile,
+            make_snapshot(),
+            event_count=5,
+            phase=_SpoofedEqualityString("orphan_event_records"),
+            phase_position=0,
+        )
+
+
+def test_decode_rejects_str_subclass_that_spoofs_prefix_and_slice() -> None:
+    profile = profile_with("orphan_event_records")
+    snapshot = make_snapshot()
+    cursor = AuditResumeCursor.create(
+        profile,
+        snapshot,
+        event_count=5,
+        phase="orphan_event_records",
+        phase_position=0,
+    )
+    valid_token = cursor.encode()
+
+    class _SpoofedToken(str):
+        encoded_body = ""
+
+        def startswith(self, *_args, **_kwargs) -> bool:
+            return True
+
+        def __getitem__(self, key):
+            if isinstance(key, slice) and key.start == len(AUDIT_RESUME_CURSOR_PREFIX):
+                return type(self).encoded_body
+            return super().__getitem__(key)
+
+    _SpoofedToken.encoded_body = valid_token[len(AUDIT_RESUME_CURSOR_PREFIX):]
+    spoofed = _SpoofedToken("not-a-cursor")
+
+    with pytest.raises(AuditResumeCursorError, match="malformed or oversized"):
+        AuditResumeCursor.decode(
+            spoofed,
+            expected_profile=profile,
+            expected_snapshot=snapshot,
+            expected_event_count=5,
+        )

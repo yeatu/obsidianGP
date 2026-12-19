@@ -16,6 +16,151 @@ from .normalize import Morphology, alias_key, build_fts_query, build_morph_fts_q
 
 SCHEMA_VERSION = 2
 
+_OPEN_TASK_INTENT_TERMS = ("задача", "задание", "вопрос", "проект")
+_OPEN_STATUS_INTENT_TERMS = ("статус", "состояние", "актуальный", "текущий")
+_OPEN_QUESTION_CUE_INDEX_TERMS = (
+    "ответить",
+    "продумать",
+    "составить",
+    "определить",
+    "уточнить",
+    "проверить",
+    "решение",
+    "определение",
+    "уточнение",
+    "проверка",
+    "открытый",
+)
+_MAX_OPEN_QUESTION_INTENT_CANDIDATES = 64
+_MIN_OPEN_QUESTION_INTENT_CANDIDATES = 8
+
+_MAX_EMPTY_NODE_METADATA_CANDIDATES = 64
+_MIN_EMPTY_NODE_METADATA_CANDIDATES = 8
+
+_EMPTY_NODE_METADATA_QUERY_ALIAS_RULES = (
+    (("пуст", "empty", "blank"), frozenset({"empty", "blank"})),
+    (("корнев", "root"), frozenset({"root"})),
+    (("заметк", "note"), frozenset({"note"})),
+)
+
+
+def _empty_node_metadata_query_alias_groups(
+    query: str,
+    morphology: Morphology,
+) -> list[frozenset[str]]:
+    """Return bounded bilingual aliases for queries about empty structural notes."""
+    normalized_terms = {
+        morphology.normalize_word(term) or term
+        for term in _non_numeric_query_tokens(query)
+    }
+    groups: list[frozenset[str]] = []
+    for prefixes, aliases in _EMPTY_NODE_METADATA_QUERY_ALIAS_RULES:
+        if any(
+            term.startswith(prefix)
+            for term in normalized_terms
+            for prefix in prefixes
+        ):
+            groups.append(aliases)
+    return groups
+
+
+_OPEN_TASK_STATUS_CUE_INDEX_TERMS = (
+    "выполнена",
+    "выполнено",
+    "выполнен",
+    "работа",
+    "процесс",
+    "ожидает",
+    "приостановлена",
+    "заблокирована",
+)
+_OPEN_TASK_STATUS_CUE_PATTERNS = (
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\s+"
+        r"(?:(?:пока|ещ[её])\s+)?не\s+"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*|исполнен[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*|проект[а-яё]*)\s+"
+        r"(?:сейчас\s+)?(?:в\s+работе|в\s+процесс[а-яё]*|"
+        r"ожида[а-яё]*|приостановлен[а-яё]*|заблокирован[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bстатус\s*[:—-]\s*"
+        r"(?:в\s+работе|в\s+процесс[а-яё]*|ожида[а-яё]*|"
+        r"приостановлен[а-яё]*|заблокирован[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+)
+_CLOSED_TASK_STATUS_PATTERNS = (
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\s+(?:полностью\s+)?"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\b"
+        r"(?:\s+(?!не\b)[\w-]+){0,4}\s+"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bстатус\s*[:—-]\s*"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\s+"
+        r"(?:задач[а-яё]*|работ[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_OPEN_QUESTION_CUE_PATTERNS = (
+    re.compile(
+        r"\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
+        r"определ\w*|уточн\w*|провер\w*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ещ[её]\s+)?треб(?:ует|уют)\s+"
+        r"(?:отдельн\w+\s+)?(?:решени\w+|определени\w+|"
+        r"уточнени\w+|проверки)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bпредстоит\s+(?:отдельно\s+)?"
+        r"(?:определить|уточнить|решить)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:пока\s+|ещ[её]\s+)?не\s+"
+        r"(?:решен\w+|определен\w+|уточнен\w+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bоста[её]тся\s+(?:определить|уточнить|открыт\w+\s+вопрос\w+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bоткрыт\w+\s+вопрос\w+\b", re.IGNORECASE),
+)
+
+
+def _has_open_question_cue(text: str) -> bool:
+    """Match an explicit open-question cue without treating negated obligations as open work."""
+    for index, pattern in enumerate(_OPEN_QUESTION_CUE_PATTERNS):
+        for match in pattern.finditer(text):
+            # The first three patterns are positive obligation formulations. Their
+            # immediate negation may contain arbitrary Unicode whitespace, including
+            # Markdown line breaks; the remaining patterns explicitly encode an
+            # unresolved state such as "пока не решено" and must remain positive.
+            if index < 3 and re.search(r"\bне\s*$", text[:match.start()], re.IGNORECASE):
+                continue
+            return True
+    return False
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -132,6 +277,68 @@ CREATE INDEX IF NOT EXISTS idx_mentions_node ON mentions(node_id, version_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_candidate_origin
     ON entity_candidates(candidate_key, source_path, node_id, source_kind);
 """
+
+
+def _related_structural_groups(
+    rows: Iterable[sqlite3.Row],
+) -> list[set[int]]:
+    """Return explicit parent/child, sibling and heading groups in linear time."""
+    rows_by_node_id: dict[tuple[str, str], set[int]] = {}
+    rows_by_parent_id: dict[tuple[str, str], set[int]] = {}
+    rows_by_heading: dict[tuple[str, str | None, str], set[int]] = {}
+
+    for row in rows:
+        source_path = str(row["source_path"])
+        version_id = int(row["version_id"])
+        node_id = str(row["node_id"])
+        rows_by_node_id.setdefault((source_path, node_id), set()).add(version_id)
+
+        parent_id = row["parent_node_id"]
+        if parent_id is not None:
+            rows_by_parent_id.setdefault(
+                (source_path, str(parent_id)),
+                set(),
+            ).add(version_id)
+
+        heading_path = str(row["heading_path_json"])
+        if heading_path and heading_path != "[]":
+            rows_by_heading.setdefault(
+                (
+                    source_path,
+                    None if parent_id is None else str(parent_id),
+                    heading_path,
+                ),
+                set(),
+            ).add(version_id)
+
+    groups: list[set[int]] = []
+    seen: set[frozenset[int]] = set()
+
+    def add_group(ids: set[int]) -> None:
+        if len(ids) < 2:
+            return
+        frozen = frozenset(ids)
+        if frozen not in seen:
+            seen.add(frozen)
+            groups.append(set(ids))
+
+    for parent_key, child_ids in rows_by_parent_id.items():
+        add_group(child_ids)
+        parent_ids = rows_by_node_id.get(parent_key, set())
+        if parent_ids and child_ids:
+            add_group(parent_ids | child_ids)
+
+    for heading_ids in rows_by_heading.values():
+        add_group(heading_ids)
+
+    return groups
+
+
+def _related_structural_version_ids(
+    rows: Iterable[sqlite3.Row],
+) -> set[int]:
+    """Collect IDs in explicit structural groups in linear time."""
+    return set().union(*_related_structural_groups(rows)) if rows else set()
 
 
 class SFRAIndex:
@@ -761,6 +968,7 @@ class SFRAIndex:
         try:
             candidates: dict[int, dict[str, Any]] = {}
             identity_anchor_selected = [False]
+            has_numeric_query = bool(extract_numbers(query))
 
             fts_sql = """SELECT v.*, bm25(node_fts,8.0,2.0,6.0,1.0,6.0,4.0,1.0) AS bm25_rank
                          FROM node_fts JOIN node_versions v ON v.version_id=node_fts.rowid
@@ -1026,11 +1234,13 @@ class SFRAIndex:
                         and left["parent_node_id"] == right["parent_node_id"]
                     ):
                         return True
-                    # E1 can emit several top-level structural sections under one
-                    # explicit Markdown heading without parent IDs. Treat only a
-                    # shared, non-empty heading path in the same source document
-                    # as an explicit group; empty headings and different sections
-                    # remain isolated.
+                    # Repeated headings in different parent branches do
+                    # not establish a shared structural group. The preceding
+                    # checks already admitted direct parent/child and shared
+                    # non-null-parent sibling relationships; this fallback is
+                    # reserved for top-level sections with the same heading.
+                    if left["parent_node_id"] != right["parent_node_id"]:
+                        return False
                     left_heading = left["heading_path_json"]
                     right_heading = right["heading_path_json"]
                     return (
@@ -1090,7 +1300,124 @@ class SFRAIndex:
                 if not match_query:
                     return
                 try:
-                    count = collect_fts(match_query, reason, tier)
+                    exact_rows = fetch_fts_rows(match_query)
+                    if " AND " in match_query and not has_numeric_query:
+                        # Numeric queries have a separate, stricter sibling-coverage
+                        # policy below; do not let lexical root preference override it.
+                        document_paths = {
+                            row["source_path"]
+                            for row in exact_rows
+                            if str(row["node_type"]).casefold() == "document"
+                        }
+                        if document_paths:
+                            fallback_query = match_query.replace(" AND ", " OR ")
+                            fallback_rows = fetch_fts_rows(fallback_query)
+                            allowed_versions = qualifying_partial_versions(fallback_rows, channel)
+                            structural_rows = [
+                                row for row in fallback_rows
+                                if int(row["version_id"]) in allowed_versions
+                                and str(row["node_type"]).casefold() != "document"
+                            ]
+
+                            query_terms = {
+                                (
+                                    self.morphology.normalize_word(term)
+                                    if channel == "morphology"
+                                    else term
+                                )
+                                for term in _non_numeric_query_tokens(query)
+                                if len(term) >= 3
+                            }
+                            row_query_terms: dict[int, set[str]] = {}
+                            for row in structural_rows:
+                                indexed_text = " ".join(
+                                    str(row[field] or "")
+                                    for field in (
+                                        "raw_text",
+                                        "title_original",
+                                        "path_original",
+                                        "heading_original",
+                                    )
+                                )
+                                indexed_terms = set(tokenize(indexed_text))
+                                if channel == "morphology":
+                                    indexed_terms = {
+                                        self.morphology.normalize_word(term)
+                                        for term in indexed_terms
+                                    }
+                                row_query_terms[int(row["version_id"])] = (
+                                    query_terms & indexed_terms
+                                )
+
+                            # Prefer a structural group only when query evidence
+                            # is genuinely distributed across its members. If
+                            # one section alone already covers the full query,
+                            # preserve the broader document result for callers
+                            # that need complete source context.
+                            preferred_structural_ids: set[int] = set()
+                            if query_terms:
+                                for group in _related_structural_groups(structural_rows):
+                                    member_terms = [
+                                        row_query_terms.get(version_id, set())
+                                        for version_id in group
+                                    ]
+                                    group_terms: set[str] = set().union(*member_terms)
+                                    if (
+                                        query_terms.issubset(group_terms)
+                                        and not any(
+                                            query_terms.issubset(terms_for_member)
+                                            for terms_for_member in member_terms
+                                        )
+                                    ):
+                                        preferred_structural_ids.update(group)
+
+                            preferred_paths = {
+                                row["source_path"]
+                                for row in structural_rows
+                                if int(row["version_id"]) in preferred_structural_ids
+                                and row["source_path"] in document_paths
+                            }
+                            # Do not let an unrelated qualifying group in another
+                            # document expand the candidate set for a masked root.
+                            preferred_structural_ids = {
+                                int(row["version_id"])
+                                for row in structural_rows
+                                if (
+                                    int(row["version_id"]) in preferred_structural_ids
+                                    and row["source_path"] in preferred_paths
+                                )
+                            }
+                            if preferred_paths:
+                                masked_document_ids = {
+                                    int(row["version_id"])
+                                    for row in exact_rows
+                                    if (
+                                        str(row["node_type"]).casefold() == "document"
+                                        and row["source_path"] in preferred_paths
+                                    )
+                                }
+                                if masked_document_ids:
+                                    identity_anchor_selected[0] = True
+                                    exact_rows = [
+                                        row for row in exact_rows
+                                        if int(row["version_id"]) not in masked_document_ids
+                                    ]
+                                    collect_fts(
+                                        match_query,
+                                        reason,
+                                        tier,
+                                        rows=exact_rows,
+                                    )
+                                    collect_fts(
+                                        fallback_query,
+                                        reason + "_or_fallback",
+                                        6,
+                                        rows=fallback_rows,
+                                        allowed_version_ids=preferred_structural_ids,
+                                    )
+                                    return
+
+                    count = collect_fts(match_query, reason, tier, rows=exact_rows)
                     if count == 0 and " AND " in match_query:
                         fallback_query = match_query.replace(" AND ", " OR ")
                         fallback_rows = fetch_fts_rows(fallback_query)
@@ -1111,6 +1438,190 @@ class SFRAIndex:
             with_or_fallback(exact_q, "fts_exact_tokens", 4, "exact")
             if morph_q and morph_q != exact_q and not identity_anchor_selected[0]:
                 with_or_fallback(morph_q, "fts_morphology", 5, "morphology")
+
+            # A broad task/status query needs a dedicated, deliberately low-priority
+            # path: project notes often express unresolved work as design questions
+            # ("needs definition", "remains to be decided") without reusing the
+            # query's generic task/status vocabulary. This path is only enabled when
+            # both task and status intent are explicit, and it admits only known
+            # open-question formulations, never generic "need to do" instructions.
+            query_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _non_numeric_query_tokens(query)
+            }
+            task_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_TASK_INTENT_TERMS
+            }
+            status_intent_lemmas = {
+                self.morphology.normalize_word(term)
+                for term in _OPEN_STATUS_INTENT_TERMS
+            }
+            is_project_task_status_query = (
+                not entities
+                and not extract_numbers(query)
+                and bool(query_lemmas.intersection(task_intent_lemmas))
+                and bool(query_lemmas.intersection(status_intent_lemmas))
+            )
+            if is_project_task_status_query and not identity_anchor_selected[0]:
+                cue_terms = (
+                    *_OPEN_QUESTION_CUE_INDEX_TERMS,
+                    *_OPEN_TASK_STATUS_CUE_INDEX_TERMS,
+                )
+                cue_queries = list(dict.fromkeys(
+                    cue_query
+                    for cue_term in cue_terms
+                    if (cue_query := build_morph_fts_query(cue_term, self.morphology))
+                ))
+                if cue_queries:
+                    cue_match_query = " OR ".join(
+                        f"({cue_query})" for cue_query in cue_queries
+                    )
+                    active_document_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM documents WHERE state='active'"
+                        ).fetchone()[0]
+                    )
+                    cue_candidate_limit = min(
+                        _MAX_OPEN_QUESTION_INTENT_CANDIDATES,
+                        max(
+                            _MIN_OPEN_QUESTION_INTENT_CANDIDATES,
+                            active_document_count // 12 + _MIN_OPEN_QUESTION_INTENT_CANDIDATES,
+                        ),
+                    )
+                    # Query the combined cue vocabulary once and cap rows in SQL
+                    # before Python builds a candidate map or applies regexes.
+                    cue_rows = conn.execute(
+                        f"{fts_sql} ORDER BY bm25_rank ASC, "
+                        "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                        (cue_match_query, cue_candidate_limit),
+                    ).fetchall()
+                else:
+                    cue_rows = []
+
+                matched_open_rows: list[tuple[sqlite3.Row, bool, bool]] = []
+                for cue_row in cue_rows:
+                    cue_text = " ".join(
+                        str(cue_row[field] or "")
+                        for field in ("title_original", "heading_original", "raw_text")
+                    )
+                    has_open_question_cue = _has_open_question_cue(cue_text)
+                    has_open_task_status_cue = any(
+                        pattern.search(cue_text)
+                        for pattern in _OPEN_TASK_STATUS_CUE_PATTERNS
+                    )
+                    if has_open_question_cue or has_open_task_status_cue:
+                        matched_open_rows.append(
+                            (cue_row, has_open_question_cue, has_open_task_status_cue)
+                        )
+
+                # If both the aggregate document root and focused sections carry
+                # open-question cues, prefer the sections and keep the root only
+                # where no focused child has such evidence.
+                focused_open_paths = {
+                    row["source_path"]
+                    for row, _question_cue, _status_cue in matched_open_rows
+                    if str(row["node_type"]).casefold() != "document"
+                }
+                for cue_row, has_open_question_cue, has_open_task_status_cue in matched_open_rows:
+                    if (
+                        str(cue_row["node_type"]).casefold() == "document"
+                        and cue_row["source_path"] in focused_open_paths
+                    ):
+                        continue
+                    version_id = int(cue_row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": cue_row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": cue_row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    if has_open_question_cue:
+                        item["reasons"].add("project_task_open_question_cue")
+                    if has_open_task_status_cue:
+                        item["reasons"].add("explicit_open_task_status_cue")
+                    item["tiers"].append(6)
+                    if item["bm25"] is None or cue_row["bm25_rank"] < item["bm25"]:
+                        item["bm25"] = cue_row["bm25_rank"]
+
+            # Empty structural nodes have no lexical body to match. For the
+            # narrow, explicitly recognized empty/root/note concepts, search
+            # FTS-indexed source-path aliases first, then verify every concept
+            # against current-node metadata. Never synthesize source text or
+            # admit non-empty nodes.
+            metadata_alias_groups = _empty_node_metadata_query_alias_groups(
+                query,
+                self.morphology,
+            )
+            empty_alias_group = next(
+                (
+                    group for group in metadata_alias_groups
+                    if group.intersection({"empty", "blank"})
+                ),
+                None,
+            )
+            if empty_alias_group is not None and len(metadata_alias_groups) >= 2:
+                metadata_path_query = " OR ".join(
+                    f'path_original : "{term}"'
+                    for term in sorted(empty_alias_group)
+                )
+                active_document_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM documents WHERE state='active'"
+                    ).fetchone()[0]
+                )
+                metadata_candidate_limit = min(
+                    _MAX_EMPTY_NODE_METADATA_CANDIDATES,
+                    max(
+                        _MIN_EMPTY_NODE_METADATA_CANDIDATES,
+                        active_document_count // 12 + _MIN_EMPTY_NODE_METADATA_CANDIDATES,
+                    ),
+                )
+                metadata_rows = conn.execute(
+                    f"{fts_sql} ORDER BY bm25_rank ASC, "
+                    "v.source_path ASC, v.line_start ASC, v.node_id ASC LIMIT ?",
+                    (metadata_path_query, metadata_candidate_limit),
+                ).fetchall()
+
+                for row in metadata_rows:
+                    raw_text = row["raw_text"]
+                    if not isinstance(raw_text, str) or raw_text.strip():
+                        continue
+                    metadata_tokens = set(tokenize(" ".join(
+                        str(row[field] or "")
+                        for field in (
+                            "node_id",
+                            "source_path",
+                            "node_type",
+                            "title_original",
+                            "path_original",
+                            "heading_original",
+                        )
+                    )))
+                    if not all(
+                        aliases.intersection(metadata_tokens)
+                        for aliases in metadata_alias_groups
+                    ):
+                        continue
+                    version_id = int(row["version_id"])
+                    item = candidates.setdefault(
+                        version_id,
+                        {
+                            "row": row,
+                            "reasons": set(),
+                            "tiers": [],
+                            "bm25": row["bm25_rank"],
+                            "entities": set(),
+                            "aliases": set(),
+                        },
+                    )
+                    item["reasons"].add("empty_node_metadata_alias")
+                    item["tiers"].append(6)
 
             # Numeric lookup uses exact canonical equality, not FTS token or substring matching.
             # Keep the matched field so a number found only in a filename/path is not
@@ -1381,6 +1892,35 @@ class SFRAIndex:
                     candidates[version_id]["reasons"].add("focused_structural_group")
                 for version_id in focused_group_parents:
                     candidates[version_id]["reasons"].add("broad_document_fallback")
+
+            # Broad task/status lookup should not let ordinary FTS channels
+            # reintroduce a task explicitly marked complete. Preserve mixed notes
+            # that also carry an unresolved question or an explicit open status.
+            if is_project_task_status_query and not identity_anchor_selected[0]:
+                for version_id, item in list(candidates.items()):
+                    row = item["row"]
+                    candidate_text = " ".join(
+                        str(row[field] or "")
+                        for field in ("title_original", "heading_original", "raw_text")
+                    )
+                    has_open_question_cue = _has_open_question_cue(candidate_text)
+                    has_open_task_status_cue = any(
+                        pattern.search(candidate_text)
+                        for pattern in _OPEN_TASK_STATUS_CUE_PATTERNS
+                    )
+                    has_closed_task_status = any(
+                        pattern.search(candidate_text)
+                        for pattern in _CLOSED_TASK_STATUS_PATTERNS
+                    )
+                    if (
+                        has_closed_task_status
+                        and not has_open_question_cue
+                        and not has_open_task_status_cue
+                    ):
+                        del candidates[version_id]
+                retained_versions = set(candidates)
+                focused_group_members.intersection_update(retained_versions)
+                focused_group_parents.intersection_update(retained_versions)
 
             # Add human-readable tier evidence, while keeping zones/notes neutral.
             query_tokens = tokenize(query)

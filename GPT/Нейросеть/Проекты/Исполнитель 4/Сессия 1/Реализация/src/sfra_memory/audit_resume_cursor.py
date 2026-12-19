@@ -91,7 +91,7 @@ class AuditReplayStep:
     stop_after_items: int | None
 
     def __post_init__(self) -> None:
-        if self.phase not in SUPPORTED_AUDIT_PHASES:
+        if type(self.phase) is not str or self.phase not in SUPPORTED_AUDIT_PHASES:
             raise AuditResumeCursorError("replay step phase is unsupported")
         if self.stop_after_items is not None and (
             type(self.stop_after_items) is not int
@@ -122,19 +122,19 @@ class AuditResumeCursor:
         ):
             raise AuditResumeCursorError("event_count is outside the bounded integer range")
         if (
-            not isinstance(self.audit_profile_sha256, str)
+            type(self.audit_profile_sha256) is not str
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", self.audit_profile_sha256)
         ):
             raise AuditResumeCursorError("audit_profile_sha256 is invalid")
         if (
-            not isinstance(self.auditor_contract, str)
+            type(self.auditor_contract) is not str
             or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", self.auditor_contract)
         ):
             raise AuditResumeCursorError("auditor_contract is invalid")
         if type(self.page_size) is not int or not 1 <= self.page_size <= MAX_AUDIT_PAGE_SIZE:
             raise AuditResumeCursorError("page_size is outside the supported range")
         if (
-            not isinstance(self.phase, str)
+            type(self.phase) is not str
             or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", self.phase)
         ):
             raise AuditResumeCursorError("phase is invalid")
@@ -146,7 +146,7 @@ class AuditResumeCursor:
         ):
             raise AuditResumeCursorError("phase_position is outside the bounded integer range")
         if (
-            not isinstance(self.checkpoint_mode, str)
+            type(self.checkpoint_mode) is not str
             or self.checkpoint_mode != AUDIT_RESUME_CURSOR_MODE
         ):
             raise AuditResumeCursorError("only replay-mode checkpoints are supported")
@@ -184,6 +184,8 @@ class AuditResumeCursor:
             raise AuditResumeCursorError("profile must be an AuditProfile")
         if not isinstance(snapshot, AuditSnapshot):
             raise AuditResumeCursorError("snapshot must be an AuditSnapshot")
+        if type(phase) is not str:
+            raise AuditResumeCursorError("cursor phase must be a built-in string")
         if phase not in profile.required_phases:
             raise AuditResumeCursorError(
                 "cursor phase was not requested by the audit profile"
@@ -355,7 +357,7 @@ class AuditResumeCursor:
     ) -> "AuditResumeCursor":
         """Decode a cursor and verify every exact profile/snapshot binding."""
         if (
-            not isinstance(token, str)
+            type(token) is not str
             or not token.startswith(AUDIT_RESUME_CURSOR_PREFIX)
             or len(token) > MAX_AUDIT_RESUME_CURSOR_TOKEN_CHARS
         ):

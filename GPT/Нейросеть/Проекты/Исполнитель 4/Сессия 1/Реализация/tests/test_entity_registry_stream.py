@@ -408,3 +408,114 @@ def test_candidate_stream_audit_rejects_entity_forward_supersedes_reference():
 
     with pytest.raises(EventLedgerStreamAuditError, match="Entity Registry revision/endpoint audit failed"):
         audit_event_ledger_stream(port, port.head, page_size=1)
+
+@pytest.mark.parametrize("record_kind", ["entity", "relation"])
+def test_stream_auditor_snapshots_hostile_record_mappings_before_retaining_metadata(
+    record_kind: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class HostileKey(str):
+        def __hash__(self):
+            raise AssertionError("caller key hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller key equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("caller key inequality override must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing: dict) -> None:
+            self.backing = backing
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            for key in dict.keys(self.backing):
+                yield HostileKey(key)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            return dict.__getitem__(self.backing, key)
+
+    first = entity_record("stream-hostile-first", "Synthetic First")
+    second = entity_record("stream-hostile-second", "Synthetic Second")
+    if record_kind == "entity":
+        supplied = first
+        expected_id = first["record_id"]
+    else:
+        supplied = relation_record(
+            first["body"]["entity"]["entity_id"],
+            second["body"]["entity"]["entity_id"],
+        )
+        expected_id = supplied["record_id"]
+
+    class HostileText(str):
+        def __hash__(self):
+            raise AssertionError("record-kind hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("record-kind equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("record-kind inequality override must not run")
+
+    supplied = dict(supplied)
+    supplied["record_kind"] = HostileText(record_kind)
+    body = dict(supplied["body"])
+    hostile_body = HostileMapping(body)
+    hostile_record = HostileMapping({**supplied, "body": hostile_body})
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(hostile_record)
+
+    assert all(type(key) is str for key in hostile_record.lookups)
+    assert all(type(key) is str for key in hostile_body.lookups)
+    if record_kind == "entity":
+        assert audit.entity_revision_count == 1
+        assert audit._entities[0].record_id == expected_id
+    else:
+        assert audit.relation_revision_count == 1
+        assert audit._relations[0].record_id == expected_id
+
+def test_stream_auditor_snapshots_custom_mapping_before_non_registry_skip() -> None:
+    from collections.abc import Mapping
+
+    class OrderedMapping(Mapping):
+        def __init__(self) -> None:
+            self.iteration_started = False
+            self.lookup_keys: list[str] = []
+            self.values = {
+                "format": "sfra.knowledge-record.v1",
+                "record_kind": "claim",
+                "label": "Synthetic claim",
+                "content": "Synthetic non-registry record.",
+            }
+
+        def __iter__(self):
+            self.iteration_started = True
+            return iter(self.values)
+
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, key):
+            assert self.iteration_started, (
+                "custom Mapping values must not be read before bounded snapshot iteration"
+            )
+            assert type(key) is str
+            self.lookup_keys.append(key)
+            return self.values[key]
+
+    record = OrderedMapping()
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(record)
+
+    assert record.iteration_started
+    assert record.lookup_keys == list(record.values)
+    assert audit.entity_revision_count == 0
+    assert audit.relation_revision_count == 0
