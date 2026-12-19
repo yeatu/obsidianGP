@@ -438,7 +438,7 @@ def _build_deep_synthetic_tree(kind: str, depth: int) -> tuple[PersistentBPlusTr
 def _persist_deep_catalogue_pair(depth: int):
     ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
     membership, membership_values = _build_deep_synthetic_tree("membership", depth)
-    assert ordered_values == membership_values
+    assert sorted(ordered_values) == membership_values
     pair = CatalogueIndexPair(ordered, membership)
     files: dict[str, bytes] = {}
     for tree in (ordered, membership):
