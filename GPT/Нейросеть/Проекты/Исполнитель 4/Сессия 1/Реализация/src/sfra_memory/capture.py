@@ -160,6 +160,10 @@ def _bounded_capture_json(
     """Normalize JSON data and prove its exact canonical size before encoding."""
     if type(maximum_bytes) is not int or maximum_bytes < 1:
         raise CaptureError("capture JSON byte limit must be a positive integer")
+    if _snapshot_guards is not None and type(_snapshot_guards) is not list:
+        raise CaptureError(
+            "capture snapshot guard collector must be a built-in list"
+        )
 
     active: set[int] = set()
     item_count = 0
