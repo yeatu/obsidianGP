@@ -12,6 +12,7 @@ from sfra_search.normalize import (
     MAX_SEARCH_ENTITY_CHARS,
     MAX_SEARCH_ENTITY_NAMES,
     MAX_SEARCH_QUERY_CHARS,
+    MAX_SEARCH_QUERY_TERMS,
     MAX_SEARCH_RESULTS,
 )
 
@@ -1913,3 +1914,22 @@ def test_search_entity_rejects_non_builtin_limit_before_opening_database(index, 
     monkeypatch.setattr(index, "_connect", unexpected_connect)
     with pytest.raises(TypeError, match="built-in integer"):
         index.search_entity("Генрих Фауст", limit=limit)
+
+
+
+def test_search_rejects_too_many_unique_terms_before_opening_database(index, monkeypatch) -> None:
+    query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS + 1))
+
+    def unexpected_connect():
+        raise AssertionError("query term validation must happen before opening SQLite")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connect)
+    with pytest.raises(ValueError, match="term search limit"):
+        index.search(query)
+
+
+def test_search_accepts_query_at_exact_unique_term_limit(index, monkeypatch) -> None:
+    from sfra_search.normalize import validate_search_request
+
+    query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS))
+    assert validate_search_request(query) == []
