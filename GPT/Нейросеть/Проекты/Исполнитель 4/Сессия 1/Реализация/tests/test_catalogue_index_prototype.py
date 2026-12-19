@@ -292,7 +292,7 @@ def test_paired_append_rolls_back_both_index_paths_on_second_tree_failure(monkey
 
 def test_fanout_and_fanout_squared_boundaries_produce_balanced_roots() -> None:
     leaf_capacity = 4
-    for fanout in (3, 4):
+    for fanout in (3, 4, 5):
         sizes = [
             0,
             1,
@@ -319,7 +319,7 @@ def test_fanout_and_fanout_squared_boundaries_produce_balanced_roots() -> None:
             assert max(map(len, membership.nodes.values())) < 64 * 1024
 
 
-@pytest.mark.parametrize("fanout", [3, 4])
+@pytest.mark.parametrize("fanout", [3, 4, 5])
 def test_incremental_writer_validates_at_supported_fanout_boundaries(
     fanout: int,
 ) -> None:
@@ -1900,3 +1900,34 @@ def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
     # The insertion path may be loaded before the admission scan starts, but
     # the complete scan itself cannot fetch an unbounded sibling set.
     assert len(port.calls) <= 3 + MAX_INDEX_TREE_HEIGHT + 2
+
+
+def test_pinned_reader_accepts_two_child_root_at_larger_fanout() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(3)]
+    for fanout in (3, 4, 5, 8):
+        ordered, membership, root_bytes = build_catalogue_indexes(
+            values,
+            leaf_capacity=2,
+            fanout=fanout,
+        )
+        root = json.loads(root_bytes)
+        assert root["fanout"] == fanout
+        ordered_root_node = json.loads(ordered.nodes[ordered.root.sha256])
+        assert len(ordered_root_node["children"]) == 2
+
+        files = {
+            catalogue_index_node_path(digest, sharded=True): raw
+            for tree in (ordered, membership)
+            for digest, raw in tree.nodes.items()
+        }
+        reader = PersistentCatalogueIndexReader(
+            InMemoryPinnedReadPort(files),
+            "b" * 40,
+            root_bytes,
+        )
+        assert reader.page(0, 3) == [
+            (sequence, digest)
+            for sequence, digest in enumerate(values)
+        ]
