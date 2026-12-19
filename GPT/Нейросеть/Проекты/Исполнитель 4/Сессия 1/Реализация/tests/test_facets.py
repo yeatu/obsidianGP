@@ -830,7 +830,7 @@ def test_filter_rejects_assignment_from_another_taxonomy_version():
             "facet_id": "subject",
             "value": "person",
             "state": "confirmed",
-            "taxonomy": {"taxonomy_id": "demo", "version": 0},
+            "taxonomy": {"taxonomy_id": "demo", "version": 2},
         }],
     }]
     selected = filter_candidates_by_facets(
@@ -2163,6 +2163,28 @@ def test_facet_filter_rejects_missing_or_invalid_assignment_facet_identity(
         )
 
 
+@pytest.mark.parametrize("bad_version", [0, -1, True])
+def test_facet_filter_rejects_non_positive_or_non_integer_assignment_taxonomy_version(
+    bad_version,
+) -> None:
+    candidate_assignment = assignment(state="confirmed")
+    candidate_assignment["taxonomy"]["version"] = bad_version
+    candidate = {
+        "id": "invalid-assignment-taxonomy-version",
+        "facet_assignments": [candidate_assignment],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\].taxonomy.version must be a positive integer",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject"}],
+            taxonomy=taxonomy(),
+        )
+
+
 def test_facet_filter_snapshots_dict_subclass_candidate_keys_before_lookup() -> None:
     candidate_assignment = assignment(state="confirmed")
 
@@ -2338,3 +2360,63 @@ def test_effective_facet_assignments_guards_builtin_dict_before_next_custom_sequ
         match="facet assignments\\[0\\] mapping changed during snapshot",
     ):
         _snapshot_effective_facet_assignments(MutatingSequence())
+
+
+
+def test_facet_filter_rejects_candidate_dict_mutation_during_assignment_snapshot() -> None:
+    from collections.abc import Mapping
+
+    assignment_value = assignment(state="confirmed")
+    candidate: dict[str, object] = {
+        "id": "candidate-envelope-race",
+        "facet_assignments": [],
+        "record_metadata": {"origin": "before"},
+    }
+
+    class MutatingAssignment(Mapping):
+        def __iter__(self):
+            return iter(assignment_value)
+
+        def __len__(self):
+            raise AssertionError("caller-defined assignment Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            # Mutate both the field used for filtering and unrelated metadata
+            # after the builtin candidate dict has been enumerated.
+            candidate["facet_assignments"] = []
+            candidate["record_metadata"] = {"origin": "after"}
+            return assignment_value[key]
+
+    candidate["facet_assignments"] = [MutatingAssignment()]
+
+    with pytest.raises(
+        ValueError,
+        match="candidates\\[0\\] mapping changed during facet assignment snapshot",
+    ):
+        filter_candidates_by_facets([candidate], [])
+
+    assert candidate["facet_assignments"] == []
+    assert candidate["record_metadata"] == {"origin": "after"}
+
+
+@pytest.mark.parametrize("flag", [1, "true", object()])
+def test_facet_filter_requires_exact_boolean_for_descendant_mode(flag) -> None:
+    with pytest.raises(
+        ValueError,
+        match="include_descendants must be a boolean",
+    ):
+        filter_candidates_by_facets([], [], include_descendants=flag)
+
+
+def test_facet_filter_rejects_hostile_descendant_flag_without_truthiness_callback() -> None:
+    class HostileFlag:
+        def __bool__(self):
+            raise AssertionError("caller-defined include_descendants truthiness must not run")
+
+    with pytest.raises(
+        ValueError,
+        match="include_descendants must be a boolean",
+    ):
+        filter_candidates_by_facets([], [], include_descendants=HostileFlag())
+
+
