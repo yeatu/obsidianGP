@@ -10,6 +10,7 @@ WORD_RE = re.compile(r"[^\W_]+(?:['’ʼ-][^\W_]+)*", re.UNICODE)
 MAX_SEARCH_QUERY_CHARS = 4_096
 MAX_SEARCH_ENTITY_NAMES = 32
 MAX_SEARCH_ENTITY_CHARS = 256
+MAX_SEARCH_RESULTS = 500
 SUBWORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 # Grouped integer or decimal. Spaces are permitted only as 3-digit group separators.
 NUMBER_RE = re.compile(
@@ -185,3 +186,11 @@ def validate_search_request(
             )
         names.append(name)
     return names
+
+
+
+def validate_search_limit(value: object) -> int:
+    """Return a clamped result count without invoking caller-defined conversions."""
+    if type(value) is not int:
+        raise TypeError("limit must be a built-in integer")
+    return max(1, min(value, MAX_SEARCH_RESULTS))
