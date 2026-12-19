@@ -311,7 +311,72 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
     """Hash record content without its self-referential logical ID field."""
     if type(id_field) is not str or not id_field:
         raise ValueError("id_field must be a non-empty string")
-    if any(type(key) is not str for key in record.keys()):
-        raise CanonicalizationError("record object keys must be built-in strings")
-    unsigned = {key: value for key, value in record.items() if key != id_field}
+    if not isinstance(record, Mapping):
+        raise CanonicalizationError("record must be a mapping")
+
+    unsigned_source: dict[str, Any] = {}
+    if isinstance(record, dict):
+        expected_size = dict.__len__(record)
+        if expected_size > MAX_CANONICAL_JSON_ITEMS:
+            raise CanonicalizationError(
+                "record exceeds the configured canonical JSON item limit"
+            )
+        try:
+            for key, item in dict.items(record):
+                if type(key) is not str:
+                    raise CanonicalizationError(
+                        "record object keys must be built-in strings"
+                    )
+                if key != id_field:
+                    unsigned_source[key] = item
+        except CanonicalizationError:
+            raise
+        except Exception as exc:
+            raise CanonicalizationError(
+                "record could not be snapshotted safely"
+            ) from exc
+        if dict.__len__(record) != expected_size:
+            raise CanonicalizationError("record changed during logical ID snapshot")
+    else:
+        original_values: dict[str, Any] = {}
+        original_keys: list[str] = []
+        try:
+            iterator = iter(record)
+            for index in range(MAX_CANONICAL_JSON_ITEMS + 1):
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if index >= MAX_CANONICAL_JSON_ITEMS:
+                    raise CanonicalizationError(
+                        "record exceeds the configured canonical JSON item limit"
+                    )
+                if type(key) is not str:
+                    raise CanonicalizationError(
+                        "record object keys must be built-in strings"
+                    )
+                if key in original_values or key in original_keys:
+                    raise CanonicalizationError("record contains duplicate mapping keys")
+                original_keys.append(key)
+                if key != id_field:
+                    original_values[key] = record[key]
+            else:
+                raise CanonicalizationError(
+                    "record exceeds the configured canonical JSON item limit"
+                )
+            final_keys = list(record)
+            if final_keys != original_keys:
+                raise CanonicalizationError("record changed during logical ID snapshot")
+            for key, original in original_values.items():
+                if record[key] is not original:
+                    raise CanonicalizationError("record changed during logical ID snapshot")
+        except CanonicalizationError:
+            raise
+        except Exception as exc:
+            raise CanonicalizationError(
+                "record could not be snapshotted safely"
+            ) from exc
+        unsigned_source = original_values
+
+    unsigned = _check_unicode(unsigned_source)
     return content_digest(canonical_json_bytes(unsigned))
