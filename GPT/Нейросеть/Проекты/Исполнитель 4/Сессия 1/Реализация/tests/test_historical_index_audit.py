@@ -895,6 +895,7 @@ def test_historical_audit_detects_concrete_github_adapter_before_any_request(mon
         ("schema_version", True),
         ("generation", -1),
         ("generation", 1.5),
+        ("generation", True),
         ("branch", "other-branch"),
         ("root", "memory/other"),
     ],
@@ -1005,3 +1006,16 @@ def test_historical_audit_requires_catalogue_generation_to_match_event_count() -
         match="current catalogue generation disagrees with the current EventLedger event_count",
     ):
         audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+
+def test_historical_audit_allows_legacy_snapshot_without_current_catalogue() -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    del port.files[catalogue_path]
+
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.root_descriptor_count > 0
+    assert report.orphan_node_count == 0
