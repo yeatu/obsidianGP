@@ -2054,6 +2054,9 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
     text_chars = 0
     active: set[int] = set()
     mapping_guards: list[tuple[dict[Any, Any], tuple[tuple[Any, Any], ...]]] = []
+    custom_mapping_guards: list[
+        tuple[Mapping[str, Any], tuple[str, ...], tuple[tuple[str, Any], ...]]
+    ] = []
     list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
 
     def charge_item(label: str) -> None:
@@ -2198,6 +2201,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 except Exception:
                     raise ValueError(f"{label} mapping could not be enumerated safely") from None
                 keys: list[str] = []
+                observed_keys: list[str] = []
                 while True:
                     try:
                         key = next(iterator)
@@ -2214,6 +2218,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     if not canonical_key or canonical_key in seen:
                         raise ValueError(f"{label} contains duplicate canonical mapping keys")
                     seen.add(canonical_key)
+                    observed_keys.append(canonical_key)
                     if canonical_key in allowed:
                         keys.append(canonical_key)
                 for key in keys:
@@ -2223,6 +2228,13 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                         raise ValueError(f"{label} mapping lookup failed safely") from None
                     guard_builtin_graph(item_value, f"{label}.{key}")
                     result[key] = item_value
+                custom_mapping_guards.append(
+                    (
+                        value,
+                        tuple(observed_keys),
+                        tuple((key, result[key]) for key in keys),
+                    )
+                )
             return result
         finally:
             active.remove(identity)
@@ -2405,6 +2417,38 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
 
     # Caller-controlled Mapping lookups can mutate any previously visited
     # builtin object, including a sibling facet or an earlier value list.
+    for original, expected_keys, expected_entries in custom_mapping_guards:
+        try:
+            iterator = iter(original)
+            current_keys: list[str] = []
+            current_key_set: set[str] = set()
+            while True:
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_keys) >= _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+                    raise ValueError("taxonomy Mapping changed during query snapshot")
+                if not isinstance(key, str) or str.__len__(key) > 128:
+                    raise ValueError("taxonomy Mapping changed during query snapshot")
+                canonical_key = str.__str__(key)
+                if not canonical_key or canonical_key in current_key_set:
+                    raise ValueError("taxonomy Mapping changed during query snapshot")
+                current_keys.append(canonical_key)
+                current_key_set.add(canonical_key)
+            if (
+                len(current_keys) != len(expected_keys)
+                or current_key_set != set(expected_keys)
+            ):
+                raise ValueError("taxonomy Mapping changed during query snapshot")
+            for key, expected_value in expected_entries:
+                if original[key] is not expected_value:
+                    raise ValueError("taxonomy Mapping changed during query snapshot")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("taxonomy Mapping changed during query snapshot") from None
+
     for original, expected_entries in mapping_guards:
         if not _facet_builtin_dict_matches_snapshot(original, expected_entries):
             raise ValueError("taxonomy Mapping changed during query snapshot")
