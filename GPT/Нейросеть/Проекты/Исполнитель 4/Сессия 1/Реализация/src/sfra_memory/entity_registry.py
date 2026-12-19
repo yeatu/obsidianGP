@@ -234,6 +234,10 @@ def _snapshot_registry_json_value(
             return normalized
 
         if isinstance(item, Mapping):
+            if depth >= _MAX_REGISTRY_JSON_DEPTH:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON mapping")
@@ -303,6 +307,10 @@ def _snapshot_registry_json_value(
             return copied
 
         if isinstance(item, list):
+            if depth >= _MAX_REGISTRY_JSON_DEPTH:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON array")
@@ -338,6 +346,10 @@ def _snapshot_registry_json_value(
             return copied_list
 
         if isinstance(item, tuple):
+            if depth >= _MAX_REGISTRY_JSON_DEPTH:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             identity = id(item)
             if identity in active_containers:
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON array")
