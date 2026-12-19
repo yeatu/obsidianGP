@@ -107,6 +107,142 @@ def _snapshot_registry_json_value(
     item_count = 0
     active_containers: set[int] = set()
 
+    guarded_builtin_ids: set[int] = set()
+    builtin_mapping_guards: list[tuple[dict[Any, Any], list[tuple[Any, Any]]]] = []
+    builtin_list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+    guarded_builtin_items = 0
+
+    def mapping_matches_snapshot(
+        original: dict[Any, Any],
+        expected_entries: list[tuple[Any, Any]],
+    ) -> bool:
+        expected_count = len(expected_entries)
+        if dict.__len__(original) != expected_count:
+            return False
+        current_by_identity: dict[int, tuple[Any, Any]] = {}
+        try:
+            iterator = iter(dict.items(original))
+            while True:
+                try:
+                    key, child = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_by_identity) >= expected_count:
+                    return False
+                current_by_identity[id(key)] = (key, child)
+        except RuntimeError:
+            return False
+        if dict.__len__(original) != expected_count or len(current_by_identity) != expected_count:
+            return False
+        return all(
+            id(key) in current_by_identity
+            and current_by_identity[id(key)][0] is key
+            and current_by_identity[id(key)][1] is child
+            for key, child in expected_entries
+        )
+
+    def capture_builtin_graph(item: Any, depth: int) -> None:
+        """Capture builtin dict/list descendants before custom Mapping callbacks."""
+        nonlocal guarded_builtin_items
+        pending = [(item, depth)]
+        while pending:
+            current_item, current_depth = pending.pop()
+            if current_depth > _MAX_REGISTRY_JSON_DEPTH:
+                continue
+            if not isinstance(current_item, (dict, list, tuple)):
+                continue
+            identity = id(current_item)
+            if identity in guarded_builtin_ids:
+                continue
+            guarded_builtin_ids.add(identity)
+
+            if isinstance(current_item, dict):
+                size = dict.__len__(current_item)
+                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                entries: list[tuple[Any, Any]] = []
+                try:
+                    iterator = iter(dict.items(current_item))
+                    while True:
+                        try:
+                            entry = next(iterator)
+                        except StopIteration:
+                            break
+                        if len(entries) >= size:
+                            raise EntityRegistryValidationError(
+                                f"{label} mapping changed during normalization"
+                            )
+                        entries.append(entry)
+                except RuntimeError:
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during normalization"
+                    ) from None
+                if dict.__len__(current_item) != size or len(entries) != size:
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during normalization"
+                    )
+                guarded_builtin_items += size
+                builtin_mapping_guards.append((current_item, entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in entries
+                )
+            elif isinstance(current_item, list):
+                size = list.__len__(current_item)
+                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    list.__getitem__(current_item, index)
+                    for index in range(size)
+                )
+                if (
+                    list.__len__(current_item) != size
+                    or any(
+                        list.__getitem__(current_item, index) is not child
+                        for index, child in enumerate(children)
+                    )
+                ):
+                    raise EntityRegistryValidationError(
+                        f"{label} array changed during normalization"
+                    )
+                guarded_builtin_items += size
+                builtin_list_guards.append((current_item, children))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current_item)
+                if size > _MAX_REGISTRY_JSON_ITEMS - guarded_builtin_items:
+                    raise EntityRegistryValidationError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                children = tuple(
+                    tuple.__getitem__(current_item, index)
+                    for index in range(size)
+                )
+                guarded_builtin_items += size
+                pending.extend((child, current_depth + 1) for child in children)
+
+    def verify_builtin_graph() -> None:
+        for original, expected_entries in builtin_mapping_guards:
+            if not mapping_matches_snapshot(original, expected_entries):
+                raise EntityRegistryValidationError(
+                    f"{label} mapping changed during normalization"
+                )
+        for original, expected_items in builtin_list_guards:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise EntityRegistryValidationError(
+                    f"{label} array changed during normalization"
+                )
+
     def charge(amount: int) -> None:
         nonlocal total_bytes
         if amount > maximum_bytes - total_bytes:
@@ -121,6 +257,7 @@ def _snapshot_registry_json_value(
             raise EntityRegistryValidationError(
                 f"{label} exceeds the configured JSON nesting limit"
             )
+        capture_builtin_graph(item, depth)
         item_count += 1
         if item_count > _MAX_REGISTRY_JSON_ITEMS:
             raise EntityRegistryValidationError(
@@ -134,6 +271,12 @@ def _snapshot_registry_json_value(
             charge(4 if item else 5)
             return item
         if isinstance(item, str):
+            # Reject over-budget subclasses by their underlying length before
+            # allocating an exact builtin copy with str.__str__.
+            if str.__len__(item) + 2 > maximum_bytes - total_bytes:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured canonical JSON byte limit"
+                )
             normalized = str.__str__(item)
             charge(_registry_json_string_size(
                 normalized,
@@ -142,13 +285,17 @@ def _snapshot_registry_json_value(
             ))
             return normalized
         if isinstance(item, int):
-            normalized = int.__int__(item)
-            bit_length = int.bit_length(normalized)
-            # 0.30103 is a safe upper approximation to log10(2); prove the
-            # decimal representation fits before asking Python to materialize it.
+            # Estimate decimal digits from the underlying integer before
+            # int.__int__ can allocate a second large integer for a subclass.
+            bit_length = int.bit_length(item)
             decimal_bound = 1 if bit_length == 0 else (bit_length * 30103) // 100000 + 1
-            if int.__lt__(normalized, 0):
+            if int.__lt__(item, 0):
                 decimal_bound += 1
+            if decimal_bound > maximum_bytes - total_bytes:
+                raise EntityRegistryValidationError(
+                    f"{label} exceeds the configured canonical JSON byte limit"
+                )
+            normalized = int.__int__(item)
             if decimal_bound > maximum_bytes - total_bytes:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured canonical JSON byte limit"
@@ -176,7 +323,7 @@ def _snapshot_registry_json_value(
                 raise EntityRegistryValidationError(f"{label} contains a circular JSON mapping")
             active_containers.add(identity)
             copied: dict[str, Any] = {}
-            original_signature: list[tuple[int, int]] = []
+            original_signature: list[tuple[Any, Any]] = []
             charge(2)
             try:
                 if isinstance(item, dict):
@@ -201,6 +348,10 @@ def _snapshot_registry_json_value(
                         raise EntityRegistryValidationError(
                             f"{label} contains a non-string JSON object key"
                         )
+                    if str.__len__(key) + 2 > maximum_bytes - total_bytes:
+                        raise EntityRegistryValidationError(
+                            f"{label} exceeds the configured canonical JSON byte limit"
+                        )
                     canonical_key = str.__str__(key)
                     if canonical_key in copied:
                         raise EntityRegistryValidationError(
@@ -219,30 +370,14 @@ def _snapshot_registry_json_value(
                                 f"{label} exceeds the configured JSON item-count limit"
                             )
                         child = item[canonical_key]
-                    original_signature.append((id(key), id(child)))
+                    original_signature.append((key, child))
                     copied[canonical_key] = snapshot(child, depth + 1)
                     member_index += 1
 
-                if builtin_dict:
-                    try:
-                        current_signature: list[tuple[int, int]] = []
-                        for key, child in dict.items(item):
-                            if len(current_signature) >= _MAX_REGISTRY_JSON_ITEMS:
-                                raise EntityRegistryValidationError(
-                                    f"{label} exceeds the configured JSON item-count limit"
-                                )
-                            current_signature.append((id(key), id(child)))
-                    except RuntimeError:
-                        raise EntityRegistryValidationError(
-                            f"{label} mapping changed during normalization"
-                        ) from None
-                    if (
-                        dict.__len__(item) != len(original_signature)
-                        or current_signature != original_signature
-                    ):
-                        raise EntityRegistryValidationError(
-                            f"{label} mapping changed during normalization"
-                        )
+                if builtin_dict and not mapping_matches_snapshot(item, original_signature):
+                    raise EntityRegistryValidationError(
+                        f"{label} mapping changed during normalization"
+                    )
             except EntityRegistryValidationError:
                 raise
             except Exception:
@@ -320,6 +455,7 @@ def _snapshot_registry_json_value(
 
     try:
         normalized = snapshot(value, 0)
+        verify_builtin_graph()
     except EntityRegistryValidationError:
         raise
     except Exception:
