@@ -785,3 +785,131 @@ def test_auditor_streams_only_bounded_entity_registry_metadata(monkeypatch):
     assert len(observed.delegate._relations) == 1
     assert not hasattr(observed.delegate._entities[0], "body")
     assert not hasattr(observed.delegate._relations[0], "body")
+
+
+def test_auditor_rejects_relation_event_before_entity_endpoints() -> None:
+    from sfra_memory.entity_registry import entity_id_for, relation_id_for
+
+    port = AuditPort()
+    store = MemoryStore(port)
+
+    def entity_record(identity_key: str, label: str) -> dict:
+        identity = {
+            "namespace": "sfra",
+            "entity_type": "person",
+            "identity_key": identity_key,
+        }
+        descriptor = {
+            "entity_id": entity_id_for(**identity),
+            **identity,
+            "preferred_label": label,
+            "aliases": [],
+        }
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "entity",
+            "created_at": "2026-12-09T12:00:00Z",
+            "source": None,
+            "body": {
+                "label": label,
+                "content": "synthetic entity description",
+                "entity": descriptor,
+            },
+            "facet_assignments": [],
+        }
+        record["record_id"] = logical_record_id(record, "record_id")
+        return record
+
+    first = entity_record("event-order/person/one", "Person One")
+    second = entity_record("event-order/person/two", "Person Two")
+    relation_type = "part_of"
+    relation_descriptor = {
+        "relation_id": relation_id_for(
+            relation_type,
+            first["body"]["entity"]["entity_id"],
+            second["body"]["entity"]["entity_id"],
+            {},
+        ),
+        "relation_type": relation_type,
+        "source_entity_id": first["body"]["entity"]["entity_id"],
+        "target_entity_id": second["body"]["entity"]["entity_id"],
+        "qualifiers": {},
+    }
+    relation = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": "2026-12-09T12:01:00Z",
+        "source": None,
+        "body": {
+            "label": "Person One is part of Person Two",
+            "content": "synthetic relation description",
+            "relation": relation_descriptor,
+        },
+        "facet_assignments": [],
+    }
+    relation["record_id"] = logical_record_id(relation, "record_id")
+
+    for record, event_id in (
+        (first, "event-order-entity-one"),
+        (second, "event-order-entity-two"),
+        (relation, "event-order-relation"),
+    ):
+        store.append_record(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="user",
+            actor_id="yeatu",
+            created_at=record["created_at"],
+            target_type="knowledge_record",
+        )
+
+    # The normal writer only admits a relation after both endpoint entities.
+    # Reorder the immutable event files to model a corrupted/imported history,
+    # then recompute every event hash and both committed heads so the Auditor
+    # reaches Entity Registry chronology validation rather than failing earlier
+    # on an unrelated EventLedger hash-chain check.
+    files = port.snapshots[port.head]
+    event_ids = (
+        "event-order-relation",
+        "event-order-entity-one",
+        "event-order-entity-two",
+    )
+    ordered_events = [
+        json.loads(files[f"memory/v1/events/{event_id}.json"])
+        for event_id in event_ids
+    ]
+    previous_digest = None
+    final_digest = None
+    for sequence, event in enumerate(ordered_events, start=1):
+        event["sequence"] = sequence
+        event["previous_event_sha256"] = previous_digest
+        raw = canonical_json_bytes(event)
+        files[f"memory/v1/events/{event['event_id']}.json"] = raw
+        previous_digest = content_digest(raw)
+        final_digest = previous_digest
+
+    final_event = ordered_events[-1]
+    catalogue = json.loads(files[CATALOGUE_PATH])
+    catalogue["generation"] = len(ordered_events)
+    catalogue["event_head"] = {
+        "sequence": len(ordered_events),
+        "event_id": final_event["event_id"],
+        "event_sha256": final_digest,
+    }
+    catalogue["updated_at"] = final_event["created_at"]
+    files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
+    ledger = json.loads(files[LEDGER_PATH])
+    ledger.update({
+        "sequence": len(ordered_events),
+        "event_id": final_event["event_id"],
+        "event_sha256": final_digest,
+        "previous_event_sha256": final_event["previous_event_sha256"],
+    })
+    files[LEDGER_PATH] = canonical_json_bytes(ledger)
+
+    with pytest.raises(MemoryAuditError, match="relation endpoints are invalid"):
+        MemoryAuditor(port).audit()
