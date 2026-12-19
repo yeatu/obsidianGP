@@ -881,39 +881,6 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
     import json
     from pathlib import Path
 
-    source_path = "synthetic/entities/aylin-profile.md"
-    full_document = (
-        "# Карточка оператора\\n"
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
-        "В записях смены её иногда обозначают как «Лин В.».\\n"
-        "Основная специализация: оптические датчики и контроль дрейфа.\\n"
-    )
-    root = node(
-        "aylin_profile_root",
-        source_path,
-        full_document,
-    )
-    root["node_type"] = "document"
-
-    identity = node(
-        "aylin_identity",
-        source_path,
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
-        "В записях смены её иногда обозначают как «Лин В.».\\n",
-        line=2,
-        heading=["Карточка оператора"],
-    )
-    identity["parent_node_id"] = "aylin_profile_root"
-
-    specialty = node(
-        "aylin_specialty",
-        source_path,
-        "Основная специализация: оптические датчики и контроль дрейфа.\\n",
-        line=4,
-        heading=["Карточка оператора"],
-    )
-    specialty["parent_node_id"] = "aylin_identity"
-
     corpus_relative = Path(
         "GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41/corpus.v1.json"
     )
@@ -934,6 +901,18 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
             prepared["source_path"] = document["source_path"]
             all_nodes.append(prepared)
 
+    profile = next(
+        document for document in corpus["documents"]
+        if document["source_path"] == "synthetic/entities/aylin-profile.md"
+    )
+    root = node(
+        "aylin_profile_document_root",
+        profile["source_path"],
+        profile["content"],
+    )
+    root["node_type"] = "document"
+    root["document_hash"] = profile["document_hash"]
+
     isolated_index = SFRAIndex(tmp_path / "search-with-document-root.sqlite3")
     try:
         isolated_index.import_nodes(
@@ -945,8 +924,10 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
                 "deleted_node_ids": [],
             },
         )
+        # Add only the E1 document root. Existing accepted identity/specialty
+        # sections and their original content hashes/parent edge stay untouched.
         isolated_index.import_nodes(
-            [root, identity, specialty],
+            [root],
             manifest={
                 "schema": "sfra-node-batch/v1",
                 "mode": "delta",
@@ -962,7 +943,7 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
         isolated_index.close()
 
     assert {"aylin_identity", "aylin_specialty"} <= found
-    assert "aylin_profile_root" not in found
+    assert "aylin_profile_document_root" not in found
 
 
 def test_document_root_remains_when_no_multi_node_structural_group_qualifies(index):
