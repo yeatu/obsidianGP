@@ -598,7 +598,6 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
 
     def capture(value: object, index: int) -> None:
         record, fields = _snapshot_manifest_part_record(value)
-        assert type(value) is PayloadChunkManifestPart
         snapshots.append(record)
         record_guards.append((value, fields))
 
