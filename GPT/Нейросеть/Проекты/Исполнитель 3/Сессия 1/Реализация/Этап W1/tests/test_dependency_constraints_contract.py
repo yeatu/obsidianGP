@@ -255,7 +255,7 @@ def test_production_worker_uses_separate_runtime_and_build_constraints() -> None
     def workflow_step(name: str) -> str:
         marker = f"      - name: {name}"
         start = pilot_workflow.index(marker)
-        end = pilot_workflow.find("\\n      - name:", start + len(marker))
+        end = pilot_workflow.find(chr(10) + "      - name:", start + len(marker))
         return pilot_workflow[start:] if end < 0 else pilot_workflow[start:end]
 
     manual_setup = workflow_step("Set up Python before manual source checkout")
