@@ -2252,3 +2252,62 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_direct_append_uses_builtin_key_for_string_subclass_additional_path() -> None:
+    from collections.abc import Mapping
+
+    class HostilePath(str):
+        def __hash__(self):
+            raise AssertionError("path subclass hash override must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("path subclass equality override must not run")
+
+        def __ne__(self, other):
+            raise AssertionError("path subclass inequality override must not run")
+
+    record, valid_chunks = _chunked_interaction()
+    builtin_payloads = dict(valid_chunks)
+    paths = list(builtin_payloads)
+
+    class HostileAdditionalObjects(Mapping):
+        def __init__(self) -> None:
+            self.paths = [HostilePath(path) for path in paths]
+            self.lookups = []
+
+        def __iter__(self):
+            yield from self.paths
+
+        def __len__(self) -> int:
+            return len(self.paths)
+
+        def __getitem__(self, key):
+            assert type(key) is str, "V3 lookup must receive a builtin canonical path"
+            assert key in builtin_payloads
+            self.lookups.append(key)
+            return builtin_payloads[key]
+
+    additional = HostileAdditionalObjects()
+    port = _candidate_port()
+    original_head = port.head
+
+    appended = MemoryStore(port).append_record_v3(
+        record,
+        record_kind="interaction_record",
+        event_id="store-v3-canonical-string-subclass-additional-path",
+        actor_type="user",
+        actor_id="synthetic-test",
+        created_at=record["created_at"],
+        target_type="interaction",
+        additional_objects=additional,
+    )
+
+    assert additional.lookups == paths
+    assert all(type(key) is str for key in additional.lookups)
+    assert port.head == appended.commit_sha
+    assert port.head != original_head
+    assert all(
+        port.read_file(appended.commit_sha, path) == payload
+        for path, payload in builtin_payloads.items()
+    )
