@@ -100,3 +100,31 @@ def test_plan_rejects_unexpected_paths_and_symlinks(tmp_path):
     (root / "requests" / "linked.json").symlink_to(target)
     with pytest.raises(InboxPlanError, match="symlink"):
         build_inbox_plan(root)
+
+
+
+def test_rejection_schema_version_rejects_boolean_one(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", schema_version=True)
+
+    with pytest.raises(InboxPlanError, match="unsupported"):
+        build_inbox_plan(root)
+
+
+def test_rejection_deep_json_is_normalized_to_inbox_plan_error(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    raw = path.read_text(encoding="utf-8")
+    nested = "[" * 1_500 + "0" + "]" * 1_500
+    raw = raw.replace(
+        '"request_id": ',
+        '"nested": ' + nested + ', "request_id": ',
+    )
+    path.write_text(raw, encoding="utf-8")
+
+    assert path.stat().st_size <= 4096
+    with pytest.raises(
+        InboxPlanError,
+        match="JSON decoding limits",
+    ):
+        build_inbox_plan(root)
