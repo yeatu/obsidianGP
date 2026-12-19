@@ -1116,6 +1116,22 @@ def test_payload_manifest_builder_reads_base_part_slots_without_subclass_hooks()
     }]
 
 
+def test_payload_manifest_builder_normalizes_uninitialized_part_slots() -> None:
+    malformed = object.__new__(PayloadChunkManifestPart)
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="validated part records",
+    ):
+        build_payload_chunk_manifest_v2(
+            namespace="artifacts",
+            media_type="application/octet-stream",
+            sha256=digest("ee"),
+            byte_size=5,
+            parts=[malformed],
+        )
+
+
 def test_payload_manifest_builder_rejects_part_mutation_from_later_sequence_callback() -> None:
     from collections.abc import Sequence
 
