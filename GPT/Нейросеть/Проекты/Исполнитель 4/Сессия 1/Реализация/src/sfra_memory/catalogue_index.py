@@ -1552,9 +1552,10 @@ class PersistentCatalogueIndexReader:
             actual = NodeRef(ref.sha256, minimum, maximum, len(entries))
         else:
             children = node["children"]
+            minimum_children = 2 if is_root else (self.fanout + 1) // 2
             if (
                 not isinstance(children, list)
-                or not 2 <= len(children) <= self.fanout
+                or not minimum_children <= len(children) <= self.fanout
             ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
             child_refs = [self._parse_ref(child, "child") for child in children]
