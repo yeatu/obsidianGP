@@ -2259,3 +2259,82 @@ def test_facet_filter_rejects_duplicate_canonical_candidate_field_keys_before_lo
     ):
         filter_candidates_by_facets([candidate], [])
     assert candidate.lookups == []
+
+@pytest.mark.parametrize("sequence_kind", ["list", "tuple", "custom"])
+def test_effective_facet_assignments_guards_later_dicts_before_custom_mapping_reads(
+    sequence_kind: str,
+) -> None:
+    from collections.abc import Mapping, Sequence
+    from sfra_memory.facet_engine import _snapshot_effective_facet_assignments
+
+    later_assignment = assignment(state="confirmed")
+
+    class MutatingMapping(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            yield "probe"
+
+        def __getitem__(self, key):
+            assert key == "probe"
+            later_assignment["state"] = "rejected"
+            return "captured"
+
+    first = MutatingMapping()
+    supplied_items = (first, later_assignment)
+    if sequence_kind == "list":
+        supplied = list(supplied_items)
+    elif sequence_kind == "tuple":
+        supplied = supplied_items
+    else:
+        class SinglePassSequence(Sequence):
+            def __len__(self):
+                raise AssertionError("custom Sequence.__len__ must not run")
+
+            def __getitem__(self, index):
+                if index >= len(supplied_items):
+                    raise IndexError
+                return supplied_items[index]
+
+            def __iter__(self):
+                return iter(supplied_items)
+
+        supplied = SinglePassSequence()
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[1\\] mapping changed during snapshot",
+    ):
+        _snapshot_effective_facet_assignments(supplied)
+
+
+def test_effective_facet_assignments_guards_builtin_dict_before_next_custom_sequence_step() -> None:
+    from collections.abc import Sequence
+    from sfra_memory.facet_engine import _snapshot_effective_facet_assignments
+
+    first = assignment(state="confirmed")
+    second = assignment(state="confirmed")
+
+    class MutatingSequence(Sequence):
+        def __len__(self):
+            raise AssertionError("custom Sequence.__len__ must not run")
+
+        def __getitem__(self, index):
+            if index == 0:
+                return first
+            if index == 1:
+                return second
+            raise IndexError
+
+        def __iter__(self):
+            yield first
+            # This code runs when the caller requests the next iterator item.
+            first["state"] = "rejected"
+            yield second
+
+    with pytest.raises(
+        ValueError,
+        match="facet assignments\\[0\\] mapping changed during snapshot",
+    ):
+        _snapshot_effective_facet_assignments(MutatingSequence())
