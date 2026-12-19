@@ -892,6 +892,8 @@ def test_relation_qualifier_mapping_rejects_oversized_value_before_copy() -> Non
 
 
 def test_alias_candidates_rejects_oversized_query_and_filter_before_copy() -> None:
+    from sfra_memory.entity_registry import alias_candidates
+
     class HostileText(str):
         def __len__(self):
             raise AssertionError("caller-defined string length must not run")
