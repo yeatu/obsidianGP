@@ -754,6 +754,10 @@ def _verify_current_root_anchors(
     if catalogue is not None:
         catalogue_event_head = catalogue.get("event_head")
         event_count = 0 if event_head is None else event_head["event_count"]
+        if catalogue["generation"] != event_count:
+            raise HistoricalIndexAuditError(
+                "current catalogue generation does not match the current EventLedger event_count"
+            )
         if event_count == 0:
             if catalogue_event_head is not None:
                 raise HistoricalIndexAuditError(
