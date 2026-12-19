@@ -21,6 +21,12 @@ _ALLOWED_REASON_CODES = frozenset({
     "owner_cancelled",
 })
 _MAX_REJECTION_BYTES = 4096
+_MAX_REQUESTS = 500
+_MAX_REJECTIONS = 500
+_MAX_PAYLOADS = 500
+# Three allowlisted directories, at most one root README, and the maximum
+# number of request, rejection and payload files above.
+_MAX_INBOX_TREE_ENTRIES = _MAX_REQUESTS + _MAX_REJECTIONS + _MAX_PAYLOADS + 4
 
 
 class InboxPlanError(ValueError):
@@ -71,7 +77,12 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
     }
     if set(value) != expected_fields:
         raise InboxPlanError("rejection record fields do not match the v1 contract")
-    if value.get("format") != "sfra.memory.inbox-rejection.v1" or value.get("schema_version") != 1:
+    if (
+        type(value.get("format")) is not str
+        or value.get("format") != "sfra.memory.inbox-rejection.v1"
+        or type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 1
+    ):
         raise InboxPlanError("unsupported inbox rejection format")
     request_id = value.get("request_id")
     if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id) or request_id != expected_id:
@@ -83,9 +94,10 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
         timestamp = datetime.fromisoformat(rejected_at.replace("Z", "+00:00"))
     except ValueError:
         raise InboxPlanError("rejected_at must be an ISO 8601 timestamp") from None
-    if timestamp.tzinfo is None:
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise InboxPlanError("rejected_at must include a timezone")
-    if value.get("reason_code") not in _ALLOWED_REASON_CODES:
+    reason_code = value.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _ALLOWED_REASON_CODES:
         raise InboxPlanError("rejection reason_code is unsupported")
     replacement = value.get("replacement_request_id")
     if (
@@ -114,8 +126,15 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
 
     requests: dict[str, str] = {}
     rejection_paths: dict[str, Path] = {}
+    payload_count = 0
     allowed_directories = {"requests", "payloads", "rejections"}
-    for path in sorted(root.rglob("*")):
+    tree_entries: list[Path] = []
+    for path in root.rglob("*"):
+        if len(tree_entries) >= _MAX_INBOX_TREE_ENTRIES:
+            raise InboxPlanError("inbox tree entry count exceeds the configured limit")
+        tree_entries.append(path)
+
+    for path in sorted(tree_entries):
         relative = path.relative_to(root).as_posix()
         if path.is_symlink():
             raise InboxPlanError("inbox tree contains a symlink")
@@ -140,13 +159,16 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
                 raise InboxPlanError("inbox contains a duplicate rejection ID")
             rejection_paths[request_id] = path
         elif _PAYLOAD_RE.fullmatch(relative):
+            payload_count += 1
+            if payload_count > _MAX_PAYLOADS:
+                raise InboxPlanError("inbox payload count exceeds the bounded per-run limit of 500")
             continue
         else:
             raise InboxPlanError("inbox tree contains a file outside the v1 allowlist")
 
-    if len(requests) > 500:
+    if len(requests) > _MAX_REQUESTS:
         raise InboxPlanError("inbox request count exceeds the bounded per-run limit of 500")
-    if len(rejection_paths) > 500:
+    if len(rejection_paths) > _MAX_REJECTIONS:
         raise InboxPlanError("inbox rejection count exceeds the bounded per-run limit of 500")
 
     rejections: dict[str, dict[str, Any]] = {}
