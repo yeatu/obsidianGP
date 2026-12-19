@@ -2024,11 +2024,18 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             frozenset({"value_id", "parent_value_id"}),
         )
         result: dict[str, Any] = {}
-        if "value_id" in fields:
-            result["value_id"] = copy_text(fields["value_id"], f"{label}.value_id")
+        value_id = fields.get("value_id")
+        if not isinstance(value_id, str) or not value_id:
+            raise FacetValidationError("facet contains an invalid value ID")
+        result["value_id"] = copy_text(value_id, f"{label}.value_id")
         if "parent_value_id" in fields:
+            parent_value_id = fields["parent_value_id"]
+            if parent_value_id is not None and not isinstance(parent_value_id, str):
+                raise FacetValidationError(
+                    f"value {value_id} references an unknown parent value"
+                )
             result["parent_value_id"] = copy_text(
-                fields["parent_value_id"],
+                parent_value_id,
                 f"{label}.parent_value_id",
                 optional=True,
             )
@@ -2067,18 +2074,37 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
             }),
         )
         result: dict[str, Any] = {}
-        for key in ("facet_id", "label", "definition", "kind", "value_type", "cardinality"):
+        facet_id = fields.get("facet_id")
+        if not isinstance(facet_id, str) or not facet_id:
+            raise FacetValidationError("facet IDs must be non-empty and unique")
+        result["facet_id"] = copy_text(facet_id, f"{label}.facet_id")
+        for key in ("label", "definition", "kind", "value_type", "cardinality"):
             if key in fields:
+                if key in {"kind", "value_type", "cardinality"} and not isinstance(fields[key], str):
+                    raise FacetValidationError(f"facet {facet_id} has invalid {key}")
                 result[key] = copy_text(fields[key], f"{label}.{key}")
         if "parent_id" in fields:
+            parent_id = fields["parent_id"]
+            if parent_id is not None and not isinstance(parent_id, str):
+                raise FacetValidationError(f"facet {facet_id} references an unknown parent")
             result["parent_id"] = copy_text(
-                fields["parent_id"],
+                parent_id,
                 f"{label}.parent_id",
                 optional=True,
             )
         if "applies_to" in fields:
+            raw_scopes = fields["applies_to"]
+            if not isinstance(raw_scopes, list):
+                raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
+            scope_count = list.__len__(raw_scopes)
+            if any(
+                not isinstance(list.__getitem__(raw_scopes, scope_index), str)
+                or not list.__getitem__(raw_scopes, scope_index)
+                for scope_index in range(scope_count)
+            ):
+                raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
             result["applies_to"] = copy_string_list(
-                fields["applies_to"],
+                raw_scopes,
                 f"{label}.applies_to",
                 maximum=128,
             )
@@ -2113,12 +2139,26 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
         frozenset({"format", "schema_version", "taxonomy_id", "version", "status", "facets"}),
     )
     result: dict[str, Any] = {}
-    for key in ("format", "taxonomy_id", "status"):
-        if key in fields:
-            result[key] = copy_text(fields[key], f"taxonomy.{key}")
-    for key in ("schema_version", "version"):
-        if key in fields:
-            result[key] = copy_int(fields[key], f"taxonomy.{key}")
+    if "format" in fields:
+        if not isinstance(fields["format"], str):
+            raise FacetValidationError("unsupported taxonomy format")
+        result["format"] = copy_text(fields["format"], "taxonomy.format")
+    if "schema_version" in fields:
+        if type(fields["schema_version"]) is not int:
+            raise FacetValidationError("unsupported taxonomy format")
+        result["schema_version"] = copy_int(fields["schema_version"], "taxonomy.schema_version")
+    if "taxonomy_id" in fields:
+        if not isinstance(fields["taxonomy_id"], str) or not fields["taxonomy_id"]:
+            raise FacetValidationError("taxonomy_id is required")
+        result["taxonomy_id"] = copy_text(fields["taxonomy_id"], "taxonomy.taxonomy_id")
+    if "version" in fields:
+        if type(fields["version"]) is not int or fields["version"] < 1:
+            raise FacetValidationError("taxonomy version must be a positive integer")
+        result["version"] = copy_int(fields["version"], "taxonomy.version")
+    if "status" in fields:
+        if not isinstance(fields["status"], str) or fields["status"] not in {"draft", "review", "active", "retired"}:
+            raise FacetValidationError("taxonomy status is invalid")
+        result["status"] = copy_text(fields["status"], "taxonomy.status")
     if "facets" in fields:
         result["facets"] = copy_facet_list(fields["facets"])
 
