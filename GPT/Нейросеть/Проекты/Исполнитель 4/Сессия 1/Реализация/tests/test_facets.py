@@ -627,6 +627,30 @@ def test_facet_filter_normalizes_custom_interval_assignment_values() -> None:
     ) == [candidate]
 
 
+def test_facet_filter_integer_digit_limit_accepts_512_and_rejects_513_digits() -> None:
+    maximum = 10 ** 512 - 1
+    candidate = {
+        "id": "512-digit-facet-value",
+        "facet_assignments": [
+            assignment(value=maximum),
+        ],
+    }
+    assert filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": maximum}],
+    ) == [candidate]
+
+    oversized = {
+        "id": "513-digit-query-value",
+        "facet_assignments": [assignment(value=0)],
+    }
+    with pytest.raises(ValueError, match="configured integer digit limit"):
+        filter_candidates_by_facets(
+            [oversized],
+            [{"facet_id": "subject", "value": 10 ** 512}],
+        )
+
+
 def test_facet_filter_does_not_compare_structured_values_for_facet_only_queries() -> None:
     from collections.abc import Mapping
 
