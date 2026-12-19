@@ -56,6 +56,10 @@ class EntityRegistryValidationError(ValueError):
 
 
 def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
+    if isinstance(value, str):
+        # Normalize subclasses before strip/length/iteration so their overrides
+        # cannot change validation behavior.
+        value = str.__str__(value)
     if (
         not isinstance(value, str)
         or not value.strip()
@@ -71,6 +75,7 @@ def normalize_alias(value: str) -> str:
     """Normalize display aliases for lookup only; never use this as entity identity."""
     if not isinstance(value, str):
         raise EntityRegistryValidationError("alias value must be a string")
+    value = str.__str__(value)
     normalized = unicodedata.normalize("NFKC", value)
     return " ".join(normalized.split()).casefold()
 
@@ -181,6 +186,59 @@ def validate_entity_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     return entity
 
 
+def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy bounded qualifier keys/values without trusting Mapping size or key methods."""
+    if not isinstance(value, Mapping):
+        raise EntityRegistryValidationError("relation qualifiers must be a bounded object")
+    copied: dict[str, Any] = {}
+    try:
+        if isinstance(value, dict):
+            iterator = iter(dict.items(value))
+            is_builtin_dict = True
+        else:
+            iterator = iter(value)
+            is_builtin_dict = False
+        for entry in iterator:
+            if len(copied) >= _MAX_QUALIFIERS:
+                raise EntityRegistryValidationError(
+                    "relation qualifiers must be a bounded object"
+                )
+            if is_builtin_dict:
+                key, item_value = entry
+            else:
+                key, item_value = entry, None
+            if not isinstance(key, str):
+                raise EntityRegistryValidationError(
+                    "relation qualifier keys must be bounded strings"
+                )
+            canonical_key = _required_text(
+                str.__str__(key),
+                "relation qualifier key",
+                max_length=64,
+            )
+            if canonical_key in copied:
+                raise EntityRegistryValidationError(
+                    "relation qualifier keys must be unique after normalization"
+                )
+            if not is_builtin_dict:
+                # The custom Mapping sees only the normalized builtin key.
+                item_value = value[canonical_key]
+            if isinstance(item_value, str):
+                item_value = str.__str__(item_value)
+            elif isinstance(item_value, int) and type(item_value) is not bool:
+                item_value = int.__int__(item_value)
+            elif isinstance(item_value, float):
+                item_value = float.__float__(item_value)
+            copied[canonical_key] = item_value
+    except EntityRegistryValidationError:
+        raise
+    except Exception:
+        raise EntityRegistryValidationError(
+            "relation qualifiers could not be enumerated safely"
+        ) from None
+    return copied
+
+
 def _relation_descriptor(
     relation_type: str,
     source_entity_id: str,
@@ -190,21 +248,29 @@ def _relation_descriptor(
     relation_type = _required_text(relation_type, "relation type", max_length=64)
     if relation_type not in _RELATION_TYPES:
         raise EntityRegistryValidationError("relation type is not in the supported vocabulary")
+    source_entity_id = _required_text(
+        source_entity_id,
+        "relation source entity ID",
+        max_length=68,
+    )
+    target_entity_id = _required_text(
+        target_entity_id,
+        "relation target entity ID",
+        max_length=68,
+    )
     for entity_id in (source_entity_id, target_entity_id):
-        if not isinstance(entity_id, str) or not _ENTITY_ID_RE.fullmatch(entity_id):
+        if not _ENTITY_ID_RE.fullmatch(entity_id):
             raise EntityRegistryValidationError("relation endpoint is not a stable entity ID")
     if source_entity_id == target_entity_id:
         raise EntityRegistryValidationError("self-relations are not supported")
-    if not isinstance(qualifiers, Mapping) or len(qualifiers) > _MAX_QUALIFIERS:
+    if not isinstance(qualifiers, Mapping):
         raise EntityRegistryValidationError("relation qualifiers must be a bounded object")
-    normalized_qualifiers: dict[str, Any] = {}
-    for key, value in qualifiers.items():
-        key = _required_text(key, "relation qualifier key", max_length=64)
+    normalized_qualifiers = _snapshot_relation_qualifiers(qualifiers)
+    for key, value in normalized_qualifiers.items():
         if not isinstance(value, (str, int, float, bool, type(None))) or isinstance(value, float) and not (value == value and abs(value) != float("inf")):
             raise EntityRegistryValidationError("relation qualifier values must be finite JSON scalars")
         if isinstance(value, str) and (len(value) > 512 or any(ord(char) < 32 for char in value)):
             raise EntityRegistryValidationError("relation qualifier text is outside the allowed bounds")
-        normalized_qualifiers[key] = value
     return {
         "relation_type": relation_type,
         "source_entity_id": source_entity_id,
@@ -226,7 +292,7 @@ def relation_id_for(
             relation_type,
             source_entity_id,
             target_entity_id,
-            qualifiers or {},
+            {} if qualifiers is None else qualifiers,
         ),
     }
     digest = content_digest(canonical_json_bytes(descriptor))
