@@ -568,6 +568,11 @@ class MemoryReader:
         )
         if not isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
+        # A Git commit identity is exactly 40 hexadecimal characters. Check
+        # the caller-owned string before making a builtin copy so an oversized
+        # str subclass cannot force a large allocation before rejection.
+        if str.__len__(head) != 40:
+            raise MemoryReadError("memory commit identity is invalid")
         # Bypass caller-controlled str-subclass conversion hooks before the
         # exact SHA check and before using the value in adapter reads.
         head = str.__str__(head)

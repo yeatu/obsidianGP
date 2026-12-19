@@ -421,3 +421,52 @@ def test_reader_honors_explicit_falsey_commit_sha_string_subclass() -> None:
     assert len(result) == 1
     assert all(commit_sha == HEAD for commit_sha, _path in read_calls)
     assert branch_head_calls == []
+
+
+
+
+def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> None:
+    import tracemalloc
+
+    class OversizedCommitSha(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    # The caller-owned value is allocated before tracing; only validation-time
+    # allocations are measured.
+    invalid_sha = OversizedCommitSha("a" * 4_000_000)
+    port = ReaderPort(sample_record())
+    branch_head_calls = []
+    read_calls = []
+
+    def forbidden_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        raise AssertionError("an explicit SHA must not consult the moving branch head")
+
+    def forbidden_read_file(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        raise AssertionError("an invalid explicit SHA must be rejected before adapter reads")
+
+    port.branch_head = forbidden_branch_head
+    port.read_file = forbidden_read_file
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+            MemoryReader(port).list_interactions(commit_sha=invalid_sha)
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert branch_head_calls == []
+    assert read_calls == []
