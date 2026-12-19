@@ -524,11 +524,13 @@ def test_effective_facet_assignments_snapshots_custom_mappings_and_normalizes_co
         def get(self, key, default=None):
             raise AssertionError("caller-defined assignment Mapping.get must not run")
 
-    predecessor = assignment(state=HostileString("confirmed"))
+    predecessor = assignment(state="confirmed")
+    predecessor["state"] = HostileString("confirmed")
     predecessor_id = HostileString("sha256:" + "a" * 64)
     predecessor["assignment_id"] = predecessor_id
 
-    successor = assignment(state=HostileString("superseded"))
+    successor = assignment(state="superseded")
+    successor["state"] = HostileString("superseded")
     successor_id = HostileString("sha256:" + "b" * 64)
     successor["assignment_id"] = successor_id
     successor["supersedes"] = predecessor_id
