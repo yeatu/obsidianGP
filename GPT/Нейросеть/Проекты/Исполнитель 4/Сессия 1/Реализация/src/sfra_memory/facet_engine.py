@@ -969,6 +969,40 @@ def _snapshot_effective_facet_assignment(
     return copied, guard
 
 
+def _facet_builtin_dict_matches_snapshot(
+    original: dict[Any, Any],
+    expected_entries: Sequence[tuple[Any, Any]],
+) -> bool:
+    """Verify builtin dict storage without unbounded enumeration after a callback."""
+    expected_count = len(expected_entries)
+    if dict.__len__(original) != expected_count:
+        return False
+    current_by_identity: dict[int, tuple[Any, Any]] = {}
+    try:
+        iterator = iter(dict.items(original))
+        while True:
+            try:
+                key, item_value = next(iterator)
+            except StopIteration:
+                break
+            if len(current_by_identity) >= expected_count:
+                return False
+            current_by_identity[id(key)] = (key, item_value)
+    except RuntimeError:
+        return False
+    if (
+        dict.__len__(original) != expected_count
+        or len(current_by_identity) != expected_count
+    ):
+        return False
+    return all(
+        id(key) in current_by_identity
+        and current_by_identity[id(key)][0] is key
+        and current_by_identity[id(key)][1] is item_value
+        for key, item_value in expected_entries
+    )
+
+
 def _snapshot_effective_facet_assignments(
     assignments: Any,
 ) -> list[Mapping[str, Any]]:
@@ -1009,24 +1043,7 @@ def _snapshot_effective_facet_assignments(
         # every builtin assignment dict only after all Mapping reads complete.
         for original, expected_entries, index in mapping_guards:
             label = f"facet assignments[{index}]"
-            try:
-                current_by_identity = {
-                    id(key): (key, item_value)
-                    for key, item_value in dict.items(original)
-                }
-                unchanged = (
-                    dict.__len__(original) == len(expected_entries)
-                    and len(current_by_identity) == len(expected_entries)
-                    and all(
-                        id(key) in current_by_identity
-                        and current_by_identity[id(key)][0] is key
-                        and current_by_identity[id(key)][1] is item_value
-                        for key, item_value in expected_entries
-                    )
-                )
-            except Exception:
-                unchanged = False
-            if not unchanged:
+            if not _facet_builtin_dict_matches_snapshot(original, expected_entries):
                 raise ValueError(f"{label} mapping changed during snapshot")
 
     # Builtin lists are mutable and may be changed by a custom Mapping while
@@ -1590,33 +1607,9 @@ def filter_candidates_by_facets(
         if expected_entries is not None:
             # Nested assignment Mappings can execute caller code during the
             # copy and mutate the containing builtin candidate dict. The
-            # filter must not match using the captured assignment list and
-            # return a candidate whose envelope has since changed.
-            expected_count = len(expected_entries)
-            if dict.__len__(candidate) != expected_count:
-                raise ValueError(f"{label} mapping changed during facet assignment snapshot")
-            current_by_identity: dict[int, tuple[Any, Any]] = {}
-            try:
-                for key, item_value in dict.items(candidate):
-                    if len(current_by_identity) >= expected_count:
-                        raise ValueError(
-                            f"{label} mapping changed during facet assignment snapshot"
-                        )
-                    current_by_identity[id(key)] = (key, item_value)
-            except RuntimeError:
-                raise ValueError(
-                    f"{label} mapping changed during facet assignment snapshot"
-                ) from None
-            if (
-                dict.__len__(candidate) != expected_count
-                or len(current_by_identity) != expected_count
-                or any(
-                    id(key) not in current_by_identity
-                    or current_by_identity[id(key)][0] is not key
-                    or current_by_identity[id(key)][1] is not item_value
-                    for key, item_value in expected_entries
-                )
-            ):
+            # shared verifier checks its original count before traversal and
+            # caps verification reads at the expected entry count.
+            if not _facet_builtin_dict_matches_snapshot(candidate, expected_entries):
                 raise ValueError(f"{label} mapping changed during facet assignment snapshot")
         return assignments
 
