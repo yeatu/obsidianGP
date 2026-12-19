@@ -275,21 +275,28 @@ def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
     root = _make_root(tmp_path, ["bad", "good"])
     path = _write_rejection(root, "bad", "good")
     original_bytes = path.read_bytes()
+    original_stat = path.stat()
     mutated_bytes = original_bytes.replace(b'"good"', b'"evil"')
     assert len(mutated_bytes) == len(original_bytes)
 
     original_read = os.read
     read_sizes: list[int] = []
     mutated = False
+    same_inode = False
 
     def mutate_after_first_read(descriptor, size):
         nonlocal mutated
         read_sizes.append(size)
         chunk = original_read(descriptor, size)
         if chunk and not mutated:
+            nonlocal same_inode
             mutated = True
             path.write_bytes(mutated_bytes)
             current = path.stat()
+            same_inode = (
+                current.st_dev == original_stat.st_dev
+                and current.st_ino == original_stat.st_ino
+            )
             # Make the mtime difference observable even on filesystems with
             # coarse timestamp resolution; the content size and inode remain
             # unchanged by the in-place rewrite.
@@ -308,6 +315,7 @@ def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
         build_inbox_plan(root)
 
     assert mutated is True
+    assert same_inode is True
     assert path.stat().st_size == len(original_bytes)
     assert read_sizes
     assert sum(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
