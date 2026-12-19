@@ -616,7 +616,7 @@ class _SpoofedEqualityString(str):
 
 
 class _SpoofedMembershipString(str):
-    """A str subclass with a supported-value hash and forged equality."""
+    """A str subclass with a supported path-scheme hash and forged equality."""
 
     def __eq__(self, _other) -> bool:
         return True
@@ -627,12 +627,24 @@ class _SpoofedMembershipString(str):
     __hash__ = lambda self: hash(SHA256_PREFIX_2_V1)
 
 
+class _SpoofedNamespaceString(str):
+    """A str subclass with a supported namespace hash and forged equality."""
+
+    def __eq__(self, _other) -> bool:
+        return True
+
+    def __ne__(self, _other) -> bool:
+        return False
+
+    __hash__ = lambda self: hash("artifacts")
+
+
 def test_manifest_parser_rejects_hostile_string_subclasses() -> None:
     valid_v1 = v1_manifest()
     with pytest.raises(PayloadChunkManifestError, match="namespace"):
         parse_payload_chunk_manifest(
             valid_v1,
-            namespace=_SpoofedEqualityString("not-a-namespace"),
+            namespace=_SpoofedNamespaceString("not-a-namespace"),
         )
 
     valid_v2 = build_payload_chunk_manifest_v2(
@@ -677,7 +689,7 @@ def test_manifest_verifier_rejects_hostile_strings_in_forged_dataclasses_before_
 
     forged_namespace = type(parsed)(
         version=parsed.version,
-        namespace=_SpoofedMembershipString("not-a-namespace"),
+        namespace=_SpoofedNamespaceString("not-a-namespace"),
         media_type=parsed.media_type,
         sha256=parsed.sha256,
         byte_size=parsed.byte_size,
