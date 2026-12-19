@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -11,25 +12,62 @@ from typing import Any
 
 MAX_CANONICAL_JSON_DEPTH = 128
 MAX_CANONICAL_JSON_ITEMS = 1_000_000
+MAX_CANONICAL_JSON_BYTES = 20 * 1024 * 1024
 
 
 class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
-def _validate_unicode_string(value: str, path: str) -> None:
+def _canonical_json_string_size(
+    value: str,
+    path: str,
+    remaining_bytes: int,
+) -> int:
+    """Preflight exact JSON UTF-8 bytes before Unicode normalization or encoding."""
     if type(value) is not str:
+        raise CanonicalizationError(f"{path} must be a built-in string")
+    # Every code point occupies at least one UTF-8 byte; reject oversized
+    # caller strings before scanning them or asking Unicode normalization to
+    # allocate a second representation.
+    if str.__len__(value) + 2 > remaining_bytes:
         raise CanonicalizationError(
-            f"{path} must be a built-in string"
+            "value exceeds the configured canonical JSON byte limit"
         )
-    if value != unicodedata.normalize("NFC", value):
+
+    size = 2  # surrounding JSON quotes
+    for character in str.__iter__(value):
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise CanonicalizationError(f"{path} contains an unpaired surrogate")
+        if codepoint in {0x22, 0x5C}:
+            width = 2
+        elif codepoint in {0x08, 0x09, 0x0A, 0x0C, 0x0D}:
+            width = 2
+        elif codepoint < 0x20:
+            width = 6
+        elif codepoint <= 0x7F:
+            width = 1
+        elif codepoint <= 0x7FF:
+            width = 2
+        elif codepoint <= 0xFFFF:
+            width = 3
+        else:
+            width = 4
+        if width > remaining_bytes - size:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON byte limit"
+            )
+        size += width
+
+    # Check NFC only after the byte budget has bounded the input work and
+    # memory. is_normalized avoids materializing a second potentially large
+    # string just to compare it with its normalized form.
+    if not unicodedata.is_normalized("NFC", value):
         raise CanonicalizationError(
             f"{path} must use Unicode NFC normalization"
         )
-    if any(unicodedata.category(char) == "Cs" for char in value):
-        raise CanonicalizationError(
-            f"{path} contains an unpaired surrogate"
-        )
+    return size
 
 
 def _check_unicode(value: Any, path: str = "$") -> Any:
@@ -44,6 +82,20 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
         ("value", value, path, 0, root, 0)
     ]
     visited = 0
+    serialized_bytes = 0
+
+    def charge_bytes(amount: int) -> None:
+        nonlocal serialized_bytes
+        if amount < 0 or amount > MAX_CANONICAL_JSON_BYTES - serialized_bytes:
+            raise CanonicalizationError(
+                "value exceeds the configured canonical JSON byte limit"
+            )
+        serialized_bytes += amount
+
+    def charge_string(value: str, path: str) -> None:
+        remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
+        charge_bytes(_canonical_json_string_size(value, path, remaining))
+
     mapping_guards: list[
         tuple[dict[Any, Any], int, list[tuple[str, Any]]]
     ] = []
@@ -77,12 +129,15 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
                 raise CanonicalizationError(
                     f"{source_path} has a non-built-in-string object key"
                 )
-            _validate_unicode_string(key, f"{source_path}.<key>")
+            charge_string(key, f"{source_path}.<key>")
+            # Account for the key/value separator and, after the first field,
+            # the comma. Do not copy untrusted key text into diagnostic paths.
+            charge_bytes(1 + (1 if expected_entries else 0))
             expected_entries.append((key, item))
             pending.append((
                 "value",
                 item,
-                f"{source_path}.{key}",
+                f"{source_path}.<value>",
                 depth + 1,
                 output,
                 key,
@@ -103,6 +158,8 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
             ) = task
             if index >= source_length:
                 continue
+            if index:
+                charge_bytes(1)
             try:
                 item = (
                     list.__getitem__(source, index)
@@ -148,8 +205,54 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
             )
 
         if isinstance(current, str):
-            _validate_unicode_string(current, current_path)
+            charge_string(current, current_path)
             parent[parent_key] = current
+            continue
+
+        if current is None:
+            charge_bytes(4)
+            parent[parent_key] = None
+            continue
+
+        if type(current) is bool:
+            charge_bytes(4 if current else 5)
+            parent[parent_key] = current
+            continue
+
+        if isinstance(current, int):
+            bit_length = int.bit_length(current)
+            decimal_upper_bound = (
+                1 if bit_length == 0
+                else (bit_length * 30103) // 100000 + 1
+            )
+            if int.__lt__(current, 0):
+                decimal_upper_bound += 1
+            remaining = MAX_CANONICAL_JSON_BYTES - serialized_bytes
+            if decimal_upper_bound > remaining + 1:
+                raise CanonicalizationError(
+                    "value exceeds the configured canonical JSON byte limit"
+                )
+            # The bit-length guard bounds this builtin conversion to at most
+            # one byte above the remaining budget. Use the exact decimal size
+            # so valid boundary values are not rejected by the upper estimate.
+            try:
+                normalized_integer = int.__int__(current)
+                decimal_size = len(int.__str__(normalized_integer))
+            except Exception as exc:
+                raise CanonicalizationError(
+                    "integer cannot be represented within the canonical JSON limits"
+                ) from exc
+            charge_bytes(decimal_size)
+            parent[parent_key] = normalized_integer
+            continue
+
+        if isinstance(current, float):
+            normalized_float = float.__float__(current)
+            if not math.isfinite(normalized_float):
+                raise CanonicalizationError("non-finite floats are not valid canonical JSON")
+            float_size = len(float.__repr__(normalized_float))
+            charge_bytes(float_size)
+            parent[parent_key] = normalized_float
             continue
 
         if isinstance(current, dict):
@@ -159,6 +262,7 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
                     raise CanonicalizationError(
                         "value exceeds the configured canonical JSON item limit"
                     )
+                charge_bytes(2)  # opening and closing object braces
                 output: dict[str, Any] = {}
                 iterator = iter(dict.items(current))
             except CanonicalizationError:
@@ -188,6 +292,7 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
                     raise CanonicalizationError(
                         "value exceeds the configured canonical JSON item limit"
                     )
+                charge_bytes(2)  # opening and closing array brackets
                 output_list: list[Any] = [None] * source_size
             except CanonicalizationError:
                 raise
@@ -218,6 +323,7 @@ def _check_unicode(value: Any, path: str = "$") -> Any:
                     raise CanonicalizationError(
                         "value exceeds the configured canonical JSON item limit"
                     )
+                charge_bytes(2)  # opening and closing array brackets
                 output_list = [None] * source_size
             except CanonicalizationError:
                 raise
