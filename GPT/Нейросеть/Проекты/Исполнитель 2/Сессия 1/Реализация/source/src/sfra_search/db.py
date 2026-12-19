@@ -1138,7 +1138,9 @@ class SFRAIndex:
                     return
                 try:
                     exact_rows = fetch_fts_rows(match_query)
-                    if " AND " in match_query:
+                    if " AND " in match_query and not required_number_keys:
+                        # Numeric queries have a separate, stricter sibling-coverage
+                        # policy below; do not let lexical root preference override it.
                         document_paths = {
                             row["source_path"]
                             for row in exact_rows
