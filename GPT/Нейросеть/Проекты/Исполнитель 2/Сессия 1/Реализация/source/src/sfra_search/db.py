@@ -64,6 +64,60 @@ def _empty_node_metadata_query_alias_groups(
     return groups
 
 
+_OPEN_TASK_STATUS_CUE_INDEX_TERMS = (
+    "выполнена",
+    "выполнено",
+    "выполнен",
+    "работа",
+    "процесс",
+    "ожидает",
+    "приостановлена",
+    "заблокирована",
+)
+_OPEN_TASK_STATUS_CUE_PATTERNS = (
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\s+"
+        r"(?:(?:пока|ещ[её])\s+)?не\s+"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*|исполнен[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*|проект[а-яё]*)\s+"
+        r"(?:сейчас\s+)?(?:в\s+работе|в\s+процесс[а-яё]*|"
+        r"ожида[а-яё]*|приостановлен[а-яё]*|заблокирован[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bстатус\s*[:—-]\s*"
+        r"(?:в\s+работе|в\s+процесс[а-яё]*|ожида[а-яё]*|"
+        r"приостановлен[а-яё]*|заблокирован[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+)
+_CLOSED_TASK_STATUS_PATTERNS = (
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\s+(?:полностью\s+)?"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:задач[а-яё]*|работ[а-яё]*)\b"
+        r"(?:\s+(?!не\b)[\w-]+){0,4}\s+"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bстатус\s*[:—-]\s*"
+        r"(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:выполнен[а-яё]*|заверш[её]н[а-яё]*|закрыт[а-яё]*)\s+"
+        r"(?:задач[а-яё]*|работ[а-яё]*)\b",
+        re.IGNORECASE,
+    ),
+)
+
 _OPEN_QUESTION_CUE_PATTERNS = (
     re.compile(
         r"(?<!не )\bнужно\s+(?:ответ\w*|продум\w*|состав\w*|"
@@ -1389,14 +1443,20 @@ class SFRAIndex:
                 self.morphology.normalize_word(term)
                 for term in _OPEN_STATUS_INTENT_TERMS
             }
-            if (
-                not extract_numbers(query)
-                and query_lemmas.intersection(task_intent_lemmas)
-                and query_lemmas.intersection(status_intent_lemmas)
-            ):
+            is_project_task_status_query = (
+                not entities
+                and not extract_numbers(query)
+                and bool(query_lemmas.intersection(task_intent_lemmas))
+                and bool(query_lemmas.intersection(status_intent_lemmas))
+            )
+            if is_project_task_status_query and not identity_anchor_selected[0]:
+                cue_terms = (
+                    *_OPEN_QUESTION_CUE_INDEX_TERMS,
+                    *_OPEN_TASK_STATUS_CUE_INDEX_TERMS,
+                )
                 cue_queries = list(dict.fromkeys(
                     cue_query
-                    for cue_term in _OPEN_QUESTION_CUE_INDEX_TERMS
+                    for cue_term in cue_terms
                     if (cue_query := build_morph_fts_query(cue_term, self.morphology))
                 ))
                 if cue_queries:
@@ -1425,24 +1485,34 @@ class SFRAIndex:
                 else:
                     cue_rows = []
 
-                matched_open_rows: list[sqlite3.Row] = []
+                matched_open_rows: list[tuple[sqlite3.Row, bool, bool]] = []
                 for cue_row in cue_rows:
                     cue_text = " ".join(
                         str(cue_row[field] or "")
                         for field in ("title_original", "heading_original", "raw_text")
                     )
-                    if any(pattern.search(cue_text) for pattern in _OPEN_QUESTION_CUE_PATTERNS):
-                        matched_open_rows.append(cue_row)
+                    has_open_question_cue = any(
+                        pattern.search(cue_text)
+                        for pattern in _OPEN_QUESTION_CUE_PATTERNS
+                    )
+                    has_open_task_status_cue = any(
+                        pattern.search(cue_text)
+                        for pattern in _OPEN_TASK_STATUS_CUE_PATTERNS
+                    )
+                    if has_open_question_cue or has_open_task_status_cue:
+                        matched_open_rows.append(
+                            (cue_row, has_open_question_cue, has_open_task_status_cue)
+                        )
 
                 # If both the aggregate document root and focused sections carry
                 # open-question cues, prefer the sections and keep the root only
                 # where no focused child has such evidence.
                 focused_open_paths = {
                     row["source_path"]
-                    for row in matched_open_rows
+                    for row, _question_cue, _status_cue in matched_open_rows
                     if str(row["node_type"]).casefold() != "document"
                 }
-                for cue_row in matched_open_rows:
+                for cue_row, has_open_question_cue, has_open_task_status_cue in matched_open_rows:
                     if (
                         str(cue_row["node_type"]).casefold() == "document"
                         and cue_row["source_path"] in focused_open_paths
@@ -1460,7 +1530,10 @@ class SFRAIndex:
                             "aliases": set(),
                         },
                     )
-                    item["reasons"].add("project_task_open_question_cue")
+                    if has_open_question_cue:
+                        item["reasons"].add("project_task_open_question_cue")
+                    if has_open_task_status_cue:
+                        item["reasons"].add("explicit_open_task_status_cue")
                     item["tiers"].append(6)
                     if item["bm25"] is None or cue_row["bm25_rank"] < item["bm25"]:
                         item["bm25"] = cue_row["bm25_rank"]
@@ -1808,6 +1881,38 @@ class SFRAIndex:
                     candidates[version_id]["reasons"].add("focused_structural_group")
                 for version_id in focused_group_parents:
                     candidates[version_id]["reasons"].add("broad_document_fallback")
+
+            # Broad task/status lookup should not let ordinary FTS channels
+            # reintroduce a task explicitly marked complete. Preserve mixed notes
+            # that also carry an unresolved question or an explicit open status.
+            if is_project_task_status_query and not identity_anchor_selected[0]:
+                for version_id, item in list(candidates.items()):
+                    row = item["row"]
+                    candidate_text = " ".join(
+                        str(row[field] or "")
+                        for field in ("title_original", "heading_original", "raw_text")
+                    )
+                    has_open_question_cue = any(
+                        pattern.search(candidate_text)
+                        for pattern in _OPEN_QUESTION_CUE_PATTERNS
+                    )
+                    has_open_task_status_cue = any(
+                        pattern.search(candidate_text)
+                        for pattern in _OPEN_TASK_STATUS_CUE_PATTERNS
+                    )
+                    has_closed_task_status = any(
+                        pattern.search(candidate_text)
+                        for pattern in _CLOSED_TASK_STATUS_PATTERNS
+                    )
+                    if (
+                        has_closed_task_status
+                        and not has_open_question_cue
+                        and not has_open_task_status_cue
+                    ):
+                        del candidates[version_id]
+                retained_versions = set(candidates)
+                focused_group_members.intersection_update(retained_versions)
+                focused_group_parents.intersection_update(retained_versions)
 
             # Add human-readable tier evidence, while keeping zones/notes neutral.
             query_tokens = tokenize(query)
