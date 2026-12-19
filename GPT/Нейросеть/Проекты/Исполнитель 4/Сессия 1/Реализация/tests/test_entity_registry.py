@@ -955,3 +955,69 @@ def test_registry_record_sequence_revalidates_earlier_records_after_later_mappin
             records,
             label="existing Entity Registry records",
         )
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list", "growth"])
+def test_alias_entity_mapping_revalidates_earlier_records_after_later_mapping_callbacks(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as registry_module
+
+    first = _entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/alias-cross-record-{container_kind}-first",
+        "First",
+        [{"value": "First Alias", "kind": "alternate"}],
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        f"fixture/person/alias-cross-record-{container_kind}-second",
+        "Second",
+    )
+    first_entity = first["body"]["entity"]
+    first_aliases = first_entity["aliases"]
+
+    class MutatingRecord(Mapping):
+        def __init__(self) -> None:
+            self.mutated = False
+
+        def __iter__(self):
+            return iter(second)
+
+        def __len__(self):
+            return len(second)
+
+        def __getitem__(self, key):
+            if not self.mutated:
+                self.mutated = True
+                if container_kind == "list":
+                    first_aliases[0] = {
+                        "value": "Changed Alias",
+                        "kind": "alternate",
+                    }
+                elif container_kind == "growth":
+                    first_entity.update(
+                        {f"extra-{index}": "value" for index in range(4096)}
+                    )
+                else:
+                    first_entity["preferred_label"] = "Changed Label"
+            return second[key]
+
+    entities = {
+        first_entity["entity_id"]: first,
+        second["body"]["entity"]["entity_id"]: MutatingRecord(),
+    }
+    expected_message = (
+        "array changed during normalization"
+        if container_kind == "list"
+        else "mapping changed during normalization"
+    )
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        registry_module._snapshot_registry_entity_mapping(
+            entities,
+            label="Entity Registry alias lookup mapping",
+        )
