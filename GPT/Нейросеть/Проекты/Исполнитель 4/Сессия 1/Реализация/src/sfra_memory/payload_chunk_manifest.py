@@ -124,6 +124,7 @@ def _snapshot_manifest_mapping(
 
     # Custom Mappings are traversed directly and bounded by the fixed schema.
     # Never call caller-controlled keys(), items(), len(), get() or contains.
+    seen_keys: set[str] = set()
     try:
         iterator = iter(value)
         while True:
@@ -135,8 +136,9 @@ def _snapshot_manifest_mapping(
                 raise PayloadChunkManifestError(
                     f"{label} exceeds the configured field-count limit"
                 )
-            if type(key) is not str or key not in allowed_fields or key in copied:
+            if type(key) is not str or key not in allowed_fields or key in seen_keys:
                 raise PayloadChunkManifestError(invalid_message)
+            seen_keys.add(key)
             observed_keys.append(key)
     except PayloadChunkManifestError:
         raise
