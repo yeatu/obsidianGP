@@ -559,15 +559,18 @@ def _snapshot_manifest_part_record(
     value: object,
 ) -> tuple[dict[str, Any], tuple[Any, Any, Any, Any]]:
     """Capture one exact frozen part record before the Sequence can call back again."""
-    if type(value) is not PayloadChunkManifestPart:
+    if not isinstance(value, PayloadChunkManifestPart):
         raise PayloadChunkManifestError(
             "payload manifest parts must be validated part records"
         )
+    # Read the base dataclass slot descriptors directly. This preserves the
+    # historical acceptance of subclasses without invoking a subclass's
+    # __getattribute__ or shadowing property implementations.
     fields = (
-        value.path,
-        value.sha256,
-        value.byte_size,
-        value.path_scheme,
+        PayloadChunkManifestPart.path.__get__(value, type(value)),
+        PayloadChunkManifestPart.sha256.__get__(value, type(value)),
+        PayloadChunkManifestPart.byte_size.__get__(value, type(value)),
+        PayloadChunkManifestPart.path_scheme.__get__(value, type(value)),
     )
     return (
         {
@@ -646,10 +649,10 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
     # record after enumeration, while the builder already owns detached fields.
     for original, expected in record_guards:
         current = (
-            original.path,
-            original.sha256,
-            original.byte_size,
-            original.path_scheme,
+            PayloadChunkManifestPart.path.__get__(original, type(original)),
+            PayloadChunkManifestPart.sha256.__get__(original, type(original)),
+            PayloadChunkManifestPart.byte_size.__get__(original, type(original)),
+            PayloadChunkManifestPart.path_scheme.__get__(original, type(original)),
         )
         if any(actual is not prior for actual, prior in zip(current, expected)):
             raise PayloadChunkManifestError(
