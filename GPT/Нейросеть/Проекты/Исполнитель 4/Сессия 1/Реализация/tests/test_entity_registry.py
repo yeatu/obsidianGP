@@ -876,3 +876,47 @@ def test_registry_json_snapshot_matches_store_container_depth_boundary(
             rejected,
             label=f"synthetic {container_kind} over-depth boundary",
         )
+
+
+def test_build_entity_registry_rejects_later_record_mutating_earlier_alias_snapshot() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.entity_registry import build_entity_registry
+
+    first = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/registry-sequence-snapshot-first",
+        "Synthetic First Person",
+        [{"value": "First Alias", "kind": "alternate"}],
+    )
+    second = _entity_record(
+        "sfra",
+        "person",
+        "fixture/person/registry-sequence-snapshot-second",
+        "Synthetic Second Person",
+    )
+    first_aliases = first["body"]["entity"]["aliases"]
+    second_backing = dict(second)
+
+    class MutatingSecondRecord(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("caller-defined record length must not run")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            if key == "body":
+                list.__setitem__(
+                    first_aliases,
+                    0,
+                    {"value": "Changed Alias", "kind": "alternate"},
+                )
+            return second_backing[key]
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="array changed during normalization",
+    ):
+        build_entity_registry([first, MutatingSecondRecord()])
