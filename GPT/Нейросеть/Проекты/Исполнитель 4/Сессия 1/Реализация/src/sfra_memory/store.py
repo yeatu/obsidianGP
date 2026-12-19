@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
@@ -359,6 +359,155 @@ def _copy_bounded_json_value(
     content_bytes = 0
     lower_bound_bytes = 0
     active: set[int] = set()
+    # Local snapshots catch mutation after a container was visited; graph
+    # snapshots additionally capture builtin descendants before any sibling
+    # custom Mapping callback can mutate them.
+    container_snapshots: list[tuple[str, Any, list[Any]]] = []
+    guarded_builtin_ids: set[int] = set()
+    builtin_mapping_guards: list[
+        tuple[dict[Any, Any], tuple[tuple[Any, Any], ...]]
+    ] = []
+    builtin_list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
+    guarded_builtin_items = 0
+
+    def mapping_matches_snapshot(
+        original: dict[Any, Any],
+        expected_entries: Sequence[tuple[Any, Any]],
+    ) -> bool:
+        """Compare builtin dict storage by identity without unbounded traversal."""
+        expected_count = len(expected_entries)
+        if dict.__len__(original) != expected_count:
+            return False
+        current_by_identity: dict[int, tuple[Any, Any]] = {}
+        try:
+            iterator = iter(dict.items(original))
+            while True:
+                try:
+                    key, child = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_by_identity) >= expected_count:
+                    return False
+                current_by_identity[id(key)] = (key, child)
+        except RuntimeError:
+            return False
+        if (
+            dict.__len__(original) != expected_count
+            or len(current_by_identity) != expected_count
+        ):
+            return False
+        return all(
+            id(key) in current_by_identity
+            and current_by_identity[id(key)][0] is key
+            and current_by_identity[id(key)][1] is child
+            for key, child in expected_entries
+        )
+
+    def capture_builtin_graph(item: Any, depth: int) -> None:
+        """Retain bounded identity snapshots of reachable builtin containers."""
+        nonlocal guarded_builtin_items
+        pending = [(item, depth)]
+        while pending:
+            current, current_depth = pending.pop()
+            if current_depth > _MAX_WRITE_JSON_DEPTH:
+                continue
+            if not isinstance(current, (dict, list, tuple)):
+                # Custom Mapping/Sequence objects stay opaque until the normal
+                # bounded copy obtains values through their public contract.
+                continue
+            identity = id(current)
+            if identity in guarded_builtin_ids:
+                continue
+            guarded_builtin_ids.add(identity)
+
+            if isinstance(current, dict):
+                expected_size = dict.__len__(current)
+                if expected_size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
+                    raise ValueError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                entries: list[tuple[Any, Any]] = []
+                try:
+                    iterator = iter(dict.items(current))
+                    while True:
+                        try:
+                            entry = next(iterator)
+                        except StopIteration:
+                            break
+                        if len(entries) >= expected_size:
+                            raise ValueError(
+                                f"{label} mapping changed during JSON snapshot"
+                            )
+                        entries.append(entry)
+                except RuntimeError:
+                    raise ValueError(
+                        f"{label} mapping changed during JSON snapshot"
+                    ) from None
+                if (
+                    dict.__len__(current) != expected_size
+                    or len(entries) != expected_size
+                    or not mapping_matches_snapshot(current, entries)
+                ):
+                    raise ValueError(f"{label} mapping changed during JSON snapshot")
+                guarded_builtin_items += expected_size
+                expected_entries = tuple(entries)
+                builtin_mapping_guards.append((current, expected_entries))
+                pending.extend(
+                    (child, current_depth + 1)
+                    for _key, child in expected_entries
+                )
+            elif isinstance(current, list):
+                size = list.__len__(current)
+                if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
+                    raise ValueError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                guarded_builtin_items += size
+                children = tuple(
+                    list.__getitem__(current, index)
+                    for index in range(size)
+                )
+                if (
+                    list.__len__(current) != size
+                    or any(
+                        list.__getitem__(current, index) is not child
+                        for index, child in enumerate(children)
+                    )
+                ):
+                    raise ValueError(f"{label} array changed during JSON snapshot")
+                builtin_list_guards.append((current, children))
+                pending.extend((child, current_depth + 1) for child in children)
+            else:
+                size = tuple.__len__(current)
+                if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
+                    raise ValueError(
+                        f"{label} exceeds the configured JSON item-count limit"
+                    )
+                guarded_builtin_items += size
+                children = tuple(
+                    tuple.__getitem__(current, index)
+                    for index in range(size)
+                )
+                pending.extend((child, current_depth + 1) for child in children)
+
+    def verify_builtin_graph() -> None:
+        """Reject mutations in every builtin dict/list captured by preflight."""
+        for original, expected_entries in builtin_mapping_guards:
+            if not mapping_matches_snapshot(original, expected_entries):
+                raise ValueError(
+                    f"{label} mapping changed during JSON normalization"
+                )
+        for original, expected_items in builtin_list_guards:
+            if (
+                list.__len__(original) != len(expected_items)
+                or any(
+                    list.__getitem__(original, index) is not child
+                    for index, child in enumerate(expected_items)
+                )
+            ):
+                raise ValueError(
+                    f"{label} array changed size or contents during JSON normalization"
+                )
 
     def charge(amount: int) -> None:
         nonlocal lower_bound_bytes
@@ -372,6 +521,7 @@ def _copy_bounded_json_value(
         nonlocal item_count, content_bytes
         if depth > _MAX_WRITE_JSON_DEPTH:
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
+        capture_builtin_graph(item, depth)
         if item is None:
             charge(4)
             return None
@@ -406,6 +556,12 @@ def _copy_bounded_json_value(
             charge(float_bytes)
             return normalized_float
 
+        # Match the canonical streaming encoder: JSON scalars may sit at
+        # depth 64, but another Mapping/list/tuple container at that depth
+        # would exceed the shared nesting contract even when it is empty.
+        if depth >= _MAX_WRITE_JSON_DEPTH and isinstance(item, (Mapping, list, tuple)):
+            raise ValueError(f"{label} exceeds the configured JSON nesting limit")
+
         if isinstance(item, Mapping):
             identity = id(item)
             if identity in active:
@@ -421,6 +577,7 @@ def _copy_bounded_json_value(
                     iterator = iter(item)
                     is_builtin_dict = False
                 member_index = 0
+                expected_entries: list[tuple[Any, Any]] = []
                 for entry in iterator:
                     item_count += 1
                     if item_count > _MAX_WRITE_JSON_ITEMS:
@@ -429,6 +586,7 @@ def _copy_bounded_json_value(
                         charge(1)
                     if is_builtin_dict:
                         key, child = entry
+                        expected_entries.append((key, child))
                     else:
                         key, child = entry, None
                     if not isinstance(key, str):
@@ -448,6 +606,13 @@ def _copy_bounded_json_value(
                         child = item[canonical_key]
                     copied[canonical_key] = copy_item(child, depth + 1)
                     member_index += 1
+
+                if is_builtin_dict:
+                    if not mapping_matches_snapshot(item, expected_entries):
+                        raise ValueError(
+                            f"{label} mapping changed during JSON normalization"
+                        )
+                    container_snapshots.append(("mapping", item, expected_entries))
             finally:
                 active.remove(identity)
             return copied
@@ -460,6 +625,7 @@ def _copy_bounded_json_value(
             try:
                 size = list.__len__(item)
                 result = []
+                expected_items: list[Any] = []
                 charge(2)
                 for index in range(size):
                     if list.__len__(item) != size:
@@ -469,9 +635,20 @@ def _copy_bounded_json_value(
                         raise ValueError(f"{label} exceeds the configured JSON item-count limit")
                     if index:
                         charge(1)
-                    result.append(copy_item(list.__getitem__(item, index), depth + 1))
-                if list.__len__(item) != size:
-                    raise ValueError(f"{label} array changed size during JSON normalization")
+                    child = list.__getitem__(item, index)
+                    expected_items.append(child)
+                    result.append(copy_item(child, depth + 1))
+                if (
+                    list.__len__(item) != size
+                    or any(
+                        list.__getitem__(item, index) is not child
+                        for index, child in enumerate(expected_items)
+                    )
+                ):
+                    raise ValueError(
+                        f"{label} array changed size or contents during JSON normalization"
+                    )
+                container_snapshots.append(("list", item, expected_items))
                 return result
             finally:
                 active.remove(identity)
@@ -498,7 +675,28 @@ def _copy_bounded_json_value(
         raise ValueError(f"{label} contains a value that is not JSON-compatible")
 
     try:
-        return copy_item(value, 0)
+        normalized = copy_item(value, 0)
+        verify_builtin_graph()
+        # Recheck mutable containers after every recursive copy/callback has
+        # completed. This catches a later sibling Mapping mutating an already
+        # visited descendant after its local recursive frame returned.
+        for container_kind, original, expected in container_snapshots:
+            if container_kind == "mapping":
+                unchanged = mapping_matches_snapshot(original, expected)
+            else:
+                unchanged = (
+                    list.__len__(original) == len(expected)
+                    and all(
+                        list.__getitem__(original, index) is child
+                        for index, child in enumerate(expected)
+                    )
+                )
+            if not unchanged:
+                message = "mapping changed" if container_kind == "mapping" else "array changed"
+                raise ValueError(
+                    f"{label} {message} during JSON normalization"
+                )
+        return normalized
     except ValueError:
         raise
     except Exception:
