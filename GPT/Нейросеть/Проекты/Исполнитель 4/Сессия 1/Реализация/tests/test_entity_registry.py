@@ -1438,6 +1438,35 @@ def test_relation_qualifier_mapping_rejects_oversized_integer_before_copy() -> N
             tracemalloc.stop()
 
 
+def test_relation_qualifier_integer_digit_limit_accepts_512_and_rejects_513_digits() -> None:
+    source_id = "ent:" + "a" * 64
+    target_id = "ent:" + "b" * 64
+    value = 10 ** 512 - 1
+
+    assert relation_id_for(
+        "member_of",
+        source_id,
+        target_id,
+        {"numeric": value},
+    ) == relation_id_for(
+        "member_of",
+        source_id,
+        target_id,
+        {"numeric": value},
+    )
+
+    with pytest.raises(
+        EntityRegistryValidationError,
+        match="relation qualifier integer is outside the allowed bounds",
+    ):
+        relation_id_for(
+            "member_of",
+            source_id,
+            target_id,
+            {"numeric": 10 ** 512},
+        )
+
+
 def test_registry_json_snapshot_preflights_exact_utf8_bytes_before_string_copy() -> None:
     import tracemalloc
     from collections.abc import Mapping
