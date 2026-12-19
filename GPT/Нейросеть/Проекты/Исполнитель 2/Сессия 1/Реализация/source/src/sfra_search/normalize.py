@@ -174,6 +174,8 @@ def validate_search_request(
         iterator = iter(entities)
     except TypeError:
         raise TypeError("entities must be an iterable of entity-name strings") from None
+    except Exception:
+        raise ValueError("entities could not be enumerated safely") from None
 
     names: list[str] = []
     for _ in range(MAX_SEARCH_ENTITY_NAMES + 1):
@@ -181,6 +183,10 @@ def validate_search_request(
             name = next(iterator)
         except StopIteration:
             break
+        except Exception:
+            # Iterator callbacks are caller-controlled. Do not leak arbitrary
+            # exceptions or continue to database access after partial input.
+            raise ValueError("entity iterable could not be consumed safely") from None
         if len(names) >= MAX_SEARCH_ENTITY_NAMES:
             raise ValueError(
                 f"entities exceeds the {MAX_SEARCH_ENTITY_NAMES}-name search limit"
