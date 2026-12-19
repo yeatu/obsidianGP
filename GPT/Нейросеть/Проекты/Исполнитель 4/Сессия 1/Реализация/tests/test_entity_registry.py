@@ -727,3 +727,109 @@ def test_reader_rejects_orphaned_relation_in_exact_snapshot():
     }
     with pytest.raises(Exception, match="entity registry|relation link"):
         MemoryReader(port).list_entity_registry(commit_sha=port.head)
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_registry_record_snapshot_rechecks_nested_containers_after_later_mapping_callbacks(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                dict.__setitem__(shared, "value", "after")
+                return "mutation completed"
+
+        expected_message = "mapping changed during normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                list.__setitem__(shared_list, 0, "after")
+                return "mutation completed"
+
+        expected_message = "array changed during normalization"
+
+    supplied = {
+        "body": {
+            "first": shared if container_kind == "mapping" else shared_list,
+            "mutator": Mutator(),
+            "second": shared if container_kind == "mapping" else shared_list,
+        }
+    }
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        entity_module._snapshot_registry_record(
+            supplied,
+            label="synthetic torn registry record",
+        )
+
+
+@pytest.mark.parametrize("container_kind", ["mapping", "list"])
+def test_registry_record_sequence_rechecks_earlier_records_after_later_callbacks(
+    container_kind: str,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.entity_registry as entity_module
+
+    if container_kind == "mapping":
+        shared: dict[str, object] = {"value": "before"}
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                dict.__setitem__(shared, "value", "after")
+                return "mutation completed"
+
+        expected_message = "mapping changed during normalization"
+    else:
+        shared_list: list[object] = ["before"]
+
+        class Mutator(Mapping):
+            def __iter__(self):
+                yield "trigger"
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, key):
+                list.__setitem__(shared_list, 0, "after")
+                return "mutation completed"
+
+        expected_message = "array changed during normalization"
+
+    records = [
+        {
+            "first": shared if container_kind == "mapping" else shared_list,
+            "second": shared if container_kind == "mapping" else shared_list,
+        },
+        {"mutator": Mutator()},
+    ]
+
+    with pytest.raises(EntityRegistryValidationError, match=expected_message):
+        entity_module._snapshot_registry_record_sequence(
+            records,
+            label="synthetic registry record sequence",
+        )
