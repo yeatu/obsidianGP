@@ -216,6 +216,7 @@ def test_query_family_payload_excludes_incompatible_taxonomy_assignments(
     current_taxonomy = _taxonomy()
     current_taxonomy["version"] = 2
     current_taxonomy["status"] = "active"
+    current_taxonomy["facets"][0]["applies_to"] = ["interaction", "knowledge"]
     taxonomy_digests = {
         version: "sha256:" + (str(version) * 64)
         for version in (1, 2)
