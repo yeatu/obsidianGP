@@ -1998,6 +1998,124 @@ def test_v2_writer_chunks_and_verifies_large_interaction_transcripts():
     assert json.loads(restored)[0]["content"] == record["entries"][0]["content"]
 
 
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_high_level_interaction_bounds_nested_mapping_before_value_lookup(
+    writer_name: str,
+    monkeypatch,
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    # Tune the shared budget so only three nested keys are read;
+    # the fourth must be rejected before its value is requested.
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 22)
+
+    class GuardedMapping(Mapping):
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def __iter__(self):
+            yield from ("k0", "k1", "k2", "k3", "k4")
+
+        def __len__(self) -> int:
+            return 5
+
+        def __getitem__(self, key: str):
+            self.reads.append(key)
+            return "synthetic"
+
+    nested = GuardedMapping()
+    interaction = sample_interaction(content="")
+    interaction["entries"][0]["metadata"] = nested
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
+    original_head = port.head
+
+    if writer_name == "append_interaction_record":
+        with pytest.raises(ValueError, match="configured JSON item-count limit"):
+            MemoryStore(port).append_interaction_record(
+                interaction,
+                event_id="bounded-nested-mapping-v1",
+                actor_type="user",
+                actor_id="synthetic-test",
+                created_at=interaction["created_at"],
+            )
+    else:
+        with pytest.raises(
+            MemoryStoreError,
+            match="cannot be canonically serialized within the configured bounds",
+        ):
+            MemoryStore(port).append_interaction_record_v2(
+                interaction,
+                event_id="bounded-nested-mapping-v2",
+                actor_type="user",
+                actor_id="synthetic-test",
+                created_at=interaction["created_at"],
+            )
+
+    assert nested.reads == ["k0", "k1", "k2"]
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+
+@pytest.mark.parametrize(
+    "writer_name",
+    ["append_interaction_record", "append_interaction_record_v2"],
+)
+def test_v1_v2_interaction_snapshots_list_and_dict_subclasses_without_overrides(
+    writer_name: str,
+) -> None:
+    class HostileEntry(dict):
+        def __iter__(self):
+            raise AssertionError("dict subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("dict subclass length override must not be invoked")
+
+        def items(self):
+            raise AssertionError("dict subclass items override must not be invoked")
+
+    class HostileEntries(list):
+        def __iter__(self):
+            raise AssertionError("list subclass iterator must not be invoked")
+
+        def __len__(self):
+            raise AssertionError("list subclass length override must not be invoked")
+
+        def __getitem__(self, index):
+            raise AssertionError("list subclass item override must not be invoked")
+
+    interaction = sample_interaction(content="bounded subclass snapshot")
+    expected = dict(interaction["entries"][0])
+    interaction["entries"] = HostileEntries([HostileEntry(expected)])
+    port = FakeGitDataPort() if writer_name == "append_interaction_record" else make_v2_fake_port()
+
+    if writer_name == "append_interaction_record":
+        result = MemoryStore(port).append_interaction_record(
+            interaction,
+            event_id="interaction-container-subclass-v1",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+    else:
+        result = MemoryStore(port).append_interaction_record_v2(
+            interaction,
+            event_id="interaction-container-subclass-v2",
+            actor_type="user",
+            actor_id="synthetic-test",
+            created_at=interaction["created_at"],
+        )
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert stored["entries"] == [expected]
+    assert port.commits == 1
+
+
 def test_v2_writer_chunks_and_verifies_large_computation_artifact_payloads():
     port = make_v2_fake_port()
     payload = b"artifact-payload-" * 35_000
