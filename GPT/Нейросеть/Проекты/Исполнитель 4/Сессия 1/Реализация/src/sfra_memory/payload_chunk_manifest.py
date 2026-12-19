@@ -555,13 +555,50 @@ def verify_payload_chunk_manifest(
     )
 
 
-def _snapshot_manifest_part_sequence(parts: object) -> list[Any]:
-    """Capture a bounded parts Sequence once without trusting its len or indexing."""
+def _snapshot_manifest_part_record(
+    value: object,
+    index: int,
+) -> tuple[dict[str, Any], tuple[Any, Any, Any, Any]]:
+    """Capture one exact frozen part record before the Sequence can call back again."""
+    if type(value) is not PayloadChunkManifestPart:
+        raise PayloadChunkManifestError(
+            "payload manifest parts must be validated part records"
+        )
+    fields = (
+        value.path,
+        value.sha256,
+        value.byte_size,
+        value.path_scheme,
+    )
+    return (
+        {
+            "path": fields[0],
+            "sha256": fields[1],
+            "byte_size": fields[2],
+            "path_scheme": fields[3],
+        },
+        fields,
+    )
+
+
+def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
+    """Capture a bounded parts Sequence once, including each yielded record's fields."""
     error_message = (
         "payload manifest parts must be a non-empty sequence of validated part records"
     )
     if isinstance(parts, (str, bytes, bytearray)) or not isinstance(parts, Sequence):
         raise PayloadChunkManifestError(error_message)
+
+    snapshots: list[dict[str, Any]] = []
+    record_guards: list[
+        tuple[PayloadChunkManifestPart, tuple[Any, Any, Any, Any]]
+    ] = []
+
+    def capture(value: object, index: int) -> None:
+        record, fields = _snapshot_manifest_part_record(value, index)
+        assert type(value) is PayloadChunkManifestPart
+        snapshots.append(record)
+        record_guards.append((value, fields))
 
     if isinstance(parts, list):
         size = list.__len__(parts)
@@ -571,9 +608,9 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[Any]:
             raise PayloadChunkManifestError(
                 "payload manifest exceeds the maximum part-count bound"
             )
-        return [list.__getitem__(parts, index) for index in range(size)]
-
-    if isinstance(parts, tuple):
+        for index in range(size):
+            capture(list.__getitem__(parts, index), index)
+    elif isinstance(parts, tuple):
         size = tuple.__len__(parts)
         if size == 0:
             raise PayloadChunkManifestError(error_message)
@@ -581,30 +618,45 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[Any]:
             raise PayloadChunkManifestError(
                 "payload manifest exceeds the maximum part-count bound"
             )
-        return [tuple.__getitem__(parts, index) for index in range(size)]
+        for index in range(size):
+            capture(tuple.__getitem__(parts, index), index)
+    else:
+        try:
+            iterator = iter(parts)
+            while True:
+                try:
+                    part = next(iterator)
+                except StopIteration:
+                    break
+                if len(snapshots) >= MAX_PAYLOAD_MANIFEST_PARTS:
+                    raise PayloadChunkManifestError(
+                        "payload manifest exceeds the maximum part-count bound"
+                    )
+                capture(part, len(snapshots))
+        except PayloadChunkManifestError:
+            raise
+        except Exception:
+            raise PayloadChunkManifestError(
+                "payload manifest parts could not be enumerated safely"
+            ) from None
+        if not snapshots:
+            raise PayloadChunkManifestError(error_message)
 
-    snapshot: list[Any] = []
-    try:
-        iterator = iter(parts)
-        while True:
-            try:
-                part = next(iterator)
-            except StopIteration:
-                break
-            if len(snapshot) >= MAX_PAYLOAD_MANIFEST_PARTS:
-                raise PayloadChunkManifestError(
-                    "payload manifest exceeds the maximum part-count bound"
-                )
-            snapshot.append(part)
-    except PayloadChunkManifestError:
-        raise
-    except Exception:
-        raise PayloadChunkManifestError(
-            "payload manifest parts could not be enumerated safely"
-        ) from None
-    if not snapshot:
-        raise PayloadChunkManifestError(error_message)
-    return snapshot
+    # A custom Sequence may mutate a previously yielded frozen dataclass from
+    # a later __next__ callback via object.__setattr__. Recheck every original
+    # record after enumeration, while the builder already owns detached fields.
+    for original, expected in record_guards:
+        current = (
+            original.path,
+            original.sha256,
+            original.byte_size,
+            original.path_scheme,
+        )
+        if any(actual is not prior for actual, prior in zip(current, expected)):
+            raise PayloadChunkManifestError(
+                "payload manifest part record changed during snapshot"
+            )
+    return snapshots
 
 
 def build_payload_chunk_manifest_v2(
@@ -623,22 +675,7 @@ def build_payload_chunk_manifest_v2(
         raise PayloadChunkManifestError("payload manifest media type and digest must be built-in strings")
     if expected_media_type is not None and type(expected_media_type) is not str:
         raise PayloadChunkManifestError("expected payload media type must be a built-in string")
-    part_items = _snapshot_manifest_part_sequence(parts)
-    raw_parts: list[dict[str, Any]] = []
-    for part in part_items:
-        # The public dataclass is frozen and uses builtin fields. Reject
-        # subclasses so attribute access cannot execute caller properties
-        # or return different metadata during the detached copy.
-        if type(part) is not PayloadChunkManifestPart:
-            raise PayloadChunkManifestError(
-                "payload manifest parts must be validated part records"
-            )
-        raw_parts.append({
-            "path": part.path,
-            "sha256": part.sha256,
-            "byte_size": part.byte_size,
-            "path_scheme": part.path_scheme,
-        })
+    raw_parts = _snapshot_manifest_part_sequence(parts)
     raw: dict[str, Any] = {
         "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
         "schema_version": 2,
