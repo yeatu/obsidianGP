@@ -386,14 +386,34 @@ def _copy_bounded_json_value(
             guarded_builtin_ids.add(identity)
 
             if isinstance(current, dict):
-                entries = tuple(dict.items(current))
-                guarded_builtin_items += len(entries)
-                if guarded_builtin_items > _MAX_WRITE_JSON_ITEMS:
+                expected_size = dict.__len__(current)
+                if expected_size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(f"{label} exceeds the configured JSON item-count limit")
-                builtin_mapping_guards.append((current, entries))
+                entries: list[tuple[Any, Any]] = []
+                try:
+                    iterator = iter(dict.items(current))
+                    while True:
+                        try:
+                            entry = next(iterator)
+                        except StopIteration:
+                            break
+                        if len(entries) >= expected_size:
+                            raise ValueError(
+                                f"{label} mapping changed during JSON snapshot"
+                            )
+                        entries.append(entry)
+                except RuntimeError:
+                    raise ValueError(
+                        f"{label} mapping changed during JSON snapshot"
+                    ) from None
+                if dict.__len__(current) != expected_size or len(entries) != expected_size:
+                    raise ValueError(f"{label} mapping changed during JSON snapshot")
+                guarded_builtin_items += expected_size
+                expected_entries = tuple(entries)
+                builtin_mapping_guards.append((current, expected_entries))
                 pending.extend(
                     (child, current_depth + 1)
-                    for _key, child in entries
+                    for _key, child in expected_entries
                 )
             elif isinstance(current, list):
                 size = list.__len__(current)
@@ -420,20 +440,7 @@ def _copy_bounded_json_value(
     def verify_builtin_graph() -> None:
         """Reject mutations in every builtin dict/list captured by preflight."""
         for original, expected_entries in builtin_mapping_guards:
-            current_by_identity = {
-                id(key): (key, child)
-                for key, child in dict.items(original)
-            }
-            if (
-                dict.__len__(original) != len(expected_entries)
-                or len(current_by_identity) != len(expected_entries)
-                or any(
-                    id(key) not in current_by_identity
-                    or current_by_identity[id(key)][0] is not key
-                    or current_by_identity[id(key)][1] is not child
-                    for key, child in expected_entries
-                )
-            ):
+            if not mapping_matches_snapshot(original, list(expected_entries)):
                 raise ValueError(f"{label} mapping changed during JSON normalization")
         for original, expected_items in builtin_list_guards:
             if (
