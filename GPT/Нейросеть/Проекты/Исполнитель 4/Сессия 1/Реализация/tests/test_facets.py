@@ -2135,6 +2135,141 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
 
 
 
+def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_facet_taxonomy_continuity,
+    )
+
+    previous = taxonomy(status="active")
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": "sha256:" + "a" * 64,
+        },
+        "facets": [
+            {
+                **previous["facets"][0],
+                "values": [
+                    {"value_id": "person", "label": "Human"},
+                    {"value_id": "organisation", "label": "Organisation"},
+                ],
+            },
+            previous["facets"][1],
+        ],
+    }
+
+    with pytest.raises(
+        FacetValidationError,
+        match="removed or changed a value",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
+def test_taxonomy_continuity_rejects_mapping_mutation_during_snapshot() -> None:
+    from collections.abc import Mapping
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_facet_taxonomy_continuity,
+    )
+
+    previous = taxonomy(status="active")
+    current = {
+        **taxonomy(status="review"),
+        "version": 2,
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": "sha256:" + "a" * 64,
+        },
+    }
+
+    class MutatingTaxonomy(Mapping):
+        def __iter__(self):
+            return iter(tuple(current.keys()))
+
+        def __len__(self):
+            raise AssertionError("caller taxonomy Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "status":
+                # taxonomy_id was already copied. The deferred source guard
+                # must detect this cross-field mutation before continuity uses
+                # the copied taxonomy identity/version/parent link.
+                current["taxonomy_id"] = "other"
+            return current[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller taxonomy Mapping.get must not run")
+
+        def items(self):
+            raise AssertionError("caller taxonomy Mapping.items must not run")
+
+    with pytest.raises(
+        FacetValidationError,
+        match="taxonomy changed during continuity snapshot",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            MutatingTaxonomy(),
+            previous_sha256="sha256:" + "a" * 64,
+            current_sha256="sha256:" + "b" * 64,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+    assert current["taxonomy_id"] == "other"
+
+
+def test_taxonomy_activation_uses_full_review_metadata_snapshot() -> None:
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_taxonomy_activation_preserves_review_snapshot,
+    )
+
+    reviewed = taxonomy(status="review")
+    reviewed["created_at"] = "2026-12-19T10:00:00Z"
+    reviewed["custom_review_context"] = {
+        "owner": "owner",
+        "source": {"kind": "manual", "sequence": 3},
+    }
+    active = {
+        **reviewed,
+        "status": "active",
+        "review": {
+            "outcome": "approved",
+            "reviewed_at": "2026-12-19T10:01:00Z",
+            "reviewer": "owner",
+        },
+    }
+
+    validate_taxonomy_activation_preserves_review_snapshot(reviewed, active)
+
+    changed = {
+        **active,
+        "custom_review_context": {
+            "owner": "different-owner",
+            "source": {"kind": "manual", "sequence": 3},
+        },
+    }
+    with pytest.raises(
+        FacetValidationError,
+        match="activation changed the exact reviewed snapshot",
+    ):
+        validate_taxonomy_activation_preserves_review_snapshot(reviewed, changed)
+
+
 def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_change():
     from sfra_memory.facet_engine import (
         FacetValidationError,
