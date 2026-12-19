@@ -115,6 +115,20 @@ def test_full_gold_gq030_document_scope_query_retrieves_profile_identity(
     )
 
 
+def test_full_gold_gq007_russian_alias_retrieves_identity_and_specialty(
+    full_gold_e2_index: SFRAIndex,
+):
+    found = _search_ids(
+        full_gold_e2_index,
+        "Лин В. оптические датчики",
+    )
+
+    expected = {"aylin_identity", "aylin_specialty"}
+    assert expected <= set(found)
+    assert found["aylin_identity"]["source_path"] == "synthetic/entities/aylin-profile.md"
+    assert found["aylin_specialty"]["source_path"] == "synthetic/entities/aylin-profile.md"
+
+
 def test_full_gold_gq015_dependency_root_is_retrieved_before_b1_resolution(
     full_gold_e2_index: SFRAIndex,
 ):
