@@ -2926,8 +2926,23 @@ def test_validate_facet_assignment_normalizes_float_subclass_without_hooks() -> 
         def __float__(self):
             raise AssertionError("caller-defined float conversion must not run")
 
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined float equality must not run")
+
+        def __ne__(self, _other):
+            raise AssertionError("caller-defined float inequality must not run")
+
+        __hash__ = float.__hash__
+
     numeric_taxonomy = taxonomy()
     numeric_taxonomy["facets"][0]["value_type"] = "number"
-    candidate = assignment(value=HostileFloat(7.5))
+    numeric_taxonomy["facets"][0]["cardinality"] = "one"
+    candidate = assignment(state="confirmed", value=HostileFloat(7.5))
+    previous = assignment(state="confirmed", value=7.5)
+    previous["assignment_id"] = "sha256:" + "b" * 64
 
-    validate_facet_assignment(candidate, numeric_taxonomy)
+    validate_facet_assignment(
+        candidate,
+        numeric_taxonomy,
+        existing_assignments=[previous],
+    )
