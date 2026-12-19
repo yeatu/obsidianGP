@@ -2267,7 +2267,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                     not isinstance(scope, str)
                     or str.__len__(scope) == 0
                 ):
-                raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
+                    raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
             result["applies_to"] = copy_string_list(
                 raw_scopes,
                 f"{label}.applies_to",
