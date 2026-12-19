@@ -1126,3 +1126,46 @@ def test_audit_report_rejects_hostile_mapping_keys_and_list_subclasses() -> None
     )
     with pytest.raises(AuditContractError, match="phase_coverage.completed must be an array"):
         validate_audit_report(hostile_coverage)
+
+
+def test_audit_report_rejects_later_phase_mapping_mutation_of_earlier_builtin_metrics() -> None:
+    from collections.abc import Mapping
+
+    earlier_metrics = {"records": 1}
+
+    class LaterPhaseMetrics(Mapping):
+        def __iter__(self):
+            return iter(("pages",))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be trusted")
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            # This callback occurs after the earlier builtin metric dict has
+            # passed its local snapshot check.
+            earlier_metrics["records"] = 2
+            return 3
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not be trusted")
+
+        def items(self):
+            raise AssertionError("caller Mapping.items must not be trusted")
+
+    with pytest.raises(
+        AuditContractError,
+        match="phase_counts.events changed during snapshot",
+    ):
+        build_audit_report(
+            AuditProfile(),
+            make_snapshot(),
+            completed_phases=("events", "index_reconciliation"),
+            phase_counts={
+                "events": earlier_metrics,
+                "index_reconciliation": LaterPhaseMetrics(),
+            },
+        )
+
+    assert earlier_metrics["records"] == 2
+
