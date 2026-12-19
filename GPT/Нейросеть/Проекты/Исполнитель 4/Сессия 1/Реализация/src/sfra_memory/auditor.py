@@ -613,6 +613,12 @@ class MemoryAuditor:
                 )
                 expected_chunk_paths["artifacts"].update(chunk_paths)
 
+            # The Registry accumulator keeps only revision/link metadata. Release
+            # the just-audited payload and its raw bytes before the next event and
+            # before final registry validation; otherwise the last full record
+            # remains live in this frame throughout the rest of the audit.
+            del record, raw_record
+
         try:
             entity_registry_audit.validate()
         except EntityRegistryStreamAuditError:
