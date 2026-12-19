@@ -941,6 +941,8 @@ def _snapshot_registry_entity_mapping(
         raise EntityRegistryValidationError(f"{label} must be a mapping")
     copied: dict[str, dict[str, Any]] = {}
     aggregate_bytes = 2
+    snapshot_guards: _RegistrySnapshotGuards = ([], [])
+    original_entries: list[tuple[Any, Any]] = []
     try:
         if isinstance(entities, dict):
             iterator = iter(dict.items(entities))
@@ -962,6 +964,7 @@ def _snapshot_registry_entity_mapping(
                 aggregate_bytes += 1
             if builtin_dict:
                 key, record = entry
+                original_entries.append((key, record))
             else:
                 key, record = entry, None
             if not isinstance(key, str):
@@ -996,6 +999,7 @@ def _snapshot_registry_entity_mapping(
                     _MAX_REGISTRY_RECORD_BYTES,
                     _MAX_REGISTRY_INPUT_BYTES - aggregate_bytes,
                 ),
+                _snapshot_guards=snapshot_guards,
             )
             aggregate_bytes += record_bytes
             descriptor = validate_entity_record(normalized_record)
@@ -1005,6 +1009,18 @@ def _snapshot_registry_entity_mapping(
                 )
             copied[canonical_key] = normalized_record
             member_index += 1
+        _verify_registry_snapshot_guards(
+            snapshot_guards[0],
+            snapshot_guards[1],
+            label=label,
+        )
+        if builtin_dict and not _registry_mapping_matches_snapshot(
+            entities,
+            original_entries,
+        ):
+            raise EntityRegistryValidationError(
+                f"{label} mapping changed during normalization"
+            )
     except EntityRegistryValidationError:
         raise
     except Exception:
