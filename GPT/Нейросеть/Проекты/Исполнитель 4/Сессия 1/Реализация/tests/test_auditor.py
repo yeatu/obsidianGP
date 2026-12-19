@@ -640,11 +640,32 @@ def test_auditor_verifies_chunked_computation_artifact_payload():
 
 
 def test_auditor_streams_only_bounded_entity_registry_metadata(monkeypatch):
+    import gc
+    import weakref
+
     import sfra_memory.auditor as auditor_module
     from sfra_memory.entity_registry import entity_id_for, relation_id_for
     from sfra_memory.entity_registry_stream import EntityRegistryStreamAudit
 
     observed_audits = []
+    record_refs = []
+
+    class TrackedRecord(dict):
+        __slots__ = ("__weakref__",)
+
+    original_read_object = auditor_module.MemoryAuditor._read_object
+
+    def tracked_read_object(self, head, digest):
+        record, raw = original_read_object(self, head, digest)
+        tracked = TrackedRecord(record)
+        record_refs.append(weakref.ref(tracked))
+        return tracked, raw
+
+    monkeypatch.setattr(
+        auditor_module.MemoryAuditor,
+        "_read_object",
+        tracked_read_object,
+    )
 
     class ObservedEntityRegistryAudit:
         def __init__(self):
@@ -661,6 +682,11 @@ def test_auditor_streams_only_bounded_entity_registry_metadata(monkeypatch):
             self.delegate.add_knowledge_record(record)
 
         def validate(self):
+            # All event payloads must have been released before the bounded
+            # registry metadata is finalized, including the final loop item.
+            gc.collect()
+            assert len(record_refs) == 4
+            assert all(reference() is None for reference in record_refs)
             self.summary = self.delegate.validate()
             return self.summary
 
