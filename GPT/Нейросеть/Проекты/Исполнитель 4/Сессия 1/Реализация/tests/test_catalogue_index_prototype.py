@@ -1183,3 +1183,125 @@ def test_bplus_point_lookup_rejects_malformed_key_before_loading_root(
     monkeypatch.setattr(tree, "_load", unexpected_load)
     with pytest.raises(CatalogueIndexError, match=message):
         tree.get(invalid_key)  # type: ignore[arg-type]
+
+def _build_deep_synthetic_tree(
+    kind: str,
+    depth: int,
+) -> tuple[PersistentBPlusTree, list[str]]:
+    """Build a hash/count/range-consistent but deliberately unbalanced tree."""
+    tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
+    if kind == "ordered":
+        values = [digest_for(number) for number in range(depth + 1)]
+        subtree = tree._store_leaf([(depth, values[depth])])
+        for sequence in reversed(range(depth)):
+            left = tree._store_leaf([(sequence, values[sequence])])
+            subtree = tree._store_internal([left, subtree])
+    elif kind == "membership":
+        values = sorted(digest_for(number) for number in range(depth + 1))
+        subtree = tree._store_leaf([(values[depth], values[depth])])
+        for index in reversed(range(depth)):
+            left = tree._store_leaf([(values[index], values[index])])
+            subtree = tree._store_internal([left, subtree])
+    else:
+        raise AssertionError("unsupported synthetic tree kind")
+    tree.root = subtree
+    return tree, values
+
+
+def _persist_deep_catalogue_pair(depth: int):
+    ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
+    membership, membership_values = _build_deep_synthetic_tree("membership", depth)
+    assert sorted(ordered_values) == membership_values
+    pair = CatalogueIndexPair(ordered, membership)
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, pair.root_descriptor())
+    return ordered, membership, ordered_values, port, reader
+
+
+def test_catalogue_index_accepts_exact_maximum_height() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    ordered, ordered_values = _build_deep_synthetic_tree("ordered", depth)
+    membership, membership_values = _build_deep_synthetic_tree("membership", depth)
+    assert sorted(ordered_values) == membership_values
+
+    assert ordered.page(depth, 1) == [(depth, ordered_values[-1])]
+    assert ordered.validate().count == depth + 1
+    assert list(ordered.iter_items())[-1] == (depth, ordered_values[-1])
+    assert membership.get(membership_values[-1]) == membership_values[-1]
+
+
+def test_persisted_catalogue_reader_accepts_exact_maximum_tree_height() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    _ordered, _membership, values, _port, reader = _persist_deep_catalogue_pair(depth)
+
+    assert reader.page(depth, 1) == [(depth, values[depth])]
+    assert reader.contains(sorted(values)[-1]) is True
+
+
+def test_append_at_maximum_tree_height_rejects_root_split_atomically() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    tree, values = _build_deep_synthetic_tree("ordered", depth)
+
+    # The rightmost leaf has one slot available, so this append can path-copy
+    # without changing the root-to-leaf height.
+    assert tree.append(digest_for(depth + 1)) is True
+    assert tree.root.count == depth + 2
+    assert tree.root.maximum == depth + 1
+
+    stable_root = tree.root
+    stable_nodes = set(tree.nodes)
+    # The next append fills and splits the rightmost leaf, then all full
+    # ancestors. Publishing the resulting new root would create edge 65.
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(depth + 2))
+
+    assert tree.root is stable_root
+    assert tree.root.count == depth + 2
+    assert set(tree.nodes) == stable_nodes
+    assert tree.page(depth + 1, 1) == [(depth + 1, digest_for(depth + 1))]
+
+
+def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT + 1
+    tree, values = _build_deep_synthetic_tree("ordered", depth)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.page(depth, 1)
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.validate()
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.get(depth)
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        list(tree.iter_items())
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.reachable_node_hashes()
+    original_root = tree.root
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        tree.append(digest_for(depth + 1))
+    assert tree.root is original_root
+
+    assert tree.root.count == depth + 1
+    assert values[-1] == digest_for(depth)
+
+
+def test_persisted_catalogue_reader_rejects_excessive_page_and_membership_depth() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT + 1
+    _ordered, _membership, values, port, reader = _persist_deep_catalogue_pair(depth)
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        reader.page(depth, 1)
+    # The pinned Reader must stop after the configured path bound rather than
+    # consuming an attacker-controlled chain all the way to its leaf.
+    assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
+
+    port.calls.clear()
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        # Membership lookup follows digest order, not the ordered sequence
+        # fixture's construction order. Use the maximum digest to exercise
+        # the deliberately right-skewed membership path.
+        reader.contains(sorted(values)[-1])
+    assert len(port.calls) <= MAX_INDEX_TREE_HEIGHT + 2
