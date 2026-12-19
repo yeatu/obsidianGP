@@ -939,10 +939,11 @@ def _snapshot_effective_facet_assignment(
                 item_value = str.__str__(item_value)
             if canonical_key == "facet_id" and not item_value:
                 raise ValueError(f"{label} field 'facet_id' must be a non-empty string")
-        elif normalize_values and canonical_key == "value" and (
-            item_value is None
+        elif canonical_key == "value" and (
+            normalize_values
+            or item_value is None
             or type(item_value) is bool
-            or isinstance(item_value, (str, int, float))
+            or isinstance(item_value, (int, float))
         ):
             # Normalize supported scalar values before any equality test.
             # Structured values are normalized only when the query actually
