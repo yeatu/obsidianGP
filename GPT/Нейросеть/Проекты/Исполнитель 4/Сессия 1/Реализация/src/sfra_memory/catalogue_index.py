@@ -1022,9 +1022,16 @@ def build_catalogue_indexes(
 
 
 def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if not isinstance(commit_sha, str):
         raise CatalogueIndexError("cursor commit SHA is invalid")
-    if not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha):
+    if not isinstance(root_sha, str):
+        raise CatalogueIndexError("cursor root SHA is invalid")
+    # Normalize accepted str subclasses before regex, comparison or JSON work.
+    commit_sha = str.__str__(commit_sha)
+    root_sha = str.__str__(root_sha)
+    if not GIT_SHA_RE.fullmatch(commit_sha):
+        raise CatalogueIndexError("cursor commit SHA is invalid")
+    if not SHA256_REF_RE.fullmatch(root_sha):
         raise CatalogueIndexError("cursor root SHA is invalid")
     if type(next_sequence) is not int or next_sequence < 0:
         raise CatalogueIndexError("cursor sequence is invalid")
@@ -1041,11 +1048,22 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
 
 
 def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
-    if not isinstance(expected_commit_sha, str) or not GIT_SHA_RE.fullmatch(expected_commit_sha):
+    if not isinstance(expected_commit_sha, str):
         raise CatalogueIndexError("expected cursor commit SHA is invalid")
-    if not isinstance(expected_root_sha, str) or not SHA256_REF_RE.fullmatch(expected_root_sha):
+    if not isinstance(expected_root_sha, str):
         raise CatalogueIndexError("expected cursor root SHA is invalid")
-    if not isinstance(token, str) or not token:
+    if not isinstance(token, str):
+        raise CatalogueIndexError("cursor token is empty")
+    # Treat a str subclass as untrusted input. Normalize before truthiness,
+    # length, concatenation, equality or hashing can invoke caller overrides.
+    expected_commit_sha = str.__str__(expected_commit_sha)
+    expected_root_sha = str.__str__(expected_root_sha)
+    token = str.__str__(token)
+    if not GIT_SHA_RE.fullmatch(expected_commit_sha):
+        raise CatalogueIndexError("expected cursor commit SHA is invalid")
+    if not SHA256_REF_RE.fullmatch(expected_root_sha):
+        raise CatalogueIndexError("expected cursor root SHA is invalid")
+    if not token:
         raise CatalogueIndexError("cursor token is empty")
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
