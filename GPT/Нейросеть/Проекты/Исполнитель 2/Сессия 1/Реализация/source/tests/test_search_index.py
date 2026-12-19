@@ -1559,6 +1559,12 @@ def test_broad_project_task_status_intent_discovers_open_design_questions(index)
             "Задача выполнена, результат утверждён, текущий статус: завершено.",
             heading=["Завершённые работы"],
         ),
+        node(
+            "not_finished_task",
+            "synthetic/project-status/in-progress.md",
+            "Задача не выполнена, текущий статус: в работе.",
+            heading=["Текущая работа"],
+        ),
     ]
     noise = [
         node(
@@ -1585,6 +1591,7 @@ def test_broad_project_task_status_intent_discovers_open_design_questions(index)
     }
     assert expected.issubset(found_ids)
     assert "closed_task_decoy" not in found_ids
+    assert "not_finished_task" in found_ids
     assert len(found) <= 20
     for item in found:
         if item["node_id"] in expected:
