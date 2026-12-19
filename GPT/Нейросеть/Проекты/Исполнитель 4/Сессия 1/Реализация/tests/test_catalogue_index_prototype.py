@@ -366,6 +366,37 @@ def test_integrity_validation_fails_closed_on_missing_or_modified_nodes() -> Non
         modified_tree.validate()
 
 
+def test_cursor_helpers_normalize_hostile_string_subclasses_before_string_operations() -> None:
+    class HostileString(str):
+        def __bool__(self):
+            raise AssertionError("caller-controlled string truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled string length must not run")
+
+        def __add__(self, other):
+            raise AssertionError("caller-controlled string concatenation must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hashing must not run")
+
+    commit_sha = "a" * 40
+    root_sha = "sha256:" + "b" * 64
+    encoded = encode_cursor(
+        HostileString(commit_sha),
+        HostileString(root_sha),
+        256,
+    )
+    assert decode_cursor(
+        HostileString(encoded),
+        expected_commit_sha=HostileString(commit_sha),
+        expected_root_sha=HostileString(root_sha),
+    ) == 256
+
+
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
     commit_a = "a" * 40
     root_a = "sha256:" + "b" * 64
