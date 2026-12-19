@@ -576,6 +576,69 @@ def test_catalogue_index_rejects_root_split_that_would_overflow_an_untouched_sib
     assert set(tree.created_nodes) == old_created
 
 
+def test_persisted_root_split_scans_all_branches_once_and_caches_maximum_height() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    deep_values = [digest_for(number) for number in range(1, 129)]
+    subtree = tree._store_leaf([
+        (127, deep_values[126]),
+        (128, deep_values[127]),
+    ])
+    for index in reversed(range(MAX_INDEX_TREE_HEIGHT - 1)):
+        first = 1 + (2 * index)
+        left = [
+            tree._store_leaf([(first, deep_values[2 * index])]),
+            tree._store_leaf([(first + 1, deep_values[(2 * index) + 1])]),
+        ]
+        subtree = tree._store_internal([left[0], left[1], subtree])
+    shallow_left = tree._store_leaf([(0, digest_for(0))])
+    shallow_right = tree._store_leaf([
+        (129, digest_for(129)),
+        (130, digest_for(130)),
+    ])
+    tree.root = tree._store_internal([shallow_left, subtree, shallow_right])
+    assert _maximum_leaf_depth(tree) == MAX_INDEX_TREE_HEIGHT
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for digest, raw in tree.nodes.items()
+    }
+    port = InMemoryPinnedReadPort(files)
+    commit_sha = "c" * 40
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        tree.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha=commit_sha,
+        node_path_sharded=True,
+    )
+    root = persisted.root
+    assert len(port.calls) == 1
+
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        persisted.append(digest_for(131))
+
+    assert persisted.root == root
+    assert persisted._maximum_height_cache == (root, MAX_INDEX_TREE_HEIGHT)
+    assert persisted.nodes == {}
+    assert persisted.refs == {}
+    assert persisted.created_nodes == {}
+    scanned_calls = len(port.calls)
+    assert scanned_calls > MAX_INDEX_TREE_HEIGHT // 2
+
+    # The immutable root cache records that an untouched branch is already at
+    # the cap. A second attempt reloads only the insertion path; it does not
+    # scan the full persisted tree a second time.
+    with pytest.raises(CatalogueIndexError, match="configured height limit"):
+        persisted.append(digest_for(131))
+
+    assert persisted._maximum_height_cache == (root, MAX_INDEX_TREE_HEIGHT)
+    assert len(port.calls) - scanned_calls <= 2
+
+
 def test_catalogue_index_accepts_root_growth_to_exact_maximum_height() -> None:
     depth = MAX_INDEX_TREE_HEIGHT - 1
     ordered, _ordered_values = _build_full_rightmost_tree("ordered", depth)
