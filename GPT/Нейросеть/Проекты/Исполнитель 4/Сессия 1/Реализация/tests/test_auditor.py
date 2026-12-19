@@ -699,7 +699,14 @@ def test_auditor_streams_only_bounded_entity_registry_metadata(monkeypatch):
     port = AuditPort()
     store = MemoryStore(port)
 
-    def append_knowledge(record, event_id, target_type="knowledge_record"):
+    def append_knowledge(record, event_id, target_type=None):
+        if target_type is None:
+            record_kind = record.get("record_kind")
+            target_type = (
+                record_kind
+                if record_kind in {"entity", "relation"}
+                else "knowledge_record"
+            )
         store.append_record(
             record,
             record_kind="knowledge_record",
@@ -889,7 +896,7 @@ def test_auditor_rejects_relation_event_before_entity_endpoints() -> None:
             actor_type="user",
             actor_id="yeatu",
             created_at=record["created_at"],
-            target_type="knowledge_record",
+            target_type=record["record_kind"],
         )
 
     # The normal writer only admits a relation after both endpoint entities.
