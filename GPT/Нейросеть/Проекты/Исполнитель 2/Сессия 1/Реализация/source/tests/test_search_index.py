@@ -879,10 +879,10 @@ def test_common_query_terms_allow_candidates_with_sufficient_local_evidence_in_p
 def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections(index):
     source_path = "synthetic/entities/aylin-profile.md"
     full_document = (
-        "# Карточка оператора\\n"
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
-        "В записях смены её иногда обозначают как «Лин В.».\\n"
-        "Основная специализация: оптические датчики и контроль дрейфа.\\n"
+        "# Карточка оператора\n"
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\n"
+        "В записях смены её иногда обозначают как «Лин В.».\n"
+        "Основная специализация: оптические датчики и контроль дрейфа.\n"
     )
     root = node(
         "aylin_profile_root",
@@ -894,8 +894,8 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
     identity = node(
         "aylin_identity",
         source_path,
-        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\\n"
-        "В записях смены её иногда обозначают как «Лин В.».\\n",
+        "Айлin Веро (Aylin Vero) отвечает за калибровку узла «Орбита».\n"
+        "В записях смены её иногда обозначают как «Лин В.».\n",
         line=2,
         heading=["Карточка оператора"],
     )
@@ -904,7 +904,7 @@ def test_full_document_and_hit_does_not_mask_linked_alias_and_specialty_sections
     specialty = node(
         "aylin_specialty",
         source_path,
-        "Основная специализация: оптические датчики и контроль дрейфа.\\n",
+        "Основная специализация: оптические датчики и контроль дрейфа.\n",
         line=4,
         heading=["Карточка оператора"],
     )
