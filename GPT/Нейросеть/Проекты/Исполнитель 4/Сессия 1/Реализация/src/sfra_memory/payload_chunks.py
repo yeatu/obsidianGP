@@ -52,7 +52,7 @@ def _snapshot_bounded_utf8_text(value: object, label: str, maximum_bytes: int) -
     """Preflight UTF-8 size before encoding or copying an untrusted string."""
     if not isinstance(value, str):
         raise PayloadChunkPathError(f"{label} must be bounded UTF-8 text")
-    if str.__len__(value) > maximum_bytes:
+    if str.__len__(value) == 0 or str.__len__(value) > maximum_bytes:
         raise PayloadChunkPathError(f"{label} is empty or oversized")
     observed_bytes = 0
     for character in str.__iter__(value):
