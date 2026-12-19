@@ -1533,7 +1533,7 @@ class PersistentCatalogueIndexReader:
             children = node["children"]
             if (
                 not isinstance(children, list)
-                or not max(1, (self.fanout + 1) // 2) <= len(children) <= self.fanout
+                or not 2 <= len(children) <= self.fanout
             ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
             child_refs = [self._parse_ref(child, "child") for child in children]
