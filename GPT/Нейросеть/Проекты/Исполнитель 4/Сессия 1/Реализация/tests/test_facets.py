@@ -2906,3 +2906,16 @@ def test_facet_filter_rejects_non_finite_candidate_assignment_values(non_finite)
             [candidate],
             [{"facet_id": "subject"}],
         )
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf"), float("-inf")])
+def test_validate_facet_assignment_rejects_non_finite_numeric_values(non_finite) -> None:
+    numeric_taxonomy = taxonomy()
+    numeric_taxonomy["facets"][0]["value_type"] = "number"
+    candidate = assignment(value=non_finite)
+
+    with pytest.raises(
+        FacetValidationError,
+        match="facet value must be a finite number",
+    ):
+        validate_facet_assignment(candidate, numeric_taxonomy)
