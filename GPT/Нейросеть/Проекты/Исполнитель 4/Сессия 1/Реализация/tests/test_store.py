@@ -3311,3 +3311,40 @@ def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> 
             match="JSON nesting exceeds the configured streaming depth limit",
         ):
             list(_iter_canonical_json_bytes(rejected))
+
+@pytest.mark.parametrize("container_kind", ["list", "tuple"])
+def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+) -> None:
+    import tracemalloc
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 128)
+    # Construct the caller-owned input before tracing. The test measures only
+    # temporary allocations made by the preflight when it rejects the input.
+    large_list = [None] * 300_000
+    oversized = large_list if container_kind == "list" else tuple(large_list)
+    del large_list
+    supplied = {"nested": oversized}
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        with pytest.raises(
+            ValueError,
+            match="configured JSON item-count limit",
+        ):
+            store_module._copy_bounded_json_value(
+                supplied,
+                label="oversized builtin sequence preflight",
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+        assert peak - baseline < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
