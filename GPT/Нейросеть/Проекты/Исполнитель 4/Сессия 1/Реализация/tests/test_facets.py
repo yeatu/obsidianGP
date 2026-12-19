@@ -2226,3 +2226,36 @@ def test_facet_filter_bounds_custom_candidate_mapping_fields_before_lookup(
 
     assert candidate.iterated == ["field-0", "field-1", "field-2"]
     assert candidate.looked_up == []
+
+
+def test_facet_filter_rejects_duplicate_canonical_candidate_field_keys_before_lookup() -> None:
+    from collections.abc import Mapping
+
+    class AliasKey(str):
+        def __eq__(self, other):
+            raise AssertionError("caller-defined candidate key equality must not run")
+
+        __hash__ = str.__hash__
+
+    class DuplicateCandidate(Mapping):
+        def __init__(self) -> None:
+            self.lookups = []
+
+        def __iter__(self):
+            yield AliasKey("facet_assignments")
+            yield "facet_assignments"
+
+        def __len__(self):
+            raise AssertionError("caller-defined candidate length must not run")
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            raise AssertionError("duplicate candidate fields must be rejected before lookup")
+
+    candidate = DuplicateCandidate()
+    with pytest.raises(
+        ValueError,
+        match="candidates\\[0\\] contains an empty or duplicate canonical field key",
+    ):
+        filter_candidates_by_facets([candidate], [])
+    assert candidate.lookups == []
