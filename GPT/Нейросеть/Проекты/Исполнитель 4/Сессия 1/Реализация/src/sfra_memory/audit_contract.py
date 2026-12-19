@@ -946,14 +946,64 @@ def _snapshot_fixed_audit_mapping(
     if frozenset(keys) not in allowed_key_sets:
         raise AuditContractError(invalid_message)
 
+    def detach_phase_list(key: str, item: Any) -> Any:
+        # The profile and phase-coverage envelopes contain bounded mutable
+        # builtin lists. Detach them immediately, before the next custom
+        # Mapping lookup can mutate a list that was already visited.
+        is_phase_list = (
+            label == "report audit_profile"
+            and key in {"supported_phases", "required_phases"}
+        ) or (
+            label == "report phase_coverage"
+            and key in {"completed", "incomplete", "not_requested", "required"}
+        )
+        if not is_phase_list or type(item) is not list:
+            return item
+
+        size = list.__len__(item)
+        if size > len(SUPPORTED_AUDIT_PHASES):
+            if label == "report audit_profile" and key == "supported_phases":
+                raise AuditContractError(
+                    "report audit_profile supported_phases are unsupported"
+                )
+            if label == "report audit_profile" and key == "required_phases":
+                raise AuditContractError(
+                    "report audit_profile required_phases must be an array"
+                )
+            raise AuditContractError(
+                f"report phase_coverage.{key} must be an array"
+            )
+
+        copied: list[Any] = []
+        expected_items: list[Any] = []
+        for index in range(size):
+            if list.__len__(item) != size:
+                raise AuditContractError(f"{label}.{key} changed during snapshot")
+            child = list.__getitem__(item, index)
+            expected_items.append(child)
+            copied.append(child)
+        if (
+            list.__len__(item) != size
+            or any(
+                list.__getitem__(item, index) is not child
+                for index, child in enumerate(expected_items)
+            )
+        ):
+            raise AuditContractError(f"{label}.{key} changed during snapshot")
+        return copied
+
     snapshot: dict[str, Any] = {}
+    original_values: dict[str, Any] = {}
     try:
         for key in keys:
-            snapshot[key] = (
+            original = (
                 dict.__getitem__(value, key)
                 if isinstance(value, dict)
                 else value[key]
             )
+            original_values[key] = original
+            snapshot[key] = detach_phase_list(key, original)
+
         final_keys = _bounded_mapping_keys(
             value,
             label=label,
@@ -962,7 +1012,7 @@ def _snapshot_fixed_audit_mapping(
         )
         if final_keys != keys:
             raise AuditContractError(f"{label} changed during snapshot")
-        for key, original in snapshot.items():
+        for key, original in original_values.items():
             current = (
                 dict.__getitem__(value, key)
                 if isinstance(value, dict)
