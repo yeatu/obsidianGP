@@ -461,6 +461,14 @@ def test_catalogue_index_accepts_exact_maximum_height() -> None:
     assert membership.get(membership_values[-1]) == membership_values[-1]
 
 
+def test_persisted_catalogue_reader_accepts_exact_maximum_tree_height() -> None:
+    depth = MAX_INDEX_TREE_HEIGHT
+    _ordered, _membership, values, _port, reader = _persist_deep_catalogue_pair(depth)
+
+    assert reader.page(depth, 1) == [(depth, values[depth])]
+    assert reader.contains(sorted(values)[-1]) is True
+
+
 def test_local_catalogue_index_rejects_excessive_tree_height_before_recursing() -> None:
     depth = MAX_INDEX_TREE_HEIGHT + 1
     tree, values = _build_deep_synthetic_tree("ordered", depth)
