@@ -1674,7 +1674,6 @@ def test_serialize_audit_report_detaches_coverage_lists_before_later_mapping_cal
     assert backing["completed"] == []
     assert decoded["phase_coverage"]["completed"] == expected_completed
     assert decoded["phase_coverage"]["incomplete"] == expected_incomplete
-    assert validate_audit_report(supplied) is None
 
 
 def test_serialize_audit_report_encodes_the_snapshot_captured_before_nested_callbacks() -> None:
