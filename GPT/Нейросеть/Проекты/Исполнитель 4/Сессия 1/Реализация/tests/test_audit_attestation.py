@@ -9,7 +9,15 @@ from sfra_memory.audit_attestation import (
     AUDIT_ATTESTATION_PREDICATE_TYPE,
     AuditAttestationError,
     GhCliAuditAttestationVerifier,
+    build_exact_root_attestation_material,
 )
+from sfra_memory.audit_contract import (
+    AuditProfile,
+    AuditSnapshot,
+    SUPPORTED_AUDIT_PHASES,
+    build_audit_report,
+)
+from sfra_memory.canonical import canonical_json_bytes, content_digest
 
 
 REPOSITORY = "yeatu/obsidianGP"
@@ -285,3 +293,155 @@ def test_non_object_or_oversized_expected_predicate_fails_before_invoking_cli() 
         )
 
     assert runner.command is None
+
+
+def _exact_root_fixture():
+    family_roots = {
+        family: f"sha256:{index:064x}"
+        for index, family in enumerate(
+            (
+                "knowledge_records",
+                "interaction_records",
+                "facet_assignments",
+                "computation_artifacts",
+            ),
+            start=1,
+        )
+    }
+    descriptor = {
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": 7,
+        "branch": "sfra-memory",
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": "memory/v1/taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": {
+            family: {
+                "path": (
+                    f"memory/v1/catalogue/index-roots/{family}/sha256/"
+                    f"{digest.split(':', 1)[1]}.json"
+                ),
+                "sha256": digest,
+                "count": index,
+            }
+            for index, (family, digest) in enumerate(
+                family_roots.items(),
+                start=1,
+            )
+        },
+        "event_head": {
+            "sequence": 7,
+            "event_id": "audit-event-7",
+            "event_sha256": "sha256:" + "a" * 64,
+        },
+        "updated_at": "2026-12-20T00:00:00Z",
+    }
+    subject = canonical_json_bytes(descriptor)
+    snapshot = AuditSnapshot(
+        repository=REPOSITORY,
+        memory_commit_sha="a" * 40,
+        event_head_sha256="sha256:" + "b" * 64,
+        event_root_sha256="sha256:" + "c" * 64,
+        catalogue_descriptor_sha256=content_digest(subject),
+        catalogue_family_root_sha256=family_roots,
+    )
+    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+    report = build_audit_report(
+        profile,
+        snapshot,
+        completed_phases=SUPPORTED_AUDIT_PHASES,
+        phase_counts={
+            phase: {"items": index}
+            for index, phase in enumerate(SUPPORTED_AUDIT_PHASES, start=1)
+        },
+    )
+    return subject, report
+
+
+def test_exact_root_material_binds_descriptor_snapshot_and_complete_audit() -> None:
+    subject, report = _exact_root_fixture()
+    material = build_exact_root_attestation_material(
+        subject,
+        audit_report=report,
+        expected_repository=REPOSITORY,
+        expected_memory_commit_sha="a" * 40,
+    )
+
+    assert material.subject_bytes == subject
+    assert material.subject_sha256 == hashlib.sha256(subject).hexdigest()
+    predicate = material.predicate
+    assert predicate["format"] == "sfra.memory.audit-attestation-predicate.v1"
+    assert predicate["repository"] == REPOSITORY
+    assert predicate["memory_commit_sha"] == "a" * 40
+    assert predicate["catalogue_descriptor_sha256"] == content_digest(subject)
+    assert predicate["audit_profile_sha256"] == report["audit_profile_sha256"]
+    assert predicate["audit_report_sha256"] == content_digest(
+        __import__("sfra_memory.audit_contract", fromlist=["serialize_audit_report"])
+        .serialize_audit_report(report)
+    )
+    assert predicate["phase_coverage"]["completed"] == list(SUPPORTED_AUDIT_PHASES)
+    assert predicate["phase_counters"] == report["phase_counters"]
+    assert predicate["catalogue_family_root_sha256"] == (
+        report["snapshot"]["catalogue_family_root_sha256"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("partial", "every supported audit phase"),
+        ("commit", "expected repository and exact memory commit"),
+        ("descriptor_digest", "descriptor digest"),
+        ("family_root", "family root"),
+    ],
+)
+def test_exact_root_material_rejects_partial_or_mismatched_evidence(
+    change: str,
+    message: str,
+) -> None:
+    subject, report = _exact_root_fixture()
+    expected_commit = "a" * 40
+    if change == "partial":
+        incomplete = tuple(SUPPORTED_AUDIT_PHASES[:-1])
+        profile = AuditProfile(required_phases=incomplete)
+        snapshot = AuditSnapshot(**report["snapshot"])
+        report = build_audit_report(
+            profile,
+            snapshot,
+            completed_phases=incomplete,
+            phase_counts={phase: {"items": 1} for phase in incomplete},
+        )
+    elif change == "commit":
+        expected_commit = "0" * 40
+    elif change == "descriptor_digest":
+        report["snapshot"]["catalogue_descriptor_sha256"] = "sha256:" + "0" * 64
+    elif change == "family_root":
+        report["snapshot"]["catalogue_family_root_sha256"]["knowledge_records"] = (
+            "sha256:" + "0" * 64
+        )
+
+    with pytest.raises(AuditAttestationError, match=message):
+        build_exact_root_attestation_material(
+            subject,
+            audit_report=report,
+            expected_repository=REPOSITORY,
+            expected_memory_commit_sha=expected_commit,
+        )
+
+
+def test_exact_root_material_rejects_noncanonical_descriptor_bytes() -> None:
+    subject, report = _exact_root_fixture()
+    with pytest.raises(AuditAttestationError, match="strict canonical UTF-8 JSON"):
+        build_exact_root_attestation_material(
+            subject + b" ",
+            audit_report=report,
+            expected_repository=REPOSITORY,
+            expected_memory_commit_sha="a" * 40,
+        )
