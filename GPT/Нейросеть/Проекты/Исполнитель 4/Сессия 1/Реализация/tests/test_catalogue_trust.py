@@ -751,6 +751,58 @@ def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject(
         )
 
 
+
+def test_catalogue_root_attestation_rejects_subclassed_verifier_results() -> None:
+    subject = make_subject("7" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    bundle = FakeAttestationVerifier().sign(
+        subject.current_bytes,
+        policy,
+        predicate,
+    )
+
+    class SubclassedResult(VerifiedArtifactAttestation):
+        pass
+
+    class SubclassingVerifier:
+        def verify(self, received_bundle, *, subject_bytes, policy):
+            result = FakeAttestationVerifier().verify(
+                received_bundle,
+                subject_bytes=subject_bytes,
+                policy=policy,
+            )
+            return SubclassedResult(
+                bundle_sha256=result.bundle_sha256,
+                subject_name=result.subject_name,
+                subject_sha256=result.subject_sha256,
+                predicate_type=result.predicate_type,
+                predicate=result.predicate,
+                signer_repository=result.signer_repository,
+                signer_repository_id=result.signer_repository_id,
+                signer_repository_owner_id=result.signer_repository_owner_id,
+                signer_workflow=result.signer_workflow,
+                signer_digest=result.signer_digest,
+                signature_verified=result.signature_verified,
+                transparency_verified=result.transparency_verified,
+            )
+
+    with pytest.raises(CatalogueTrustError, match="untrusted result type"):
+        verify_catalogue_root_attestation(
+            bundle,
+            subject,
+            policy=policy,
+            verifier=SubclassingVerifier(),
+        )
+
+
 def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type():
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
