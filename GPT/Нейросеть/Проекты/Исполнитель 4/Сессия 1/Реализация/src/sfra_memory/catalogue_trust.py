@@ -15,8 +15,11 @@ The trust model is:
 3. The next Store admission must verify the exact current root's attestation.
    Missing, stale, wrong-root or unverifiable attestations fail closed.
 
-The module is a synthetic-only protocol prototype. Store admission and GitHub
-workflow/permission integration remain deliberately separate follow-up work.
+Store admission consumes the immutable verified result and validates
+its exact-root and bootstrap/successor bundle bindings before opening any
+lazy index-node reader. The production GitHub adapter remains fail-closed
+until a pinned reusable Auditor signer/bundle source is configured; this
+module does not grant OIDC or attestation workflow permissions.
 """
 
 from __future__ import annotations
