@@ -185,7 +185,7 @@ def test_verified_predicate_is_returned_as_a_detached_copy() -> None:
     [
         (
             _verification_result(subject_sha256="0" * 64),
-            "subject does not match",
+            "no verified attestation matches",
         ),
         (
             {
@@ -200,7 +200,7 @@ def test_verified_predicate_is_returned_as_a_detached_copy() -> None:
                     }],
                 },
             },
-            "different Catalogue subject",
+            "no verified attestation matches",
         ),
         (
             _verification_result(predicate={"memory_commit_sha": "0" * 40}),
@@ -208,7 +208,7 @@ def test_verified_predicate_is_returned_as_a_detached_copy() -> None:
         ),
         (
             _verification_result(predicate_type="https://example.invalid/other"),
-            "unexpected predicate type",
+            "no verified attestation matches",
         ),
         (
             _verification_result(include_certificate=False),
@@ -240,6 +240,25 @@ def test_verifier_rejects_predicate_bound_to_another_repository_before_cli() -> 
         verifier.verify(SUBJECT_BYTES, expected_predicate=expected)
 
     assert runner.command is None
+
+
+def test_stale_attestations_for_identical_catalogue_bytes_do_not_mask_exact_commit() -> None:
+    stale_predicate = {**PREDICATE, "memory_commit_sha": "0" * 40}
+    output = json.dumps([
+        {
+            "attestation": {"bundle": "older-synthetic-run"},
+            "verificationResult": _verification_result(predicate=stale_predicate),
+        },
+        {
+            "attestation": {"bundle": "exact-synthetic-run"},
+            "verificationResult": _verification_result(),
+        },
+    ])
+    verified = _verifier(_Runner(output=output)).verify(
+        SUBJECT_BYTES,
+        expected_predicate=PREDICATE,
+    )
+    assert verified.verification_count == 1
 
 
 def test_nonzero_github_cli_result_never_yields_a_trust_anchor() -> None:
