@@ -698,6 +698,74 @@ def test_inbox_plan_rechecks_directory_after_file_identity_validation(
     assert (requests_directory / "late-unexpected-entry.txt").is_file()
 
 
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_error"),
+    [
+        ("root", "inbox root changed during plan construction"),
+        ("payloads", "inbox directory changed during plan construction"),
+    ],
+)
+def test_inbox_plan_rechecks_early_directories_after_later_directory_validation(
+    tmp_path,
+    monkeypatch,
+    target: str,
+    expected_error: str,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["keep"])
+    (root / "rejections").mkdir()
+    root_metadata = os.stat(root, follow_symlinks=False)
+    root_identity = (root_metadata.st_dev, root_metadata.st_ino)
+    original_stat = inbox_module.os.stat
+    rejection_directory_stats = 0
+    injected = False
+
+    def mutate_earlier_directory_during_later_check(path, *args, **kwargs):
+        nonlocal rejection_directory_stats, injected
+        result = original_stat(path, *args, **kwargs)
+        directory_descriptor = kwargs.get("dir_fd")
+        if (
+            path == "rejections"
+            and directory_descriptor is not None
+            and not injected
+        ):
+            parent = os.fstat(directory_descriptor)
+            if (parent.st_dev, parent.st_ino) == root_identity:
+                rejection_directory_stats += 1
+                # First stat binds the opened descriptor during setup. The
+                # second is the first final sweep, after "payloads" has
+                # already been checked. Mutate the root or that earlier
+                # child while the later "rejections" directory is checked.
+                if rejection_directory_stats == 2:
+                    location = root if target == "root" else root / "payloads"
+                    (location / "late-unexpected-entry.txt").write_text(
+                        "added during final sibling validation",
+                        encoding="utf-8",
+                    )
+                    injected = True
+        return result
+
+    monkeypatch.setattr(
+        inbox_module.os,
+        "stat",
+        mutate_earlier_directory_during_later_check,
+    )
+
+    with pytest.raises(InboxPlanError, match=expected_error):
+        build_inbox_plan(root)
+
+    assert rejection_directory_stats == 2
+    assert injected is True
+    late_entry = root / "late-unexpected-entry.txt" if target == "root" else (
+        root / "payloads" / "late-unexpected-entry.txt"
+    )
+    assert late_entry.is_file()
+
+
 def test_rejection_file_replacement_after_inventory_is_rejected(
     tmp_path,
     monkeypatch,
