@@ -535,8 +535,8 @@ class GitHubGitDataPort:
             raise GitDataError("Catalogue attestation request budget is invalid")
         from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
 
-            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
-                request_budget.consume()
+        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+            request_budget.consume()
         from .catalogue_trust import (
             CatalogueTrustError,
             ExactCatalogueSubject,
