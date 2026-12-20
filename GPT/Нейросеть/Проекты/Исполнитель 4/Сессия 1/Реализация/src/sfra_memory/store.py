@@ -409,6 +409,17 @@ def _copy_bounded_json_value(
         pending = [(item, depth)]
         while pending:
             current, current_depth = pending.pop()
+            # A container at the maximum serializer depth is invalid. Reject
+            # it before snapshotting its children: copy_item() also enforces
+            # this boundary, but capture_builtin_graph() runs first and would
+            # otherwise enumerate/retain a large graph that must be rejected.
+            if (
+                current_depth >= _MAX_WRITE_JSON_DEPTH
+                and isinstance(current, (dict, list, tuple))
+            ):
+                raise ValueError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
             if not isinstance(current, (dict, list, tuple)):
