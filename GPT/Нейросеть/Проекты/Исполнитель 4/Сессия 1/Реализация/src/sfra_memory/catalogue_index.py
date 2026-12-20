@@ -22,7 +22,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
-from .github_gitdata import GitDataError, MAX_BLOB_BYTES
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
+)
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -130,6 +136,36 @@ def _validate_tree_group_snapshot_binding(
 
     tree_get_budget = first._read_tree_get_budget
     request_budget = getattr(first, "_read_api_request_budget", None)
+    network_backed = (
+        isinstance(first._read_port, GitHubGitDataPort)
+        or any(
+            getattr(first._read_port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
+        or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
+        or path_streaming
+        or path_streaming
+    )
+    if (tree_get_budget is None) != (request_budget is None):
+        raise CatalogueIndexError(
+            f"{label} must use both an invocation API budget and a Tree GET budget"
+        )
+    if network_backed and tree_get_budget is None:
+        raise CatalogueIndexError(
+            f"{label} network-backed reads require a linked API/Tree GET budget pair"
+        )
+    if tree_get_budget is not None and not path_streaming:
+        raise CatalogueIndexError(
+            f"{label} linked Tree/API GET budgets require streaming persisted reads"
+        )
+    if tree_get_budget is not None and (
+        type(request_budget) is not GitHubGetRequestBudget
+        or type(tree_get_budget) is not GitTreeRequestBudget
+        or tree_get_budget.parent is not request_budget
+    ):
+        raise CatalogueIndexError(
+            f"{label} budgets are not an exact matching API/Tree GET pair"
+        )
     for tree in trees:
         try:
             tree_commit_sha = _normalize_commit_sha(tree._read_commit_sha)
@@ -776,15 +812,43 @@ class PersistentBPlusTree:
         tree._read_node_path_prefix = node_path_prefix
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
-        if tree_get_budget is not None and not callable(
-            getattr(port, "read_file_streaming_with_budget", None)
-        ):
-            raise CatalogueIndexError(
-                "bounded persisted index reads require read_file_streaming_with_budget()"
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        network_backed = (
+            isinstance(port, GitHubGitDataPort)
+            or any(
+                getattr(port, marker, False) is True
+                for marker in ("network_backed", "is_network_backed")
             )
+            or callable(budgeted_reader)
+            or read_path_streaming
+        )
+        if tree_get_budget is not None and not read_path_streaming:
+            raise CatalogueIndexError(
+                "linked Tree/API GET budgets require streaming persisted reads"
+            )
+        if tree_get_budget is None and request_budget is None:
+            if network_backed:
+                raise CatalogueIndexError(
+                    "network-backed persisted index reads require linked Tree/API GET budgets"
+                )
+        else:
+            if type(tree_get_budget) is not GitTreeRequestBudget:
+                raise CatalogueIndexError(
+                    "tree_get_budget must be an exact GitTreeRequestBudget"
+                )
+            if type(request_budget) is not GitHubGetRequestBudget:
+                raise CatalogueIndexError(
+                    "request_budget must be an exact GitHubGetRequestBudget"
+                )
+            if tree_get_budget.parent is not request_budget:
+                raise CatalogueIndexError(
+                    "Tree GET budget must be parented to the same API GET budget"
+                )
+            if not callable(budgeted_reader):
+                raise CatalogueIndexError(
+                    "bounded persisted index reads require read_file_streaming_with_budget()"
+                )
         tree._read_tree_get_budget = tree_get_budget
-        if request_budget is not None and tree_get_budget is None:
-            raise CatalogueIndexError("API request budget requires a Tree GET budget")
         tree._read_api_request_budget = request_budget
         tree.root = root
         tree._height_metadata_enabled = root.height is not None

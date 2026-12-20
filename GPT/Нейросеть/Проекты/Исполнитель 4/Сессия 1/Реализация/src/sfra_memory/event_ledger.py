@@ -389,7 +389,7 @@ class EventLedgerIndexPair:
                 (ordered, event_ids, event_digests, payload_chunks),
                 commit_sha,
                 label="event-ledger index group",
-                expected_path_config=(EVENT_LEDGER_NODE_PATH_PREFIX, True, True),
+                expected_path_config=(EVENT_LEDGER_NODE_PATH_PREFIX, True, ordered._read_tree_get_budget is not None),
             )
         except CatalogueIndexError:
             raise EventLedgerIndexError(
@@ -412,7 +412,7 @@ class EventLedgerIndexPair:
                 (self.ordered, self.event_ids, self.event_digests, self.payload_chunks),
                 self.commit_sha,
                 label="event-ledger index group",
-                expected_path_config=(EVENT_LEDGER_NODE_PATH_PREFIX, True, True),
+                expected_path_config=(EVENT_LEDGER_NODE_PATH_PREFIX, True, self.ordered._read_tree_get_budget is not None),
             )
         except CatalogueIndexError:
             raise EventLedgerIndexError(
@@ -501,7 +501,7 @@ class EventLedgerIndexPair:
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
-            read_path_streaming=True,
+            read_path_streaming=tree_get_budget is not None,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
@@ -514,7 +514,7 @@ class EventLedgerIndexPair:
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
-            read_path_streaming=True,
+            read_path_streaming=tree_get_budget is not None,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
@@ -527,7 +527,7 @@ class EventLedgerIndexPair:
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
-            read_path_streaming=True,
+            read_path_streaming=tree_get_budget is not None,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
@@ -540,7 +540,7 @@ class EventLedgerIndexPair:
             commit_sha=commit_sha,
             node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
             node_path_sharded=True,
-            read_path_streaming=True,
+            read_path_streaming=tree_get_budget is not None,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
@@ -1033,7 +1033,7 @@ def prepare_event_ledger_commit(
             (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks),
             expected_head_sha,
             label="event-ledger index group",
-            expected_path_config=(EVENT_LEDGER_NODE_PATH_PREFIX, True, True),
+            expected_path_config=(EVENT_LEDGER_NODE_PATH_PREFIX, True, pair.ordered._read_tree_get_budget is not None),
         )
     except CatalogueIndexError:
         raise EventLedgerIndexError(
@@ -1083,7 +1083,7 @@ def prepare_event_ledger_commit(
                 ),
                 expected_head_sha,
                 label="facet-assignment lineage index group",
-                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, True),
+                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, facet_assignment_lineage.assignment_sequences._read_tree_get_budget is not None),
             )
         except CatalogueIndexError:
             raise EventLedgerIndexError(
