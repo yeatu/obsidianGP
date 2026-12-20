@@ -622,6 +622,9 @@ class GitHubGitDataPort:
         return index
 
     def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
         cached = self._tree_cache.get(commit_sha)
         if cached is not None:
             self._tree_cache.move_to_end(commit_sha)
