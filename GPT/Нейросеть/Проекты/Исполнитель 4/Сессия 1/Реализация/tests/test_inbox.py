@@ -736,11 +736,12 @@ def test_inbox_plan_rechecks_early_directories_after_later_directory_validation(
             parent = os.fstat(directory_descriptor)
             if (parent.st_dev, parent.st_ino) == root_identity:
                 rejection_directory_stats += 1
-                # First stat binds the opened descriptor during setup. The
-                # second is the first final sweep, after "payloads" has
-                # already been checked. Mutate the root or that earlier
-                # child while the later "rejections" directory is checked.
-                if rejection_directory_stats == 2:
+                # The first two calls belong to the initial tree inventory
+                # (root-entry metadata and opened-child binding). The third
+                # call is the first final sweep, after "payloads" was checked.
+                # Mutate the root or that earlier child while "rejections"
+                # is being checked; the second sweep must detect it.
+                if rejection_directory_stats == 3:
                     location = root if target == "root" else root / "payloads"
                     (location / "late-unexpected-entry.txt").write_text(
                         "added during final sibling validation",
@@ -758,7 +759,7 @@ def test_inbox_plan_rechecks_early_directories_after_later_directory_validation(
     with pytest.raises(InboxPlanError, match=expected_error):
         build_inbox_plan(root)
 
-    assert rejection_directory_stats == 2
+    assert rejection_directory_stats == 3
     assert injected is True
     late_entry = root / "late-unexpected-entry.txt" if target == "root" else (
         root / "payloads" / "late-unexpected-entry.txt"
