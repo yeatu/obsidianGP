@@ -3127,6 +3127,7 @@ class MemoryStore:
                 getattr(self.port, marker, False) is True
                 for marker in ("network_backed", "is_network_backed")
             )
+            or callable(getattr(self.port, "branch_head_with_budget", None))
         )
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
