@@ -87,6 +87,7 @@ from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
     GIT_SHA_RE,
+    _normalize_commit_sha,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
     NodeRef,
@@ -375,10 +376,13 @@ class EventLedgerIndexPair:
         counts = {tree.root.count for tree in (ordered, event_ids, event_digests)}
         if len(counts) != 1:
             raise EventLedgerIndexError("event-ledger index counts disagree")
-        if commit_sha is not None and (
-            not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
-        ):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        if commit_sha is not None:
+            try:
+                commit_sha = _normalize_commit_sha(commit_sha)
+            except CatalogueIndexError:
+                raise EventLedgerIndexError(
+                    "event-ledger memory commit SHA is invalid"
+                ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
         ):
@@ -401,8 +405,12 @@ class EventLedgerIndexPair:
         request_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger memory commit SHA is invalid"
+            ) from None
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
@@ -973,8 +981,12 @@ def prepare_event_ledger_commit(
     Returns None for an exact event-ID plus event-byte replay. No network call,
     Git ref update or repository write is performed here.
     """
-    if not isinstance(expected_head_sha, str) or not GIT_SHA_RE.fullmatch(expected_head_sha):
-        raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
+    try:
+        expected_head_sha = _normalize_commit_sha(expected_head_sha)
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "expected event-ledger commit SHA is invalid"
+        ) from None
     if pair.commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
     if facet_assignment_lineage is None:
@@ -1708,7 +1720,6 @@ def audit_event_ledger_stream(
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
-    include_historical_index_reachability: bool = False,
     resume_cursor: str | None = None,
     phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
@@ -1717,12 +1728,7 @@ def audit_event_ledger_stream(
     max_phase_items_per_invocation: int | None = None,
     max_api_gets: int = DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
 ) -> EventLedgerStreamAuditResult:
-    """Audit indexed events and inventory at one exact commit.
-
-    When `include_historical_index_reachability` is enabled, the canonical
-    profile includes that external phase but this function deliberately leaves
-    it incomplete. A separate Historical Index Auditor must complete it against
-    the same exact commit before a full bootstrap report can be assembled.
+    """Audit every indexed event at one exact commit without materializing the ledger.
 
     The audit retains one bounded page, one event and one payload object at a
     time. It verifies event bytes/digests, strict event envelopes, contiguous
@@ -1783,8 +1789,12 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "catalogue object scan flag must be a boolean"
         )
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-        raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
+    try:
+        commit_sha = _normalize_commit_sha(commit_sha)
+    except CatalogueIndexError:
+        raise EventLedgerStreamAuditError(
+            "event-ledger audit commit SHA is invalid"
+        ) from None
     if (
         type(page_size) is not int
         or page_size < 1
@@ -1830,7 +1840,6 @@ def audit_event_ledger_stream(
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
             scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
             scan_catalogue_objects=scan_catalogue_objects,
-            include_historical_index_reachability=include_historical_index_reachability,
         )
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
@@ -4594,11 +4603,7 @@ def audit_event_ledger_stream(
                     catalogue_object_bytes_verified=None,
                     catalogue_object_family_counts=None,
                     audit_profile_sha256=audit_profile_sha256,
-                    audit_report=build_report(
-                        audit_profile.required_phases[:-2]
-                        if include_historical_index_reachability
-                        else audit_profile.required_phases[:-1]
-                    ),
+                    audit_report=build_report(audit_profile.required_phases[:-1]),
                     inventory_items_scanned=inventory_items_scanned,
                     resume_phase="catalogue_objects",
                     verified_phase_items=catalogue_object_summary.next_position,
@@ -4669,15 +4674,7 @@ def audit_event_ledger_stream(
                 for family, count in catalogue_object_summary.family_counts
             },
         }
-    event_completed_phases = (
-        tuple(
-            phase for phase in audit_profile.required_phases
-            if phase != "historical_node_reachability"
-        )
-        if include_historical_index_reachability
-        else audit_profile.required_phases
-    )
-    audit_report = build_report(event_completed_phases, phase_counts)
+    audit_report = build_report(audit_profile.required_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
@@ -4803,8 +4800,12 @@ def empty_event_ledger_pair_for_commit(
     includes those nodes, the resulting four roots, the root descriptor, event
     record, payload object, chunks and v2 HEAD in one atomic update map.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-        raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
+    try:
+        commit_sha = _normalize_commit_sha(commit_sha)
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap commit SHA is invalid"
+        ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     pair, _root_bytes = build_event_ledger_indexes(
