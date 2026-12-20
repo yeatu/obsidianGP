@@ -65,13 +65,41 @@ def _timestamp(value: str | None) -> str:
     return value
 
 
-def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
+def _snapshot_mapping_fields(
+    value: Mapping[str, Any],
+    *,
+    allowed_fields: set[str],
+    required_fields: set[str],
+    label: str,
+) -> dict[str, Any]:
+    """Copy only a small allowlisted mapping without exhausting hostile iterators."""
     if not isinstance(value, Mapping):
-        raise CaptureError("source_binding must be a mapping")
+        raise CaptureError(f"{label} must be a mapping")
+    result: dict[str, Any] = {}
+    try:
+        for key in value:
+            if len(result) >= len(allowed_fields):
+                raise CaptureError(f"{label} fields exceed the bounded contract")
+            if not isinstance(key, str) or key not in allowed_fields or key in result:
+                raise CaptureError(f"{label} fields do not match the v1 contract")
+            result[key] = value[key]
+    except CaptureError:
+        raise
+    except Exception:
+        raise CaptureError(f"{label} fields cannot be read safely") from None
+    if not required_fields.issubset(result):
+        raise CaptureError(f"{label} fields do not match the v1 contract")
+    return result
+
+
+def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     allowed = {"repository", "branch", "commit_sha", "scope", "source_inventory_sha256", "snapshot_id"}
-    if set(value) - allowed or not {"repository", "branch", "commit_sha", "scope"}.issubset(value):
-        raise CaptureError("source_binding fields do not match the v1 contract")
-    result = dict(value)
+    result = _snapshot_mapping_fields(
+        value,
+        allowed_fields=allowed,
+        required_fields={"repository", "branch", "commit_sha", "scope"},
+        label="source_binding",
+    )
     if (
         not isinstance(result["repository"], str)
         or not result["repository"].strip()
@@ -90,12 +118,13 @@ def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
-        raise CaptureError("producer must be a mapping")
     allowed = {"component", "version", "schema_version", "configuration_sha256"}
-    if set(value) - allowed or not {"component", "version"}.issubset(value):
-        raise CaptureError("producer fields do not match the v1 contract")
-    result = dict(value)
+    result = _snapshot_mapping_fields(
+        value,
+        allowed_fields=allowed,
+        required_fields={"component", "version"},
+        label="producer",
+    )
     for field in ("component", "version"):
         if (
             not isinstance(result[field], str)
@@ -137,11 +166,15 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
         visited += 1
         if visited > _MAX_CAPTURE_REFERENCE_ITEMS:
             raise CaptureError("node_refs exceeds the configured reference item limit")
-        if not isinstance(item, Mapping) or set(item) - {"node_id", "content_hash", "role"}:
-            raise CaptureError("node_ref is malformed")
-        node_id = item.get("node_id")
-        digest = item.get("content_hash")
-        role = item.get("role")
+        item_fields = _snapshot_mapping_fields(
+            item,
+            allowed_fields={"node_id", "content_hash", "role"},
+            required_fields={"node_id", "content_hash"},
+            label="node_ref",
+        )
+        node_id = item_fields["node_id"]
+        digest = item_fields["content_hash"]
+        role = item_fields.get("role")
         if (
             not isinstance(node_id, str)
             or not node_id.strip()
