@@ -1354,17 +1354,7 @@ class GitHubGitDataPort:
         update_items = tuple(dict.items(updates))
         if not update_items:
             raise ValueError("at least one memory file update is required")
-        current_head = (
-            self.branch_head(branch)
-            if request_budget is None
-            else self.branch_head_with_budget(
-                branch,
-                request_budget=request_budget,
-            )
-        )
-        if current_head != expected_head:
-            raise BranchConflict("memory branch changed before commit construction")
-        normalized_updates: dict[str, bytes] = {}
+        normalized_updates: dict[str, bytes] = {};
         for path, content in update_items:
             path = self._validate_memory_path(path)
             if path in normalized_updates:
@@ -1380,6 +1370,19 @@ class GitHubGitDataPort:
                 raise ValueError("memory blob exceeds the configured size limit")
             normalized_updates[path] = content
         updates = normalized_updates
+
+        # All caller-controlled update paths and payloads are now detached and
+        # validated. Only after preflight may the adapter read the moving ref.
+        current_head = (
+            self.branch_head(branch)
+            if request_budget is None
+            else self.branch_head_with_budget(
+                branch,
+                request_budget=request_budget,
+            )
+        )
+        if current_head != expected_head:
+            raise BranchConflict("memory branch changed before commit construction")
 
         if require_trusted_memory_commit:
             assert request_budget is not None
