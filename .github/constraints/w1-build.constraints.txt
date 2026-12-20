@@ -1,0 +1,4 @@
+# Isolated PEP 517 build dependencies.
+# pip 26.2+ uses PIP_BUILD_CONSTRAINT separately from PIP_CONSTRAINT.
+setuptools==84.2.1
+wheel==0.48.0
