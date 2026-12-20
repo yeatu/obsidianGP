@@ -494,7 +494,6 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                 raise CanonicalizationError("record changed during logical ID snapshot")
     else:
         original_values: dict[str, Any] = {}
-        original_value_refs: dict[str, Any] = {}
         original_keys: list[str] = []
         seen_keys: set[str] = set()
         # The outer unsigned object and every value share one aggregate budget.
@@ -547,7 +546,6 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                     )
 
                 original = record[key]
-                original_value_refs[key] = original
                 original_values[key] = _check_unicode(
                     original,
                     "$.<value>",
@@ -585,9 +583,6 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
                 )
             if final_seen != seen_keys or len(final_keys) != len(original_keys):
                 raise CanonicalizationError("record changed during logical ID snapshot")
-            for key, original in original_value_refs.items():
-                if record[key] is not original:
-                    raise CanonicalizationError("record changed during logical ID snapshot")
             _verify_builtin_json_snapshots(
                 nested_mapping_guards,
                 nested_list_guards,

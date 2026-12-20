@@ -337,6 +337,34 @@ def test_logical_record_id_snapshots_nested_values_before_later_mapping_callback
         logical_record_id(MutatingRecord(), "record_id")
 
 
+def test_logical_record_id_reads_each_custom_mapping_value_once() -> None:
+    from collections.abc import Mapping
+
+    class ReadOnceRecord(Mapping):
+        def __init__(self) -> None:
+            self.reads = {"nested": 0, "trigger": 0}
+
+        def __iter__(self):
+            return iter(("nested", "trigger"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be used")
+
+        def __getitem__(self, key):
+            if key not in self.reads:
+                raise KeyError(key)
+            self.reads[key] += 1
+            if self.reads[key] > 1:
+                raise AssertionError("custom Mapping value callback must run once")
+            if key == "nested":
+                return {"state": ["stable"]}
+            return "trigger"
+
+    record = ReadOnceRecord()
+    logical_record_id(record, "record_id")
+    assert record.reads == {"nested": 1, "trigger": 1}
+
+
 def test_logical_record_id_applies_one_aggregate_budget_to_custom_mapping_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
