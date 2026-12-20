@@ -14,6 +14,12 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 from .canonical import content_digest
 from .store import AppendResult, MemoryStore
 
+# Cache OS support before test or instrumentation wrappers replace os.open. The
+# wrapper still receives dir_fd calls; identity-checking the live function would
+# mistake that harmless instrumentation for a platform without dir_fd support.
+_OS_OPEN_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", set())
+_OS_STAT_SUPPORTS_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
+
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
 _MAX_SENSITIVE_SCAN_DEPTH = 64
@@ -141,8 +147,8 @@ def _stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int
 def _open_pinned_directory(root: Path) -> int:
     """Open every root path component with O_NOFOLLOW and return its pinned FD."""
     if (
-        os.open not in getattr(os, "supports_dir_fd", set())
-        or os.stat not in getattr(os, "supports_dir_fd", set())
+        not _OS_OPEN_SUPPORTS_DIR_FD
+        or not _OS_STAT_SUPPORTS_DIR_FD
         or not hasattr(os, "O_NOFOLLOW")
         or not hasattr(os, "O_DIRECTORY")
     ):
