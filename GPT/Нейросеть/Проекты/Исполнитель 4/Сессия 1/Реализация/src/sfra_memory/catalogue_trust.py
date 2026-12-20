@@ -22,7 +22,6 @@ exact-child audit remain separate, not-yet-enabled integration work.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -62,8 +61,7 @@ from .event_ledger import (
     event_payload_object_path,
     event_ledger_node_path,
     payload_chunk_key,
-    _payload_chunk_manifest,
-    MAX_EVENT_PAYLOAD_CHUNK_BYTES,
+    MAX_EVENT_PAYLOAD_BYTES,
 )
 from .event_ledger_payload_contract import (
     parse_payload_chunk_root_value_contract,
@@ -74,6 +72,12 @@ from .payload_chunk_location_objects import (
     parse_payload_chunk_location_object,
     payload_chunk_location_object_path,
 )
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
+from .payload_chunks import SHA256_PREFIX_2_V1
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_FORMAT,
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -2337,47 +2341,76 @@ def _verify_event_ledger_index_append_delta(
     # manifest. Simulating each insertion against the pinned parent B+ tree
     # proves the full multi-key path-copy result without scanning the map.
     manifest = None
-    if payload_record is not None:
-        try:
-            manifest = _payload_chunk_manifest(payload_record, record_kind)
-        except EventLedgerIndexError:
-            raise CatalogueTrustError(
-                "successor payload chunk manifest is malformed"
-            ) from None
-
     manifest_parts: dict[str, dict[str, Any]] = {}
-    manifest_ordered_parts: list[dict[str, Any]] = []
     payload_manifest_namespace: str | None = None
-    payload_manifest_total_size: int | None = None
-    payload_manifest_total_digest: str | None = None
-    if manifest is not None:
-        (
-            namespace,
-            payload_manifest_total_size,
-            payload_manifest_total_digest,
-            parts,
-        ) = manifest
-        manifest_ordered_parts = list(parts)
-        payload_manifest_namespace = namespace
-        if len(parts) > MAX_SUCCESSOR_PAYLOAD_CHUNK_REFERENCES:
-            raise CatalogueTrustError(
-                "successor payload chunk manifest exceeds the bounded delta reference limit"
-            )
-        for part in parts:
-            digest = part["sha256"]
-            try:
-                map_key = payload_chunk_key(namespace, digest)
-            except Exception:
-                raise CatalogueTrustError(
-                    "successor payload chunk manifest contains an invalid namespace/digest key"
-                ) from None
-            previous = manifest_parts.get(map_key)
-            if previous is not None and previous != part:
-                raise CatalogueTrustError(
-                    "successor payload manifest repeats a chunk with conflicting path or size"
-                )
-            manifest_parts[map_key] = part
+    if payload_record is not None:
+        manifest_key: str | None = None
+        namespace: str | None = None
+        expected_media_type: str | None = None
+        if record_kind == "interaction_record":
+            manifest_key = "transcript_payload"
+            namespace = "interactions"
+            expected_media_type = "application/vnd.sfra.interaction-entries+json"
+        elif record_kind == "computation_artifact":
+            manifest_key = "payload"
+            namespace = "artifacts"
 
+        manifest_value = (
+            payload_record.get(manifest_key)
+            if manifest_key is not None
+            else None
+        )
+        if record_kind == "interaction_record" and manifest_value is None:
+            entries = payload_record.get("entries", [])
+            if type(entries) is not list or any(type(entry) is not dict for entry in entries):
+                raise CatalogueTrustError(
+                    "successor inline interaction entries are malformed"
+                )
+        elif manifest_value is not None:
+            if (
+                record_kind == "interaction_record"
+                and payload_record.get("entries", []) != []
+            ):
+                raise CatalogueTrustError(
+                    "successor chunked interaction also contains inline transcript entries"
+                )
+            try:
+                manifest = parse_payload_chunk_manifest(
+                    manifest_value,
+                    namespace=namespace,
+                    expected_media_type=expected_media_type,
+                    max_total_bytes=MAX_EVENT_PAYLOAD_BYTES,
+                    max_parts=MAX_SUCCESSOR_PAYLOAD_CHUNK_REFERENCES,
+                )
+            except PayloadChunkManifestError:
+                raise CatalogueTrustError(
+                    "successor payload chunk manifest is malformed or exceeds the bounded delta reference limit"
+                ) from None
+            if (
+                parent_payload_contract.schema_version == 2
+                and manifest.version != 1
+            ):
+                raise CatalogueTrustError(
+                    "EventLedger v2 payload maps require the legacy v1 flat-path manifest contract"
+                )
+            payload_manifest_namespace = manifest.namespace
+            for part in manifest.parts:
+                try:
+                    map_key = payload_chunk_key(manifest.namespace, part.sha256)
+                except (EventLedgerIndexError, TypeError, ValueError):
+                    raise CatalogueTrustError(
+                        "successor payload chunk manifest contains an invalid namespace/digest key"
+                    ) from None
+                manifest_parts[map_key] = {
+                    "path": part.path,
+                    "sha256": part.sha256,
+                    "byte_size": part.byte_size,
+                    "path_scheme": part.path_scheme,
+                }
+        elif record_kind == "computation_artifact":
+            raise CatalogueTrustError(
+                "successor computation artifact is missing its versioned payload manifest"
+            )
     old_payload_tree = old_pair.payload_chunks
     new_payload_tree = new_pair.payload_chunks
     if (
@@ -2484,8 +2517,9 @@ def _verify_event_ledger_index_append_delta(
 
     expected_payload_chunk_paths = {"interactions": set(), "artifacts": set()}
     expected_location_descriptor_paths: set[str] = set()
-    chunk_bytes_by_key: dict[str, bytes] = {}
-    unique_chunk_bytes = 0
+    resolved_chunk_paths: dict[str, str] = {}
+    parent_chunk_bytes: dict[str, bytes | None] = {}
+    new_payload_keys = {key for key, _value in payload_insertions}
     for map_key, part in sorted(manifest_parts.items()):
         if payload_manifest_namespace not in {"interactions", "artifacts"}:
             raise CatalogueTrustError(
@@ -2494,7 +2528,7 @@ def _verify_event_ledger_index_append_delta(
         namespace = payload_manifest_namespace
         digest = part["sha256"]
         descriptor_or_digest = payload_values[map_key]
-        is_new_reference = (map_key, descriptor_or_digest) in payload_insertions
+        is_new_reference = map_key in new_payload_keys
         if parent_payload_contract.schema_version == 2:
             chunk_path = part["path"]
         else:
@@ -2517,6 +2551,20 @@ def _verify_event_ledger_index_append_delta(
                 raise CatalogueTrustError(
                     "successor payload location descriptor is missing, corrupt or bound to another chunk"
                 ) from None
+            if (
+                descriptor.location.path != part["path"]
+                or descriptor.location.path_scheme != part["path_scheme"]
+            ):
+                raise CatalogueTrustError(
+                    "successor EventLedger location descriptor disagrees with the exact payload manifest path"
+                )
+            if (
+                is_new_reference
+                and descriptor.location.path_scheme != SHA256_PREFIX_2_V1
+            ):
+                raise CatalogueTrustError(
+                    "new EventLedger v3 payload chunks must use sha256-prefix-2-v1 locations"
+                )
             chunk_path = descriptor.location.path
             parent_descriptor_raw = _read_exact_commit_file(
                 port,
@@ -2536,31 +2584,7 @@ def _verify_event_ledger_index_append_delta(
                     "existing EventLedger payload location descriptor changed across immutable commits"
                 )
 
-        chunk_raw = _read_exact_commit_file(
-            port,
-            child_sha,
-            chunk_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        if (
-            type(chunk_raw) is not bytes
-            or len(chunk_raw) != part["byte_size"]
-            or len(chunk_raw) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
-            or content_digest(chunk_raw) != digest
-        ):
-            raise CatalogueTrustError(
-                "successor payload chunk bytes are missing, oversized or disagree with the event manifest"
-            )
-        unique_chunk_bytes += len(chunk_raw)
-        if (
-            payload_manifest_total_size is None
-            or unique_chunk_bytes > payload_manifest_total_size
-        ):
-            raise CatalogueTrustError(
-                "successor unique payload chunk bytes exceed the event manifest aggregate size"
-            )
-        chunk_bytes_by_key[map_key] = chunk_raw
+        resolved_chunk_paths[map_key] = chunk_path
         parent_chunk_raw = _read_exact_commit_file(
             port,
             parent_sha,
@@ -2574,45 +2598,63 @@ def _verify_event_ledger_index_append_delta(
                     "new EventLedger payload reference reuses an unindexed parent chunk path"
                 )
             expected_payload_chunk_paths[namespace].add(chunk_path)
-        elif parent_chunk_raw != chunk_raw:
+        parent_chunk_bytes[map_key] = parent_chunk_raw
+
+    verified_child_chunk_bytes: dict[str, bytes] = {}
+    if manifest is not None:
+        def read_manifest_part(part: Any) -> bytes | None:
+            try:
+                map_key = payload_chunk_key(manifest.namespace, part.sha256)
+            except (EventLedgerIndexError, TypeError, ValueError):
+                raise CatalogueTrustError(
+                    "successor payload manifest contains an invalid namespace/digest key"
+                ) from None
+            if resolved_chunk_paths.get(map_key) != part.path:
+                raise CatalogueTrustError(
+                    "successor payload manifest path is not bound to the exact EventLedger location"
+                )
+            return _read_exact_commit_file(
+                port,
+                child_sha,
+                part.path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+        def retain_verified_part(part: Any, chunk: bytes) -> None:
+            map_key = payload_chunk_key(manifest.namespace, part.sha256)
+            verified_child_chunk_bytes[map_key] = chunk
+
+        try:
+            verify_payload_chunk_manifest(
+                manifest,
+                read_part=read_manifest_part,
+                on_verified_part=retain_verified_part,
+            )
+        except CatalogueTrustError:
+            raise
+        except PayloadChunkManifestError:
+            raise CatalogueTrustError(
+                "successor payload manifest parts or aggregate bytes are invalid at the exact child commit"
+            ) from None
+
+    for map_key, parent_chunk_raw in parent_chunk_bytes.items():
+        if map_key in new_payload_keys:
+            continue
+        if parent_chunk_raw != verified_child_chunk_bytes.get(map_key):
             raise CatalogueTrustError(
                 "existing EventLedger payload chunk changed across immutable commits"
             )
 
-    if manifest_ordered_parts:
-        if (
-            payload_manifest_namespace not in {"interactions", "artifacts"}
-            or type(payload_manifest_total_size) is not int
-            or type(payload_manifest_total_digest) is not str
-        ):
-            raise CatalogueTrustError(
-                "successor payload manifest aggregate contract is incomplete"
-            )
-        aggregate = hashlib.sha256()
-        aggregate_bytes = 0
-        for part in manifest_ordered_parts:
-            map_key = payload_chunk_key(
-                payload_manifest_namespace,
-                part["sha256"],
-            )
-            chunk_raw = chunk_bytes_by_key.get(map_key)
-            if type(chunk_raw) is not bytes:
-                raise CatalogueTrustError(
-                    "successor payload manifest part has no exact verified chunk bytes"
-                )
-            aggregate_bytes += len(chunk_raw)
-            if aggregate_bytes > payload_manifest_total_size:
-                raise CatalogueTrustError(
-                    "successor payload chunks exceed their declared aggregate size"
-                )
-            aggregate.update(chunk_raw)
-        if (
-            aggregate_bytes != payload_manifest_total_size
-            or f"sha256:{aggregate.hexdigest()}" != payload_manifest_total_digest
-        ):
-            raise CatalogueTrustError(
-                "successor payload chunks do not match the manifest aggregate digest and size"
-            )
+    for namespace in ("interactions", "artifacts"):
+        exact_namespace_delta(
+            f"memory/v1/{namespace}/chunks/",
+            expected_payload_chunk_paths[namespace],
+        )
+    exact_namespace_delta(
+        PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+        expected_location_descriptor_paths,
+    )
 
     if len(set(child_node_candidates).union(expected_payload_node_blobs)) > MAX_CHANGED_NODE_PATHS:
         raise CatalogueTrustError(
