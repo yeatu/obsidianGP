@@ -1343,3 +1343,53 @@ def test_bundle_loader_rejects_conflicting_sizes_for_shared_payload_before_any_p
         "requests/shared-payload-second.json",
     ]
     assert payload_reads == []
+
+
+def test_bundle_loader_preflights_full_request_contract_before_any_payload_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-full-request-preflight"
+    artifacts = [
+        _artifact("full-preflight-first", "E1", "snapshot_manifest", b"first-payload"),
+        _artifact("full-preflight-second", "E2", "retrieval_result", b"second-payload"),
+    ]
+    capture_pipeline.stage_capture_bundle(bundle, artifacts)
+
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    second_request_path = bundle / manifest["artifacts"][1]["request_file"]
+    second_request = json.loads(second_request_path.read_text(encoding="utf-8"))
+    second_request["record"]["source_binding"]["branch"] = "develop"
+    second_request_path.write_text(
+        json.dumps(second_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    request_reads: list[str] = []
+    payload_reads: list[str] = []
+
+    def recording_reader(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("requests/"):
+            request_reads.append(relative)
+        elif relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(
+        CaptureError,
+        match="computation artifacts must bind to main:ГП/",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert request_reads == [
+        "requests/full-preflight-first.json",
+        "requests/full-preflight-second.json",
+    ]
+    assert payload_reads == []
