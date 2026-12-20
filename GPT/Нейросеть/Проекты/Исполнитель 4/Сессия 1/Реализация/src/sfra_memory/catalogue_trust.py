@@ -2620,6 +2620,14 @@ def _verify_facet_assignment_lineage_index_append_delta(
     ):
         raise CatalogueTrustError("Lineage append changed its configured B+ tree geometry")
 
+    if (
+        payload_record.get("format") != "sfra.facet-assignment.v1"
+        or type(payload_record.get("schema_version")) is not int
+        or payload_record.get("schema_version") != 1
+    ):
+        raise CatalogueTrustError(
+            "facet-assignment payload format or schema version is unsupported"
+        )
     assignment_id = payload_record.get("assignment_id")
     event_target = child_event.get("target")
     if (
