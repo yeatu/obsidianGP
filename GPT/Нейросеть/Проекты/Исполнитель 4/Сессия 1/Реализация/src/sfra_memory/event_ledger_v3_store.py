@@ -107,8 +107,8 @@ def _read_exact(
 ) -> bytes | None:
     from .store import MemoryStoreError
 
+    budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
     if tree_get_budget is not None or request_budget is not None:
-        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
             or type(request_budget) is not GitHubGetRequestBudget
@@ -129,6 +129,18 @@ def _read_exact(
             raise MemoryStoreError(
                 "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
             ) from None
+    network_backed = (
+        isinstance(store.port, GitHubGitDataPort)
+        or any(
+            getattr(store.port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
+        or callable(budgeted_reader)
+    )
+    if network_backed:
+        raise MemoryStoreError(
+            "network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair"
+        )
     streaming_reader = getattr(store.port, "read_file_streaming", None)
     if callable(streaming_reader):
         return streaming_reader(commit_sha, path)
