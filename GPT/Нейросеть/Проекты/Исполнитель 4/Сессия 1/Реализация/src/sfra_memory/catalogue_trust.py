@@ -1373,6 +1373,7 @@ def _validate_catalogue_transition_budgets(
             for marker in ("network_backed", "is_network_backed")
         )
         or callable(budgeted_reader)
+        or callable(getattr(port, "branch_head_with_budget", None))
     )
     if tree_get_budget is None and request_budget is None:
         if network_backed:
