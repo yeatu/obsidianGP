@@ -1,26 +1,3 @@
-def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
-    subject = make_subject("9" * 40)
-    profile, _report, _historical = make_audit_evidence(subject)
-    foreign_policy = TrustedSignerPolicy(
-        repository="another-owner/obsidianGP",
-        repository_id="1366399017",
-        repository_owner_id="80479755",
-        signer_workflow=(
-            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
-        ),
-        signer_digest="a" * 40,
-        predicate_type=PREDICATE_TYPE,
-        audit_profile_sha256=profile.sha256,
-    )
-
-    with pytest.raises(ValueError, match="pinned to this exact repository"):
-        GitHubGitDataPort(
-            "yeatu/obsidianGP",
-            "synthetic-token",
-            catalogue_trust_policy=foreign_policy,
-        )
-
-
 def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, object]]] | None = None):
     def factory(command, **kwargs):
         if calls is not None:
@@ -835,13 +812,23 @@ def test_gitdata_catalogue_attestation_is_fail_closed_without_policy():
 def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
     subject = make_subject("9" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
-    policy = replace(make_policy(profile.sha256), repository="another-owner/obsidianGP")
+    foreign_policy = TrustedSignerPolicy(
+        repository="another-owner/obsidianGP",
+        repository_id="1366399017",
+        repository_owner_id="80479755",
+        signer_workflow=(
+            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+        signer_digest="a" * 40,
+        predicate_type=PREDICATE_TYPE,
+        audit_profile_sha256=profile.sha256,
+    )
 
     with pytest.raises(ValueError, match="pinned to this exact repository"):
         GitHubGitDataPort(
             "yeatu/obsidianGP",
             "synthetic-token",
-            catalogue_trust_policy=policy,
+            catalogue_trust_policy=foreign_policy,
         )
 
 
