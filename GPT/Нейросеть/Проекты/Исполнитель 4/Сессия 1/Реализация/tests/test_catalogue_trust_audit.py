@@ -413,7 +413,9 @@ class ExactSuccessorReadPort:
         self.current_bytes_by_commit = current_bytes_by_commit
         self.root_bytes_by_commit = root_bytes_by_commit
         self.reads = []
+        self.read_budgets = []
         self.provenance_calls = []
+        self.provenance_budgets = []
         self.trusted_child = True
 
     def read_file_streaming_with_budget(
@@ -425,6 +427,7 @@ class ExactSuccessorReadPort:
         request_budget,
     ):
         self.reads.append((commit_sha, path))
+        self.read_budgets.append(request_budget)
         tree_get_budget.consume()
         request_budget.consume()
         if path == "memory/v1/catalogue/current.json":
@@ -439,6 +442,7 @@ class ExactSuccessorReadPort:
         request_budget=None,
     ):
         self.provenance_calls.append((commit_sha, expected_parent_sha))
+        self.provenance_budgets.append(request_budget)
         if request_budget is not None:
             request_budget.consume()
         return self.trusted_child
@@ -518,6 +522,11 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
             "subject": subject,
             **kwargs,
         })
+        # The real build_successor_predicate reserves the bounded online
+        # parent-attestation lookup once, before invoking its verifier.
+        if parent_bundle is None:
+            for _ in range(trust_audit.MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                kwargs["request_budget"].consume()
         return {
             "format": "sfra.catalogue-root-trust.v1",
             "schema_version": 1,
@@ -576,9 +585,17 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
     assert observed["parent_root_bytes"] == build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
     assert observed["child_root_bytes"] == build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
     assert port.provenance_calls == [(CHILD_COMMIT_SHA, PARENT_COMMIT_SHA)]
-    assert observed["request_budget"].used >= trust_audit.MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+    assert port.reads[0] == (PARENT_COMMIT_SHA, "memory/v1/catalogue/current.json")
+    assert len(port.reads) == 3
+    assert all(budget is observed["request_budget"] for budget in port.read_budgets)
+    assert port.provenance_budgets == [observed["request_budget"]]
+    assert observed["request_budget"].used == (
+        trust_audit.MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+        + len(port.reads)
+        + len(port.provenance_calls)
+    )
     assert evidence.proof_api_get_attempts == observed["request_budget"].used
-    assert evidence.proof_tree_get_attempts >= 1
+    assert evidence.proof_tree_get_attempts == len(port.reads)
 
 
 def test_successor_audit_evidence_rejects_a_corrupt_child_root_before_predicate(
