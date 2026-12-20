@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 from typing import Any, Iterable
 
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_MAX_SOURCE_PATH_BYTES = 4096
 
 
 class ImportValidationError(ValueError):
@@ -20,8 +21,31 @@ def calculate_content_hash(raw_text: str) -> str:
 
 
 def validate_source_path(value: Any) -> str:
-    if not isinstance(value, str) or not value:
-        raise ImportValidationError("source_path must be a non-empty string")
+    if type(value) is not str or not value:
+        raise ImportValidationError("source_path must be a non-empty built-in string")
+    # Count UTF-8 bytes incrementally, before strip/path normalization, so an
+    # oversized path cannot force a second path-sized bytes allocation.
+    byte_length = 0
+    for char in value:
+        codepoint = ord(char)
+        if codepoint < 32 or 0x7F <= codepoint <= 0x9F:
+            raise ImportValidationError("source_path must not contain control characters")
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise ImportValidationError("source_path must be valid UTF-8")
+        if codepoint <= 0x7F:
+            byte_length += 1
+        elif codepoint <= 0x7FF:
+            byte_length += 2
+        elif codepoint <= 0xFFFF:
+            byte_length += 3
+        else:
+            byte_length += 4
+        if byte_length > _MAX_SOURCE_PATH_BYTES:
+            raise ImportValidationError("source_path must not exceed 4096 UTF-8 bytes")
+    if value != value.strip():
+        raise ImportValidationError("source_path must not have leading or trailing whitespace")
+    if value[:2].endswith(":"):
+        raise ImportValidationError("source_path must not use a drive-letter prefix")
     if "\\" in value:
         raise ImportValidationError("source_path must use POSIX '/' separators")
     path = PurePosixPath(value)
