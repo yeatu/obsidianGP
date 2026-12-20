@@ -1941,6 +1941,111 @@ def _load_exact_lineage_head(
     return head, raw, head["lineage_root_sha256"], root_digests, root_raw
 
 
+def read_exact_catalogue_sidecar_snapshot(
+    port: Any,
+    commit_sha: str,
+    attestation_predicate: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+) -> tuple[bytes, bytes, bytes | None, bytes | None]:
+    """Read and bind EventLedger/Lineage sidecar roots before any lazy node read.
+
+    The return tuple contains exact immutable HEAD/root bytes in this order:
+    EventLedger HEAD, EventLedger root, Lineage HEAD (optional), Lineage root
+    (optional). Store reuses these bytes rather than resolving the same paths
+    again after it has started opening index nodes.
+    """
+    if not isinstance(attestation_predicate, Mapping):
+        raise CatalogueTrustError("verified Catalogue predicate is not a mapping")
+    expected_event_head = attestation_predicate.get("event_head_sha256")
+    expected_event_root = attestation_predicate.get("event_root_sha256")
+    expected_lineage_head = attestation_predicate.get(
+        "facet_assignment_lineage_head_sha256"
+    )
+    expected_lineage_roots = attestation_predicate.get(
+        "facet_assignment_lineage_root_sha256"
+    )
+    if (
+        type(expected_event_head) is not str
+        or _SHA256_REF_RE.fullmatch(expected_event_head) is None
+        or type(expected_event_root) is not str
+        or _SHA256_REF_RE.fullmatch(expected_event_root) is None
+        or (
+            expected_lineage_head is not None
+            and (
+                type(expected_lineage_head) is not str
+                or _SHA256_REF_RE.fullmatch(expected_lineage_head) is None
+            )
+        )
+        or not isinstance(expected_lineage_roots, Mapping)
+    ):
+        raise CatalogueTrustError("verified Catalogue predicate has malformed sidecar bindings")
+
+    event_head, event_head_raw, event_root_raw = _load_exact_event_ledger_head(
+        port,
+        commit_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        content_digest(event_head_raw) != expected_event_head
+        or event_head["root_sha256"] != expected_event_root
+        or content_digest(event_root_raw) != expected_event_root
+    ):
+        raise CatalogueTrustError(
+            "exact EventLedger HEAD/root bytes do not match the Catalogue attestation"
+        )
+
+    (
+        lineage_head,
+        lineage_head_raw,
+        lineage_root_sha256,
+        lineage_root_digests,
+        lineage_root_raw,
+    ) = _load_exact_lineage_head(
+        port,
+        commit_sha,
+        event_head,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    observed_lineage_head = (
+        None if lineage_head_raw is None else content_digest(lineage_head_raw)
+    )
+    if observed_lineage_head != expected_lineage_head:
+        raise CatalogueTrustError(
+            "exact Lineage HEAD bytes do not match the Catalogue attestation"
+        )
+    expected_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    try:
+        frozen_expected_roots = {
+            key: expected_lineage_roots[key]
+            for key in expected_roots
+        }
+        if set(expected_lineage_roots) != expected_roots:
+            raise ValueError("unexpected lineage root keys")
+    except Exception:
+        raise CatalogueTrustError(
+            "verified Catalogue predicate lineage root map is malformed"
+        ) from None
+    if frozen_expected_roots != lineage_root_digests:
+        raise CatalogueTrustError(
+            "exact Lineage root digests do not match the Catalogue attestation"
+        )
+    if (
+        (lineage_head_raw is None) != (lineage_root_raw is None)
+        or (lineage_head_raw is None) != (lineage_root_sha256 is None)
+    ):
+        raise CatalogueTrustError("exact Lineage HEAD/root snapshot is incomplete")
+    return event_head_raw, event_root_raw, lineage_head_raw, lineage_root_raw
+
+
 def _verify_successor_event_ledger_transition(
     port: Any,
     parent_commit_sha: str,
