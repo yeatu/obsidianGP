@@ -3893,7 +3893,10 @@ def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None
     assert port.trusted_commit_publications == 0
 
 
-def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_reads():
+@pytest.mark.parametrize("mutation", ["head", "root"])
+def test_v3_store_rejects_lineage_sidecar_mutation_after_attestation_before_node_reads(
+    mutation: str,
+) -> None:
     port = make_v2_fake_port()
     original_head = port.head
     snapshot = port.snapshots[original_head]
@@ -3922,7 +3925,13 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
     )
 
     def mutate(files):
-        files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = b"changed-after-attestation"
+        if mutation == "head":
+            files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = b"changed-after-attestation"
+        else:
+            lineage_head = json.loads(
+                files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH].decode("utf-8")
+            )
+            files[lineage_head["lineage_root_path"]] = b"changed-after-attestation"
 
     port.after_catalogue_attestation = mutate
     with pytest.raises(
@@ -3932,7 +3941,7 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
         MemoryStore(port).append_record_v2(
             sample_interaction(),
             record_kind="interaction_record",
-            event_id="session-v3-attested-lineage-head-mutation",
+            event_id=f"session-v3-attested-lineage-{mutation}-mutation",
             actor_type="user",
             actor_id="owner",
             created_at="2026-12-20T12:00:00Z",
@@ -3941,11 +3950,9 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
 
     assert port.head == original_head
     assert port.commits == 0
-    assert not any(
-        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
-        for _commit_sha, path in port.index_node_reads
-    )
+    assert port.index_node_reads == []
     assert port.trusted_commit_publications == 0
+
 
 
 def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
