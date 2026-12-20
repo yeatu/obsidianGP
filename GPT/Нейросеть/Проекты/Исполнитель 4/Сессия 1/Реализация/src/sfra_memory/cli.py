@@ -236,6 +236,12 @@ def _write_catalogue_bootstrap_evidence_files(
         _verify_pinned_directory_path(parent_path, parent_descriptor)
         os.fsync(output_descriptor)
         os.fsync(parent_descriptor)
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
     except BaseException:
         if output_descriptor >= 0:
             for name in reversed(created_files):
