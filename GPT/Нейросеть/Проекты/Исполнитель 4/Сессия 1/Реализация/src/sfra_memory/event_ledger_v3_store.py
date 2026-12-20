@@ -212,18 +212,28 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
             head,
             root_bytes,
         )
-        verified_count = pair.validate()
     except (EventLedgerIndexError, CatalogueIndexError):
         raise MemoryStoreError(
             "empty candidate EventLedger v2 root failed exact index validation"
         ) from None
+    # Reject a non-empty declared graph before loading even its first node.
+    # A legitimate empty descriptor needs only four bounded root-leaf checks.
     if (
         pair.commit_sha != head
         or pair.root_sha != root_sha
         or pair.event_count != 0
         or pair.payload_chunk_count != 0
-        or verified_count != 0
     ):
+        raise MemoryStoreError(
+            "candidate EventLedger v2 indexes are not completely empty"
+        )
+    try:
+        verified_count = pair.validate()
+    except (EventLedgerIndexError, CatalogueIndexError):
+        raise MemoryStoreError(
+            "empty candidate EventLedger v2 root failed exact index validation"
+        ) from None
+    if verified_count != 0:
         raise MemoryStoreError(
             "candidate EventLedger v2 indexes are not completely empty"
         )
