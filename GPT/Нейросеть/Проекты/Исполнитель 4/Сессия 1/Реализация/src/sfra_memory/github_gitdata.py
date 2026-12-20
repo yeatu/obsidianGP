@@ -1347,7 +1347,12 @@ class GitHubGitDataPort:
             raise ValueError("expected_head must be a full Git SHA")
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
-        if not updates:
+        if not _safe_isinstance(updates, dict):
+            raise ValueError("updates must be a built-in dictionary")
+        # Bypass caller-defined mapping methods and detach the complete key/value
+        # set before validating or performing any network operation.
+        update_items = tuple(dict.items(updates))
+        if not update_items:
             raise ValueError("at least one memory file update is required")
         current_head = (
             self.branch_head(branch)
@@ -1360,13 +1365,18 @@ class GitHubGitDataPort:
         if current_head != expected_head:
             raise BranchConflict("memory branch changed before commit construction")
         normalized_updates: dict[str, bytes] = {}
-        for path, content in updates.items():
+        for path, content in update_items:
             path = self._validate_memory_path(path)
             if path in normalized_updates:
                 raise ValueError("memory file updates contain duplicate normalized paths")
-            if not _safe_isinstance(content, bytes) or not content:
+            if not _safe_isinstance(content, bytes):
                 raise ValueError("Git blobs must be non-empty bytes")
-            if len(content) > MAX_BLOB_BYTES:
+            # bytes.__bytes__ bypasses a bytes-subclass __bytes__ override and
+            # returns a detached builtin bytes object before bool/length checks.
+            content = bytes.__bytes__(content)
+            if not content:
+                raise ValueError("Git blobs must be non-empty bytes")
+            if bytes.__len__(content) > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
             normalized_updates[path] = content
         updates = normalized_updates
