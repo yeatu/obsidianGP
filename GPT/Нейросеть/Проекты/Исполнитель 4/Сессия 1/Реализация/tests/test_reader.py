@@ -426,6 +426,58 @@ def test_reader_honors_explicit_falsey_commit_sha_string_subclass() -> None:
 
 
 
+@pytest.mark.parametrize("commit_sha", [None, HEAD])
+def test_catalogue_page_charges_snapshot_reads_to_shared_get_budget(
+    monkeypatch,
+    commit_sha,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class BudgetedReaderPort(ReaderPort):
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_budget_calls = []
+            self.budgeted_reads = []
+            self.request_budget = None
+
+        def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            self.branch_budget_calls.append(branch)
+            self.request_budget = request_budget
+            request_budget.consume()
+            return self.branch_head(branch)
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.budgeted_reads.append((commit_sha, path))
+            self.request_budget = request_budget
+            # One exact-path Tree GET and one blob GET are both charged to
+            # the same invocation budget, as in the production adapter.
+            tree_get_budget.consume()
+            request_budget.consume()
+            return self.read_file(commit_sha, path)
+
+    monkeypatch.setattr(reader_module, "MAX_CATALOGUE_PAGE_API_GETS", 1)
+    port = BudgetedReaderPort(sample_record())
+
+    with pytest.raises(MemoryReadError, match="snapshot or bounded GET budget"):
+        MemoryReader(port).read_catalogue_page(
+            "interaction_records",
+            limit=10,
+            commit_sha=commit_sha,
+        )
+
+    assert port.branch_budget_calls == ([] if commit_sha is not None else [BRANCH])
+    assert port.budgeted_reads == [(HEAD, CATALOGUE)]
+    assert port.request_budget is not None
+    assert port.request_budget.used == 1
+
+
 def test_catalogue_page_normalizes_hostile_family_and_cursor_before_string_operations() -> None:
     class HostileText(str):
         def __len__(self):
