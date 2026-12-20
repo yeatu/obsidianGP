@@ -32,6 +32,7 @@ from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
 from sfra_memory.event_ledger import (
@@ -46,6 +47,7 @@ from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
 from sfra_memory.github_gitdata import (
@@ -648,6 +650,26 @@ def store_catalogue_subject(
         "sequence": generation,
     })
 
+    # The full bootstrap profile always audits orphan assignment references.
+    # Even an empty lineage namespace needs an exact HEAD/root snapshot
+    # anchored to this commit's EventLedger root, not an absent sidecar.
+    lineage_index = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=2,
+        fanout=3,
+        commit_sha=subject.memory_commit_sha,
+    )
+    for node_digest, node_bytes in lineage_index.created_nodes.items():
+        files[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    files.update(lineage_index.reference_blobs)
+    lineage_root_bytes = lineage_index.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    files[facet_assignment_lineage_root_path(lineage_root_sha)] = lineage_root_bytes
+    files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=generation,
+        event_ledger_root_sha256=event_root_sha,
+        lineage_root_bytes=lineage_root_bytes,
+    )
+
 
 
 def make_bootstrap(
@@ -759,42 +781,38 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
 def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
     subject = make_subject("2" * 40)
     profile, report, historical = make_audit_evidence(subject)
-    required = list(profile.required_phases)
-
-    partial = dict(report)
-    partial_coverage = dict(report["phase_coverage"])
-    partial_coverage["completed"] = required[:-1]
-    partial_coverage["incomplete"] = required[-1:]
-    partial["phase_coverage"] = partial_coverage
-    partial["completion_status"] = "partial"
+    deceptive_get_calls: list[str] = []
 
     class MisleadingReport(dict):
         def get(self, key, default=None):
-            # Indexed contents and serialized digest remain a valid partial
-            # report. Only later .get() callbacks lie about the phase envelope
-            # after Audit Contract has detached/serialized its canonical data.
+            deceptive_get_calls.append(key)
             if key == "phase_coverage":
                 return {
-                    "required": required,
-                    "completed": required,
-                    "incomplete": [],
-                    "not_requested": report["phase_coverage"]["not_requested"],
+                    "required": list(profile.required_phases),
+                    "completed": [],
+                    "incomplete": list(profile.required_phases),
+                    "not_requested": [],
                 }
             if key == "completion_status":
-                return "complete"
+                return "partial"
             return dict.get(self, key, default)
 
-    with pytest.raises(
-        CatalogueTrustError,
-        match="bootstrap audit did not complete every required phase",
-    ):
-        build_bootstrap_predicate(
-            subject,
-            expected_repository="yeatu/obsidianGP",
-            audit_profile=profile,
-            audit_report=MisleadingReport(partial),
-            historical_index_result=historical,
-        )
+    # Audit Contract serializes through its bounded snapshot implementation.
+    # This dict subclass's later .get() callbacks must not participate in the
+    # authorization decision after those exact bytes have been produced.
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository="yeatu/obsidianGP",
+        audit_profile=profile,
+        audit_report=MisleadingReport(report),
+        historical_index_result=historical,
+    )
+
+    assert deceptive_get_calls == []
+    assert predicate["completed_phases"] == list(profile.required_phases)
+    assert predicate["audit_report_sha256"] == content_digest(
+        canonical_json_bytes(report)
+    )
 
 
 @pytest.mark.parametrize(
@@ -1107,7 +1125,7 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
         policy=policy,
     )
 
-    command, _kwargs = calls[0]
+    command, kwargs = calls[0]
     assert command[0:3] == ["gh", "attestation", "verify"]
     assert command[command.index("--repo") + 1] == policy.repository
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
@@ -2130,6 +2148,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
@@ -2162,6 +2181,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         proof_sha256=digest_number(123456),
     )
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=5)
+    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
 
     # The successor API accepts raw, independently verifiable parent evidence
