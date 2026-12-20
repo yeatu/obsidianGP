@@ -15,7 +15,12 @@ from .capture_pipeline import (
     submit_capture_bundle,
 )
 from .github_gitdata import GitDataError, GitHubGitDataPort
-from .catalogue_trust import PREDICATE_TYPE, TrustedSignerPolicy
+from .catalogue_trust import (
+    CATALOGUE_FAMILIES,
+    PREDICATE_TYPE,
+    GhAttestationVerifier,
+    TrustedSignerPolicy,
+)
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
@@ -189,6 +194,68 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
         help="bounded GitHub GET ceiling for Historical Index reachability",
+    )
+
+    successor_audit = commands.add_parser(
+        "audit-catalogue-successor",
+        help="build complete read-only successor evidence for one exact Store append commit",
+    )
+    successor_audit.add_argument("--repository", required=True)
+    successor_audit.add_argument(
+        "--parent-commit-sha",
+        required=True,
+        help="full exact parent memory commit SHA",
+    )
+    successor_audit.add_argument(
+        "--commit-sha",
+        required=True,
+        help="full exact child Store commit SHA; branch-head lookup is never used",
+    )
+    successor_audit.add_argument(
+        "--family",
+        required=True,
+        choices=CATALOGUE_FAMILIES,
+        help="the single Catalogue family appended by the exact Store commit",
+    )
+    successor_audit.add_argument(
+        "--inserted-digest",
+        required=True,
+        help="full sha256:<hex> digest of the inserted logical record",
+    )
+    successor_audit.add_argument(
+        "--evidence-dir",
+        required=True,
+        help="new local directory for parent/current audit and successor predicate evidence",
+    )
+    successor_audit.add_argument(
+        "--max-event-api-gets",
+        type=int,
+        default=DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+        help="bounded GitHub GET ceiling for child EventLedger/inventory audit",
+    )
+    successor_audit.add_argument(
+        "--max-historical-api-gets",
+        type=int,
+        default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+        help="bounded GitHub GET ceiling for child Historical Index reachability",
+    )
+    successor_audit.add_argument(
+        "--max-proof-api-gets",
+        type=int,
+        default=1200,
+        help="bounded GitHub GET ceiling for parent verification and successor proof",
+    )
+    successor_audit.add_argument(
+        "--max-proof-tree-gets",
+        type=int,
+        default=512,
+        help="bounded Git Tree GET ceiling for the successor path-copy proof",
+    )
+    successor_audit.add_argument(
+        "--max-path-node-reads",
+        type=int,
+        default=768,
+        help="maximum immutable Catalogue node reads for the selected-family path-copy proof",
     )
 
     preview = commands.add_parser(
@@ -1512,6 +1579,98 @@ def main(argv: list[str] | None = None) -> int:
     if args.repository != "yeatu/obsidianGP":
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
+
+    if args.command == "audit-catalogue-successor":
+        if args.repository != "yeatu/obsidianGP":
+            print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
+            return 2
+        try:
+            from .catalogue_trust_audit import (
+                build_exact_catalogue_successor_audit_evidence,
+            )
+            from .capture import _check_no_symlink_components
+
+            policy = _catalogue_trust_policy_from_environment(args.repository)
+            if policy is None:
+                raise ValueError("successor evidence requires a complete pinned Catalogue signer policy")
+            output_dir = Path(args.evidence_dir).expanduser().absolute()
+            _check_no_symlink_components(output_dir)
+            if (
+                not output_dir.parent.exists()
+                or not output_dir.parent.is_dir()
+                or output_dir.parent.is_symlink()
+                or output_dir.exists()
+                or output_dir.is_symlink()
+            ):
+                raise ValueError("evidence output directory or parent is unsafe or already exists")
+            port = GitHubGitDataPort(args.repository, token)
+            verifier = GhAttestationVerifier(token=token)
+            evidence = build_exact_catalogue_successor_audit_evidence(
+                port,
+                args.parent_commit_sha,
+                args.commit_sha,
+                family=args.family,
+                inserted_digest=args.inserted_digest,
+                policy=policy,
+                verifier=verifier,
+                parent_bundle=None,
+                repository=args.repository,
+                max_event_api_gets=args.max_event_api_gets,
+                max_historical_api_gets=args.max_historical_api_gets,
+                max_proof_api_gets=args.max_proof_api_gets,
+                max_proof_tree_gets=args.max_proof_tree_gets,
+                max_path_node_reads=args.max_path_node_reads,
+            )
+            output_dir.mkdir(parents=False, exist_ok=False, mode=0o700)
+            _check_no_symlink_components(output_dir)
+            files = {
+                "parent-current.json": evidence.parent_subject.current_bytes,
+                "current.json": evidence.subject.current_bytes,
+                "audit-report.json": evidence.audit_report_bytes,
+                "predicate.json": evidence.predicate_bytes,
+            }
+            for name, payload in files.items():
+                target = output_dir / name
+                descriptor = os.open(
+                    target,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    with os.fdopen(descriptor, "wb") as handle:
+                        descriptor = -1
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                finally:
+                    if descriptor >= 0:
+                        os.close(descriptor)
+        except Exception:
+            print("SFRA_MEMORY_CATALOGUE_SUCCESSOR_AUDIT_FAILED", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "status": "VERIFIED",
+            "repository": args.repository,
+            "parent_memory_commit_sha": evidence.parent_subject.memory_commit_sha,
+            "memory_commit_sha": evidence.subject.memory_commit_sha,
+            "catalogue_current_sha256": evidence.subject.catalogue_current_sha256,
+            "parent_catalogue_current_sha256": evidence.parent_subject.catalogue_current_sha256,
+            "family": evidence.family,
+            "inserted_digest": evidence.inserted_digest,
+            "audit_profile_sha256": evidence.audit_profile.sha256,
+            "audit_report_sha256": evidence.audit_report_sha256,
+            "parent_attestation_bundle_sha256": evidence.parent_attestation_bundle_sha256,
+            "bootstrap_attestation_bundle_sha256": evidence.bootstrap_attestation_bundle_sha256,
+            "path_copy_proof_sha256": evidence.path_copy_proof_sha256,
+            "event_ledger_transition_sha256": evidence.event_ledger_transition_sha256,
+            "proof_api_get_attempts": evidence.proof_api_get_attempts,
+            "proof_tree_get_attempts": evidence.proof_tree_get_attempts,
+            "predicate_sha256": content_digest(evidence.predicate_bytes),
+            "evidence_directory": str(output_dir),
+            "files": sorted(files),
+            "signing_performed": False,
+        }, sort_keys=True))
+        return 0
 
     if args.command == "audit-catalogue-bootstrap":
         if args.repository != "yeatu/obsidianGP":
