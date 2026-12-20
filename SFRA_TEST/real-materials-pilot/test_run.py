@@ -1343,6 +1343,48 @@ def test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1() ->
     "missing_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
+@pytest.mark.parametrize(
+    "mismatch_layer",
+    ["B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_rejects_stale_content_hash_binding(
+    mismatch_layer: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    expected_hash = "sha256:" + "a" * 64
+    stale_hash = "sha256:" + "b" * 64
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        content_hash=expected_hash,
+        heading_path=("Expected heading",),
+        raw_text="Expected semantic content.",
+    )
+    b1_item = {
+        "node_id": "selected-node",
+        "content_hash": stale_hash if mismatch_layer == "B1 Context Pack" else expected_hash,
+        "heading_path": ["Expected heading"],
+        "raw_text": "Expected semantic content.",
+    }
+    w1_item = {
+        "node_id": "selected-node",
+        "content_hash": stale_hash if mismatch_layer == "W1 search projection" else expected_hash,
+        "heading_path": ["Expected heading"],
+        "raw_text": "Expected semantic content.",
+    }
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "stale-content-hash",
+            candidate,
+            [b1_item],
+            [w1_item],
+            expected_heading="Expected heading",
+            expected_content_terms=("Expected semantic content",),
+        )
+
+    assert mismatch_layer + " content hash does not match the SearchVault candidate" in str(error.value)
+
+
 def test_require_expected_search_content_requires_actual_markdown_subheadings(
     missing_layer: str,
 ) -> None:
