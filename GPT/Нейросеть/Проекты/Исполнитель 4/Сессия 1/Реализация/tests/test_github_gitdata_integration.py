@@ -2696,6 +2696,6 @@ def test_gitdata_commit_snapshots_branch_head_message_and_update_paths(monkeypat
     )
 
     assert result == fake.branch_head
-    assert fake.trees[fake.initial_tree] == {
-        "memory/v1/objects/fixture.json": next(iter(fake.trees[fake.initial_tree].values()))
-    }
+    committed_tree = fake.trees[fake.commits[result]["tree"]]
+    blob_sha = committed_tree["memory/v1/objects/fixture.json"]
+    assert fake.blobs[blob_sha] == content
