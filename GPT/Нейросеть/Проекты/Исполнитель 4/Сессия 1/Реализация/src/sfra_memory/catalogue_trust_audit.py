@@ -218,7 +218,7 @@ def build_exact_catalogue_bootstrap_audit_evidence(
             max_api_gets=max_event_api_gets,
             **scan_options,
         )
-    except EventLedgerStreamAuditError:
+    except Exception:
         raise CatalogueTrustError(
             "complete exact-commit EventLedger and inventory audit failed"
         ) from None
@@ -271,7 +271,7 @@ def build_exact_catalogue_bootstrap_audit_evidence(
             commit_sha,
             max_api_gets=max_historical_api_gets,
         )
-    except HistoricalIndexAuditError:
+    except Exception:
         raise CatalogueTrustError(
             "exact-commit Historical Index reachability audit failed"
         ) from None
