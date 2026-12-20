@@ -7,6 +7,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     event_id_key,
+    event_ledger_node_path,
     event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
@@ -2426,6 +2427,60 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
     assert writer.event_count == 0
     assert writer.payload_chunk_count == 0
     assert writer.root_sha256 is None
+
+
+@pytest.mark.parametrize(
+    "orphan_namespace",
+    [
+        "index_node",
+        "root_descriptor",
+        "event_record",
+        "event_payload_object",
+        "legacy_event",
+        "interaction_chunk",
+        "artifact_chunk",
+        "location_descriptor",
+    ],
+)
+def test_v3_writer_rejects_orphan_files_behind_an_empty_v2_ledger(
+    orphan_namespace: str,
+) -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+    orphan_bytes = canonical_json_bytes({"orphan_namespace": orphan_namespace})
+    orphan_sha = content_digest(orphan_bytes)
+    paths = {
+        "index_node": event_ledger_node_path(orphan_sha),
+        "root_descriptor": event_ledger_root_path(orphan_sha),
+        "event_record": event_record_path(orphan_sha),
+        "event_payload_object": event_payload_object_path(orphan_sha),
+        "legacy_event": "memory/v1/events/orphan.json",
+        "interaction_chunk": payload_chunk_path(
+            "interactions",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "artifact_chunk": payload_chunk_path(
+            "artifacts",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "location_descriptor": payload_chunk_location_object_path(orphan_sha),
+    }
+    orphan_path = paths[orphan_namespace]
+    port.snapshots[HEAD_1][orphan_path] = orphan_bytes
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace",
+    ):
+        _load_v3_writer(store, HEAD_1, catalogue)
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
 
 
 def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
