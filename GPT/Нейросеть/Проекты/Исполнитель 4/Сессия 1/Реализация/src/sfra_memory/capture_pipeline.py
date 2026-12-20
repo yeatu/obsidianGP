@@ -661,9 +661,11 @@ def _load_capture_bundle(
         ):
             raise CaptureError("capture bundle manifest does not match the v1 contract")
 
-        artifacts: list[tuple[dict[str, Any], bytes]] = []
-        seen_request_files: set[str] = set()
-        total_payload_bytes = 0
+        # Validate every manifest path before opening any manifest-declared
+        # request or payload file. A malformed later entry must not cause
+        # earlier entries to be partially consumed.
+        manifest_entries: list[tuple[dict[str, Any], str, str]] = []
+        manifest_request_files: set[str] = set()
         for item in manifest["artifacts"]:
             if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
                 raise CaptureError("capture bundle manifest entry is malformed")
@@ -681,7 +683,18 @@ def _load_capture_bundle(
                 raise CaptureError(
                     "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
                 )
+            if request_file in manifest_request_files:
+                raise CaptureError("capture bundle manifest contains duplicate request paths")
+            manifest_request_files.add(request_file)
+            manifest_entries.append((item, request_file, payload_file))
 
+        # Resolve every request record and validate its payload reference before
+        # opening any payload file. A malformed later request must not cause
+        # earlier payload bytes to be consumed.
+        request_bindings: list[tuple[dict[str, Any], str, str, int]] = []
+        seen_request_files: set[str] = set()
+        declared_payload_bytes = 0
+        for _item, request_file, payload_file in manifest_entries:
             request_raw = _read_regular_file(
                 root / request_file,
                 root,
@@ -725,7 +738,7 @@ def _load_capture_bundle(
                     "capture bundle payload reference is not a canonical, bounded content address"
                 )
 
-            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - declared_payload_bytes
             if payload_byte_size > remaining_payload_bytes:
                 raise CaptureError(
                     "capture bundle payload reference exceeds the remaining aggregate byte limit"
@@ -735,11 +748,21 @@ def _load_capture_bundle(
                     "capture bundle exceeds the aggregate payload byte limit of "
                     f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
                 )
+            declared_payload_bytes += payload_byte_size
+            request_bindings.append(
+                (request, payload_file, payload_sha256, payload_byte_size)
+            )
+
+        # Only after every request binding and the complete aggregate size are
+        # accepted do we read payload bytes from the pinned payload directory.
+        artifacts: list[tuple[dict[str, Any], bytes]] = []
+        total_payload_bytes = 0
+        for request, payload_file, payload_sha256, payload_byte_size in request_bindings:
             try:
                 payload = _read_regular_file(
                     root / payload_file,
                     root,
-                    max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                    max_bytes=payload_byte_size,
                     root_descriptor=root_descriptor,
                     expected_root_signature=root_signature,
                     parent_descriptors=parent_descriptors,
