@@ -11,6 +11,10 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
+# Cache platform capabilities before tests or callers monkeypatch os.open/os.stat.
+_SUPPORTS_OPEN_DIR_FD = os.open in getattr(os, "supports_dir_fd", set())
+_SUPPORTS_STAT_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
+
 from .canonical import content_digest
 from .store import AppendResult, MemoryStore
 
@@ -141,8 +145,8 @@ def _stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int
 def _open_pinned_directory(root: Path) -> int:
     """Open every root path component with O_NOFOLLOW and return its pinned FD."""
     if (
-        os.open not in getattr(os, "supports_dir_fd", set())
-        or os.stat not in getattr(os, "supports_dir_fd", set())
+        not _SUPPORTS_OPEN_DIR_FD
+        or not _SUPPORTS_STAT_DIR_FD
         or not hasattr(os, "O_NOFOLLOW")
         or not hasattr(os, "O_DIRECTORY")
     ):
