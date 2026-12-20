@@ -1400,10 +1400,6 @@ def test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1() ->
 
 
 @pytest.mark.parametrize(
-    "missing_layer",
-    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
-)
-@pytest.mark.parametrize(
     "mismatch_layer",
     ["B1 Context Pack", "W1 search projection"],
 )
@@ -1411,7 +1407,7 @@ def test_require_expected_search_content_rejects_stale_content_hash_binding(
     mismatch_layer: str,
 ) -> None:
     require = _RUNNER_NAMESPACE["require_expected_search_content"]
-    expected_hash = "sha256:" + "a" * 64
+    expected_hash = _RUNNER_NAMESPACE["sha256_text"]("Expected semantic content.")
     stale_hash = "sha256:" + "b" * 64
     candidate = SimpleNamespace(
         node_id="selected-node",
@@ -1442,7 +1438,56 @@ def test_require_expected_search_content_rejects_stale_content_hash_binding(
             expected_content_terms=("Expected semantic content",),
         )
 
-    assert mismatch_layer + " content hash does not match the SearchVault candidate" in str(error.value)
+    assert mismatch_layer + " content hash does not match the Sea@pytest.mark.parametrize(
+    "mismatch_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_rejects_text_tampering_with_stale_digest(
+    mismatch_layer: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    expected_text = "Expected semantic content."
+    tampered_text = "Tampered semantic content."
+    expected_hash = _RUNNER_NAMESPACE["sha256_text"](expected_text)
+    candidate_text = tampered_text if mismatch_layer == "SearchVault result" else expected_text
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        content_hash=expected_hash,
+        heading_path=("Expected heading",),
+        raw_text=candidate_text,
+    )
+    b1_text = tampered_text if mismatch_layer == "B1 Context Pack" else expected_text
+    w1_text = tampered_text if mismatch_layer == "W1 search projection" else expected_text
+    included = [{
+        "node_id": "selected-node",
+        "content_hash": expected_hash,
+        "heading_path": ["Expected heading"],
+        "raw_text": b1_text,
+    }]
+    projected = [{
+        "node_id": "selected-node",
+        "content_hash": expected_hash,
+        "heading_path": ["Expected heading"],
+        "raw_text": w1_text,
+    }]
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "tampered-projection",
+            candidate,
+            included,
+            projected,
+            expected_heading="Expected heading",
+            expected_content_terms=("Expected semantic content",),
+        )
+
+    if mismatch_layer == "SearchVault result":
+        assert "SearchVault result text does not match its content hash" in str(error.value)
+    else:
+        assert mismatch_layer + " raw text does not match its content hash" in str(error.value)
+
+
+rchVault candidate" in str(error.value)
 
 
 def test_require_expected_search_content_requires_actual_markdown_subheadings(
