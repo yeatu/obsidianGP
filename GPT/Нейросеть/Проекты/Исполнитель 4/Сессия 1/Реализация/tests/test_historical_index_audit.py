@@ -771,13 +771,55 @@ def test_historical_audit_rejects_incomplete_or_mismatched_shared_budget_pairs_b
 
     with pytest.raises(
         HistoricalIndexAuditError,
-        match="shared historical audit budgets are not a matching API/Tree pair",
+        match="shared historical audit budgets are not an exact matching API/Tree pair",
     ):
         audit_historical_index_nodes(
             port,
             PINNED_COMMIT,
             shared_api_get_budget=api_budget,
             shared_tree_get_budget=mismatched_tree_budget,
+        )
+
+    assert port.reads == []
+
+
+
+
+def test_historical_audit_rejects_overridable_shared_budget_subclasses_before_reads() -> None:
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    port = populated_fixture()
+
+    api_subclass = UnlimitedApiBudget(limit=800)
+    exact_tree_child = GitTreeRequestBudget(limit=4096, parent=api_subclass)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="shared historical audit budgets are not an exact matching API/Tree pair",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            shared_api_get_budget=api_subclass,
+            shared_tree_get_budget=exact_tree_child,
+        )
+
+    exact_api = GitHubGetRequestBudget(limit=800)
+    tree_subclass = UnlimitedTreeBudget(limit=4096, parent=exact_api)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="shared historical audit budgets are not an exact matching API/Tree pair",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            shared_api_get_budget=exact_api,
+            shared_tree_get_budget=tree_subclass,
         )
 
     assert port.reads == []
