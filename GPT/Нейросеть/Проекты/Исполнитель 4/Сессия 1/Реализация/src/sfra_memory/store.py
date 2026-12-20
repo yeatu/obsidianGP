@@ -22,6 +22,7 @@ from .catalogue_audit_attestation import (
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    PersistentCatalogueIndexReader,
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
@@ -3114,17 +3115,18 @@ class MemoryStore:
                 raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
 
             try:
-                index_pair = CatalogueIndexPair.from_root_descriptor(
+                # Parse and validate the immutable root descriptor without
+                # loading either B+ root node. V3 must prove the exact current
+                # root was audited before the Store performs even a root-node
+                # GET against an untrusted graph.
+                root_metadata = PersistentCatalogueIndexReader(
                     self.port,
                     head,
                     root_bytes,
-                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
-                    tree_get_budget=index_tree_get_budget,
-                    request_budget=index_api_get_budget,
                 )
-                if index_pair.ordered.root.count != root_count:
+                if root_metadata.record_count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
-                if index_pair.ordered._height_metadata_enabled:
+                if root_metadata.height_metadata_enabled:
                     verify_commit = getattr(
                         self.port,
                         "verify_trusted_memory_commit",
@@ -3189,6 +3191,25 @@ class MemoryStore:
                         raise MemoryStoreError(
                             "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
                         )
+
+                # The root descriptor has now passed the exact-root trust gate.
+                # Only at this point may the lazy ordered/membership readers
+                # fetch their immutable root envelopes.
+                index_pair = CatalogueIndexPair.from_root_descriptor(
+                    self.port,
+                    head,
+                    root_bytes,
+                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
+                if index_pair.ordered.root.count != root_count:
+                    raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+                if (
+                    index_pair.ordered._height_metadata_enabled
+                    != root_metadata.height_metadata_enabled
+                ):
+                    raise MemoryStoreError("catalogue root height metadata changed during preflight")
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
