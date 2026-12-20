@@ -2570,3 +2570,76 @@ def test_v3_writer_empty_ledger_namespace_inventory_fails_closed_on_shared_budge
     _commit_sha, _prefix, tree_budget, api_budget = port.namespace_inventory_calls[0]
     assert tree_budget.used == 128
     assert api_budget.used == 128
+
+
+def test_empty_event_ledger_inventory_uses_one_child_of_append_level_get_budgets() -> None:
+    from types import SimpleNamespace
+
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_NODE_PATH_PREFIX,
+        EVENT_LEDGER_ROOT_PATH_PREFIX,
+        build_event_ledger_indexes,
+        event_ledger_node_path,
+        event_ledger_root_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _verify_empty_v2_ledger_namespace_inventory,
+    )
+
+    pair, root_bytes = build_event_ledger_indexes([])
+    root_path = event_ledger_root_path(content_digest(root_bytes))
+    expected_nodes = {
+        event_ledger_node_path(tree.root.sha256)
+        for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks)
+    }
+
+    append_api_budget = GitHubGetRequestBudget(100)
+    append_tree_budget = GitTreeRequestBudget(100, parent=append_api_budget)
+    calls = []
+
+    class InventoryPort:
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget=None,
+            request_budget=None,
+        ):
+            assert tree_get_budget is not None
+            assert request_budget is append_api_budget
+            assert tree_get_budget.parent is append_tree_budget
+            tree_get_budget.consume()
+            calls.append((commit_sha, prefix, tree_get_budget, request_budget))
+            if prefix == EVENT_LEDGER_NODE_PATH_PREFIX:
+                paths = sorted(expected_nodes)
+            elif prefix == EVENT_LEDGER_ROOT_PATH_PREFIX:
+                paths = [root_path]
+            else:
+                paths = []
+            return [
+                SimpleNamespace(commit_sha=commit_sha, path=path)
+                for path in paths
+            ]
+
+    store = SimpleNamespace(port=InventoryPort())
+    _verify_empty_v2_ledger_namespace_inventory(
+        store,
+        "a" * 40,
+        pair,
+        root_path,
+        tree_get_budget=append_tree_budget,
+        request_budget=append_api_budget,
+    )
+
+    assert len(calls) == 8
+    inventory_budgets = {id(tree): tree for _commit, _prefix, tree, _api in calls}
+    inventory_api_budgets = {id(api): api for _commit, _prefix, _tree, api in calls}
+    assert len(inventory_budgets) == 1
+    assert len(inventory_api_budgets) == 1
+    inventory_tree_budget = next(iter(inventory_budgets.values()))
+    assert inventory_tree_budget is not append_tree_budget
+    assert inventory_tree_budget.parent is append_tree_budget
+    assert append_tree_budget.used == 8
+    assert append_api_budget.used == 8
