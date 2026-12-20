@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -232,8 +233,10 @@ def test_full_catalogue_bootstrap_audit_merges_both_exact_commit_auditors(monkey
 def test_partial_event_ledger_result_fails_before_historical_audit(monkeypatch):
     current_bytes = _current_bytes()
     port = BudgetedCurrentReader(current_bytes)
-    result = _event_result(COMMIT_SHA, current_bytes)
-    result.complete = False
+    result = replace(
+        _event_result(COMMIT_SHA, current_bytes),
+        complete=False,
+    )
     called = []
 
     monkeypatch.setattr(
