@@ -448,8 +448,6 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError(
                     f"budgeted immutable index-node read failed: {exc}"
                 ) from exc
-            if raw is not None:
-                self.nodes[ref.sha256] = raw
         if raw is None:
             raise CatalogueIndexError(
                 f"referenced immutable index node is missing or corrupt at {requested_path or '<local index cache>'}"
@@ -459,6 +457,8 @@ class PersistentBPlusTree:
         raw = bytes.__bytes__(raw)
         if _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
+        # Cache only the exact builtin bytes snapshot after its identity check.
+        self.nodes[ref.sha256] = raw
         value = _strict_json_object(raw, "catalogue index node")
         is_leaf = value.get("leaf")
         expected_fields = {
