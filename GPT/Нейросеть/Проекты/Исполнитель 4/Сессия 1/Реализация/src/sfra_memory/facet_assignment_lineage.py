@@ -380,16 +380,12 @@ class FacetAssignmentLineageIndex:
             GitHubGetRequestBudget,
             GitHubGitDataPort,
             GitTreeRequestBudget,
+            is_network_backed_gitdata_port,
         )
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
-        network_backed = (
-            network_backed
-            or isinstance(port, GitHubGitDataPort)
-            or getattr(port, "network_backed", False) is True
-            or getattr(port, "is_network_backed", False) is True
-        )
+        network_backed = network_backed or is_network_backed_gitdata_port(port)
         if tree_get_budget is None:
             if request_budget is not None:
                 raise FacetAssignmentLineageError(
