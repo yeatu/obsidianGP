@@ -57,6 +57,7 @@ from .facet_engine import (
 from .github_gitdata import (
     BranchConflict,
     GitHubGetRequestBudget,
+    GitHubGitDataPort,
     GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -3085,9 +3086,25 @@ class MemoryStore:
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
-        # reads. Reuse one pair across both index trees and all fast-forward
+        # reads. Reuse one pair across all exact-path reads and fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
+        budgeted_file_reader = getattr(
+            self.port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        network_backed = (
+            isinstance(self.port, GitHubGitDataPort)
+            or any(
+                getattr(self.port, marker, False) is True
+                for marker in ("network_backed", "is_network_backed")
+            )
+        )
+        if network_backed and not callable(budgeted_file_reader):
+            raise MemoryStoreError(
+                "network-backed candidate index reads require read_file_streaming_with_budget()"
+            )
+        if callable(budgeted_file_reader):
             index_api_get_budget = GitHubGetRequestBudget(
                 limit=MAX_CATALOGUE_INDEX_API_GETS,
                 purpose="candidate v2 catalogue index mutation",
