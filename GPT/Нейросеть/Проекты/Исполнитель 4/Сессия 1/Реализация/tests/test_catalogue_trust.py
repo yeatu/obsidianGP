@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import subprocess
 from types import MappingProxyType, SimpleNamespace
 
 from sfra_memory.catalogue_trust import CataloguePathCopyProof
@@ -23,6 +24,10 @@ from sfra_memory.catalogue_index import (
     catalogue_index_node_path,
 )
 from sfra_memory.catalogue_trust import (
+    ATTESTATION_VERIFY_TIMEOUT_SECONDS,
+    MAX_ATTESTATION_BYTES,
+    MAX_VERIFICATION_OUTPUT_CHARS,
+    MAX_VERIFICATION_RESULTS,
     CATALOGUE_FAMILIES,
     PREDICATE_TYPE,
     CatalogueTrustError,
@@ -549,9 +554,10 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
     }]
     calls = []
 
-    def runner(command, *, capture_output, text, check):
+    def runner(command, *, capture_output, text, check, timeout):
         calls.append(command)
         assert capture_output is True and text is True and check is False
+        assert timeout == ATTESTATION_VERIFY_TIMEOUT_SECONDS
         return SimpleNamespace(returncode=0, stdout=json.dumps(output))
 
     verified = GhAttestationVerifier(runner=runner).verify(
@@ -1302,4 +1308,93 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
             historical_index_result=child_historical_audit,
             policy=policy,
             verifier=verifier,
+        )
+
+
+
+def test_gh_attestation_verifier_rejects_oversized_subject_before_runner() -> None:
+    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+    policy = make_policy(profile.sha256)
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):
+        runner_calls.append(True)
+        raise AssertionError("runner must not execute for oversized subject")
+
+    with pytest.raises(CatalogueTrustError, match="subject is empty or exceeds"):
+        GhAttestationVerifier(runner=runner).verify(
+            b"synthetic bundle",
+            subject_bytes=b" " * (MAX_ATTESTATION_BYTES + 1),
+            policy=policy,
+        )
+
+    assert runner_calls == []
+
+
+def test_gh_attestation_verifier_bounds_and_strictly_parses_output() -> None:
+    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+    policy = make_policy(profile.sha256)
+    subject = make_subject("9" * 40)
+
+    class OutputRunner:
+        def __init__(self, stdout: str):
+            self.stdout = stdout
+            self.kwargs = None
+
+        def __call__(self, _command, **kwargs):
+            self.kwargs = kwargs
+            return SimpleNamespace(returncode=0, stdout=self.stdout)
+
+    oversized = OutputRunner(" " * (MAX_VERIFICATION_OUTPUT_CHARS + 1))
+    with pytest.raises(CatalogueTrustError, match="exceeds its limit"):
+        GhAttestationVerifier(runner=oversized).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+    assert oversized.kwargs["timeout"] == ATTESTATION_VERIFY_TIMEOUT_SECONDS
+
+    duplicate_keys = OutputRunner('[{"verificationResult":{},"verificationResult":{}}]')
+    with pytest.raises(CatalogueTrustError, match="duplicate keys"):
+        GhAttestationVerifier(runner=duplicate_keys).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_gh_attestation_verifier_normalizes_subprocess_timeout() -> None:
+    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+    policy = make_policy(profile.sha256)
+    subject = make_subject("a" * 40)
+
+    def timeout_runner(_command, **kwargs):
+        assert kwargs["timeout"] == ATTESTATION_VERIFY_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired("gh attestation verify", ATTESTATION_VERIFY_TIMEOUT_SECONDS)
+
+    with pytest.raises(CatalogueTrustError, match="timed out"):
+        GhAttestationVerifier(runner=timeout_runner).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_gh_attestation_verifier_rejects_more_than_configured_result_limit() -> None:
+    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+    policy = make_policy(profile.sha256)
+    subject = make_subject("b" * 40)
+
+    def many_results_runner(_command, **kwargs):
+        assert kwargs["timeout"] == ATTESTATION_VERIFY_TIMEOUT_SECONDS
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps([{}] * (MAX_VERIFICATION_RESULTS + 1)),
+        )
+
+    with pytest.raises(CatalogueTrustError, match="oversized result list"):
+        GhAttestationVerifier(runner=many_results_runner).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
         )
