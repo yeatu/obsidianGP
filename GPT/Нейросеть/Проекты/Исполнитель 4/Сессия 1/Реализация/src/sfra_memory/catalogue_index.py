@@ -143,7 +143,6 @@ def _validate_tree_group_snapshot_binding(
             for marker in ("network_backed", "is_network_backed")
         )
         or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
-        or path_streaming
     )
     if (tree_get_budget is None) != (request_budget is None):
         raise CatalogueIndexError(
@@ -815,7 +814,6 @@ class PersistentBPlusTree:
                 for marker in ("network_backed", "is_network_backed")
             )
             or callable(budgeted_reader)
-            or read_path_streaming
         )
         if tree_get_budget is None and request_budget is None:
             if network_backed:
