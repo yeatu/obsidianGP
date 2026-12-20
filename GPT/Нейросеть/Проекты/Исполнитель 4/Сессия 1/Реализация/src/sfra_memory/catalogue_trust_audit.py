@@ -47,17 +47,17 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
 )
-
-MAX_SUCCESSOR_PROOF_API_GETS = 4096
-MAX_SUCCESSOR_PROOF_TREE_GETS = 2048
-DEFAULT_SUCCESSOR_PROOF_API_GETS = 1200
-DEFAULT_SUCCESSOR_PROOF_TREE_GETS = 512
 from .historical_index_audit import (
     DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
     HistoricalIndexAuditError,
     HistoricalIndexAuditResult,
     audit_historical_index_nodes,
 )
+
+MAX_SUCCESSOR_PROOF_API_GETS = 4096
+MAX_SUCCESSOR_PROOF_TREE_GETS = 2048
+DEFAULT_SUCCESSOR_PROOF_API_GETS = 1200
+DEFAULT_SUCCESSOR_PROOF_TREE_GETS = 512
 
 
 @dataclass(frozen=True, slots=True)
