@@ -85,6 +85,29 @@ def test_issue_number_rejects_unbounded_integer_before_rest_request():
     assert calls == []
 
 
+def test_issue_number_accepts_signed_64bit_upper_bound(monkeypatch):
+    instance = client()
+    calls = []
+    maximum = (1 << 63) - 1
+
+    def fake_request(method, path, payload=None):
+        calls.append((method, path, payload))
+        if method == "POST":
+            return None
+        if path.endswith("/comments?per_page=100&page=1"):
+            return []
+        return {}
+
+    monkeypatch.setattr(instance, "_request", fake_request)
+
+    assert instance.get_issue(maximum) == {}
+    assert instance.list_comments(maximum) == []
+    instance.create_comment(maximum, "bounded comment")
+
+    assert [method for method, _path, _payload in calls] == ["GET", "GET", "POST"]
+    assert all(f"/issues/{maximum}" in path for _method, path, _payload in calls)
+
+
 @pytest.mark.parametrize("issue_number", [True, 0, -1, "9/labels"])
 def test_issue_number_is_rejected_before_rest_request(issue_number):
     instance = client()
