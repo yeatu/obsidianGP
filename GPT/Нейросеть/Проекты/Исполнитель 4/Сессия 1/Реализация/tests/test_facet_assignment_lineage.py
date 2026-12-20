@@ -730,3 +730,58 @@ def test_lineage_constructor_rejects_mixed_persisted_commit_bindings() -> None:
             commit_sha=COMMIT,
             root_sha=root_sha,
         )
+
+
+def test_lineage_public_lookup_revalidates_mutated_tree_snapshot() -> None:
+    index = make_index()
+    assignment_id = sha(b"lineage-snapshot-binding-assignment-id")
+    event_digest = sha(b"lineage-snapshot-binding-event")
+    assignment_digest = sha(b"lineage-snapshot-binding-assignment")
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_digest,
+        assignment_sha256=assignment_digest,
+        assignment_id=assignment_id,
+    )
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reopened.assignment_ids._read_commit_sha = "2" * 40
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        reopened.get_assignment_reference(assignment_id)
+
+
+def test_lineage_iterator_revalidates_binding_when_iteration_starts() -> None:
+    index = make_index()
+    assignment_id = sha(b"lineage-lazy-iterator-assignment-id")
+    event_digest = sha(b"lineage-lazy-iterator-event")
+    assignment_digest = sha(b"lineage-lazy-iterator-assignment")
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_digest,
+        assignment_sha256=assignment_digest,
+        assignment_id=assignment_id,
+    )
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    items = reopened.iter_assignment_id_items()
+    reopened.assignment_ids._read_commit_sha = "2" * 40
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        next(items)
