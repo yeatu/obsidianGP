@@ -1366,6 +1366,7 @@ def _snapshot_facet_taxonomy_for_continuity(
     taxonomy: Any,
     *,
     label: str = "taxonomy",
+    revalidate_custom_mappings: bool = True,
 ) -> dict[str, Any]:
     """Take a bounded full-JSON taxonomy snapshot for continuity/activation proofs.
 
@@ -1538,7 +1539,7 @@ def _snapshot_facet_taxonomy_for_continuity(
         # an earlier builtin dict/list, so builtin guards must run in a
         # separate final phase after all custom Mapping callbacks have ended.
         for kind, original, entries in mapping_guards:
-            if kind != "mapping":
+            if kind != "mapping" or not revalidate_custom_mappings:
                 continue
             try:
                 iterator = iter(original)
@@ -2643,7 +2644,10 @@ def filter_candidates_by_facets(
             raise ValueError("taxonomy is required when include_descendants is enabled")
         # Use the full detached JSON snapshot so nested custom Mappings are
         # recursively captured before a later parent callback can mutate them.
-        query_taxonomy = _snapshot_facet_taxonomy_for_continuity(taxonomy)
+        query_taxonomy = _snapshot_facet_taxonomy_for_continuity(
+            taxonomy,
+            revalidate_custom_mappings=False,
+        )
     elif (
         has_facet_queries
         and taxonomy is not None
