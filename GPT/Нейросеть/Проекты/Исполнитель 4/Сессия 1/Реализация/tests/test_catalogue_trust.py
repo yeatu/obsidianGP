@@ -758,6 +758,68 @@ def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject(
         )
 
 
+def test_verified_catalogue_attestation_detaches_and_deep_freezes_nested_predicate() -> None:
+    subject = make_subject("6" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    bundle = FakeAttestationVerifier().sign(
+        subject.current_bytes,
+        policy,
+        predicate,
+    )
+
+    class AliasingVerifier:
+        counts_alias = None
+        phases_alias = None
+        roots_alias = None
+
+        def verify(self, received_bundle, *, subject_bytes, policy):
+            result = FakeAttestationVerifier().verify(
+                received_bundle,
+                subject_bytes=subject_bytes,
+                policy=policy,
+            )
+            self.counts_alias = result.predicate["historical_index_counts"]
+            self.phases_alias = result.predicate["completed_phases"]
+            self.roots_alias = result.predicate["catalogue_family_root_sha256"]
+            return result
+
+    verifier = AliasingVerifier()
+    verified = verify_catalogue_root_attestation(
+        bundle,
+        subject,
+        policy=policy,
+        verifier=verifier,
+    )
+    original_node_count = verified.predicate["historical_index_counts"]["node_file_count"]
+    original_phase_count = len(verified.predicate["completed_phases"])
+    original_root = verified.predicate["catalogue_family_root_sha256"]["knowledge_records"]
+
+    # Mutating references retained by the verifier after it returned must not
+    # affect the signed/validated object exposed to Store admission.
+    verifier.counts_alias["node_file_count"] = 999_999
+    verifier.phases_alias.append("unverified-extra-phase")
+    verifier.roots_alias["knowledge_records"] = content_digest(b"forged root")
+
+    assert verified.predicate["historical_index_counts"]["node_file_count"] == original_node_count
+    assert len(verified.predicate["completed_phases"]) == original_phase_count
+    assert verified.predicate["catalogue_family_root_sha256"]["knowledge_records"] == original_root
+
+    with pytest.raises(TypeError):
+        verified.predicate["historical_index_counts"]["node_file_count"] = 0
+    with pytest.raises(TypeError):
+        verified.predicate["catalogue_family_root_sha256"]["knowledge_records"] = content_digest(b"changed")
+    with pytest.raises(AttributeError):
+        verified.predicate["completed_phases"].append("mutable-list")
+
+
 def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type():
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
