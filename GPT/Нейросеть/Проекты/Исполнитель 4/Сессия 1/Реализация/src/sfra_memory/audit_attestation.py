@@ -161,6 +161,13 @@ class GhCliAuditAttestationVerifier:
         if len(subject_bytes) > _MAX_SUBJECT_BYTES:
             raise AuditAttestationError("attestation subject exceeds the size limit")
         expected_predicate_json = _canonical_expected_predicate(expected_predicate)
+        if (
+            "repository" in expected_predicate
+            and expected_predicate["repository"] != self.repository
+        ):
+            raise AuditAttestationError(
+                "expected audit predicate repository does not match the verifier repository"
+            )
         subject_sha256 = hashlib.sha256(subject_bytes).hexdigest()
 
         with tempfile.TemporaryDirectory(prefix="sfra-audit-attestation-") as directory:
@@ -184,6 +191,8 @@ class GhCliAuditAttestationVerifier:
                 "--signer-digest",
                 self.signer_digest,
                 "--deny-self-hosted-runners",
+                "--limit",
+                str(_MAX_VERIFICATION_RESULTS),
                 "--predicate-type",
                 AUDIT_ATTESTATION_PREDICATE_TYPE,
                 "--format",
