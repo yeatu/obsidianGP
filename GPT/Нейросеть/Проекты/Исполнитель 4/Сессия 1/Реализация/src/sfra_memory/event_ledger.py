@@ -987,8 +987,18 @@ def prepare_event_ledger_commit(
         raise EventLedgerIndexError(
             "expected event-ledger commit SHA is invalid"
         ) from None
-    if pair.commit_sha != expected_head_sha:
+    try:
+        pair_commit_sha = _normalize_commit_sha(pair.commit_sha)
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "event-ledger pair is not pinned to the exact expected commit"
+        ) from None
+    if pair_commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    # These public draft objects are mutable. A caller may replace a field
+    # after construction, so detach the pinned identity again at the prepare
+    # boundary before any callback, lookup or equality operation can touch it.
+    pair.commit_sha = pair_commit_sha
     if facet_assignment_lineage is None:
         exact_port = getattr(pair.ordered, "_read_port", None)
         if exact_port is not None:
@@ -1005,13 +1015,20 @@ def prepare_event_ledger_commit(
                         "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
                     )
     if facet_assignment_lineage is not None:
-        if (
-            facet_assignment_lineage.commit_sha is not None
-            and facet_assignment_lineage.commit_sha != expected_head_sha
-        ):
-            raise EventLedgerIndexError(
-                "facet-assignment lineage index is not pinned to the exact expected commit"
-            )
+        if facet_assignment_lineage.commit_sha is not None:
+            try:
+                lineage_commit_sha = _normalize_commit_sha(
+                    facet_assignment_lineage.commit_sha
+                )
+            except CatalogueIndexError:
+                raise EventLedgerIndexError(
+                    "facet-assignment lineage index is not pinned to the exact expected commit"
+                ) from None
+            if lineage_commit_sha != expected_head_sha:
+                raise EventLedgerIndexError(
+                    "facet-assignment lineage index is not pinned to the exact expected commit"
+                )
+            facet_assignment_lineage.commit_sha = lineage_commit_sha
         if (
             facet_assignment_lineage.root_sha is not None
             and content_digest(facet_assignment_lineage.root_descriptor())
