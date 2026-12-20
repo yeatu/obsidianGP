@@ -310,29 +310,56 @@ def _load_capture_bundle(
         for item in manifest["artifacts"]:
             if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
                 raise CaptureError("capture bundle manifest entry is malformed")
-            for field in ("request_file", "payload_file"):
-                value = item[field]
-                path = Path(value) if isinstance(value, str) else Path("")
-                if (
-                    not isinstance(value, str)
-                    or not value
-                    or path.is_absolute()
-                    or any(part in {"", ".", ".."} for part in path.parts)
-                ):
-                    raise CaptureError("capture bundle manifest contains an unsafe path")
+            request_file = item["request_file"]
+            payload_file = item["payload_file"]
+            request_path = Path(request_file) if isinstance(request_file, str) else Path("")
+            payload_path = Path(payload_file) if isinstance(payload_file, str) else Path("")
+            if (
+                not isinstance(request_file, str)
+                or not request_file
+                or request_path.is_absolute()
+                or request_path.as_posix() != request_file
+                or len(request_path.parts) != 2
+                or request_path.parts[0] != "requests"
+                or request_path.suffix != ".json"
+                or any(part in {"", ".", ".."} for part in request_path.parts)
+                or not isinstance(payload_file, str)
+                or not payload_file
+                or payload_path.is_absolute()
+                or payload_path.as_posix() != payload_file
+                or len(payload_path.parts) != 2
+                or payload_path.parts[0] != "payloads"
+                or payload_path.suffix != ".bin"
+                or any(part in {"", ".", ".."} for part in payload_path.parts)
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths must be requests/<request-id>.json "
+                    "and payloads/<sha256>.bin"
+                )
             request_raw = _read_regular_file(
-                root / item["request_file"],
+                root / request_file,
                 root,
                 max_bytes=MAX_REQUEST_BYTES,
                 root_descriptor=root_descriptor,
             )
+            request = _parse_json_object(request_raw, "write request")
+            request_id = request.get("request_id")
+            payload_ref = request.get("payload_ref")
+            if (
+                type(request_id) is not str
+                or request_file != f"requests/{request_id}.json"
+                or type(payload_ref) is not dict
+                or payload_ref.get("path") != payload_file
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths do not match the request identity and payload reference"
+                )
             payload = _read_regular_file(
-                root / item["payload_file"],
+                root / payload_file,
                 root,
                 max_bytes=MAX_PAYLOAD_BYTES,
                 root_descriptor=root_descriptor,
             )
-            request = _parse_json_object(request_raw, "write request")
             artifacts.append((request, payload))
         preview = preview_computation_artifact_batch(artifacts)
         return artifacts, preview
