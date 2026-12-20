@@ -752,6 +752,59 @@ def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(m
     assert result.tree_get_attempts < tree_budget.used
 
 
+def test_historical_audit_rejects_incomplete_or_mismatched_shared_budget_pairs_before_reads() -> None:
+    port = populated_fixture()
+    api_budget = GitHubGetRequestBudget(limit=800)
+    unrelated_api_budget = GitHubGetRequestBudget(limit=800)
+    tree_budget = GitTreeRequestBudget(limit=4096, parent=api_budget)
+    mismatched_tree_budget = GitTreeRequestBudget(limit=4096, parent=unrelated_api_budget)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="shared historical audit budgets must be supplied together",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            shared_api_get_budget=api_budget,
+        )
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="shared historical audit budgets are not a matching API/Tree pair",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            shared_api_get_budget=api_budget,
+            shared_tree_get_budget=mismatched_tree_budget,
+        )
+
+    assert port.reads == []
+
+
+def test_historical_audit_rejects_shared_budget_allowance_larger_than_remaining_before_reads() -> None:
+    port = populated_fixture()
+    api_budget = GitHubGetRequestBudget(limit=2)
+    tree_budget = GitTreeRequestBudget(limit=4, parent=api_budget)
+    api_budget.consume()
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="shared historical audit budget exceeds the remaining invocation allowance",
+    ):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_api_gets=2,
+            max_tree_gets=4,
+            shared_api_get_budget=api_budget,
+            shared_tree_get_budget=tree_budget,
+        )
+
+    assert port.reads == []
+
+
 def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_reads() -> None:
     port = populated_fixture()
     port.network_backed = True
