@@ -7,6 +7,7 @@ import pytest
 from sfra_memory.capture import build_computation_artifact_request
 from sfra_memory.capture_pipeline import (
     CaptureError,
+    build_capture_from_producers,
     stage_capture_bundle,
     submit_capture_bundle,
 )
@@ -96,3 +97,16 @@ def test_submit_preflights_conflicting_request_ids_without_partial_append(tmp_pa
         submit_capture_bundle(bundle, inbox)
 
     assert not (inbox / "requests" / "bundle-conflict-a.json").exists()
+
+
+
+def test_capture_pipeline_rejects_overlong_timestamp_before_source_path_checks(tmp_path):
+    with pytest.raises(CaptureError, match="bounded ISO 8601"):
+        build_capture_from_producers(
+            e1_state_dir=tmp_path / "missing-e1-state",
+            e2_source_database=tmp_path / "missing-e2.sqlite3",
+            query="synthetic query",
+            source_commit_sha="a" * 40,
+            request_prefix="capture-prefix",
+            created_at="2026-12-20T00:00:00." + "1" * 80 + "Z",
+        )
