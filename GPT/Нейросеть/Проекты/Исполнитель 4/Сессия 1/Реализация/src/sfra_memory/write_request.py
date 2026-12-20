@@ -96,43 +96,206 @@ class MemoryWriteRequestError(ValueError):
     """An inbox write request is malformed, unauthenticated or unsafe."""
 
 
-def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
-    root_abs = root.absolute()
-    root_resolved = root.resolve(strict=True)
-    for parent in (root_abs, *root_abs.parents):
-        if parent.exists() and parent.is_symlink():
-            raise MemoryWriteRequestError("inbox root path must not contain symlinks")
+def _relative_inbox_parts(path: Path, root: Path) -> tuple[str, ...]:
+    """Resolve an inbox input lexically, without following filesystem links."""
+    root_absolute = root.absolute()
     candidate = path if path.is_absolute() else Path.cwd() / path
     try:
-        relative = candidate.absolute().relative_to(root_abs)
+        relative = candidate.absolute().relative_to(root_absolute)
     except ValueError:
         raise MemoryWriteRequestError("inbox input is outside the configured root") from None
-    current = root_abs
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise MemoryWriteRequestError("inbox input must not traverse symlinks")
-    resolved = current.resolve(strict=True)
-    try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        raise MemoryWriteRequestError("inbox input escaped its checked-out root") from None
-    if not resolved.is_file():
-        raise MemoryWriteRequestError("inbox input is not a regular file")
-    flags = (
+    parts = relative.parts
+    if (
+        len(parts) not in {1, 2}
+        or any(part in {"", ".", ".."} for part in parts)
+        or (
+            len(parts) == 2
+            and parts[0] not in {"requests", "payloads"}
+        )
+    ):
+        raise MemoryWriteRequestError("inbox input path is outside the v1 file layout")
+    return parts
+
+
+def _directory_flags() -> int:
+    return (
         os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_DIRECTORY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
     )
+
+
+def _stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
+def _open_pinned_directory(root: Path) -> int:
+    """Open every root path component with O_NOFOLLOW and return its pinned FD."""
+    if (
+        os.open not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_dir_fd", set())
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        raise MemoryWriteRequestError(
+            "safe descriptor-relative inbox reads are unavailable on this platform"
+        )
+    absolute = root.absolute()
+    parts = absolute.parts
+    if not absolute.is_absolute() or not parts:
+        raise MemoryWriteRequestError("inbox root path is invalid")
+    flags = _directory_flags()
+    descriptor: int | None = None
     try:
-        descriptor = os.open(resolved, flags)
+        descriptor = os.open(absolute.anchor or os.path.sep, flags)
+        for part in parts[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            try:
+                opened = os.fstat(child)
+                named = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+                if (
+                    not stat.S_ISDIR(opened.st_mode)
+                    or not stat.S_ISDIR(named.st_mode)
+                    or stat.S_ISLNK(named.st_mode)
+                    or (opened.st_dev, opened.st_ino)
+                    != (named.st_dev, named.st_ino)
+                ):
+                    raise MemoryWriteRequestError(
+                        "inbox root path changed or contains a symlink"
+                    )
+            except Exception:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise MemoryWriteRequestError("inbox root is not a directory")
+        result = descriptor
+        descriptor = None
+        return result
+    except MemoryWriteRequestError:
+        raise
     except OSError:
-        raise MemoryWriteRequestError("inbox input could not be opened safely") from None
+        raise MemoryWriteRequestError(
+            "inbox root path changed or contains a symlink"
+        ) from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _verify_pinned_root(root: Path, root_descriptor: int) -> None:
+    """Fail if the lexical root path no longer names the directory held by the FD."""
     try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise MemoryWriteRequestError("inbox input is not a regular file")
+        opened = os.fstat(root_descriptor)
+        named_descriptor = _open_pinned_directory(root)
+        try:
+            named = os.fstat(named_descriptor)
+        finally:
+            os.close(named_descriptor)
+    except MemoryWriteRequestError:
+        raise MemoryWriteRequestError(
+            "inbox root changed while reading an inbox file"
+        ) from None
+    except OSError:
+        raise MemoryWriteRequestError(
+            "inbox root changed while reading an inbox file"
+        ) from None
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise MemoryWriteRequestError(
+            "inbox root changed while reading an inbox file"
+        )
+
+
+def _read_regular_file(
+    path: Path,
+    root: Path,
+    *,
+    max_bytes: int,
+    root_descriptor: int | None = None,
+) -> bytes:
+    """Read one bounded inbox file through pinned, no-follow directory descriptors."""
+    parts = _relative_inbox_parts(path, root)
+    owned_root = root_descriptor is None
+    if owned_root:
+        root_descriptor = _open_pinned_directory(root)
+    assert root_descriptor is not None
+    parent_descriptor = -1
+    file_descriptor = -1
+    parent_signature: tuple[int, int, int, int, int, int] | None = None
+    try:
+        _verify_pinned_root(root, root_descriptor)
+        root_signature = _stat_signature(os.fstat(root_descriptor))
+        parent_descriptor = os.dup(root_descriptor)
+        for directory_name in parts[:-1]:
+            child_descriptor = os.open(
+                directory_name,
+                _directory_flags(),
+                dir_fd=parent_descriptor,
+            )
+            try:
+                opened_directory = os.fstat(child_descriptor)
+                named_directory = os.stat(
+                    directory_name,
+                    dir_fd=parent_descriptor,
+                    follow_symlinks=False,
+                )
+                if (
+                    not stat.S_ISDIR(opened_directory.st_mode)
+                    or not stat.S_ISDIR(named_directory.st_mode)
+                    or stat.S_ISLNK(named_directory.st_mode)
+                    or (opened_directory.st_dev, opened_directory.st_ino)
+                    != (named_directory.st_dev, named_directory.st_ino)
+                ):
+                    raise MemoryWriteRequestError(
+                        "inbox input directory changed or is unsafe"
+                    )
+                parent_signature = _stat_signature(opened_directory)
+            except Exception:
+                os.close(child_descriptor)
+                raise
+            os.close(parent_descriptor)
+            parent_descriptor = child_descriptor
+
+        file_name = parts[-1]
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        file_descriptor = os.open(
+            file_name,
+            file_flags,
+            dir_fd=parent_descriptor,
+        )
+        before = os.fstat(file_descriptor)
+        named_before = os.stat(
+            file_name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or not stat.S_ISREG(named_before.st_mode)
+            or stat.S_ISLNK(named_before.st_mode)
+            or _stat_signature(before) != _stat_signature(named_before)
+        ):
+            raise MemoryWriteRequestError("inbox input is not a stable regular file")
         if before.st_size <= 0 or before.st_size > max_bytes:
             raise MemoryWriteRequestError("inbox input size is outside the configured limit")
 
@@ -140,7 +303,7 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
         total_bytes = 0
         while total_bytes <= max_bytes:
             requested = min(64 * 1024, max_bytes + 1 - total_bytes)
-            chunk = os.read(descriptor, requested)
+            chunk = os.read(file_descriptor, requested)
             if not chunk:
                 break
             chunks.append(chunk)
@@ -150,22 +313,55 @@ def _read_regular_file(path: Path, root: Path, *, max_bytes: int) -> bytes:
                     "inbox input size is outside the configured limit"
                 )
 
-        after = os.fstat(descriptor)
+        after = os.fstat(file_descriptor)
+        named_after = os.stat(
+            file_name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
         if (
             total_bytes <= 0
             or total_bytes != after.st_size
-            or before.st_dev != after.st_dev
-            or before.st_ino != after.st_ino
-            or before.st_size != after.st_size
-            or before.st_mtime_ns != after.st_mtime_ns
-            or before.st_ctime_ns != after.st_ctime_ns
+            or _stat_signature(after) != _stat_signature(before)
+            or _stat_signature(named_after) != _stat_signature(before)
         ):
             raise MemoryWriteRequestError("inbox input changed while it was being read")
+
+        if parent_signature is not None:
+            opened_parent_after = os.fstat(parent_descriptor)
+            named_parent_after = os.stat(
+                parts[0],
+                dir_fd=root_descriptor,
+                follow_symlinks=False,
+            )
+            if (
+                _stat_signature(opened_parent_after) != parent_signature
+                or _stat_signature(named_parent_after) != parent_signature
+                or not stat.S_ISDIR(named_parent_after.st_mode)
+                or stat.S_ISLNK(named_parent_after.st_mode)
+            ):
+                raise MemoryWriteRequestError(
+                    "inbox input directory changed while the file was being read"
+                )
+        if _stat_signature(os.fstat(root_descriptor)) != root_signature:
+            raise MemoryWriteRequestError("inbox root changed while the file was being read")
+        _verify_pinned_root(root, root_descriptor)
         return b"".join(chunks)
+    except MemoryWriteRequestError:
+        raise
     except OSError:
-        raise MemoryWriteRequestError("inbox input could not be read safely") from None
+        raise MemoryWriteRequestError(
+            "inbox input could not be opened or read safely"
+        ) from None
     finally:
-        os.close(descriptor)
+        if file_descriptor >= 0:
+            os.close(file_descriptor)
+        if parent_descriptor >= 0:
+            os.close(parent_descriptor)
+        if owned_root:
+            os.close(root_descriptor)
+
+
 
 
 def _schema() -> dict[str, Any]:
@@ -199,7 +395,12 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
     return value
 
 
-def _load_payload(payload_ref: Mapping[str, Any], inbox_root: Path) -> bytes:
+def _load_payload(
+    payload_ref: Mapping[str, Any],
+    inbox_root: Path,
+    *,
+    root_descriptor: int | None = None,
+) -> bytes:
     relative_path = payload_ref.get("path")
     if not isinstance(relative_path, str) or not _PAYLOAD_PATH_RE.fullmatch(relative_path):
         raise MemoryWriteRequestError("payload path is not content-addressed")
@@ -210,6 +411,7 @@ def _load_payload(payload_ref: Mapping[str, Any], inbox_root: Path) -> bytes:
         inbox_root / relative,
         inbox_root,
         max_bytes=MAX_PAYLOAD_BYTES,
+        root_descriptor=root_descriptor,
     )
     _scan_sensitive_bytes(payload)
     if len(payload) != payload_ref.get("byte_size"):
@@ -229,12 +431,47 @@ def process_write_request(
     store: MemoryStore,
     authenticated_actor: str,
 ) -> AppendResult:
-    """Validate one immutable inbox request and persist it through MemoryStore."""
-    root = Path(inbox_root)
-    file_path = Path(request_file)
+    """Validate one inbox request while pinning its root for request/payload reads."""
     if authenticated_actor != "yeatu":
         raise MemoryWriteRequestError("memory inbox writer accepts only the repository owner")
-    raw = _read_regular_file(file_path, root, max_bytes=MAX_REQUEST_BYTES)
+    root = Path(inbox_root)
+    root_descriptor = _open_pinned_directory(root)
+    try:
+        return _process_write_request_pinned(
+            request_file,
+            inbox_root=root,
+            root_descriptor=root_descriptor,
+            store=store,
+            authenticated_actor=authenticated_actor,
+        )
+    finally:
+        os.close(root_descriptor)
+
+
+def _process_write_request_pinned(
+    request_file: str | Path,
+    *,
+    inbox_root: Path,
+    root_descriptor: int,
+    store: MemoryStore,
+    authenticated_actor: str,
+) -> AppendResult:
+    root = inbox_root
+    file_path = Path(request_file)
+    relative_parts = _relative_inbox_parts(file_path, root)
+    relative_request = Path(*relative_parts)
+    if (
+        len(relative_parts) != 2
+        or relative_parts[0] != "requests"
+        or relative_request.suffix != ".json"
+    ):
+        raise MemoryWriteRequestError("request file must be requests/<request-id>.json")
+    raw = _read_regular_file(
+        file_path,
+        root,
+        max_bytes=MAX_REQUEST_BYTES,
+        root_descriptor=root_descriptor,
+    )
     request = _parse_json_object(raw, "write request")
     try:
         Draft202012Validator(
@@ -243,13 +480,6 @@ def process_write_request(
         ).validate(request)
     except (ValidationError, RecursionError):
         raise MemoryWriteRequestError("write request does not match the v1 contract") from None
-
-    try:
-        relative_request = file_path.resolve(strict=True).relative_to(root.resolve(strict=True))
-    except (OSError, ValueError):
-        raise MemoryWriteRequestError("request file is outside the inbox root") from None
-    if len(relative_request.parts) != 2 or relative_request.parts[0] != "requests" or relative_request.suffix != ".json":
-        raise MemoryWriteRequestError("request file must be requests/<request-id>.json")
 
     request_id = request["request_id"]
     if relative_request.stem != request_id or not _REQUEST_ID_RE.fullmatch(request_id):
@@ -269,7 +499,11 @@ def process_write_request(
     if record.get("created_at") != request["created_at"]:
         raise MemoryWriteRequestError("record and request timestamps must match exactly")
     payload_ref = request.get("payload_ref")
-    payload = _load_payload(payload_ref, root) if payload_ref is not None else None
+    payload = (
+        _load_payload(payload_ref, root, root_descriptor=root_descriptor)
+        if payload_ref is not None
+        else None
+    )
     record_kind = request["record_kind"]
     taxonomy_action = request.get("taxonomy_action")
 
