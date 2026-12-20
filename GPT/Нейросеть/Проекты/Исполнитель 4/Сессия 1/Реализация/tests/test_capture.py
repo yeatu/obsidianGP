@@ -1269,13 +1269,13 @@ def test_write_request_nested_record_is_bounded_before_canonical_materialization
         payload_bytes=payload,
         media_type="application/json",
     )
-    request["record"]["untrusted_large_value"] = "x" * (MAX_REQUEST_BYTES + 128)
+    request["record"]["untrusted_large_value"] = "x" * (capture_module.MAX_REQUEST_BYTES + 128)
 
     def unexpected_materialization(_value):
         raise AssertionError("oversized nested request must fail before canonical materialization")
 
     monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
-    with pytest.raises(CaptureError, match="configured JSON UTF-8 byte limit"):
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
         capture_module._snapshot_write_request(request)
 
 
