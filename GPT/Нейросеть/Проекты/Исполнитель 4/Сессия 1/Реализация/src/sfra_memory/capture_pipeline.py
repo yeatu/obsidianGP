@@ -375,6 +375,20 @@ def _load_capture_bundle(
                 parent_descriptors=parent_descriptors,
                 parent_signatures=parent_signatures,
             )
+            request = _parse_json_object(request_raw, "write request")
+            request_id = request.get("request_id")
+            payload_ref = request.get("payload_ref")
+            if (
+                type(request_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
+                or request_file != f"requests/{request_id}.json"
+                or not isinstance(payload_ref, Mapping)
+                or payload_file != payload_ref.get("path")
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths do not match request identity and payload reference"
+                )
+
             remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
             if remaining_payload_bytes <= 0:
                 raise CaptureError(
@@ -396,19 +410,6 @@ def _load_capture_bundle(
                     "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
                 ) from None
 
-            request = _parse_json_object(request_raw, "write request")
-            request_id = request.get("request_id")
-            payload_ref = request.get("payload_ref")
-            if (
-                type(request_id) is not str
-                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
-                or request_file != f"requests/{request_id}.json"
-                or not isinstance(payload_ref, Mapping)
-                or payload_file != payload_ref.get("path")
-            ):
-                raise CaptureError(
-                    "capture bundle manifest paths do not match request identity and payload reference"
-                )
             total_payload_bytes += len(payload)
             artifacts.append((request, payload))
 
