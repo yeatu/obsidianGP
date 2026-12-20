@@ -859,6 +859,20 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
         ]
 
 
+def test_public_index_type_checks_do_not_read_hostile_instance_class() -> None:
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                raise AssertionError("index validation must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    with pytest.raises(CatalogueIndexError, match="memory commit SHA is invalid"):
+        _normalize_commit_sha(HostileScalar())
+
+    with pytest.raises(CatalogueIndexError, match="catalogue entry must be a full"):
+        catalogue_index_node_path(HostileScalar())
+
+
 def test_pinned_reader_normalizes_hostile_commit_sha_before_port_callbacks() -> None:
     class HostileCommitSHA(str):
         def __len__(self):

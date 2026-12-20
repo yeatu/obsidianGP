@@ -64,13 +64,18 @@ class CatalogueIndexError(ValueError):
     """An index identity, ordering, size, or cursor invariant failed."""
 
 
+def _safe__safe_isinstance(value: Any, expected_type: type) -> bool:
+    """Check caller inputs without consulting a spoofed or hostile __class__."""
+    return issubclass(type(value), expected_type)
+
+
 def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
 def _normalize_commit_sha(value: object) -> str:
     """Detach a public commit SHA from caller-controlled str subclass hooks."""
-    if not isinstance(value, str) or str.__len__(value) != 40:
+    if not _safe_isinstance(value, str) or str.__len__(value) != 40:
         raise CatalogueIndexError("memory commit SHA is invalid")
     normalized = str.__str__(value)
     if type(normalized) is not str or GIT_SHA_RE.fullmatch(normalized) is None:
@@ -79,7 +84,7 @@ def _normalize_commit_sha(value: object) -> str:
 
 
 def _validate_ref(value: str) -> str:
-    if not isinstance(value, str) or str.__len__(value) != 71:
+    if not _safe_isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
     normalized = str.__str__(value)
     if not SHA256_REF_RE.fullmatch(normalized):
@@ -211,7 +216,7 @@ class PersistentBPlusTree:
 
     def _store_leaf(self, entries: Sequence[Any]) -> NodeRef:
         if self.kind == "membership":
-            normalized = [entry if isinstance(entry, str) else entry[0] for entry in entries]
+            normalized = [entry if _safe_isinstance(entry, str) else entry[0] for entry in entries]
         else:
             normalized = [[entry[0], entry[1]] for entry in entries]
         if normalized:
@@ -473,7 +478,7 @@ class PersistentBPlusTree:
             raise CatalogueIndexError(
                 f"referenced immutable index node is missing or corrupt at {requested_path or '<local index cache>'}"
             )
-        if not isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
+        if not _safe_isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
         raw = bytes.__bytes__(raw)
         if _digest(raw) != ref.sha256:
@@ -524,7 +529,7 @@ class PersistentBPlusTree:
             if has_height and node_height != 0:
                 raise CatalogueIndexError("index leaf authenticated height must be zero")
             entries = value["entries"]
-            if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
+            if not _safe_isinstance(entries, list) or len(entries) > self.leaf_capacity:
                 raise CatalogueIndexError("index leaf entry count is invalid")
             previous: int | str | None = None
             for entry in entries:
@@ -532,7 +537,7 @@ class PersistentBPlusTree:
                     key = entry
                     _validate_ref(key)
                 else:
-                    if not isinstance(entry, list) or len(entry) != 2:
+                    if not _safe_isinstance(entry, list) or len(entry) != 2:
                         raise CatalogueIndexError(f"{self.kind} leaf entry is malformed")
                     key, item_digest = entry
                     if self.kind == "ordered":
@@ -563,7 +568,7 @@ class PersistentBPlusTree:
             children_json = value["children"]
             minimum_children = 2 if is_root else (self.fanout + 1) // 2
             if (
-                not isinstance(children_json, list)
+                not _safe_isinstance(children_json, list)
                 or not minimum_children <= len(children_json) <= self.fanout
             ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
@@ -575,7 +580,7 @@ class PersistentBPlusTree:
                 expected_child_fields = {"count", "max", "min", "sha256"}
                 if has_height:
                     expected_child_fields.add("height")
-                if not isinstance(item, dict) or set(item) != expected_child_fields:
+                if not _safe_isinstance(item, dict) or set(item) != expected_child_fields:
                     raise CatalogueIndexError("index child descriptor is malformed")
                 child_sha = item["sha256"]
                 child_minimum = item["min"]
@@ -583,7 +588,7 @@ class PersistentBPlusTree:
                 child_count = item["count"]
                 child_height = item.get("height")
                 if (
-                    not isinstance(child_sha, str)
+                    not _safe_isinstance(child_sha, str)
                     or not SHA256_REF_RE.fullmatch(child_sha)
                     or type(child_count) is not int
                     or child_count < 1
@@ -609,8 +614,8 @@ class PersistentBPlusTree:
                         )
                 else:
                     if (
-                        not isinstance(child_minimum, str)
-                        or not isinstance(child_maximum, str)
+                        not _safe_isinstance(child_minimum, str)
+                        or not _safe_isinstance(child_maximum, str)
                         or not SHA256_REF_RE.fullmatch(child_minimum)
                         or not SHA256_REF_RE.fullmatch(child_maximum)
                         or child_minimum > child_maximum
@@ -662,7 +667,7 @@ class PersistentBPlusTree:
         if kind not in {"ordered", "membership", "mapping"}:
             raise CatalogueIndexError("index kind is invalid")
         if (
-            not isinstance(node_path_prefix, str)
+            not _safe_isinstance(node_path_prefix, str)
             or not node_path_prefix.startswith("memory/v1/")
             or not node_path_prefix.endswith("/")
             or ".." in node_path_prefix.split("/")
@@ -812,14 +817,14 @@ class PersistentBPlusTree:
                 raise CatalogueIndexError("ordered index append would create a sequence gap")
             value = _validate_ref(value)
         elif self.kind == "membership":
-            if not isinstance(key, str):
+            if not _safe_isinstance(key, str):
                 raise CatalogueIndexError("membership index keys must be strings")
             key = _validate_ref(key)
             value = _validate_ref(value)
             if key != value:
                 raise CatalogueIndexError("membership index key and value must be the same digest")
         else:
-            if not isinstance(key, str):
+            if not _safe_isinstance(key, str):
                 raise CatalogueIndexError("mapping index keys must be SHA-256 references")
             key = _validate_ref(key)
             value = _validate_ref(value)
@@ -1018,14 +1023,14 @@ class PersistentBPlusTree:
                 expected_sequence += 1
                 value = _validate_ref(value)
             elif kind == "membership":
-                if not isinstance(key, str):
+                if not _safe_isinstance(key, str):
                     raise CatalogueIndexError("membership index keys must be strings")
                 key = _validate_ref(key)
                 value = _validate_ref(value)
                 if key != value:
                     raise CatalogueIndexError("membership index key and value must be the same digest")
             else:
-                if not isinstance(key, str):
+                if not _safe_isinstance(key, str):
                     raise CatalogueIndexError("mapping index keys must be SHA-256 references")
                 key = _validate_ref(key)
                 value = _validate_ref(value)
@@ -1117,7 +1122,7 @@ class PersistentBPlusTree:
                         "index leaves are not at a uniform depth"
                     )
                 entries = node.get("entries")
-                if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
+                if not _safe_isinstance(entries, list) or len(entries) > self.leaf_capacity:
                     raise CatalogueIndexError("index leaf entry count is invalid")
                 previous: int | str | None = None
                 for item in entries:
@@ -1125,7 +1130,7 @@ class PersistentBPlusTree:
                         key = item
                         _validate_ref(key)
                     else:
-                        if not isinstance(item, list) or len(item) != 2:
+                        if not _safe_isinstance(item, list) or len(item) != 2:
                             raise CatalogueIndexError(f"{self.kind} index leaf entry is malformed")
                         key, value = item
                         if self.kind == "ordered":
@@ -1159,7 +1164,7 @@ class PersistentBPlusTree:
                 children_json = node.get("children")
                 minimum_children = 2 if is_root else (self.fanout + 1) // 2
                 if (
-                    not isinstance(children_json, list)
+                    not _safe_isinstance(children_json, list)
                     or not minimum_children <= len(children_json) <= self.fanout
                 ):
                     raise CatalogueIndexError("index internal fanout is invalid")
@@ -1169,7 +1174,7 @@ class PersistentBPlusTree:
                     expected_child_fields = {"count", "max", "min", "sha256"}
                     if "height" in node:
                         expected_child_fields.add("height")
-                    if not isinstance(item, dict) or set(item) != expected_child_fields:
+                    if not _safe_isinstance(item, dict) or set(item) != expected_child_fields:
                         raise CatalogueIndexError("index child descriptor is malformed")
                     child = NodeRef(
                         item.get("sha256"),
@@ -1179,7 +1184,7 @@ class PersistentBPlusTree:
                         item.get("height"),
                     )
                     if (
-                        not isinstance(child.sha256, str)
+                        not _safe_isinstance(child.sha256, str)
                         or not SHA256_REF_RE.fullmatch(child.sha256)
                         or type(child.count) is not int
                         or child.count < 1
@@ -1194,8 +1199,8 @@ class PersistentBPlusTree:
                         ):
                             raise CatalogueIndexError("ordered child range is invalid")
                     elif (
-                        not isinstance(child.minimum, str)
-                        or not isinstance(child.maximum, str)
+                        not _safe_isinstance(child.minimum, str)
+                        or not _safe_isinstance(child.maximum, str)
                         or not SHA256_REF_RE.fullmatch(child.minimum)
                         or not SHA256_REF_RE.fullmatch(child.maximum)
                         or child.minimum > child.maximum
@@ -1249,7 +1254,7 @@ class PersistentBPlusTree:
             raw = self.nodes.get(sha)
             if (
                 raw is None
-                or not isinstance(raw, bytes)
+                or not _safe_isinstance(raw, bytes)
                 or bytes.__len__(raw) > MAX_BLOB_BYTES
             ):
                 raise CatalogueIndexError("historical root references a missing or corrupt node")
@@ -1435,7 +1440,7 @@ def build_catalogue_indexes(
     fanout: int = 128,
 ) -> tuple[PersistentBPlusTree, PersistentBPlusTree, bytes]:
     """Build the append-order and uniqueness indexes for synthetic SHA refs."""
-    if not isinstance(digests, Sequence):
+    if not _safe_isinstance(digests, Sequence):
         raise CatalogueIndexError("digests must be a finite sequence")
     normalized_digests = [_validate_ref(item) for item in digests]
     if len(set(normalized_digests)) != len(normalized_digests):
@@ -1458,9 +1463,9 @@ def build_catalogue_indexes(
     index = CatalogueIndexPair(ordered, membership)
     return ordered, membership, index.root_descriptor()
 def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
-    if not isinstance(commit_sha, str) or str.__len__(commit_sha) != 40:
+    if not _safe_isinstance(commit_sha, str) or str.__len__(commit_sha) != 40:
         raise CatalogueIndexError("cursor commit SHA is invalid")
-    if not isinstance(root_sha, str) or str.__len__(root_sha) != 71:
+    if not _safe_isinstance(root_sha, str) or str.__len__(root_sha) != 71:
         raise CatalogueIndexError("cursor root SHA is invalid")
     # Check fixed lengths through builtin descriptors before copying any
     # caller-owned str subclass, then normalize before regex or JSON work.
@@ -1491,11 +1496,11 @@ def encode_cursor(commit_sha: str, root_sha: str, next_sequence: int) -> str:
         raise CatalogueIndexError("cursor token exceeds the configured length limit")
     return token
 def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: str) -> int:
-    if not isinstance(expected_commit_sha, str) or str.__len__(expected_commit_sha) != 40:
+    if not _safe_isinstance(expected_commit_sha, str) or str.__len__(expected_commit_sha) != 40:
         raise CatalogueIndexError("expected cursor commit SHA is invalid")
-    if not isinstance(expected_root_sha, str) or str.__len__(expected_root_sha) != 71:
+    if not _safe_isinstance(expected_root_sha, str) or str.__len__(expected_root_sha) != 71:
         raise CatalogueIndexError("expected cursor root SHA is invalid")
-    if not isinstance(token, str):
+    if not _safe_isinstance(token, str):
         raise CatalogueIndexError("cursor token is empty")
     token_length = str.__len__(token)
     if token_length == 0:
@@ -1532,7 +1537,7 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
 
     if (
         base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != token
-        or not isinstance(value, dict)
+        or not _safe_isinstance(value, dict)
         or canonical_value != raw
         or set(value) != {
             "format",
@@ -1552,7 +1557,7 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
         raise CatalogueIndexError("cursor does not belong to the exact memory commit and index root")
     return value["next_sequence"]
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    if not isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
+    if not _safe_isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
         raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
     raw = bytes.__bytes__(raw)
 
@@ -1573,7 +1578,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         raise CatalogueIndexError(
             f"{label} is not valid unambiguous UTF-8 JSON"
         ) from None
-    if not isinstance(value, dict):
+    if not _safe_isinstance(value, dict):
         raise CatalogueIndexError(f"{label} is not a canonical JSON object")
     try:
         canonical = canonical_json_bytes(value)
@@ -1602,7 +1607,7 @@ class PersistentCatalogueIndexReader:
 
     def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
-        if not isinstance(root_bytes, bytes):
+        if not _safe_isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
         root_size = bytes.__len__(root_bytes)
         if root_size == 0 or root_size > MAX_BLOB_BYTES:
@@ -1683,7 +1688,7 @@ class PersistentCatalogueIndexReader:
 
     @staticmethod
     def _parse_ref(value: Any, label: str) -> NodeRef:
-        if not isinstance(value, dict) or set(value) not in (
+        if not _safe_isinstance(value, dict) or set(value) not in (
             {"count", "max", "min", "sha256"},
             {"count", "height", "max", "min", "sha256"},
         ):
@@ -1696,7 +1701,7 @@ class PersistentCatalogueIndexReader:
             value.get("height"),
         )
         if (
-            not isinstance(ref.sha256, str)
+            not _safe_isinstance(ref.sha256, str)
             or not SHA256_REF_RE.fullmatch(ref.sha256)
             or type(ref.count) is not int
             or ref.count < 0
@@ -1754,7 +1759,7 @@ class PersistentCatalogueIndexReader:
                 path = legacy_path
                 if is_root:
                     self._node_path_sharded_by_kind[kind] = False
-        if not isinstance(raw, bytes):
+        if not _safe_isinstance(raw, bytes):
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
         raw_size = bytes.__len__(raw)
         if raw_size == 0 or raw_size > MAX_BLOB_BYTES:
@@ -1801,12 +1806,12 @@ class PersistentCatalogueIndexReader:
             if has_height and node_height != 0:
                 raise CatalogueIndexError("index leaf authenticated height must be zero")
             entries = node["entries"]
-            if not isinstance(entries, list) or len(entries) > self.leaf_capacity:
+            if not _safe_isinstance(entries, list) or len(entries) > self.leaf_capacity:
                 raise CatalogueIndexError("index leaf entry count is invalid")
             previous: int | str | None = None
             for item in entries:
                 if kind == "ordered":
-                    if not isinstance(item, list) or len(item) != 2:
+                    if not _safe_isinstance(item, list) or len(item) != 2:
                         raise CatalogueIndexError("ordered leaf entry is malformed")
                     key, value = item
                     if type(key) is not int or key < 0:
@@ -1843,7 +1848,7 @@ class PersistentCatalogueIndexReader:
             children = node["children"]
             minimum_children = 2 if is_root else (self.fanout + 1) // 2
             if (
-                not isinstance(children, list)
+                not _safe_isinstance(children, list)
                 or not minimum_children <= len(children) <= self.fanout
             ):
                 raise CatalogueIndexError("index internal node fanout is invalid")
@@ -1871,8 +1876,8 @@ class PersistentCatalogueIndexReader:
                     ):
                         raise CatalogueIndexError("ordered child range descriptor is invalid")
                 elif (
-                    not isinstance(child.minimum, str)
-                    or not isinstance(child.maximum, str)
+                    not _safe_isinstance(child.minimum, str)
+                    or not _safe_isinstance(child.maximum, str)
                     or not SHA256_REF_RE.fullmatch(child.minimum)
                     or not SHA256_REF_RE.fullmatch(child.maximum)
                     or child.minimum > child.maximum
@@ -1889,10 +1894,10 @@ class PersistentCatalogueIndexReader:
                     ):
                         raise CatalogueIndexError("ordered child ranges are invalid or non-contiguous")
                 elif (
-                    not isinstance(previous.minimum, str)
-                    or not isinstance(previous.maximum, str)
-                    or not isinstance(child.minimum, str)
-                    or not isinstance(child.maximum, str)
+                    not _safe_isinstance(previous.minimum, str)
+                    or not _safe_isinstance(previous.maximum, str)
+                    or not _safe_isinstance(child.minimum, str)
+                    or not _safe_isinstance(child.maximum, str)
                     or not SHA256_REF_RE.fullmatch(previous.minimum)
                     or not SHA256_REF_RE.fullmatch(previous.maximum)
                     or not SHA256_REF_RE.fullmatch(child.minimum)
