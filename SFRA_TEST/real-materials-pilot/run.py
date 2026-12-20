@@ -313,15 +313,14 @@ def load_node_identity_inventory(database_path):
         )
         for row in cursor:
             source_path, node_id, content_hash = row
+            try:
+                validate_canonical_source_path(source_path)
+            except PilotFailure:
+                raise PilotFailure(
+                    "full-corpus E1 identity inventory contains malformed values"
+                ) from None
             if (
-                not isinstance(source_path, str)
-                or not source_path
-                or source_path.startswith("/")
-                or re.match(r"^[A-Za-z]:", source_path) is not None
-                or "\x00" in source_path
-                or "\\" in source_path
-                or any(part in {"", ".", ".."} for part in source_path.split("/"))
-                or not isinstance(node_id, str)
+                not isinstance(node_id, str)
                 or re.fullmatch(r"node_[0-9a-f]{64}", node_id) is None
                 or not isinstance(content_hash, str)
                 or re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash) is None
