@@ -383,7 +383,7 @@ def _walk_tree(
         descriptor = canonical_json_bytes(ref.as_json())
         row = connection.execute(
             """
-            SELECT descriptor, state, subtree_height
+            SELECT descriptor, state, subtree_height, internal_child_count
             FROM reachable_nodes
             WHERE namespace = ? AND kind = ? AND digest = ?
             """,
@@ -470,6 +470,18 @@ def _walk_tree(
                 raise HistoricalIndexAuditError(
                     "historical B+ node descriptor height disagrees with its audited immutable node"
                 )
+            # A node first visited as a retained root may legally have only
+            # two children. If the same immutable node is later reused below
+            # another root, validate its intrinsic child arity in that
+            # non-root context before accepting the SQLite dedup hit.
+            if (
+                not is_root
+                and row[3] is not None
+                and row[3] < (tree.fanout + 1) // 2
+            ):
+                raise HistoricalIndexAuditError(
+                    "historical B+ internal node is underfull in retained child context"
+                )
             absolute_leaf_depth = depth + row[2]
             if absolute_leaf_depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
                 raise HistoricalIndexAuditError(
@@ -504,14 +516,26 @@ def _walk_tree(
             else expected_height
         )
 
+        internal_child_count = (
+            len(node["children"])
+            if node["leaf"] is False
+            else None
+        )
         connection.execute(
             """
             INSERT INTO reachable_nodes(
-                namespace, kind, digest, descriptor, state, subtree_height
+                namespace, kind, digest, descriptor, state,
+                subtree_height, internal_child_count
             )
-            VALUES (?, ?, ?, ?, 1, NULL)
+            VALUES (?, ?, ?, ?, 1, NULL, ?)
             """,
-            (namespace, tree.kind, ref.sha256, descriptor),
+            (
+                namespace,
+                tree.kind,
+                ref.sha256,
+                descriptor,
+                internal_child_count,
+            ),
         )
         newly_reachable += 1
         if newly_reachable > max_reachable_nodes:
@@ -1186,6 +1210,7 @@ def audit_historical_index_nodes(
                         descriptor BLOB NOT NULL,
                         state INTEGER NOT NULL,
                         subtree_height INTEGER,
+                        internal_child_count INTEGER,
                         PRIMARY KEY(namespace, kind, digest)
                     ) WITHOUT ROWID
                     """
