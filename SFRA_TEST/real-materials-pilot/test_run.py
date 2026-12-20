@@ -1671,6 +1671,12 @@ def test_structured_search_filter_projection_accepts_only_allowed_marker_nodes(
             ("- [ ] ",),
             "no canonical source path",
         ),
+        (
+            [{"source_path": "folder/\x7foutside.md", "raw_text": "- [ ] task"}],
+            (),
+            ("- [ ] ",),
+            "no canonical source path",
+        ),
     ],
 )
 def test_structured_search_filter_projection_rejects_false_positives(
