@@ -2980,3 +2980,53 @@ def test_gitdata_untrusted_commit_base_tree_budget_exhaustion_prevents_staging(m
     assert fake.calls[0][0] == "GET"
     assert fake.calls[0][1].endswith("/git/ref/heads/sfra-memory")
     assert not any(method == "POST" for method, *_rest in fake.calls)
+
+def test_gitdata_trusted_write_rejects_staging_readback_mismatch_before_publication(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=32)
+    original_reader = port.read_file_streaming_with_budget
+    readbacks = []
+
+    def corrupted_readback(commit_sha, path, *, tree_get_budget, request_budget=None):
+        observed = original_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        readbacks.append((commit_sha, path))
+        if path == "memory/v1/ledger/HEAD.json":
+            return observed + b" "
+        return observed
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", corrupted_readback)
+
+    with pytest.raises(
+        GitDataError,
+        match="trusted staging memory commit read-back verification failed",
+    ):
+        port.commit_files(
+            {
+                "memory/v1/ledger/HEAD.json": b'{"sequence":1}',
+                "memory/v1/objects/verified.json": b'{"verified":true}',
+            },
+            expected_head=original_head,
+            message="a read-back mismatch must not publish the trusted commit",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert readbacks
+    assert readbacks[0][0] != original_head
+    assert fake.branch_head == original_head
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+    assert any(
+        method == "DELETE" and "/git/refs/heads/" in route and "-staging-" in route
+        for method, route, *_ in fake.calls
+    )
