@@ -203,28 +203,60 @@ def make_subject(
     )
 
 
-def make_audit_evidence(subject: ExactCatalogueSubject):
+def make_audit_evidence(subject: ExactCatalogueSubject, *, port=None):
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
 
-    def commit_digest(label: str) -> str:
-        return content_digest(
-            subject.memory_commit_sha.encode("ascii") + b":" + label.encode("ascii")
-        )
+    if port is None:
+        def commit_digest(label: str) -> str:
+            return content_digest(
+                subject.memory_commit_sha.encode("ascii") + b":" + label.encode("ascii")
+            )
 
-    snapshot = AuditSnapshot(
-        repository="yeatu/obsidianGP",
-        memory_commit_sha=subject.memory_commit_sha,
-        event_head_sha256=commit_digest("event-head"),
-        event_root_sha256=commit_digest("event-root"),
-        catalogue_descriptor_sha256=subject.catalogue_current_sha256,
-        catalogue_family_root_sha256=dict(subject.family_root_sha256),
-        facet_assignment_lineage_head_sha256=commit_digest("lineage-head"),
-        facet_assignment_lineage_root_sha256={
+        event_head_sha256 = commit_digest("event-head")
+        event_root_sha256 = commit_digest("event-root")
+        lineage_head_sha256 = commit_digest("lineage-head")
+        lineage_root_sha256 = {
             "assignment_event_sequence": commit_digest("lineage-sequence"),
             "assignment_id": commit_digest("lineage-id"),
             "reviewed_successor": commit_digest("lineage-successor"),
             "cardinality_group": commit_digest("lineage-cardinality"),
-        },
+        }
+    else:
+        files = port.snapshots[subject.memory_commit_sha]
+        event_head_raw = files[EVENT_LEDGER_HEAD_PATH]
+        event_head = json.loads(event_head_raw.decode("utf-8"))
+        event_head_sha256 = content_digest(event_head_raw)
+        event_root_sha256 = event_head["root_sha256"]
+        lineage_head_raw = files.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        if lineage_head_raw is None:
+            lineage_head_sha256 = None
+            lineage_root_sha256 = {
+                "assignment_event_sequence": None,
+                "assignment_id": None,
+                "reviewed_successor": None,
+                "cardinality_group": None,
+            }
+        else:
+            lineage_head = json.loads(lineage_head_raw.decode("utf-8"))
+            lineage_root_raw = files[lineage_head["lineage_root_path"]]
+            lineage_root = json.loads(lineage_root_raw.decode("utf-8"))
+            lineage_head_sha256 = content_digest(lineage_head_raw)
+            lineage_root_sha256 = {
+                "assignment_event_sequence": lineage_root["assignment_event_sequence_root"]["sha256"],
+                "assignment_id": lineage_root["assignment_id_root"]["sha256"],
+                "reviewed_successor": lineage_root["reviewed_successor_root"]["sha256"],
+                "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
+            }
+
+    snapshot = AuditSnapshot(
+        repository="yeatu/obsidianGP",
+        memory_commit_sha=subject.memory_commit_sha,
+        event_head_sha256=event_head_sha256,
+        event_root_sha256=event_root_sha256,
+        catalogue_descriptor_sha256=subject.catalogue_current_sha256,
+        catalogue_family_root_sha256=dict(subject.family_root_sha256),
+        facet_assignment_lineage_head_sha256=lineage_head_sha256,
+        facet_assignment_lineage_root_sha256=lineage_root_sha256,
     )
     report = build_audit_report(
         profile,
@@ -562,8 +594,10 @@ def store_catalogue_subject(
 def make_bootstrap(
     subject: ExactCatalogueSubject,
     verifier: FakeAttestationVerifier,
+    *,
+    port=None,
 ):
-    profile, report, historical = make_audit_evidence(subject)
+    profile, report, historical = make_audit_evidence(subject, port=port)
     predicate = build_bootstrap_predicate(
         subject,
         expected_repository="yeatu/obsidianGP",
@@ -1532,6 +1566,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     parent_policy, parent_bundle, parent_attestation, _parent_predicate = make_bootstrap(
         parent_subject,
         verifier,
+        port=port,
     )
 
     child_root, changed = append_pair(
@@ -1565,7 +1600,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
     )
-    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
+    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
     successor_predicate = build_successor_predicate(
         parent_bundle,
         parent_subject,
@@ -1648,6 +1683,7 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
+        port=port,
     )
 
     child_root, _changed = append_pair(
@@ -1679,7 +1715,7 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
     child_head = json.loads(port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH])
     child_head["previous_event_sha256"] = digest_number(777777)
     port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
-    profile, report, historical = make_audit_evidence(child_subject)
+    profile, report, historical = make_audit_evidence(child_subject, port=port)
 
     with pytest.raises(
         CatalogueTrustError,
@@ -1718,6 +1754,7 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
+        port=port,
     )
 
     child_root, _changed = append_pair(
@@ -1765,7 +1802,7 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
             lineage_root_bytes=lineage_root_bytes,
         )
     )
-    profile, report, historical = make_audit_evidence(child_subject)
+    profile, report, historical = make_audit_evidence(child_subject, port=port)
 
     with pytest.raises(
         CatalogueTrustError,
@@ -1801,10 +1838,11 @@ def test_successor_refuses_parent_audit_as_child_evidence():
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
     store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
-    parent_profile, parent_report, parent_historical = make_audit_evidence(parent_subject)
+    parent_profile, parent_report, parent_historical = make_audit_evidence(parent_subject, port=port)
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
+        port=port,
     )
     child_root, _changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
@@ -1858,7 +1896,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
-    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
     )
@@ -1890,7 +1928,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         proof_sha256=digest_number(123456),
     )
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=5)
-    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
+    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
 
     # The successor API accepts raw, independently verifiable parent evidence
     # and has no proof parameter. A public dataclass instance must never act as
@@ -1937,6 +1975,7 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
+        port=port,
     )
     child_root, changed = append_pair(
         port,
@@ -1969,7 +2008,7 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         },
         event_record_bytes=child_event_bytes,
     )
-    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
+    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
 
     with pytest.raises(
         CatalogueTrustError,
@@ -2015,6 +2054,7 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
+        port=port,
     )
     child_root, changed = append_pair(
         port,
@@ -2045,7 +2085,7 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
     )
-    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
+    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
 
     with pytest.raises(
         CatalogueTrustError,
@@ -2084,7 +2124,7 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=16)
     store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
-    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier, port=port)
     child_root, changed = append_pair(
         port,
         parent_sha,
@@ -2116,7 +2156,7 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
     )
-    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
+    child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
     predicate = build_successor_predicate(
         parent_bundle,
         parent_subject,
