@@ -47,6 +47,10 @@ from sfra_memory.github_gitdata import BranchConflict
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
 )
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
@@ -1358,6 +1362,101 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
     # Legacy V2 roots keep their bounded compatibility path and do not call
     # the V3 exact-root audit attestation verifier.
     assert port.catalogue_root_attestation_reads == []
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("event_head", "candidate EventLedger HEAD does not match"),
+        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
+    ],
+)
+def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
+    mutation,
+    expected_error,
+):
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    def mutate(files):
+        event_head = json.loads(files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+        if mutation == "event_head":
+            files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+                **event_head,
+                "event_count": 1,
+                "sequence": 1,
+            })
+        else:
+            files[event_head["root_path"]] = b"corrupt-after-attestation"
+
+    port.after_catalogue_attestation = mutate
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=f"session-v3-attested-event-ledger-mutation-{mutation}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_reads():
+    port = make_v2_fake_port()
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=original_head,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+    snapshot[lineage_root_path] = lineage_root_bytes
+    for tree in (
+        lineage.assignment_sequences,
+        lineage.assignment_ids,
+        lineage.reviewed_successors,
+        lineage.cardinality_groups,
+    ):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=lineage_root_bytes,
+    )
+
+    def mutate(files):
+        files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = b"changed-after-attestation"
+
+    port.after_catalogue_attestation = mutate
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate Lineage HEAD does not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-attested-lineage-head-mutation",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
 
 
 def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
