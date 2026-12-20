@@ -8,6 +8,8 @@ from pathlib import PurePosixPath
 from typing import Any, Iterable
 
 HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+MAX_SOURCE_PATH_CHARS = 4_096
+MAX_SOURCE_PATH_UTF8_BYTES = 4_096
 
 
 class ImportValidationError(ValueError):
@@ -20,15 +22,34 @@ def calculate_content_hash(raw_text: str) -> str:
 
 
 def validate_source_path(value: Any) -> str:
-    if not isinstance(value, str) or not value:
+    if not issubclass(type(value), str):
         raise ImportValidationError("source_path must be a non-empty string")
+    # Inspect the underlying string before copying a subclass or calling any
+    # overridable methods. Bound character count first so UTF-8 validation
+    # allocates at most four times the configured path limit.
+    source_chars = str.__len__(value)
+    if source_chars == 0:
+        raise ImportValidationError("source_path must be a non-empty string")
+    if source_chars > MAX_SOURCE_PATH_CHARS:
+        raise ImportValidationError("source_path exceeds the configured length limit")
+    value = str.__str__(value)
+    if type(value) is not str:
+        raise ImportValidationError("source_path could not be normalized safely")
+    try:
+        source_bytes = value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ImportValidationError("source_path must be valid UTF-8") from None
+    if len(source_bytes) > MAX_SOURCE_PATH_UTF8_BYTES:
+        raise ImportValidationError("source_path exceeds the configured length limit")
     if value != value.strip():
         raise ImportValidationError("source_path must not have leading or trailing whitespace")
-    if value[:2].endswith(":"):
+    if len(value) >= 2 and value[1] == ":" and (
+        "A" <= value[0] <= "Z" or "a" <= value[0] <= "z"
+    ):
         raise ImportValidationError("source_path must not use a drive-letter prefix")
     if "\\" in value:
         raise ImportValidationError("source_path must use POSIX '/' separators")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in value):
         raise ImportValidationError("source_path must not contain control characters")
     path = PurePosixPath(value)
     if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts) or path.as_posix() != value:
