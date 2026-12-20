@@ -142,3 +142,68 @@ def test_audit_catalogue_bootstrap_cli_rejects_symlink_output_directory_before_a
     ]) == 1
     assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED"
     assert list(target.iterdir()) == []
+
+
+def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_before_evidence_writes(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import os
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-read-token")
+    output_dir = tmp_path / "bootstrap-evidence"
+    moved_dir = tmp_path / "bootstrap-evidence-moved"
+    target = tmp_path / "attacker-target"
+    target.mkdir()
+
+    class FakePort:
+        def __init__(self, repository, token):
+            pass
+
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+    monkeypatch.setattr(
+        "sfra_memory.catalogue_trust_audit.build_exact_catalogue_bootstrap_audit_evidence",
+        lambda *_args, **_kwargs: _evidence(),
+    )
+
+    original_open = os.open
+    swapped = False
+
+    def swap_output_after_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        descriptor = original_open(
+            path,
+            flags,
+            mode,
+            **({"dir_fd": dir_fd} if dir_fd is not None else {}),
+        )
+        if (
+            not swapped
+            and dir_fd is not None
+            and os.fspath(path) == output_dir.name
+            and flags & getattr(os, "O_DIRECTORY", 0)
+        ):
+            os.rename(output_dir, moved_dir)
+            os.symlink(target, output_dir, target_is_directory=True)
+            swapped = True
+        return descriptor
+
+    monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+
+    assert cli.main([
+        "audit-catalogue-bootstrap",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", COMMIT_SHA,
+        "--evidence-dir", str(output_dir),
+    ]) == 1
+
+    assert swapped is True
+    assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED"
+    assert output_dir.is_symlink()
+    assert list(target.iterdir()) == []
+    assert moved_dir.is_dir()
+    assert list(moved_dir.iterdir()) == []
+
+    output_dir.unlink()
+    moved_dir.rmdir()
