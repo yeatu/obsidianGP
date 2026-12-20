@@ -2268,4 +2268,35 @@ def test_generic_bplus_tree_defaults_to_legacy_v2_node_format() -> None:
     assert "height" not in root_node
     assert all("height" not in child for child in root_node["children"])
 
+def test_catalogue_strict_json_normalizes_decoder_recursion() -> None:
+    import sfra_memory.catalogue_index as catalogue_index
 
+    # Keep the hostile input well below the blob-size limit while exceeding
+    # Python's JSON decoder recursion budget.
+    raw = b'{"nested":' * 20_000 + b'null' + b'}' * 20_000
+    with pytest.raises(
+        CatalogueIndexError,
+        match="not valid unambiguous UTF-8 JSON",
+    ):
+        catalogue_index._strict_json_object(raw, "catalogue index node")
+
+
+def test_catalogue_strict_json_normalizes_canonicalization_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    def unexpected_recursion(_value: object) -> bytes:
+        raise RecursionError("synthetic canonicalizer recursion")
+
+    monkeypatch.setattr(catalogue_index, "canonical_json_bytes", unexpected_recursion)
+    with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
+        catalogue_index._strict_json_object(b"{}", "catalogue index root")
+
+
+def test_catalogue_strict_json_normalizes_non_nfc_unicode() -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    raw = '{"format":"é"}'.encode("utf-8")
+    with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
+        catalogue_index._strict_json_object(raw, "catalogue index root")
