@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -52,6 +53,9 @@ PREDICATE_TYPE = "https://yeatu.github.io/sfra/attestations/catalogue-root/v1"
 PREDICATE_FORMAT = "sfra.catalogue-root-trust.v1"
 AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v3"
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
+MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
+MAX_VERIFICATION_RESULTS = 30
+ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
@@ -87,28 +91,158 @@ def _require_git_sha(value: object, label: str) -> str:
     return value
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _strict_json_value(raw: str, label: str) -> Any:
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        raise CatalogueTrustError(
+            f"{label} is malformed or contains duplicate keys"
+        ) from None
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if type(raw) is not bytes or not raw or len(raw) > MAX_ATTESTATION_BYTES:
         raise CatalogueTrustError(f"{label} is empty or outside its byte limit")
 
-    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate key")
-            result[key] = value
-        return result
-
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
-            object_pairs_hook=reject_duplicates,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
         )
         if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
             raise ValueError("non-canonical object")
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
         raise CatalogueTrustError(f"{label} is not canonical, unique-key UTF-8 JSON") from None
     return value
+
+
+def _run_bounded_attestation_verifier(
+    command: list[str],
+    *,
+    popen_factory: Any,
+) -> tuple[int, str]:
+    """Run gh while retaining at most the configured stdout bytes in memory."""
+    try:
+        process = popen_factory(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
+
+    stream = getattr(process, "stdout", None)
+    if stream is None:
+        try:
+            process.kill()
+            process.wait()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier stdout pipe is unavailable")
+
+    output = bytearray()
+    output_exceeded = threading.Event()
+    read_errors: list[BaseException] = []
+
+    def drain_stdout() -> None:
+        try:
+            while True:
+                remaining_with_probe = MAX_VERIFICATION_OUTPUT_BYTES + 1 - len(output)
+                if remaining_with_probe <= 0:
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                chunk = stream.read(min(64 * 1024, remaining_with_probe))
+                if not chunk:
+                    return
+                if type(chunk) is not bytes:
+                    raise TypeError("verifier stdout pipe did not return bytes")
+                if len(chunk) > MAX_VERIFICATION_OUTPUT_BYTES - len(output):
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                output.extend(chunk)
+        except Exception as exc:
+            read_errors.append(exc)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    reader = threading.Thread(
+        target=drain_stdout,
+        name="sfra-attestation-stdout",
+        daemon=True,
+    )
+    reader.start()
+    try:
+        returncode = process.wait(timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        reader.join()
+        try:
+            stream.close()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier timed out") from None
+    except OSError:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        reader.join()
+        try:
+            stream.close()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier execution failed") from None
+
+    reader.join()
+    try:
+        stream.close()
+    except Exception:
+        pass
+    if output_exceeded.is_set():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier output exceeds its streaming byte limit"
+        )
+    if read_errors:
+        raise CatalogueTrustError("GitHub attestation verifier stdout could not be read safely")
+    try:
+        stdout = bytes(output).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError("GitHub attestation verifier output is not valid UTF-8") from None
+    return returncode, stdout
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,8 +409,8 @@ class GhAttestationVerifier:
     because predicate contents are user-controlled metadata.
     """
 
-    def __init__(self, *, runner=subprocess.run) -> None:
-        self._runner = runner
+    def __init__(self, *, popen_factory=subprocess.Popen) -> None:
+        self._popen_factory = popen_factory
 
     def verify(
         self,
@@ -314,23 +448,17 @@ class GhAttestationVerifier:
                 "--format",
                 "json",
             ]
-            try:
-                completed = self._runner(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            except OSError:
-                raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
-            if getattr(completed, "returncode", 1) != 0:
+            returncode, stdout = _run_bounded_attestation_verifier(
+                command,
+                popen_factory=self._popen_factory,
+            )
+            if returncode != 0:
                 raise CatalogueTrustError("GitHub attestation signature or signer verification failed")
-            try:
-                results = json.loads(completed.stdout)
-            except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                raise CatalogueTrustError("GitHub attestation verifier returned invalid JSON") from None
-            if type(results) is not list:
-                raise CatalogueTrustError("GitHub attestation verifier returned an unexpected shape")
+            results = _strict_json_value(stdout, "GitHub attestation verifier output")
+            if type(results) is not list or len(results) > MAX_VERIFICATION_RESULTS:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier returned an unexpected or oversized result list"
+                )
 
             matches: list[VerifiedArtifactAttestation] = []
             for item in results:
