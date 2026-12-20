@@ -674,7 +674,7 @@ def _load_capture_bundle(
             if (
                 type(request_file) is not str
                 or re.fullmatch(
-                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.json",
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
                     request_file,
                 ) is None
                 or type(payload_file) is not str
