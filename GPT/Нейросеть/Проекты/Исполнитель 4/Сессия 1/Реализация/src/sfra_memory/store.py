@@ -2978,71 +2978,71 @@ class MemoryStore:
             except CatalogueIndexError:
                 raise MemoryStoreError("v2 catalogue index failed lazy path-copy validation") from None
 
-                if index_pair.ordered._height_metadata_enabled:
-                    verify_commit = getattr(
-                        self.port,
-                        "verify_trusted_memory_commit",
-                        None,
+            if index_pair.ordered._height_metadata_enabled:
+                verify_commit = getattr(
+                    self.port,
+                    "verify_trusted_memory_commit",
+                    None,
+                )
+                if not callable(verify_commit):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires verified memory-writer commit provenance"
                     )
-                    if not callable(verify_commit):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires verified memory-writer commit provenance"
-                        )
-                    try:
-                        trusted_parent = verify_commit(
-                            head,
-                            request_budget=index_api_get_budget,
-                        )
-                    except Exception:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not verify the exact parent commit provenance"
-                        ) from None
-                    if trusted_parent is not True:
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a verified single-parent GitHub Actions commit"
-                        )
+                try:
+                    trusted_parent = verify_commit(
+                        head,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not verify the exact parent commit provenance"
+                    ) from None
+                if trusted_parent is not True:
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                    )
 
-                    # Writer provenance authenticates who created the parent
-                    # commit; it does not prove that the exact immutable V3
-                    # catalogue graph passed the full Historical Index Auditor.
-                    # Bind the audit statement to this exact commit, canonical
-                    # current.json bytes, every family root and one fixed profile.
-                    try:
-                        repository = getattr(self.port, "repository", None)
-                        audit_subject = build_catalogue_audit_subject(
-                            repository,
-                            head,
-                            catalogue_raw,
-                        )
-                    except CatalogueAuditAttestationError:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not construct an exact-root audit subject"
-                        ) from None
-                    verify_audit_attestation = getattr(
-                        self.port,
-                        "verify_catalogue_root_audit_attestation",
-                        None,
+                # Writer provenance authenticates who created the parent
+                # commit; it does not prove that the exact immutable V3
+                # catalogue graph passed the full Historical Index Auditor.
+                # Bind the audit statement to this exact commit, canonical
+                # current.json bytes, every family root and one fixed profile.
+                try:
+                    repository = getattr(self.port, "repository", None)
+                    audit_subject = build_catalogue_audit_subject(
+                        repository,
+                        head,
+                        catalogue_raw,
                     )
-                    if not callable(verify_audit_attestation):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a verified exact-root Historical Index Auditor attestation"
-                        )
-                    try:
-                        audit_attestation = verify_audit_attestation(
-                            audit_subject.canonical_bytes,
-                            request_budget=index_api_get_budget,
-                        )
-                    except Exception:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not verify the exact-root Historical Index Auditor attestation"
-                        ) from None
-                    if not validate_verified_catalogue_audit_attestation(
-                        audit_subject,
-                        audit_attestation,
-                    ):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
-                        )
+                except CatalogueAuditAttestationError:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not construct an exact-root audit subject"
+                    ) from None
+                verify_audit_attestation = getattr(
+                    self.port,
+                    "verify_catalogue_root_audit_attestation",
+                    None,
+                )
+                if not callable(verify_audit_attestation):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a verified exact-root Historical Index Auditor attestation"
+                    )
+                try:
+                    audit_attestation = verify_audit_attestation(
+                        audit_subject.canonical_bytes,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not verify the exact-root Historical Index Auditor attestation"
+                    ) from None
+                if not validate_verified_catalogue_audit_attestation(
+                    audit_subject,
+                    audit_attestation,
+                ):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
+                    )
 
             event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
             if event_ledger_head_raw is None:
