@@ -2035,10 +2035,25 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         event_record_bytes=child_event_bytes,
     )
 
+    # Forge a non-empty lineage sidecar that references the interaction
+    # event. The sidecar itself is structurally valid and anchored to the exact
+    # EventLedger root, but no facet-assignment event authorizes that entry.
     lineage = FacetAssignmentLineageIndex.create_empty(
         leaf_capacity=2,
         fanout=3,
+        commit_sha=child_sha,
     )
+    lineage.append_assignment_event(
+        sequence=1,
+        event_sha256=child_event_head["event_sha256"],
+        assignment_sha256=content_digest(b"synthetic assignment bytes"),
+        assignment_id=content_digest(b"synthetic assignment id"),
+    )
+    for node_digest, node_bytes in lineage.created_nodes.items():
+        port.snapshots[child_sha][facet_assignment_lineage_node_path(node_digest)] = (
+            node_bytes
+        )
+    port.snapshots[child_sha].update(lineage.reference_blobs)
     lineage_root_bytes = lineage.root_descriptor()
     lineage_root_sha = content_digest(lineage_root_bytes)
     child_event_head_raw = json.loads(
