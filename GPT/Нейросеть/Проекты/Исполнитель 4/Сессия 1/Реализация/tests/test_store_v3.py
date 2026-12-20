@@ -47,9 +47,29 @@ def _candidate_port(port=None):
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
 
-    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
-        # The candidate V3 Auditor requires immutable file-entry enumeration.
-        # This fake represents each entry at the requested exact snapshot.
+    candidate.namespace_inventory_calls = []
+    candidate.namespace_inventory_gets_per_namespace = 1
+
+    def iter_file_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        # The synthetic inventory models each requested prefix as one bounded
+        # Tree GET. All eight bootstrap namespaces must receive the same pair.
+        if (tree_get_budget is None) != (request_budget is None):
+            raise AssertionError("namespace inventory requires both GET budgets")
+        if tree_get_budget is not None:
+            if tree_get_budget.parent is not request_budget:
+                raise AssertionError("namespace inventory budgets are not linked")
+        candidate.namespace_inventory_calls.append(
+            (commit_sha, prefix, tree_get_budget, request_budget)
+        )
+        if tree_get_budget is not None:
+            for _ in range(candidate.namespace_inventory_gets_per_namespace):
+                tree_get_budget.consume()
         for path in candidate.iter_paths(commit_sha, prefix):
             raw = candidate.read_file(commit_sha, path)
             if raw is None:
@@ -2428,6 +2448,19 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
     assert writer.payload_chunk_count == 0
     assert writer.root_sha256 is None
 
+    assert len(port.namespace_inventory_calls) == 8
+    inventory_calls = port.namespace_inventory_calls
+    assert {call[0] for call in inventory_calls} == {HEAD_1}
+    tree_budgets = {id(call[2]) for call in inventory_calls}
+    api_budgets = {id(call[3]) for call in inventory_calls}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = inventory_calls[0][2]
+    api_budget = inventory_calls[0][3]
+    assert tree_budget.parent is api_budget
+    assert tree_budget.used == 8
+    assert api_budget.used == 8
+
 
 @pytest.mark.parametrize(
     "orphan_namespace",
@@ -2515,3 +2548,25 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
         match="candidate EventLedger v2 indexes are not completely empty",
     ):
         _load_v3_writer(store, HEAD_1, catalogue)
+
+
+def test_v3_writer_empty_ledger_namespace_inventory_fails_closed_on_shared_budget_exhaustion():
+    port = _candidate_port()
+    port.namespace_inventory_gets_per_namespace = 129
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="namespace inventory is invalid or exceeded its shared GET budget",
+    ):
+        _load_v3_writer(store, HEAD_1, catalogue)
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
+    assert len(port.namespace_inventory_calls) == 1
+    _commit_sha, _prefix, tree_budget, api_budget = port.namespace_inventory_calls[0]
+    assert tree_budget.used == 128
+    assert api_budget.used == 128
