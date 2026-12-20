@@ -934,3 +934,67 @@ def test_write_request_rejects_payload_directory_symlink_swap_before_open(
     assert store.calls == []
     assert (outside / payload_file.name).read_bytes() == payload
 
+
+
+
+def test_write_request_rejects_payload_directory_change_after_request_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.write_request as write_request_module
+
+    entries = [{"entry_id": "turn-1", "content": "synthetic payload"}]
+    payload = json.dumps(entries, separators=(",", ":")).encode()
+    digest = content_digest(payload)
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "pinned-payload-after-request",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+        "payload_ref": {
+            "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+            "sha256": digest,
+            "byte_size": len(payload),
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+        },
+    }
+    root, request_path = make_request(tmp_path, request)
+    payloads = root / "payloads"
+    payloads.mkdir()
+    (payloads / f"{digest.split(':', 1)[1]}.bin").write_bytes(payload)
+    original_reader = write_request_module._read_regular_file
+    mutated = False
+
+    def mutate_payload_directory_after_request(path, root, **kwargs):
+        nonlocal mutated
+        result = original_reader(path, root, **kwargs)
+        if path.name == request_path.name and not mutated:
+            (payloads / "unexpected-after-request.bin").write_bytes(b"synthetic mutation")
+            mutated = True
+        return result
+
+    monkeypatch.setattr(
+        write_request_module,
+        "_read_regular_file",
+        mutate_payload_directory_after_request,
+    )
+    store = FakeStore()
+
+    with pytest.raises(MemoryWriteRequestError, match="inbox subdirectory changed during the operation|pinned inbox input directory changed"):
+        process_write_request(
+            request_path,
+            inbox_root=root,
+            store=store,
+            authenticated_actor="yeatu",
+        )
+
+    assert mutated is True
+    assert store.calls == []
