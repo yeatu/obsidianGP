@@ -255,6 +255,8 @@ def make_audit_evidence(subject: ExactCatalogueSubject, *, port=None):
                 "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
             }
 
+    lineage_descriptor_count = 4 if lineage_head_sha256 is not None else 0
+    lineage_node_count = 4 if lineage_head_sha256 is not None else 0
     snapshot = AuditSnapshot(
         repository="yeatu/obsidianGP",
         memory_commit_sha=subject.memory_commit_sha,
@@ -270,21 +272,24 @@ def make_audit_evidence(subject: ExactCatalogueSubject, *, port=None):
         snapshot,
         completed_phases=profile.required_phases,
     )
+    namespace_counts = [
+        ("catalogue", 19),
+        ("event_ledger", 4),
+    ]
+    if lineage_head_sha256 is not None:
+        namespace_counts.append(("facet_lineage", lineage_node_count))
+    total_nodes = 23 + lineage_node_count
     historical = HistoricalIndexAuditResult(
         commit_sha=subject.memory_commit_sha,
-        root_descriptor_count=10,
+        root_descriptor_count=6 + lineage_descriptor_count,
         catalogue_root_descriptor_count=4,
         event_ledger_root_descriptor_count=2,
-        facet_lineage_root_descriptor_count=4,
-        node_file_count=27,
-        reachable_node_count=27,
+        facet_lineage_root_descriptor_count=lineage_descriptor_count,
+        node_file_count=total_nodes,
+        reachable_node_count=total_nodes,
         orphan_node_count=0,
         node_total_bytes=8192,
-        namespace_node_counts=(
-            ("catalogue", 19),
-            ("event_ledger", 4),
-            ("facet_lineage", 4),
-        ),
+        namespace_node_counts=tuple(namespace_counts),
         tree_get_attempts=19,
         api_get_attempts=31,
     )
