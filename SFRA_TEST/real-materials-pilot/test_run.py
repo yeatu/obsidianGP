@@ -901,6 +901,10 @@ def test_scan_node_id_collisions_caps_nodes_in_one_document_before_identity_maps
         ("unsafe-source-path", "contains malformed values"),
         ("drive-prefixed-source-path", "contains malformed values"),
         ("nul-source-path", "contains malformed values"),
+        ("c1-source-path", "contains malformed values"),
+        ("del-source-path", "contains malformed values"),
+        ("trimmed-source-path", "contains malformed values"),
+        ("overlong-source-path", "contains malformed values"),
         ("orphan-document", "contains unlinked or missing rows"),
     ],
 )
@@ -971,6 +975,10 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
             "unsafe-source-path": "../outside.md",
             "drive-prefixed-source-path": "C:/outside.md",
             "nul-source-path": "inside\x00.md",
+            "c1-source-path": "inside" + chr(0x85) + ".md",
+            "del-source-path": "inside" + chr(0x7F) + ".md",
+            "trimmed-source-path": " inside.md",
+            "overlong-source-path": "x" * 4097,
         }.get(mutation, "inside.md")
         document_pk = 999 if mutation == "orphan-document" else 1
         connection.execute(
