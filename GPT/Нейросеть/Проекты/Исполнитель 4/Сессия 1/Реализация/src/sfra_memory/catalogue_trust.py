@@ -416,11 +416,13 @@ def _historical_audit_payload(result: Any) -> dict[str, Any]:
         + values["event_ledger_root_descriptor_count"]
         + values["facet_lineage_root_descriptor_count"]
         or values["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or values["root_descriptor_count"] > 1_000_000
         or values["node_total_bytes"] > 16 * 1024 * 1024 * 1024
         or values["node_file_count"] > 5_000_000
         or values["reachable_node_count"] > 10_000_000
         or values["tree_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
         or values["api_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_API_GETS
+        or values["api_get_attempts"] < values["tree_get_attempts"]
     ):
         raise CatalogueTrustError(
             "historical index audit result counters exceed their consistency or resource bounds"
