@@ -1825,10 +1825,30 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("tree-diff prefix is outside the safe memory/v1 namespace")
-        if tree_get_budget is not None and not _safe_isinstance(tree_get_budget, GitTreeRequestBudget):
-            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
-        if request_budget is not None and not _safe_isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if request_budget is not None:
+            if tree_get_budget is None:
+                raise ValueError(
+                    "request_budget requires tree_get_budget for commit tree diff traversal"
+                )
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and ancestor is not request_budget:
+                ancestor = ancestor.parent
+            if ancestor is None:
+                raise ValueError(
+                    "tree and GitHub GET budgets must share the same parent chain"
+                )
+        elif tree_get_budget is not None:
+            ancestor = tree_get_budget.parent
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
+                ancestor = ancestor.parent
+            if ancestor is not None:
+                raise ValueError(
+                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+                )
         if type(max_compared_trees) is not int or not 1 <= max_compared_trees <= MAX_COMMIT_TREE_DIFF_TREES:
             raise ValueError("tree-diff comparison count is outside its configured bound")
         if type(max_changed_paths) is not int or not 1 <= max_changed_paths <= MAX_COMMIT_TREE_DIFF_PATHS:
