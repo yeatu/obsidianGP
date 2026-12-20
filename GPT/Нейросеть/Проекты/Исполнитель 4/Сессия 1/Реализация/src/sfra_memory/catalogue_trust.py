@@ -904,6 +904,28 @@ def _validate_predicate(
     ):
         raise CatalogueTrustError("attestation predicate is incomplete or reports orphan nodes")
 
+    from .historical_index_audit import (
+        MAX_HISTORICAL_INDEX_AUDIT_API_GETS,
+        MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
+    )
+
+    if (
+        counts["root_descriptor_count"]
+        != counts["catalogue_root_descriptor_count"]
+        + counts["event_ledger_root_descriptor_count"]
+        + counts["facet_lineage_root_descriptor_count"]
+        or counts["root_descriptor_count"] > 1_000_000
+        or counts["node_total_bytes"] > 16 * 1024 * 1024 * 1024
+        or counts["node_file_count"] > 5_000_000
+        or counts["reachable_node_count"] > 10_000_000
+        or counts["tree_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
+        or counts["api_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_API_GETS
+        or counts["api_get_attempts"] < counts["tree_get_attempts"]
+    ):
+        raise CatalogueTrustError(
+            "attestation predicate historical-index counters exceed their consistency or resource bounds"
+        )
+
     if kind == "path_copy":
         _require_git_sha(predicate.get("parent_memory_commit_sha"), "parent memory commit")
         _require_sha256(
