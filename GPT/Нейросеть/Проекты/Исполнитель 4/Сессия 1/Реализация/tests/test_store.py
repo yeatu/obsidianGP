@@ -3801,41 +3801,6 @@ def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_re
     assert port.trusted_commit_publications == 0
 
 
-def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
-    mutation,
-    expected_error,
-):
-    port = make_v2_fake_port()
-    original_head = port.head
-
-    def mutate(files):
-        event_head = json.loads(files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
-        if mutation == "event_head":
-            files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
-                **event_head,
-                "event_count": 1,
-                "sequence": 1,
-            })
-        else:
-            files[event_head["root_path"]] = b"corrupt-after-attestation"
-
-    port.after_catalogue_attestation = mutate
-    with pytest.raises(MemoryStoreError, match=expected_error):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id=f"session-v3-attested-event-ledger-mutation-{mutation}",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert port.index_node_reads == []
-    assert port.trusted_commit_publications == 0
-
 
 def test_v3_store_rejects_valid_but_wrong_attested_event_ledger_root_digest() -> None:
     port = make_v2_fake_port()
