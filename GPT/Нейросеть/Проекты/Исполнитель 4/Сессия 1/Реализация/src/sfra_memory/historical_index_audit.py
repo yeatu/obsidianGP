@@ -1157,12 +1157,12 @@ def audit_historical_index_nodes(
         )
     else:
         if (
-            not isinstance(shared_api_get_budget, GitHubGetRequestBudget)
-            or not isinstance(shared_tree_get_budget, GitTreeRequestBudget)
+            type(shared_api_get_budget) is not GitHubGetRequestBudget
+            or type(shared_tree_get_budget) is not GitTreeRequestBudget
             or shared_tree_get_budget.parent is not shared_api_get_budget
         ):
             raise HistoricalIndexAuditError(
-                "shared historical audit budgets are not a matching API/Tree pair"
+                "shared historical audit budgets are not an exact matching API/Tree pair"
             )
         if (
             max_api_gets > shared_api_get_budget.limit - shared_api_get_budget.used
