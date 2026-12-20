@@ -893,3 +893,27 @@ def test_lineage_public_read_rejects_replaced_tree_object() -> None:
         match=r"exact built-in B\+ tree instances",
     ):
         index.root_descriptor()
+
+
+def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    for tree in (
+        opened.assignment_sequences,
+        opened.assignment_ids,
+        opened.reviewed_successors,
+        opened.cardinality_groups,
+    ):
+        tree._read_port = None
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        opened.root_descriptor()
