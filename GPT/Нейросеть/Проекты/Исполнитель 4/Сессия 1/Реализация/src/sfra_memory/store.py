@@ -1326,7 +1326,30 @@ class MemoryStore:
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
 
-    def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+    def _read_exact_candidate_file(
+        self,
+        head: str,
+        path: str,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
+    ) -> bytes | None:
+        budgeted_reader = getattr(
+            self.port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        if tree_get_budget is not None:
+            if not callable(budgeted_reader):
+                raise MemoryStoreError(
+                    "budgeted candidate index reads require read_file_streaming_with_budget()"
+                )
+            return budgeted_reader(
+                head,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(head, path)
@@ -1347,13 +1370,21 @@ class MemoryStore:
         self,
         head: str,
         event_pair: EventLedgerIndexPair,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> bool:
         """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
         page_size = 128
         for start in range(0, event_pair.event_count, page_size):
             found = False
             for sequence, digest in event_pair.page(start, page_size):
-                raw = self._read_exact_candidate_file(head, event_record_path(digest))
+                raw = self._read_exact_candidate_file(
+                    head,
+                    event_record_path(digest),
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
                 if (
                     not isinstance(raw, bytes)
                     or content_digest(raw) != digest
@@ -1378,11 +1409,15 @@ class MemoryStore:
         *,
         incoming_record_kind: str,
         expected_attestation_predicate: Mapping[str, Any] | None = None,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
         raw_head = self._read_exact_candidate_file(
             head,
             FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         if raw_head is None:
             if expected_attestation_predicate is not None and (
@@ -1402,7 +1437,12 @@ class MemoryStore:
                 )
             if incoming_record_kind != "facet_assignment":
                 return None
-            if self._candidate_event_history_has_facet_assignments(head, event_pair):
+            if self._candidate_event_history_has_facet_assignments(
+                head,
+                event_pair,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            ):
                 raise MemoryStoreError(
                     "candidate assignment history exists without its required lineage sidecar"
                 )
@@ -1435,6 +1475,8 @@ class MemoryStore:
             root_bytes = self._read_exact_candidate_file(
                 head,
                 sidecar_head["lineage_root_path"],
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             if (
                 not isinstance(root_bytes, bytes)
@@ -1473,6 +1515,9 @@ class MemoryStore:
                 self.port,
                 head,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=tree_get_budget is not None,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
@@ -2821,6 +2866,24 @@ class MemoryStore:
                 return streaming_reader(head, path)
             return self.port.read_file(head, path)
 
+        def read_index_exact(head: str, path: str) -> bytes | None:
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if (
+                callable(budgeted_reader)
+                and index_tree_get_budget is not None
+            ):
+                return budgeted_reader(
+                    head,
+                    path,
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
+            return read_exact(head, path)
+
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
 
@@ -3153,7 +3216,7 @@ class MemoryStore:
                     )
                 catalogue_attestation_predicate = catalogue_attestation.predicate
 
-            event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
+            event_ledger_head_raw = read_index_exact(head, EVENT_LEDGER_HEAD_PATH)
             if catalogue_attestation_predicate is not None and (
                 not isinstance(event_ledger_head_raw, bytes)
                 or content_digest(event_ledger_head_raw)
@@ -3265,18 +3328,24 @@ class MemoryStore:
                 ):
                     raise MemoryStoreError("v2 event-ledger HEAD is malformed or diverges from catalogue generation")
 
-                root_bytes = read_exact(head, event_ledger_head["root_path"])
+                root_bytes = read_index_exact(head, event_ledger_head["root_path"])
                 if root_bytes is None or content_digest(root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
-                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        root_bytes,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
                     if empty_event_ledger:
                         if catalogue_event_head is not None:
                             raise MemoryStoreError("empty v2 event ledger must have no catalogue event head")
                     else:
-                        tail_event_bytes = read_exact(head, event_record_path(event_sha))
+                        tail_event_bytes = read_index_exact(head, event_record_path(event_sha))
                         if (
                             not isinstance(tail_event_bytes, bytes)
                             or content_digest(tail_event_bytes) != event_sha
@@ -3316,6 +3385,8 @@ class MemoryStore:
                 event_pair,
                 incoming_record_kind=record_kind,
                 expected_attestation_predicate=catalogue_attestation_predicate,
+                tree_get_budget=index_tree_get_budget,
+                request_budget=index_api_get_budget,
             )
 
             pointer, root_bytes, selected_root_reader = root_metadata[catalogue_key]
