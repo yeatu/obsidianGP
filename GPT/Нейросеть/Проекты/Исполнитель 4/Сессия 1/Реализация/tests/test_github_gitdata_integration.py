@@ -385,20 +385,15 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
     def blob_entry(name, sha, mode="100644"):
         return {"path": name, "mode": mode, "type": "blob", "sha": sha}
 
-    for commit_prefix, tree_prefix in (("p", parent_commit), ("c", child_commit)):
+    for commit_prefix in ("p", "c"):
         for depth, component in enumerate(components):
             current = f"{commit_prefix}{depth}"
             next_tree = f"{commit_prefix}{depth + 1}"
-            trees[current] = (
-                [tree_entry(component, next_tree)]
-                if depth < len(components) - 1
-                else [
-                    tree_entry("aa", f"{commit_prefix}a"),
-                    tree_entry("bb", f"{commit_prefix}b"),
-                ]
-            )
-        # The returned commit tree is the root before descending through prefix parts.
-        trees[f"{commit_prefix}0"] = [tree_entry(components[0], f"{commit_prefix}1")]
+            trees[current] = [tree_entry(component, next_tree)]
+        trees[f"{commit_prefix}{len(components)}"] = [
+            tree_entry("aa", f"{commit_prefix}a"),
+            tree_entry("bb", f"{commit_prefix}b"),
+        ]
 
     class TreeDeltaPort:
         def _commit_tree_sha(self, commit_sha, *, request_budget=None):
