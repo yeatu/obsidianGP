@@ -1412,7 +1412,7 @@ def _snapshot_facet_taxonomy_for_continuity(
     taxonomy: Any,
     *,
     label: str = "taxonomy",
-    revalidate_custom_mappings: bool = True,
+    revalidate_custom_mapping_values: bool = True,
 ) -> dict[str, Any]:
     """Take a bounded full-JSON taxonomy snapshot for continuity/activation proofs.
 
@@ -1580,12 +1580,14 @@ def _snapshot_facet_taxonomy_for_continuity(
         if type(normalized) is not dict:
             raise ValueError(f"{label} must be an object")
 
-        # Re-read every caller-controlled custom Mapping only after all
-        # recursive copy callbacks have completed. A custom lookup can mutate
-        # an earlier builtin dict/list, so builtin guards must run in a
-        # separate final phase after all custom Mapping callbacks have ended.
+        # Revalidate every custom Mapping's bounded key inventory after
+        # all recursive callbacks. Query snapshots keep the first value read
+        # for each key, so they do not call __getitem__ a second time; strict
+        # continuity/activation snapshots additionally verify value identity.
+        # Builtin dict/list guards remain a separate final phase because any
+        # custom iterator or lookup can mutate those containers.
         for kind, original, entries in mapping_guards:
-            if kind != "mapping" or not revalidate_custom_mappings:
+            if kind != "mapping":
                 continue
             try:
                 iterator = iter(original)
@@ -1608,9 +1610,10 @@ def _snapshot_facet_taxonomy_for_continuity(
                     or set(current_keys) != set(expected_keys)
                 ):
                     raise ValueError(f"{label} changed during continuity snapshot")
-                for key, expected_value in entries:
-                    if original[key] is not expected_value:
-                        raise ValueError(f"{label} changed during continuity snapshot")
+                if revalidate_custom_mapping_values:
+                    for key, expected_value in entries:
+                        if original[key] is not expected_value:
+                            raise ValueError(f"{label} changed during continuity snapshot")
             except ValueError:
                 raise
             except Exception:
@@ -2692,7 +2695,7 @@ def filter_candidates_by_facets(
         # recursively captured before a later parent callback can mutate them.
         query_taxonomy = _snapshot_facet_taxonomy_for_continuity(
             taxonomy,
-            revalidate_custom_mappings=False,
+            revalidate_custom_mapping_values=False,
         )
     elif (
         has_facet_queries
