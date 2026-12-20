@@ -94,14 +94,39 @@ class CatalogueSuccessorAuditEvidence:
     proof_tree_get_attempts: int
 
 
-def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
-    """Read current.json from one exact commit with a bounded path resolver."""
+def _read_exact_catalogue_current(
+    port: Any,
+    commit_sha: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
+) -> bytes:
+    """Read current.json from one exact commit under the caller's linked budget."""
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     network_backed = isinstance(port, GitHubGitDataPort) or any(
         getattr(port, marker, False) is True
         for marker in ("network_backed", "is_network_backed")
     )
-    if callable(budgeted_reader):
+    supplied_budget = tree_get_budget is not None or request_budget is not None
+    if supplied_budget:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise CatalogueTrustError(
+                "exact Catalogue current read requires the exact linked Tree/API GET budget pair"
+            )
+        if not callable(budgeted_reader):
+            raise CatalogueTrustError(
+                "budgeted Catalogue current read requires read_file_streaming_with_budget()"
+            )
+        api_budget = request_budget
+        tree_budget = tree_get_budget
+    elif callable(budgeted_reader):
+        # Standalone bootstrap auditing gets a local bounded pair. Successor
+        # auditing supplies its proof pair so this first parent read is counted
+        # together with provenance, attestation lookup and path-copy reads.
         api_budget = GitHubGetRequestBudget(
             16,
             purpose="exact Catalogue bootstrap subject read",
@@ -111,17 +136,6 @@ def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
             purpose="exact Catalogue bootstrap subject Tree GETs",
             parent=api_budget,
         )
-        try:
-            raw = budgeted_reader(
-                commit_sha,
-                MEMORY_CATALOGUE_PATH,
-                tree_get_budget=tree_budget,
-                request_budget=api_budget,
-            )
-        except Exception:
-            raise CatalogueTrustError(
-                "exact Catalogue bootstrap subject could not be read within its budget"
-            ) from None
     else:
         if network_backed:
             raise CatalogueTrustError(
@@ -136,7 +150,23 @@ def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
             raw = reader(commit_sha, MEMORY_CATALOGUE_PATH)
         except Exception:
             raise CatalogueTrustError("exact Catalogue bootstrap subject read failed") from None
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+            raise CatalogueTrustError(
+                "exact Catalogue bootstrap subject is missing or outside its size limit"
+            )
+        return raw
 
+    try:
+        raw = budgeted_reader(
+            commit_sha,
+            MEMORY_CATALOGUE_PATH,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "exact Catalogue bootstrap subject could not be read within its budget"
+        ) from None
     if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise CatalogueTrustError(
             "exact Catalogue bootstrap subject is missing or outside its size limit"
@@ -442,7 +472,22 @@ def build_exact_catalogue_successor_audit_evidence(
     ):
         raise CatalogueTrustError("successor proof budgets exceed their configured bounds")
 
-    parent_current_bytes = _read_exact_catalogue_current(port, parent_commit_sha)
+    proof_api_budget = GitHubGetRequestBudget(
+        limit=max_proof_api_gets,
+        purpose="exact Catalogue successor transition and path-copy proof",
+    )
+    proof_tree_budget = GitTreeRequestBudget(
+        limit=max_proof_tree_gets,
+        purpose="exact Catalogue successor proof Tree GETs",
+        parent=proof_api_budget,
+    )
+
+    parent_current_bytes = _read_exact_catalogue_current(
+        port,
+        parent_commit_sha,
+        tree_get_budget=proof_tree_budget,
+        request_budget=proof_api_budget,
+    )
     try:
         parent_subject = ExactCatalogueSubject.capture(
             parent_commit_sha,
@@ -483,16 +528,6 @@ def build_exact_catalogue_successor_audit_evidence(
         ) from None
     if child_subject.memory_commit_sha != child_commit_sha:
         raise CatalogueTrustError("successor child audit is bound to another commit")
-
-    proof_api_budget = GitHubGetRequestBudget(
-        limit=max_proof_api_gets,
-        purpose="exact Catalogue successor transition and path-copy proof",
-    )
-    proof_tree_budget = GitTreeRequestBudget(
-        limit=max_proof_tree_gets,
-        purpose="exact Catalogue successor proof Tree GETs",
-        parent=proof_api_budget,
-    )
 
     verify_commit = getattr(port, "verify_trusted_memory_commit", None)
     if not callable(verify_commit):
@@ -570,19 +605,6 @@ def build_exact_catalogue_successor_audit_evidence(
         child_current,
         "child",
     )
-
-    # GhAttestationVerifier performs a bounded online lookup with this
-    # maximum result count. Reserve the complete possible GET cost in the
-    # shared proof budget before invoking it; no hidden network work may sit
-    # outside the caller-visible ceiling.
-    if parent_bundle is None:
-        try:
-            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
-                proof_api_budget.consume()
-        except Exception:
-            raise CatalogueTrustError(
-                "successor proof API budget cannot cover the bounded parent-attestation lookup"
-            ) from None
 
     try:
         predicate = build_successor_predicate(
