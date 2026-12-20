@@ -68,7 +68,7 @@ _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 # Each of the eight empty-ledger namespace walks has a local ceiling while
 # still consuming the append-wide Tree budget through its parent link.
-MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS = 128
+MAX_EMPTY_LEDGER_NAMESPACE_INVENTORY_TREE_GETS = 128
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -218,20 +218,21 @@ def _empty_legacy_head(
 
 
 
-def _verify_empty_v2_ledger_namespace_inventory(
+def _verify_empty_ledger_namespace_inventory(
     store: Any,
     head: str,
-    pair: EventLedgerIndexPair,
-    root_path: str,
+    pair: EventLedgerIndexPair | None,
+    root_path: str | None,
     *,
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
 ) -> None:
-    """Reject orphaned files hidden behind an otherwise empty v2 EventLedger root.
+    """Reject orphan files before bootstrapping from any empty ledger state.
 
-    The candidate writer is synthetic-only. Its read port must therefore expose
-    immutable exact-commit file-entry enumeration; a port that cannot prove the
-    empty namespaces is not allowed to bootstrap v3.
+    A legacy empty HEAD with no v2 HEAD must prove that all ledger namespaces
+    are empty. An explicit empty v2 HEAD may retain only its four root nodes and
+    one root descriptor. The candidate writer is synthetic-only; its read port
+    must expose immutable exact-commit enumeration or bootstrap fails closed.
     """
     from .store import MemoryStoreError
 
@@ -263,18 +264,29 @@ def _verify_empty_v2_ledger_namespace_inventory(
                 "network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair"
             )
 
-    expected_node_paths = {
-        event_ledger_node_path(tree.root.sha256)
-        for tree in (
-            pair.ordered,
-            pair.event_ids,
-            pair.event_digests,
-            pair.payload_chunks,
-        )
-    }
+    if pair is None:
+        if root_path is not None:
+            raise MemoryStoreError("empty ledger namespace inventory has a root path without an index pair")
+        expected_node_paths: set[str] = set()
+        expected_root_paths: set[str] = set()
+    else:
+        if type(pair) is not EventLedgerIndexPair or pair.commit_sha != head:
+            raise MemoryStoreError("empty ledger namespace inventory is not bound to the exact commit")
+        if type(root_path) is not str or not root_path.startswith(EVENT_LEDGER_ROOT_PATH_PREFIX):
+            raise MemoryStoreError("empty ledger namespace inventory root path is invalid")
+        expected_node_paths = {
+            event_ledger_node_path(tree.root.sha256)
+            for tree in (
+                pair.ordered,
+                pair.event_ids,
+                pair.event_digests,
+                pair.payload_chunks,
+            )
+        }
+        expected_root_paths = {root_path}
     namespaces = (
         (EVENT_LEDGER_NODE_PATH_PREFIX, expected_node_paths),
-        (EVENT_LEDGER_ROOT_PATH_PREFIX, {root_path}),
+        (EVENT_LEDGER_ROOT_PATH_PREFIX, expected_root_paths),
         (EVENT_RECORD_PATH_PREFIX, set()),
         (EVENT_OBJECT_PATH_PREFIX, set()),
         (f"{MEMORY_ROOT}events/", set()),
@@ -287,8 +299,8 @@ def _verify_empty_v2_ledger_namespace_inventory(
         try:
             if tree_get_budget is not None:
                 namespace_tree_budget = tree_get_budget.child(
-                    MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS,
-                    purpose=f"empty V2 EventLedger namespace inventory: {prefix}",
+                    MAX_EMPTY_LEDGER_NAMESPACE_INVENTORY_TREE_GETS,
+                    purpose=f"empty EventLedger namespace inventory: {prefix}",
                 )
                 entries = iter_entries(
                     head,
@@ -422,7 +434,7 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
         raise MemoryStoreError(
             "candidate EventLedger v2 indexes are not completely empty"
         )
-    _verify_empty_v2_ledger_namespace_inventory(
+    _verify_empty_ledger_namespace_inventory(
         store,
         head,
         pair,
@@ -475,6 +487,16 @@ def _load_v3_writer(
             store,
             head,
             catalogue,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        # No V2 HEAD is not proof that the ledger namespaces are empty: prior
+        # partial writes or dangling objects must not be silently adopted.
+        _verify_empty_ledger_namespace_inventory(
+            store,
+            head,
+            None,
+            None,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )

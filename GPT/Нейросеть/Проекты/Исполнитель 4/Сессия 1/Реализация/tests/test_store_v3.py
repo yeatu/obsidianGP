@@ -2820,6 +2820,73 @@ def test_v3_writer_rejects_orphan_files_behind_an_empty_v2_ledger(
     assert port.commits == 0
 
 
+
+@pytest.mark.parametrize(
+    "orphan_namespace",
+    [
+        "index_node",
+        "root_descriptor",
+        "event_record",
+        "event_payload_object",
+        "legacy_event",
+        "interaction_chunk",
+        "artifact_chunk",
+        "location_descriptor",
+    ],
+)
+def test_v3_writer_rejects_orphan_files_before_bootstrap_when_ledger_head_is_absent(
+    orphan_namespace: str,
+) -> None:
+    port = _candidate_port()
+    snapshot = port.snapshots[HEAD_1]
+    empty_v2_head = json.loads(snapshot.pop(EVENT_LEDGER_HEAD_PATH))
+    snapshot.pop(empty_v2_head["root_path"], None)
+    for path in tuple(snapshot):
+        if path.startswith(v3_store_module.EVENT_LEDGER_NODE_PATH_PREFIX):
+            del snapshot[path]
+
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+    orphan_bytes = canonical_json_bytes({"orphan_namespace": orphan_namespace})
+    orphan_sha = content_digest(orphan_bytes)
+    paths = {
+        "index_node": event_ledger_node_path(orphan_sha),
+        "root_descriptor": event_ledger_root_path(orphan_sha),
+        "event_record": event_record_path(orphan_sha),
+        "event_payload_object": event_payload_object_path(orphan_sha),
+        "legacy_event": "memory/v1/events/orphan.json",
+        "interaction_chunk": payload_chunk_path(
+            "interactions",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "artifact_chunk": payload_chunk_path(
+            "artifacts",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "location_descriptor": payload_chunk_location_object_path(orphan_sha),
+    }
+    snapshot[paths[orphan_namespace]] = orphan_bytes
+    tree_budget, api_budget = _shared_get_budgets()
+    store = MemoryStore(port)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace",
+    ):
+        _load_v3_writer(
+            store,
+            HEAD_1,
+            catalogue,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
+
 def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
     port = _candidate_port()
     store = MemoryStore(port)
@@ -2962,7 +3029,7 @@ def test_v3_empty_ledger_namespace_inventory_fails_closed_at_its_per_walk_tree_g
         MemoryStoreError,
         match="empty candidate EventLedger bootstrap namespace inventory is invalid",
     ):
-        v3_store_module._verify_empty_v2_ledger_namespace_inventory(
+        v3_store_module._verify_empty_ledger_namespace_inventory(
             store,
             HEAD_1,
             pair,
@@ -2974,7 +3041,7 @@ def test_v3_empty_ledger_namespace_inventory_fails_closed_at_its_per_walk_tree_g
     assert port.commits == 0
     assert len(port.budgeted_namespace_scopes) == 1
     _commit, _prefix, namespace_budget, observed_api = port.budgeted_namespace_scopes[0]
-    assert namespace_budget.limit == v3_store_module.MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS
+    assert namespace_budget.limit == v3_store_module.MAX_EMPTY_LEDGER_NAMESPACE_INVENTORY_TREE_GETS
     assert namespace_budget.used == namespace_budget.limit == 128
     assert namespace_budget.parent is tree_budget
     assert tree_budget.used == 128
@@ -3051,7 +3118,7 @@ def test_v3_empty_ledger_namespace_inventory_fails_closed_when_shared_tree_budge
         MemoryStoreError,
         match="empty candidate EventLedger bootstrap namespace inventory is invalid",
     ):
-        v3_store_module._verify_empty_v2_ledger_namespace_inventory(
+        v3_store_module._verify_empty_ledger_namespace_inventory(
             store,
             HEAD_1,
             pair,
