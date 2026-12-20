@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,6 +153,7 @@ class FakeGitDataPort:
         self.force_used = False
         self.budgeted_reads = []
         self.provenance_reads = []
+        self.path_scans = []
         self.trusted_memory_commit = True
         self.trusted_commit_publications = 0
 
@@ -195,6 +197,7 @@ class FakeGitDataPort:
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
+        self.path_scans.append((commit_sha, prefix))
         for path in sorted(self.snapshots[commit_sha]):
             if path.startswith(prefix):
                 yield path
@@ -1133,10 +1136,142 @@ def make_v2_fake_port(
         "event_head": None,
         "updated_at": None,
     })
+    if height_metadata_enabled:
+        # Seed existing Store unit tests with a synthetic root that has already
+        # passed a full exact-commit Historical Index Audit. The dedicated
+        # missing-attestation regression below exercises the mandatory bootstrap.
+        catalogue_raw = snapshot["memory/v1/catalogue/current.json"]
+        catalogue = json.loads(catalogue_raw)
+        root_pointers = store_module._catalogue_root_pointer_snapshot(catalogue)
+        node_bytes = [
+            value
+            for path, value in snapshot.items()
+            if path.startswith(INDEX_NODE_PATH_PREFIX)
+        ]
+        audit_result = SimpleNamespace(
+            api_get_attempts=0,
+            catalogue_root_descriptor_count=4,
+            commit_sha="1" * 40,
+            event_ledger_root_descriptor_count=0,
+            facet_lineage_root_descriptor_count=0,
+            namespace_node_counts=(("catalogue", len(node_bytes)), ("event_ledger", 0), ("facet_lineage", 0)),
+            node_file_count=len(node_bytes),
+            node_total_bytes=sum(len(value) for value in node_bytes),
+            orphan_node_count=0,
+            reachable_node_count=len(node_bytes),
+            root_descriptor_count=4,
+            tree_get_attempts=0,
+        )
+        audit_anchor = store_module._catalogue_v3_audit_anchor_from_result(
+            audit_result,
+            catalogue_sha256=content_digest(catalogue_raw),
+            root_pointers=root_pointers,
+        )
+        snapshot[store_module.CATALOGUE_V3_AUDIT_ATTESTATION_PATH] = (
+            store_module._build_catalogue_v3_writer_attestation(
+                parent_commit_sha="1" * 40,
+                parent_catalogue_raw=catalogue_raw,
+                parent_root_pointers=root_pointers,
+                result_catalogue_raw=catalogue_raw,
+                result_root_pointers=root_pointers,
+                audit_anchor=audit_anchor,
+            )
+        )
     return port
 
 
 
+
+
+def test_v3_store_rejects_an_unattested_corrupt_untouched_sibling_before_commit() -> None:
+    port = make_v2_fake_port(sharded_catalogue_nodes=True)
+    snapshot = port.snapshots[port.head]
+    digests = [f"sha256:{index:064x}" for index in (1, 2, 3)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        digests,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest, sharded=True)] = node_bytes
+
+    root_sha = content_digest(root_bytes)
+    root_path = (
+        "memory/v1/catalogue/index-roots/interaction_records/sha256/"
+        f"{root_sha.split(':', 1)[1]}.json"
+    )
+    snapshot[root_path] = root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["catalogue_indexes"]["interaction_records"] = {
+        "path": root_path,
+        "sha256": root_sha,
+        "count": 3,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    snapshot.pop(store_module.CATALOGUE_V3_AUDIT_ATTESTATION_PATH, None)
+
+    ordered_root = json.loads(ordered.nodes[ordered.root.sha256])
+    assert len(ordered_root["children"]) == 2
+    # Appending sequence 3 selects the rightmost child. Corrupt only the left
+    # sibling, which the ordinary O(height) path-copy would otherwise retain.
+    untouched_sibling_sha = ordered_root["children"][0]["sha256"]
+    untouched_sibling_path = catalogue_index_node_path(
+        untouched_sibling_sha,
+        sharded=True,
+    )
+    snapshot[untouched_sibling_path] = b"corrupt sibling bytes at the original content path"
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="successful full exact-parent Historical Index Audit",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-unattested-corrupt-sibling",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.trusted_commit_publications == 0
+    assert any(
+        scanned_prefix.startswith(INDEX_NODE_PATH_PREFIX)
+        for _commit, scanned_prefix in port.path_scans
+    )
+
+
+def test_v3_store_reuses_a_valid_exact_root_attestation_without_full_inventory_scan() -> None:
+    port = make_v2_fake_port()
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v3-attested-path-copy",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert port.path_scans == []
+    attestation_raw = port.snapshots[result.commit_sha][
+        store_module.CATALOGUE_V3_AUDIT_ATTESTATION_PATH
+    ]
+    catalogue_raw = port.snapshots[result.commit_sha][CATALOGUE]
+    attestation = store_module._validate_catalogue_v3_writer_attestation(
+        attestation_raw,
+        catalogue_raw=catalogue_raw,
+        catalogue=json.loads(catalogue_raw),
+    )
+    assert attestation is not None
+    assert attestation["parent_commit_sha"] == port.provenance_reads[0][0]
+    assert attestation["audit_anchor"]["commit_sha"] == "1" * 40
 
 
 def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
