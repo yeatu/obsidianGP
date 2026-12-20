@@ -225,7 +225,7 @@ def _open_pinned_child_directory(
     name: str,
 ) -> tuple[int, tuple[int, int, int, int, int, int]]:
     """Pin one allowlisted inbox subdirectory relative to the already pinned root."""
-    if name not in {"requests", "payloads"}:
+    if name not in {"requests", "payloads", "state"}:
         raise MemoryWriteRequestError("inbox subdirectory name is not allowed")
     descriptor = -1
     try:
