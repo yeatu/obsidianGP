@@ -219,6 +219,9 @@ def _verify_empty_v2_ledger_namespace_inventory(
     head: str,
     pair: EventLedgerIndexPair,
     root_path: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> None:
     """Reject orphaned files hidden behind an otherwise empty v2 EventLedger root.
 
@@ -233,6 +236,28 @@ def _verify_empty_v2_ledger_namespace_inventory(
         raise MemoryStoreError(
             "empty candidate EventLedger bootstrap requires exact-commit namespace inventory"
         )
+    if tree_get_budget is not None or request_budget is not None:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise MemoryStoreError(
+                "empty candidate EventLedger namespace inventory requires the exact linked Tree/API GET budget pair"
+            )
+    else:
+        network_backed = (
+            isinstance(store.port, GitHubGitDataPort)
+            or any(
+                getattr(store.port, marker, False) is True
+                for marker in ("network_backed", "is_network_backed")
+            )
+            or callable(getattr(store.port, "read_file_streaming_with_budget", None))
+        )
+        if network_backed:
+            raise MemoryStoreError(
+                "network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair"
+            )
 
     expected_node_paths = {
         event_ledger_node_path(tree.root.sha256)
@@ -256,7 +281,16 @@ def _verify_empty_v2_ledger_namespace_inventory(
     for prefix, expected_paths in namespaces:
         observed_paths: list[str] = []
         try:
-            for entry in iter_entries(head, prefix):
+            if tree_get_budget is not None:
+                entries = iter_entries(
+                    head,
+                    prefix,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            else:
+                entries = iter_entries(head, prefix)
+            for entry in entries:
                 entry_commit = getattr(entry, "commit_sha", None)
                 path = getattr(entry, "path", None)
                 if (
@@ -385,6 +419,8 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
         head,
         pair,
         ledger_head["root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
     )
 
     # Do not let an empty V2 index descriptor hide a populated legacy ledger
