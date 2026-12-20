@@ -128,19 +128,25 @@ def make_subject(
 
 def make_audit_evidence(subject: ExactCatalogueSubject):
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+
+    def commit_digest(label: str) -> str:
+        return content_digest(
+            subject.memory_commit_sha.encode("ascii") + b":" + label.encode("ascii")
+        )
+
     snapshot = AuditSnapshot(
         repository="yeatu/obsidianGP",
         memory_commit_sha=subject.memory_commit_sha,
-        event_head_sha256=digest_number(9001),
-        event_root_sha256=digest_number(9002),
+        event_head_sha256=commit_digest("event-head"),
+        event_root_sha256=commit_digest("event-root"),
         catalogue_descriptor_sha256=subject.catalogue_current_sha256,
         catalogue_family_root_sha256=dict(subject.family_root_sha256),
-        facet_assignment_lineage_head_sha256=digest_number(9003),
+        facet_assignment_lineage_head_sha256=commit_digest("lineage-head"),
         facet_assignment_lineage_root_sha256={
-            "assignment_event_sequence": digest_number(9101),
-            "assignment_id": digest_number(9102),
-            "reviewed_successor": digest_number(9103),
-            "cardinality_group": digest_number(9104),
+            "assignment_event_sequence": commit_digest("lineage-sequence"),
+            "assignment_id": commit_digest("lineage-id"),
+            "reviewed_successor": commit_digest("lineage-successor"),
+            "cardinality_group": commit_digest("lineage-cardinality"),
         },
     )
     report = build_audit_report(
@@ -931,6 +937,65 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     assert successor.predicate["attestation_kind"] == "path_copy"
     assert successor.predicate["parent_attestation_bundle_sha256"] == parent_attestation.bundle_sha256
     assert successor.bootstrap_bundle_sha256 == parent_attestation.bundle_sha256
+    # The successor carries a fresh complete audit for the child commit, not
+    # the parent bootstrap's EventLedger/Lineage snapshot or historical result.
+    assert successor.predicate["audit_report_sha256"] != parent_attestation.predicate["audit_report_sha256"]
+    assert successor.predicate["audit_snapshot_sha256"] != parent_attestation.predicate["audit_snapshot_sha256"]
+    assert successor.predicate["historical_index_audit_sha256"] != parent_attestation.predicate["historical_index_audit_sha256"]
+
+
+def test_successor_refuses_parent_audit_as_child_evidence():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "a" * 40
+    child_sha = "b" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+    )
+    parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    parent_profile, parent_report, parent_historical = make_audit_evidence(parent_subject)
+    policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+    child_root, _changed = append_pair(
+        port, parent_sha, child_sha, parent_root, digest_number(999)
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=5,
+        generation=1,
+        event_head={
+            "event_id": "synthetic-event-5",
+            "event_sha256": digest_number(5005),
+            "sequence": 1,
+        },
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
+
+    with pytest.raises(CatalogueTrustError, match="not bound to the exact catalogue subject"):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=parent_profile,
+            audit_report=parent_report,
+            historical_index_result=parent_historical,
+            policy=policy,
+            verifier=verifier,
+        )
 
 
 def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof():
