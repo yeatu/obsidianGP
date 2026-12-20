@@ -302,6 +302,9 @@ def test_v3_writer_revalidates_mutated_pair_snapshot_before_direct_reads():
         request_budget=api_budget,
     )
     pair = writer._pair
+    # Neither a caller-supplied tree replacement nor an instance-level shadow
+    # validator may weaken the built-in pair's snapshot guard.
+    pair._validate_snapshot_binding = lambda: None
     pair.ordered = object()
 
     with pytest.raises(
