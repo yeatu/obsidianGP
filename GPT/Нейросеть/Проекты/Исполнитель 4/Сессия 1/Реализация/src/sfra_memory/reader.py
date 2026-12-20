@@ -38,6 +38,7 @@ from .facet_engine import (
 from .github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
+    GitHubGitDataPort,
     GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -726,6 +727,16 @@ class MemoryReader:
             "read_file_streaming_with_budget",
             None,
         )
+        network_backed = isinstance(self.port, GitHubGitDataPort)
+        if not network_backed:
+            network_backed = (
+                getattr(self.port, "network_backed", False) is True
+                or getattr(self.port, "is_network_backed", False) is True
+            )
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryReadError(
+                "network-backed Catalogue pages require read_file_streaming_with_budget()"
+            )
         tree_get_budget = None
         request_budget = None
         if callable(budgeted_reader):
