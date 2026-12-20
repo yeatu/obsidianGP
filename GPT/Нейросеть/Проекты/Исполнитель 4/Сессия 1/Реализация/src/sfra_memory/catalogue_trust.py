@@ -3785,6 +3785,7 @@ def _verify_successor_event_ledger_transition(
     (
         parent_lineage,
         parent_lineage_raw,
+        parent_lineage_root_raw,
         parent_lineage_root_sha,
         parent_lineage_root_digests,
     ) = _load_exact_lineage_head(
@@ -3797,6 +3798,7 @@ def _verify_successor_event_ledger_transition(
     (
         child_lineage,
         child_lineage_raw,
+        child_lineage_root_raw,
         child_lineage_root_sha,
         child_lineage_root_digests,
     ) = _load_exact_lineage_head(
@@ -3841,6 +3843,43 @@ def _verify_successor_event_ledger_transition(
             "successor assignment event did not append to the facet-assignment lineage roots"
         )
 
+    if record_kind == "facet_assignment":
+        if (
+            parent_lineage_root_raw is not None
+            and child_lineage_root_raw is not None
+            and parent_lineage_root_sha is None
+        ):
+            raise CatalogueTrustError("parent Lineage root digest is missing")
+        if child_lineage_root_raw is None:
+            raise CatalogueTrustError("child Lineage root descriptor is missing")
+        lineage_index_delta = _verify_facet_assignment_lineage_index_append_delta(
+            port,
+            parent_commit_sha,
+            child_commit_sha,
+            parent_lineage_root_raw,
+            child_lineage_root_raw,
+            child_event,
+            child_head["event_sha256"],
+            event_index_delta["payload_record"],
+            parent_current,
+            parent_lineage_head_raw=parent_lineage_raw,
+            child_lineage_head_raw=child_lineage_raw,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        lineage_index_delta_sha256 = lineage_index_delta["sha256"]
+    else:
+        _verify_lineage_namespace_noop(
+            port,
+            parent_commit_sha,
+            child_commit_sha,
+            parent_lineage_head_raw=parent_lineage_raw,
+            child_lineage_head_raw=child_lineage_raw,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        lineage_index_delta_sha256 = None
+
     transition = {
         "child_event_head_sha256": content_digest(child_head_raw),
         "child_event_root_sha256": child_head["root_sha256"],
@@ -3856,6 +3895,7 @@ def _verify_successor_event_ledger_transition(
         "parent_lineage_root_sha256": parent_lineage_root_sha,
         "tail_event_sha256": child_head["event_sha256"],
         "event_ledger_index_delta_sha256": event_index_delta["sha256"],
+        "facet_assignment_lineage_index_delta_sha256": lineage_index_delta_sha256,
     }
     parent_audit_snapshot = {
         "event_head_sha256": content_digest(parent_head_raw),
