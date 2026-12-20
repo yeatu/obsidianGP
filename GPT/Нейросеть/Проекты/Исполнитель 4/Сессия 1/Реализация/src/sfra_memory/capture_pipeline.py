@@ -225,10 +225,17 @@ def stage_capture_bundle(
     preview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically stage validated requests, payloads and a manifest to a new directory."""
-    if preview is None:
-        preview = preview_computation_artifact_batch(artifacts)
-    if not isinstance(preview, Mapping) or preview.get("format") != "sfra.memory.capture-preview-batch.v1":
-        raise CaptureError("a valid batch preview report is required")
+    computed_preview = preview_computation_artifact_batch(artifacts)
+    if preview is not None:
+        if not isinstance(preview, Mapping) or preview.get("format") != "sfra.memory.capture-preview-batch.v1":
+            raise CaptureError("a valid batch preview report is required")
+        try:
+            supplied_preview_bytes = canonical_json_bytes(dict(preview))
+        except (TypeError, ValueError, UnicodeError):
+            raise CaptureError("supplied batch preview is not canonical JSON") from None
+        if supplied_preview_bytes != canonical_json_bytes(computed_preview):
+            raise CaptureError("supplied batch preview does not match the validated artifacts")
+    preview = computed_preview
     root = Path(bundle_root).expanduser()
     _check_no_symlink_components(root)
     if root.exists() or root.is_symlink():
