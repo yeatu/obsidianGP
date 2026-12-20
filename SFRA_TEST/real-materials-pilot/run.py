@@ -108,15 +108,30 @@ def validate_canonical_source_path(relative_path: str) -> bytes:
     """Validate a source-relative POSIX path before any source file read."""
     if type(relative_path) is not str:
         raise PilotFailure("source path is not a canonical relative POSIX path")
+    # Reject by character count before any bytes allocation, then count the
+    # UTF-8 width incrementally so an oversized path never creates a second
+    # path-sized buffer just to discover that it exceeds the bound.
+    if len(relative_path) > _MAX_SOURCE_PATH_BYTES:
+        raise PilotFailure("source path exceeds the configured byte limit")
+    byte_length = 0
+    for character in relative_path:
+        codepoint = ord(character)
+        if 0xD800 <= codepoint <= 0xDFFF:
+            raise PilotFailure("source path is not valid UTF-8")
+        if codepoint <= 0x7F:
+            byte_length += 1
+        elif codepoint <= 0x7FF:
+            byte_length += 2
+        elif codepoint <= 0xFFFF:
+            byte_length += 3
+        else:
+            byte_length += 4
+        if byte_length > _MAX_SOURCE_PATH_BYTES:
+            raise PilotFailure("source path exceeds the configured byte limit")
     try:
         relative_path_bytes = relative_path.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
         raise PilotFailure("source path is not valid UTF-8") from None
-    if (
-        len(relative_path) > _MAX_SOURCE_PATH_BYTES
-        or len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES
-    ):
-        raise PilotFailure("source path exceeds the configured byte limit")
     path_parts = relative_path.split("/")
     if (
         relative_path != relative_path.strip()
