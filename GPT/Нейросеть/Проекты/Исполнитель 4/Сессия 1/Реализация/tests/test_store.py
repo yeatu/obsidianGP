@@ -1431,6 +1431,9 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
+    assert len(port.budgeted_reads) == len(port.read_paths)
     assert api_budget.used == (
         len(port.budgeted_branch_head_reads)
         + len(port.budgeted_reads)
@@ -3171,6 +3174,13 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert sidecar_head["assignment_event_count"] == 2
     assert sidecar_head["event_ledger_root_sha256"] == v2_head["root_sha256"]
 
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    assert "memory/v1/schemas/facet-assignment.schema.json" in budgeted_paths
+    assert "memory/v1/taxonomy/core-v1.json" in budgeted_paths
+    assert "memory/v1/schemas/facet-taxonomy.schema.json" in budgeted_paths
+    assert first.object_path in budgeted_paths
+    assert len(port.budgeted_reads) == len(port.read_paths)
+
     lineage_root = second_snapshot[sidecar_head["lineage_root_path"]]
     lineage = FacetAssignmentLineageIndex.from_root_descriptor(port, reviewed.commit_sha, lineage_root)
     successor = lineage.get_reviewed_successor_reference(proposal["assignment_id"])
@@ -4182,3 +4192,30 @@ def test_v2_writer_refuses_unbudgeted_branch_head_when_budgeted_reads_are_availa
     assert port.commits == 0
     assert port.catalogue_root_attestation_reads == []
     assert port.index_node_reads == []
+
+
+def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_reads() -> None:
+    port = make_v2_fake_port()
+    port.network_backed = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-network-budgeted-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
