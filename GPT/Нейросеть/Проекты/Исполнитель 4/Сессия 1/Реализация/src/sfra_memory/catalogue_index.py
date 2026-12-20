@@ -135,8 +135,10 @@ class PersistentBPlusTree:
             raise ValueError("kind must be 'ordered', 'membership' or 'mapping'")
         if type(leaf_capacity) is not int or leaf_capacity < 2:
             raise ValueError("leaf_capacity must be an integer >= 2")
-        if type(fanout) is not int or fanout < 3:
-            raise ValueError("fanout must be an integer >= 3")
+        if type(fanout) is not int or fanout < 2:
+            raise ValueError("fanout must be an integer >= 2")
+        if height_metadata_enabled and fanout < 3:
+            raise ValueError("v3 height metadata requires fanout >= 3")
         self.kind = kind
         self.leaf_capacity = leaf_capacity
         self.fanout = fanout
@@ -646,7 +648,13 @@ class PersistentBPlusTree:
             raise CatalogueIndexError("persisted index node sharding flag is invalid")
         if type(read_path_streaming) is not bool:
             raise CatalogueIndexError("persisted index streaming-read flag is invalid")
-        if type(leaf_capacity) is not int or leaf_capacity < 2 or type(fanout) is not int or fanout < 3:
+        minimum_fanout = 3 if root.height is not None else 2
+        if (
+            type(leaf_capacity) is not int
+            or leaf_capacity < 2
+            or type(fanout) is not int
+            or fanout < minimum_fanout
+        ):
             raise CatalogueIndexError("persisted index node bounds are invalid")
         tree.kind = kind
         tree.leaf_capacity = leaf_capacity
@@ -1572,7 +1580,7 @@ class PersistentCatalogueIndexReader:
             or type(root.get("schema_version")) is not int
             or root.get("schema_version") != (3 if height_metadata_enabled else 2)
             or type(root.get("fanout")) is not int
-            or root["fanout"] < 3
+            or root["fanout"] < (3 if height_metadata_enabled else 2)
             or type(root.get("leaf_capacity")) is not int
             or root["leaf_capacity"] < 2
             or type(root.get("max_page_entries")) is not int
