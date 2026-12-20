@@ -25,7 +25,6 @@ from .canonical import canonical_json_bytes, content_digest
 from .catalogue_trust import (
     CATALOGUE_FAMILIES,
     MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
-    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
     MEMORY_CATALOGUE_PATH,
     TRUST_REQUIRED_AUDIT_PHASES,
     ArtifactAttestationVerifier,
