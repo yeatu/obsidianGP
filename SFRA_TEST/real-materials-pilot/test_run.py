@@ -1228,6 +1228,53 @@ def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
         scan_function(source_root, [source_file])
 
 
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "../outside.md",
+        "C:/outside.md",
+        " leading.md",
+        "trailing.md ",
+        r"folder\backslash.md",
+        "folder/" + chr(0x01) + "note.md",
+        "folder/" + chr(0x7F) + "note.md",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
+    ],
+)
+def test_scan_node_id_collisions_rejects_noncanonical_paths_before_source_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    relative_path: str,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / relative_path
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("noncanonical source path must be rejected before source read")
+
+    indexer.read_vault_markdown_file = unexpected_read
+    indexer.parse_markdown = unexpected_read
+    indexer.source_address_node_ids = unexpected_read
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_read
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    with pytest.raises(
+        PilotFailure,
+        match="source path is not a canonical relative POSIX path",
+    ):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+
 
 def test_find_candidate_selects_expected_heading_and_content_within_expected_path() -> None:
     find = _RUNNER_NAMESPACE["find_candidate"]
