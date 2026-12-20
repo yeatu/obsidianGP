@@ -1776,7 +1776,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         ),
         (
             "interaction_record",
-            "sha256:" + "9" * 64,
+            digest_number(999),
             "record kind does not match the Catalogue family",
         ),
     ],
