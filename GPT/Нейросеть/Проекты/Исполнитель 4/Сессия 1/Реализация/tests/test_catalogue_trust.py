@@ -519,6 +519,26 @@ def test_gh_attestation_verifier_fails_closed_when_github_cli_rejects_bundle():
         )
 
 
+def test_public_root_verifier_rederives_catalogue_subject_from_exact_bytes():
+    verifier = FakeAttestationVerifier()
+    subject = make_subject("9" * 40)
+    policy, bundle, _verified, _predicate = make_bootstrap(subject, verifier)
+    forged = ExactCatalogueSubject(
+        memory_commit_sha=subject.memory_commit_sha,
+        catalogue_current_sha256=digest_number(123456),
+        family_root_sha256=subject.family_root_sha256,
+        current_bytes=subject.current_bytes,
+    )
+
+    with pytest.raises(CatalogueTrustError, match="not derived from its exact bytes"):
+        verify_catalogue_root_attestation(
+            bundle,
+            forged,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
 def test_path_copy_proof_handles_a_root_split_and_both_catalogue_indexes():
     port = FakeGitDataPort()
     parent_sha = "1" * 40
@@ -690,6 +710,8 @@ def test_path_copy_proof_rejects_an_unreferenced_added_index_node():
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
             changed_node_paths=changed,
+            policy=policy,
+            verifier=verifier,
         )
 
 
@@ -948,6 +970,8 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
             changed_node_paths=changed,
+            policy=policy,
+            verifier=verifier,
         )
 
 
@@ -1050,7 +1074,8 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
     )
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=17)
     predicate = build_successor_predicate(
-        parent_attestation,
+        parent_bundle,
+        parent_subject,
         child_subject,
         port=port,
         family="knowledge_records",
@@ -1060,6 +1085,8 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
         changed_node_paths=changed,
+        policy=policy,
+        verifier=verifier,
     )
     predicate["parent_attestation_bundle_sha256"] = digest_number(123456)
     bundle = verifier.sign(child_subject.current_bytes, policy, predicate)
@@ -1068,7 +1095,8 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         verify_successor_attestation(
             bundle,
             child_subject,
-            parent_attestation=parent_attestation,
+            parent_bundle=parent_bundle,
+            parent_subject=parent_subject,
             port=port,
             family="knowledge_records",
             parent_commit_sha=parent_sha,
