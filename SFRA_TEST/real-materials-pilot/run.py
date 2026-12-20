@@ -1628,7 +1628,10 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     total_nodes = 0
     disambiguated_nodes = 0
     for source_file in markdown_files:
-        relative_path = source_file.relative_to(vault_root).as_posix()
+        try:
+            relative_path = Path(source_file).relative_to(vault_root).as_posix()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            raise PilotFailure("source Markdown path is outside the pinned root") from None
         relative_path_bytes = validate_canonical_source_path(relative_path)
         markdown_text = read_vault_markdown_file(vault_root, relative_path)
         if not isinstance(markdown_text, str):
