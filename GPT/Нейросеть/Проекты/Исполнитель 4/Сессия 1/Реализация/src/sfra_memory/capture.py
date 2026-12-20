@@ -1161,6 +1161,10 @@ def build_e1_index_snapshot_request(
         verifier_manifest.write_bytes(manifest_bytes)
         verifier_database.write_bytes(database_bytes)
         try:
+            verifier_root_stat = os.stat(verifier_root, follow_symlinks=False)
+            if stat.S_ISLNK(verifier_root_stat.st_mode) or not stat.S_ISDIR(verifier_root_stat.st_mode):
+                raise OSError("detached verifier root is not a regular directory")
+            verifier_root_signature = _stat_signature(verifier_root_stat)
             verifier_state_signature = _stat_signature(
                 os.stat(verifier_state, follow_symlinks=False)
             )
@@ -1186,6 +1190,7 @@ def build_e1_index_snapshot_request(
                 "trusted E1 state verifier rejected the pinned snapshot"
             ) from None
         try:
+            root_after = os.stat(verifier_root, follow_symlinks=False)
             state_after = os.stat(verifier_state, follow_symlinks=False)
             manifest_after = os.stat(verifier_manifest, follow_symlinks=False)
             database_after = os.stat(verifier_database, follow_symlinks=False)
@@ -1194,7 +1199,10 @@ def build_e1_index_snapshot_request(
                 "E1 verifier changed or removed its detached snapshot"
             ) from None
         if (
-            stat.S_ISLNK(state_after.st_mode)
+            stat.S_ISLNK(root_after.st_mode)
+            or not stat.S_ISDIR(root_after.st_mode)
+            or _stat_signature(root_after) != verifier_root_signature
+            or stat.S_ISLNK(state_after.st_mode)
             or not stat.S_ISDIR(state_after.st_mode)
             or _stat_signature(state_after) != verifier_state_signature
             or stat.S_ISLNK(manifest_after.st_mode)
