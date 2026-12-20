@@ -89,6 +89,7 @@ def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
             len(path) > MAX_EXCLUDED_SOURCE_PATH_LENGTH
             or path != path.strip()
             or path.startswith("/")
+            or path[:2].endswith(":")
             or chr(92) in path
             or any(part in {"", ".", ".."} for part in parts)
             or any(ord(char) < 32 or ord(char) == 127 for char in path)
