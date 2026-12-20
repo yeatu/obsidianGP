@@ -7,6 +7,15 @@ from urllib.parse import urlparse
 
 import pytest
 
+from types import MappingProxyType
+
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
+    VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
+)
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
     CatalogueIndexPair,
@@ -2437,6 +2446,89 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert tree_budget.used == 1
 
 
+
+def install_synthetic_catalogue_root_attestation(monkeypatch, port):
+    """Stand in for the separately verified signer at the synthetic Store boundary."""
+    def verify(subject, *, request_budget=None):
+        if request_budget is not None:
+            request_budget.consume()
+        event_head_raw = port.read_file_streaming(
+            subject.memory_commit_sha,
+            EVENT_LEDGER_HEAD_PATH,
+        )
+        if type(event_head_raw) is not bytes:
+            raise AssertionError("synthetic event HEAD fixture is missing")
+        event_head = json.loads(event_head_raw.decode("utf-8"))
+        lineage_head_raw = port.read_file_streaming(
+            subject.memory_commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        )
+        if lineage_head_raw is None:
+            lineage_head_sha256 = None
+            lineage_root_sha256 = {
+                "assignment_event_sequence": None,
+                "assignment_id": None,
+                "reviewed_successor": None,
+                "cardinality_group": None,
+            }
+        else:
+            lineage_head = json.loads(lineage_head_raw.decode("utf-8"))
+            lineage_root_raw = port.read_file_streaming(
+                subject.memory_commit_sha,
+                lineage_head["lineage_root_path"],
+            )
+            if type(lineage_root_raw) is not bytes:
+                raise AssertionError("synthetic lineage root fixture is missing")
+            lineage_root = json.loads(lineage_root_raw.decode("utf-8"))
+            lineage_head_sha256 = content_digest(lineage_head_raw)
+            lineage_root_sha256 = {
+                "assignment_event_sequence": lineage_root["assignment_event_sequence_root"]["sha256"],
+                "assignment_id": lineage_root["assignment_id_root"]["sha256"],
+                "reviewed_successor": lineage_root["reviewed_successor_root"]["sha256"],
+                "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
+            }
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "attestation_kind": "bootstrap",
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "repository": "yeatu/obsidianGP",
+            "memory_commit_sha": subject.memory_commit_sha,
+            "catalogue_current_sha256": subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+            "event_head_sha256": content_digest(event_head_raw),
+            "event_root_sha256": event_head["root_sha256"],
+            "facet_assignment_lineage_head_sha256": lineage_head_sha256,
+            "facet_assignment_lineage_root_sha256": lineage_root_sha256,
+            "audit_profile_sha256": content_digest(b"synthetic exact-root audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic historical audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic exact snapshot"),
+            "completed_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "required_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "historical_index_audit_sha256": content_digest(b"synthetic complete historical audit"),
+            "historical_index_counts": {
+                "root_descriptor_count": 4,
+                "catalogue_root_descriptor_count": 4,
+                "event_ledger_root_descriptor_count": 0,
+                "facet_lineage_root_descriptor_count": 0,
+                "node_file_count": 0,
+                "reachable_node_count": 0,
+                "orphan_node_count": 0,
+                "node_total_bytes": 0,
+                "tree_get_attempts": 0,
+                "api_get_attempts": 0,
+            },
+        })
+        bundle_sha256 = content_digest(b"synthetic verified attestation bundle")
+        return VerifiedCatalogueRootAttestation(
+            subject=subject,
+            predicate=predicate,
+            bundle_sha256=bundle_sha256,
+            bootstrap_bundle_sha256=bundle_sha256,
+            _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+        )
+
+    monkeypatch.setattr(port, "verify_catalogue_root_attestation", verify)
 def make_tree_diff_port(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -2619,3 +2711,18 @@ def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bou
             "memory/v1/../../outside/",
         )
     assert len(tree_reads) == prior_reads
+
+
+def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    result = port.verify_catalogue_root_attestation(
+        object(),
+        request_budget=budget,
+    )
+
+    assert result is None
+    assert budget.used == 0
+    assert fake.calls == []
