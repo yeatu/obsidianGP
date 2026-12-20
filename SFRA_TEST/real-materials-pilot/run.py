@@ -900,15 +900,28 @@ def require_expected_search_content(
         raise PilotFailure(case_label + ": exact selected Node ID is missing from B1 or W1")
 
     candidate_content_hash = getattr(candidate, "content_hash", None)
-    if candidate_content_hash is not None:
-        for label, item in (
-            ("B1 Context Pack", b1_matches[0]),
-            ("W1 search projection", w1_matches[0]),
-        ):
-            if _projection_item_value(item, "content_hash") != candidate_content_hash:
-                raise PilotFailure(
-                    case_label + ": " + label + " content hash does not match the SearchVault candidate"
-                )
+    candidate_text = getattr(candidate, "raw_text", None)
+    if (
+        type(candidate_content_hash) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", candidate_content_hash) is None
+    ):
+        raise PilotFailure(case_label + ": SearchVault candidate has no canonical content hash")
+    if not isinstance(candidate_text, str) or sha256_text(candidate_text) != candidate_content_hash:
+        raise PilotFailure(case_label + ": SearchVault result text does not match its content hash")
+    for label, item in (
+        ("B1 Context Pack", b1_matches[0]),
+        ("W1 search projection", w1_matches[0]),
+    ):
+        item_hash = _projection_item_value(item, "content_hash")
+        item_text = _projection_item_value(item, "raw_text")
+        if item_hash != candidate_content_hash:
+            raise PilotFailure(
+                case_label + ": " + label + " content hash does not match the SearchVault candidate"
+            )
+        if not isinstance(item_text, str) or sha256_text(item_text) != item_hash:
+            raise PilotFailure(
+                case_label + ": " + label + " raw text does not match its content hash"
+            )
 
     candidate_heading = tuple(getattr(candidate, "heading_path", ()) or ())
     b1_heading = tuple(_projection_item_value(b1_matches[0], "heading_path") or ())
