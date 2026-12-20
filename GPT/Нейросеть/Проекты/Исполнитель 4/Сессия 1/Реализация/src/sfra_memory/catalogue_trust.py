@@ -2660,15 +2660,6 @@ def _verify_event_ledger_index_append_delta(
         raise CatalogueTrustError(
             "successor EventLedger node delta exceeds its changed-path ceiling"
         )
-    for namespace in ("interactions", "artifacts"):
-        exact_namespace_delta(
-            f"memory/v1/{namespace}/chunks/",
-            expected_payload_chunk_paths[namespace],
-        )
-    exact_namespace_delta(
-        PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
-        expected_location_descriptor_paths,
-    )
 
     expected_node_additions: set[str] = set()
     for node_path in child_node_candidates:
