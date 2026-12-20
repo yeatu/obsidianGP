@@ -801,6 +801,109 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
     assert verified.transparency_verified is True
 
 
+def test_gh_attestation_verifier_supports_bounded_online_lookup():
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "synthetic-envelope"},
+    }
+    output = [{
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": "test",
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }]
+    calls = []
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    verified = GhAttestationVerifier(
+        popen_factory=_fake_verifier_factory(process, calls)
+    ).verify(
+        None,
+        subject_bytes=subject.current_bytes,
+        policy=policy,
+    )
+
+    command, _kwargs = calls[0]
+    assert command[0:3] == ["gh", "attestation", "verify"]
+    assert command[command.index("--repo") + 1] == policy.repository
+    assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
+    assert command[command.index("--signer-digest") + 1] == policy.signer_digest
+    assert command[command.index("--predicate-type") + 1] == policy.predicate_type
+    assert command[command.index("--limit") + 1] == str(MAX_VERIFICATION_RESULTS)
+    assert "--deny-self-hosted-runners" in command
+    assert "--bundle" not in command
+    assert verified.bundle_sha256 == content_digest(
+        canonical_json_bytes(attestation_bundle)
+    )
+
+
+def test_online_root_attestation_binds_current_bytes_signer_and_predicate():
+    subject = make_subject("7" * 40)
+    synthetic_verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(
+        subject,
+        synthetic_verifier,
+    )
+    attestation_bundle = {
+        "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
+        "verificationMaterial": {"synthetic": True},
+        "dsseEnvelope": {"payload": "signed-synthetic-predicate"},
+    }
+    output = [{
+        "attestation": attestation_bundle,
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": predicate,
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": "test",
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        },
+    }]
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
+
+    verified = verify_catalogue_root_attestation(
+        None,
+        subject,
+        policy=policy,
+        verifier=GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process)
+        ),
+    )
+
+    assert verified.subject == subject
+    assert verified.predicate["attestation_kind"] == "bootstrap"
+    assert verified.bundle_sha256 == content_digest(
+        canonical_json_bytes(attestation_bundle)
+    )
+    assert verified.bootstrap_bundle_sha256 == verified.bundle_sha256
+
+
 @pytest.mark.parametrize(
     ("certificate_field", "certificate_value"),
     [
