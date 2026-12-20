@@ -162,6 +162,7 @@ class FakeGitDataPort:
         self.trusted_memory_commit = True
         self.catalogue_root_attestation_mode = "valid"
         self.catalogue_root_attestation_reads = []
+        self.catalogue_root_node_reads_before_attestation = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -187,6 +188,12 @@ class FakeGitDataPort:
         request_budget=None,
     ):
         self.catalogue_root_attestation_reads.append((subject, request_budget))
+        self.catalogue_root_node_reads_before_attestation.append(
+            sum(
+                path.startswith(INDEX_NODE_PATH_PREFIX)
+                for _commit_sha, path, *_rest in self.budgeted_reads
+            )
+        )
         if request_budget is not None:
             request_budget.consume()
         if self.catalogue_root_attestation_mode == "missing":
@@ -1291,6 +1298,7 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     assert port.commits == 0
     assert len(port.provenance_reads) == 1
     assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.catalogue_root_node_reads_before_attestation == [0]
     subject, _budget = port.catalogue_root_attestation_reads[0]
     assert subject.memory_commit_sha == original_head
     assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
