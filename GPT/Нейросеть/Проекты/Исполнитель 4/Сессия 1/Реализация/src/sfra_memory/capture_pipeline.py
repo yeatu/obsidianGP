@@ -78,11 +78,11 @@ def build_capture_from_producers(
     deletes that temporary directory before returning, and never writes to an
     inbox or contacts GitHub.
     """
-    if not isinstance(query, str) or not query.strip():
+    if type(query) is not str or not query.strip():
         raise CaptureError("query must be non-empty")
-    if not isinstance(source_commit_sha, str) or not _HEX_COMMIT_RE.fullmatch(source_commit_sha):
+    if type(source_commit_sha) is not str or not _HEX_COMMIT_RE.fullmatch(source_commit_sha):
         raise CaptureError("source_commit_sha must be a 40-character Git SHA")
-    if not isinstance(request_prefix, str) or not _REQUEST_PREFIX_RE.fullmatch(request_prefix):
+    if type(request_prefix) is not str or not _REQUEST_PREFIX_RE.fullmatch(request_prefix):
         raise CaptureError("request_prefix is invalid")
     if type(budget_tokens) is not int or not 1 <= budget_tokens <= 1_000_000:
         raise CaptureError("budget_tokens must be between 1 and 1000000")
