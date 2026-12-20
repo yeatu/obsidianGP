@@ -687,7 +687,7 @@ def test_e1_snapshot_rejects_duplicate_manifest_keys_before_verifier(tmp_path) -
         f'"database_sha256":"{database_digest}",'
         '"source_repository":"yeatu/obsidianGP",'
         '"vault_ref":"synthetic",'
-        '"vault_commit_sha":"{"b" * 40}",'
+        '"vault_commit_sha":"' + "b" * 40 + '",'
         '"indexer_version":"0.2.0"}'
     )
     (state / "manifest.json").write_text(manifest, encoding="utf-8")
