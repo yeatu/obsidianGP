@@ -108,6 +108,14 @@ def _bounded_json_snapshot(
         snapshot = json.loads(encoded.decode("utf-8", errors="strict"))
     except CaptureError:
         raise
+    except ValueError as exc:
+        if "configured JSON UTF-8 byte limit" in str(exc):
+            raise CaptureError(
+                f"{label} exceeds the configured JSON byte limit"
+            ) from None
+        raise CaptureError(
+            f"{label} cannot be snapshotted as bounded JSON"
+        ) from None
     except Exception:
         raise CaptureError(
             f"{label} cannot be snapshotted as bounded JSON"
