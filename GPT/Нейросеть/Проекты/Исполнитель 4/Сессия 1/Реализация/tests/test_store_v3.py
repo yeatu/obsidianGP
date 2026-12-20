@@ -58,6 +58,8 @@ def _candidate_port(port=None):
         return hashlib.sha1(header + raw).hexdigest()
 
     candidate.budgeted_tree_entry_scans = []
+    candidate.budgeted_namespace_scopes = []
+    candidate.namespace_inventory_gets_per_namespace = 0
     candidate.budgeted_tree_gets = []
     candidate._budgeted_tree_directory_cache = set()
     candidate._budgeted_commit_tree_cache = set()
@@ -113,6 +115,19 @@ def _candidate_port(port=None):
         # Model GitData's path-prefix descent, final directory walk and every
         # nested subtree response. The production adapter caches tree SHAs;
         # this fake uses exact directory paths as equivalent cache identities.
+        if tree_get_budget is not None:
+            candidate.budgeted_namespace_scopes.append(
+                (commit_sha, prefix, tree_get_budget, request_budget)
+            )
+            # Synthetic deep-tree mode exercises the per-namespace ceiling
+            # without allocating a large directory graph in the fixture.
+            for index in range(candidate.namespace_inventory_gets_per_namespace):
+                charge_tree_directory(
+                    commit_sha,
+                    f"{prefix}/budget-regression/{index}",
+                    tree_get_budget,
+                    request_budget,
+                )
         prefix = prefix.rstrip("/")
         prefix_parts = prefix.split("/")
         if tree_get_budget is None:
@@ -2743,6 +2758,7 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert len(port.budgeted_branch_head_reads) == 1
     assert len(port.budgeted_reads) == len(port.read_paths)
     assert len(port.budgeted_tree_entry_scans) == 8
+    assert len(port.budgeted_namespace_scopes) == 8
     assert len(port.budgeted_tree_gets) > len(port.budgeted_tree_entry_scans)
 
     tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
@@ -2760,13 +2776,25 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
         tree is tree_budget and api is api_budget
         for _commit, _path, tree, api in port.budgeted_reads
     )
+    def descends_from(scope, ancestor):
+        current = scope
+        while current is not None:
+            if current is ancestor:
+                return True
+            current = current.parent
+        return False
+
     assert all(
-        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        descends_from(tree, tree_budget) and api is api_budget
         for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
     )
     assert all(
-        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        descends_from(tree, tree_budget) and api is api_budget
         for _commit, _directory, tree, api in port.budgeted_tree_gets
+    )
+    assert all(
+        tree.parent is tree_budget and tree.limit == 128 and api is api_budget
+        for _commit, _prefix, tree, api in port.budgeted_namespace_scopes
     )
     assert tree_budget.used == len(port.budgeted_tree_gets)
     assert api_budget.used == 2 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
@@ -2774,8 +2802,8 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert tree_budget.used <= tree_budget.limit
 
     child_budgets = [budget for budget in scan_budgets.values() if budget is not tree_budget]
-    assert len(child_budgets) == 3
-    assert all(budget.parent is tree_budget and budget.used <= budget.limit for budget in child_budgets)
+    assert len(child_budgets) == 8
+    assert all(descends_from(budget, tree_budget) and budget.used <= budget.limit for budget in child_budgets)
 
     budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
     assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
@@ -2783,6 +2811,55 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
     assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
     assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
+
+
+
+def test_v3_empty_ledger_namespace_inventory_fails_closed_at_its_per_walk_tree_get_cap() -> None:
+    port = _candidate_port()
+    port.namespace_inventory_gets_per_namespace = 129
+    store = MemoryStore(port)
+    ledger_head = json.loads(
+        port.read_file(HEAD_1, EVENT_LEDGER_HEAD_PATH).decode("utf-8")
+    )
+    root_bytes = port.read_file(HEAD_1, ledger_head["root_path"])
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        HEAD_1,
+        root_bytes,
+    )
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="direct per-namespace budget regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=800,
+        purpose="shared empty-ledger namespace append budget",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace inventory is invalid",
+    ):
+        v3_store_module._verify_empty_v2_ledger_namespace_inventory(
+            store,
+            HEAD_1,
+            pair,
+            ledger_head["root_path"],
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.commits == 0
+    assert len(port.budgeted_namespace_scopes) == 1
+    _commit, _prefix, namespace_budget, observed_api = port.budgeted_namespace_scopes[0]
+    assert namespace_budget.limit == v3_store_module.MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS
+    assert namespace_budget.used == namespace_budget.limit == 128
+    assert namespace_budget.parent is tree_budget
+    assert tree_budget.used == 128
+    assert observed_api is api_budget
+    assert api_budget.used >= tree_budget.used
+    assert api_budget.used <= api_budget.limit
 
 
 def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branch_or_file_reads() -> None:
