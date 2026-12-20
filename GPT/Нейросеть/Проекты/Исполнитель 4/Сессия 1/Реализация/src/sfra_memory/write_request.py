@@ -251,6 +251,22 @@ def _open_pinned_child_directory(
             os.close(descriptor)
 
 
+def _open_optional_pinned_child_directory(
+    root_descriptor: int,
+    name: str,
+) -> tuple[int, tuple[int, int, int, int, int, int]] | None:
+    """Open an optional inbox subdirectory, rejecting non-directory entries."""
+    try:
+        named = os.stat(name, dir_fd=root_descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise MemoryWriteRequestError("inbox subdirectory cannot be inspected safely") from None
+    if not stat.S_ISDIR(named.st_mode) or stat.S_ISLNK(named.st_mode):
+        raise MemoryWriteRequestError("inbox subdirectory is not a regular directory")
+    return _open_pinned_child_directory(root_descriptor, name)
+
+
 def _verify_pinned_child_directory(
     root_descriptor: int,
     name: str,
@@ -557,6 +573,13 @@ def process_write_request(
         )
         parent_descriptors["requests"] = requests_descriptor
         parent_signatures["requests"] = requests_signature
+        optional_payloads = _open_optional_pinned_child_directory(
+            root_descriptor, "payloads"
+        )
+        if optional_payloads is not None:
+            payloads_descriptor, payloads_signature = optional_payloads
+            parent_descriptors["payloads"] = payloads_descriptor
+            parent_signatures["payloads"] = payloads_signature
         return _process_write_request_pinned(
             request_file,
             inbox_root=root,
@@ -631,8 +654,10 @@ def _process_write_request_pinned(
         raise MemoryWriteRequestError("record and request timestamps must match exactly")
     payload_ref = request.get("payload_ref")
     if payload_ref is not None:
-        # The request's parent directory remains pinned from the start. Check
-        # the root before opening payloads so a swap after request read fails.
+        # Pin payloads before reading the request, just like requests/. A
+        # directory created or replaced after request parsing is not trusted.
+        if "payloads" not in parent_descriptors:
+            raise MemoryWriteRequestError("payload directory was not present when the inbox was pinned")
         _verify_pinned_read_directories(
             root,
             root_descriptor,
@@ -640,11 +665,6 @@ def _process_write_request_pinned(
             parent_descriptors,
             parent_signatures,
         )
-        payloads_descriptor, payloads_signature = _open_pinned_child_directory(
-            root_descriptor, "payloads"
-        )
-        parent_descriptors["payloads"] = payloads_descriptor
-        parent_signatures["payloads"] = payloads_signature
         payload = _load_payload(
             payload_ref,
             root,
