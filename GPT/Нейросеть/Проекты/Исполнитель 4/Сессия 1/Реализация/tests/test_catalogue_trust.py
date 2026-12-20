@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import subprocess
+from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -19,6 +20,11 @@ from sfra_memory.audit_contract import (
     build_audit_report,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+)
 from sfra_memory.catalogue_index import (
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
@@ -917,6 +923,137 @@ def test_online_root_attestation_binds_current_bytes_signer_and_predicate():
         ("sourceRepositoryOwnerIdentifier", None),
     ],
 )
+def test_gitdata_catalogue_attestation_is_fail_closed_without_policy():
+    port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-token")
+    subject = make_subject("9" * 40)
+
+    assert port.verify_catalogue_root_attestation(subject) is None
+
+
+def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = replace(make_policy(profile.sha256), repository="another-owner/obsidianGP")
+
+    with pytest.raises(ValueError, match="pinned to this exact repository"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "synthetic-token",
+            catalogue_trust_policy=policy,
+        )
+
+
+def test_gitdata_catalogue_attestation_uses_exact_subject_and_shared_bounded_budget():
+    subject = make_subject("9" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    bundle_sha256 = content_digest(b"synthetic online attestation object")
+    verified_result = VerifiedArtifactAttestation(
+        bundle_sha256=bundle_sha256,
+        subject_name=subject.subject_name,
+        subject_sha256=subject.subject_sha256,
+        predicate_type=policy.predicate_type,
+        predicate=predicate,
+        signer_repository=policy.repository,
+        signer_repository_id=policy.repository_id,
+        signer_repository_owner_id=policy.repository_owner_id,
+        signer_workflow=policy.signer_workflow,
+        signer_digest=policy.signer_digest,
+        signature_verified=True,
+        transparency_verified=True,
+    )
+
+    class RecordingVerifier:
+        def __init__(self):
+            self.calls = []
+
+        def verify(self, bundle, *, subject_bytes, policy):
+            self.calls.append((bundle, subject_bytes, policy))
+            return verified_result
+
+    verifier = RecordingVerifier()
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "synthetic-token",
+        catalogue_trust_policy=policy,
+        catalogue_attestation_verifier=verifier,
+    )
+    budget = GitHubGetRequestBudget(limit=MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)
+
+    result = port.verify_catalogue_root_attestation(
+        subject,
+        request_budget=budget,
+    )
+
+    assert result.subject == subject
+    assert result.bundle_sha256 == bundle_sha256
+    assert result.predicate["attestation_kind"] == "bootstrap"
+    assert verifier.calls == [(None, subject.current_bytes, policy)]
+    assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+
+
+def test_gitdata_catalogue_attestation_sanitizes_verifier_errors():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+
+    class FailingVerifier:
+        def verify(self, *_args, **_kwargs):
+            raise CatalogueTrustError("sensitive verifier stdout and source path")
+
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "synthetic-token",
+        catalogue_trust_policy=policy,
+        catalogue_attestation_verifier=FailingVerifier(),
+    )
+    budget = GitHubGetRequestBudget(limit=MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)
+
+    with pytest.raises(GitDataError) as raised:
+        port.verify_catalogue_root_attestation(subject, request_budget=budget)
+
+    assert "sensitive verifier stdout" not in str(raised.value)
+    assert "source path" not in str(raised.value)
+    assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+
+
+def test_gitdata_catalogue_attestation_budget_exhaustion_fails_before_verifier():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+
+    class RecordingVerifier:
+        calls = 0
+
+        def verify(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("verifier must not run after budget exhaustion")
+
+    verifier = RecordingVerifier()
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "synthetic-token",
+        catalogue_trust_policy=policy,
+        catalogue_attestation_verifier=verifier,
+    )
+    budget = GitHubGetRequestBudget(
+        limit=MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1
+    )
+
+    with pytest.raises(GitDataError, match="exceeded its"):
+        port.verify_catalogue_root_attestation(subject, request_budget=budget)
+
+    assert verifier.calls == 0
+    assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1
+
+
 def test_gh_attestation_verifier_rejects_same_name_repository_with_different_stable_id(
     certificate_field,
     certificate_value,
