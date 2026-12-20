@@ -2114,6 +2114,8 @@ def _verify_event_ledger_index_append_delta(
             "new_root_sha256": new_tree.root.sha256,
             "old_count": old_tree.root.count,
             "new_count": new_tree.root.count,
+            "old_height": old_height,
+            "new_height": new_height,
         }
 
     expected_trees = (
@@ -2278,6 +2280,7 @@ def _verify_event_ledger_index_append_delta(
         "unchanged_sibling_refs": sum(
             item["unchanged_sibling_refs"] for item in tree_proofs.values()
         ),
+        "tree_proofs": tree_proofs,
     }
 
 
