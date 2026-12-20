@@ -2178,6 +2178,14 @@ def build_successor_predicate(
         "memory_commit_sha": subject.memory_commit_sha,
         "catalogue_current_sha256": subject.catalogue_current_sha256,
         "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+        "event_head_sha256": child_audit_predicate["event_head_sha256"],
+        "event_root_sha256": child_audit_predicate["event_root_sha256"],
+        "facet_assignment_lineage_head_sha256": (
+            child_audit_predicate["facet_assignment_lineage_head_sha256"]
+        ),
+        "facet_assignment_lineage_root_sha256": dict(
+            child_audit_predicate["facet_assignment_lineage_root_sha256"]
+        ),
         "audit_profile_sha256": child_audit_predicate["audit_profile_sha256"],
         "audit_report_sha256": child_audit_predicate["audit_report_sha256"],
         "audit_snapshot_sha256": child_audit_predicate["audit_snapshot_sha256"],
