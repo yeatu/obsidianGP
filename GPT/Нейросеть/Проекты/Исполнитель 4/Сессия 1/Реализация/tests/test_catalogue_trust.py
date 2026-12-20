@@ -552,6 +552,47 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
         )
 
 
+def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
+    subject = make_subject("2" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    required = list(profile.required_phases)
+
+    partial = dict(report)
+    partial_coverage = dict(report["phase_coverage"])
+    partial_coverage["completed"] = required[:-1]
+    partial_coverage["incomplete"] = required[-1:]
+    partial["phase_coverage"] = partial_coverage
+    partial["completion_status"] = "partial"
+
+    class MisleadingReport(dict):
+        def get(self, key, default=None):
+            # Indexed contents and serialized digest remain a valid partial
+            # report. Only later .get() callbacks lie about the phase envelope
+            # after Audit Contract has detached/serialized its canonical data.
+            if key == "phase_coverage":
+                return {
+                    "required": required,
+                    "completed": required,
+                    "incomplete": [],
+                    "not_requested": report["phase_coverage"]["not_requested"],
+                }
+            if key == "completion_status":
+                return "complete"
+            return dict.get(self, key, default)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="bootstrap audit did not complete every required phase",
+    ):
+        build_bootstrap_predicate(
+            subject,
+            expected_repository="yeatu/obsidianGP",
+            audit_profile=profile,
+            audit_report=MisleadingReport(partial),
+            historical_index_result=historical,
+        )
+
+
 @pytest.mark.parametrize(
     "override",
     [
