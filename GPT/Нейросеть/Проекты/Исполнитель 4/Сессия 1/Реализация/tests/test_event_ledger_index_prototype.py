@@ -7463,3 +7463,67 @@ def test_event_ledger_prepare_revalidates_mutated_lineage_tree_snapshot() -> Non
             payload_object_bytes=b"{}",
             facet_assignment_lineage=lineage,
         )
+
+
+def test_event_ledger_constructor_rejects_split_invocation_budgets() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+
+    for budget_field in ("_read_tree_get_budget", "_read_api_request_budget"):
+        loaded = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+        )
+        setattr(loaded.event_ids, budget_field, object())
+
+        with pytest.raises(
+            EventLedgerIndexError,
+            match="one exact shared memory snapshot",
+        ):
+            EventLedgerIndexPair(
+                loaded.ordered,
+                loaded.event_ids,
+                loaded.event_digests,
+                loaded.payload_chunks,
+                commit_sha="a" * 40,
+                root_sha=loaded.root_sha,
+            )
+
+
+def test_event_ledger_constructor_rejects_split_read_ports() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    files = persist_all_nodes(source_pair)
+    parent = EventLedgerIndexPair.from_root_descriptor(
+        LedgerPort(files),
+        "a" * 40,
+        descriptor,
+    )
+    other = EventLedgerIndexPair.from_root_descriptor(
+        LedgerPort(files),
+        "a" * 40,
+        descriptor,
+    )
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        EventLedgerIndexPair(
+            parent.ordered,
+            other.event_ids,
+            parent.event_digests,
+            parent.payload_chunks,
+            commit_sha="a" * 40,
+            root_sha=parent.root_sha,
+        )
