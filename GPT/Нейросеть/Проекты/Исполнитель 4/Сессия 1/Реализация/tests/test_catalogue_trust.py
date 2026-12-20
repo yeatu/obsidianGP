@@ -3330,7 +3330,7 @@ def make_lineage_index_append_delta_fixture(port: FakeGitDataPort):
             record_kind="facet_assignment",
             sequence=sequence,
             previous_event_sha256=previous_event_sha,
-            payload_object_bytes=payload_raw,
+            payload_bytes=payload_raw,
         )
         parent_records.append(record)
         parent_payloads.append(payload_raw)
@@ -3412,7 +3412,7 @@ def make_lineage_index_append_delta_fixture(port: FakeGitDataPort):
         record_kind="facet_assignment",
         sequence=3,
         previous_event_sha256=content_digest(parent_event_records[-1]),
-        payload_object_bytes=child_payload_raw,
+        payload_bytes=child_payload_raw,
     )
     child_event = json.loads(child_event_raw.decode("utf-8"))
     event_pair = EventLedgerIndexPair.from_root_descriptor(
