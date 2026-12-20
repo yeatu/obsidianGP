@@ -41,6 +41,7 @@ from .capture import (
     _verify_pinned_directory_path,
     _write_new_file_at,
     _snapshot_write_request,
+    _preflight_computation_artifact_request,
 )
 from .write_request import (
     MAX_PAYLOAD_BYTES,
@@ -761,6 +762,18 @@ def _load_capture_bundle(
                     "capture bundle exceeds the aggregate payload byte limit of "
                     f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
                 )
+            # Validate the complete write-request contract, including source
+            # binding, producer metadata and artifact semantics, while only
+            # request JSON is resident. Payload bodies remain unopened.
+            (
+                request,
+                _binding,
+                _producer,
+                _artifact_kind,
+                _media_type,
+                _request_bytes,
+            ) = _preflight_computation_artifact_request(request)
+
             declared_payload_bytes += payload_byte_size
             preflight_entries.append(
                 (request, payload_file, payload_byte_size, payload_sha256)
