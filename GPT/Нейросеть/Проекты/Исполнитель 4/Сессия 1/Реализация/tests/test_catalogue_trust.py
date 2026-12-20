@@ -3022,7 +3022,11 @@ def test_event_ledger_payload_delta_proves_exact_v2_manifest_insert() -> None:
     assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 1
 
 
-def make_event_ledger_v3_chunked_append_fixture(port: FakeGitDataPort):
+def make_event_ledger_v3_chunked_append_fixture(
+    port: FakeGitDataPort,
+    *,
+    corrupt_aggregate_digest: bool = False,
+):
     base = make_event_ledger_append_delta_fixture(port, prior_event_count=8)
     parent_sha = base["parent_sha"]
     child_sha = base["child_sha"]
@@ -3083,7 +3087,11 @@ def make_event_ledger_v3_chunked_append_fixture(port: FakeGitDataPort):
         "entries": [],
         "transcript_payload": {
             "media_type": "application/vnd.sfra.interaction-entries+json",
-            "sha256": content_digest(transcript_bytes),
+            "sha256": (
+                content_digest(b"incorrect aggregate digest")
+                if corrupt_aggregate_digest
+                else content_digest(transcript_bytes)
+            ),
             "byte_size": len(transcript_bytes),
             "parts": parts,
         },
@@ -3183,6 +3191,36 @@ def test_event_ledger_payload_delta_proves_v3_multi_insert_and_root_split() -> N
     assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
     assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
     assert proof["payload_chunk_delta"]["node_reads"] < 100
+    child_root_value = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    payload_root_ref = child_root_value["payload_chunk_root"]
+    payload_root_raw = port.snapshots[fixture["child_sha"]][
+        event_ledger_node_path(payload_root_ref["sha256"])
+    ]
+    assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
+
+
+def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_digest() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(
+        port,
+        corrupt_aggregate_digest=True,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="do not match the manifest aggregate digest and size",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
 
 
 def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object() -> None:
