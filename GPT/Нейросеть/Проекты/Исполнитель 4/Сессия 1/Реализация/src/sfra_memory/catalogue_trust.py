@@ -1063,6 +1063,128 @@ def _validate_predicate(
     return kind
 
 
+def validate_verified_catalogue_root_attestation(
+    value: object,
+    expected_subject: ExactCatalogueSubject,
+) -> bool:
+    """Rebind a cryptographically verified result to the exact Store subject.
+
+    The private seal proves this module's signer verifier produced the value.
+    The immutable predicate then binds the commit/current descriptor/four
+    family roots and includes the exact EventLedger/Lineage sidecar digests.
+    Store separately reads those sidecar bytes at the same commit and compares
+    them before opening any lazy node graph.
+    """
+    if (
+        type(value) is not VerifiedCatalogueRootAttestation
+        or value._verification_seal is not _VERIFIED_ROOT_ATTESTATION_SEAL
+        or type(value.predicate) is not _MAPPING_PROXY_TYPE
+    ):
+        return False
+    try:
+        expected = _validated_catalogue_subject(expected_subject)
+        observed = _validated_catalogue_subject(value.subject)
+        predicate = _thaw_verified_json_value(value.predicate)
+    except CatalogueTrustError:
+        return False
+    if type(predicate) is not dict:
+        return False
+    if (
+        observed.memory_commit_sha != expected.memory_commit_sha
+        or observed.catalogue_current_sha256 != expected.catalogue_current_sha256
+        or observed.current_bytes != expected.current_bytes
+        or dict(observed.family_root_sha256) != dict(expected.family_root_sha256)
+        or type(value.bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(value.bundle_sha256) is None
+        or type(value.bootstrap_bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(value.bootstrap_bundle_sha256) is None
+    ):
+        return False
+
+    kind = predicate.get("attestation_kind")
+    expected_keys = _BOOTSTRAP_KEYS if kind == "bootstrap" else (
+        _SUCCESSOR_KEYS if kind == "path_copy" else frozenset()
+    )
+    if not expected_keys or set(predicate) != expected_keys:
+        return False
+    if (
+        type(predicate.get("format")) is not str
+        or predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or type(predicate.get("auditor_protocol_version")) is not str
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(predicate.get("repository")) is not str
+        or predicate.get("memory_commit_sha") != expected.memory_commit_sha
+        or predicate.get("catalogue_current_sha256") != expected.catalogue_current_sha256
+        or predicate.get("catalogue_family_root_sha256") != dict(expected.family_root_sha256)
+    ):
+        return False
+
+    for field_name in (
+        "audit_profile_sha256",
+        "audit_report_sha256",
+        "audit_snapshot_sha256",
+        "event_head_sha256",
+        "event_root_sha256",
+        "historical_index_audit_sha256",
+    ):
+        digest = predicate.get(field_name)
+        if type(digest) is not str or _SHA256_REF_RE.fullmatch(digest) is None:
+            return False
+
+    lineage_head = predicate.get("facet_assignment_lineage_head_sha256")
+    if lineage_head is not None and (
+        type(lineage_head) is not str
+        or _SHA256_REF_RE.fullmatch(lineage_head) is None
+    ):
+        return False
+    lineage_roots = predicate.get("facet_assignment_lineage_root_sha256")
+    expected_lineage_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    if type(lineage_roots) is not dict or set(lineage_roots) != expected_lineage_roots:
+        return False
+    for digest in lineage_roots.values():
+        if digest is not None and (
+            type(digest) is not str or _SHA256_REF_RE.fullmatch(digest) is None
+        ):
+            return False
+    if (lineage_head is None) != all(digest is None for digest in lineage_roots.values()):
+        return False
+
+    if kind == "bootstrap":
+        if value.bootstrap_bundle_sha256 != value.bundle_sha256:
+            return False
+    else:
+        for field_name in (
+            "parent_attestation_bundle_sha256",
+            "bootstrap_attestation_bundle_sha256",
+            "path_copy_proof_sha256",
+            "path_copy_inserted_digest",
+            "event_ledger_transition_sha256",
+        ):
+            digest = predicate.get(field_name)
+            if type(digest) is not str or _SHA256_REF_RE.fullmatch(digest) is None:
+                return False
+        parent_commit = predicate.get("parent_memory_commit_sha")
+        family = predicate.get("path_copy_family")
+        if (
+            type(parent_commit) is not str
+            or _GIT_SHA_RE.fullmatch(parent_commit) is None
+            or parent_commit == expected.memory_commit_sha
+            or type(family) is not str
+            or family not in CATALOGUE_FAMILIES
+            or predicate.get("bootstrap_attestation_bundle_sha256")
+            != value.bootstrap_bundle_sha256
+        ):
+            return False
+    return True
+
+
 def verify_catalogue_root_attestation(
     bundle: bytes | None,
     subject: ExactCatalogueSubject,
