@@ -3940,6 +3940,8 @@ def test_streaming_audit_rejects_partial_exact_commit_blob_capability(
 
 def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() -> None:
     class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
+        network_backed = True
+
         def __init__(self, initial_head, initial_files):
             super().__init__(initial_head, initial_files)
             self.blob_entry_scans = []
