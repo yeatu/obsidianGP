@@ -40,7 +40,10 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.github_gitdata import BranchConflict
-from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+)
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -168,6 +171,8 @@ class FakeGitDataPort:
         self.catalogue_root_descriptor_reads = []
         self.catalogue_root_descriptors_before_attestation = []
         self.index_node_reads = []
+        self.read_paths = []
+        self.read_paths_before_attestation = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -202,6 +207,7 @@ class FakeGitDataPort:
         self.catalogue_root_descriptors_before_attestation.append(
             len(self.catalogue_root_descriptor_reads)
         )
+        self.read_paths_before_attestation.append(tuple(self.read_paths))
         if request_budget is not None:
             request_budget.consume()
         if self.catalogue_root_attestation_mode == "missing":
@@ -236,6 +242,7 @@ class FakeGitDataPort:
         )
 
     def read_file(self, commit_sha, path):
+        self.read_paths.append(path)
         indexed_node_prefixes = (
             INDEX_NODE_PATH_PREFIX,
             EVENT_LEDGER_NODE_PATH_PREFIX,
@@ -1318,6 +1325,13 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     assert port.catalogue_root_node_reads_before_attestation == [0]
     assert port.all_index_node_reads_before_attestation == [0]
     assert port.catalogue_root_descriptors_before_attestation == [4]
+    paths_before_attestation = port.read_paths_before_attestation[0]
+    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
+    assert sum(
+        path.startswith("memory/v1/catalogue/index-roots/")
+        for path in paths_before_attestation
+    ) == 4
     assert port.index_node_reads == []
     subject, _budget = port.catalogue_root_attestation_reads[0]
     assert subject.memory_commit_sha == original_head
@@ -1415,6 +1429,13 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert port.catalogue_root_node_reads_before_attestation == [0]
     assert port.all_index_node_reads_before_attestation == [0]
     assert port.catalogue_root_descriptors_before_attestation == [4]
+    paths_before_attestation = port.read_paths_before_attestation[0]
+    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
+    assert sum(
+        path.startswith("memory/v1/catalogue/index-roots/")
+        for path in paths_before_attestation
+    ) == 4
     assert port.index_node_reads
     attested_subject, _attestation_budget = port.catalogue_root_attestation_reads[0]
     assert attested_subject.memory_commit_sha == HEAD_1
