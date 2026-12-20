@@ -18,10 +18,25 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+
+def _safe_isinstance(value: Any, expected_type: type) -> bool:
+    """Check caller-controlled values without reading their __class__ attribute."""
+    return issubclass(type(value), expected_type)
+
+
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+# V3 catalogue heights are trusted only across the repository memory writer chain.
+# GitHub signs Git Data API commits and exposes the resolved author identity.
+GITHUB_ACTIONS_BOT_LOGIN = "github-actions[bot]"
+GITHUB_ACTIONS_BOT_ID = 41898282
+GITHUB_WEB_FLOW_LOGIN = "web-flow"
+GITHUB_WEB_FLOW_ID = 19864447
+GITHUB_ACTIONS_BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+GITHUB_WEB_FLOW_EMAIL = "noreply@github.com"
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
 # Keep each API tree response and the traversal frontier bounded. The iterator has no
@@ -333,6 +348,78 @@ class GitHubGitDataPort:
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
+
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha: str,
+        *,
+        expected_parent_sha: str | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bool:
+        """Check the exact signed, single-parent commit produced by the memory writer.
+
+        V3 subtree heights are inherited without an O(N) read of untouched
+        branches. Their trust therefore depends on writer chain-of-custody:
+        every accepted parent and every newly published child commit must be
+        GitHub-verified, attributed to the canonical Actions bot, and linked by
+        one exact parent. The independent Historical Index Auditor still
+        recomputes every stored height from the immutable graph.
+        """
+        if not _safe_isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        if expected_parent_sha is not None and (
+            not _safe_isinstance(expected_parent_sha, str)
+            or not _SHA_RE.fullmatch(expected_parent_sha)
+        ):
+            raise ValueError("expected_parent_sha must be a full Git SHA")
+
+        value = self._request(
+            "GET",
+            f"{self._repo_api}/commits/{commit_sha}",
+            request_budget=request_budget,
+        )
+        author = value.get("author")
+        committer = value.get("committer")
+        commit = value.get("commit")
+        if not isinstance(commit, dict):
+            return False
+        git_author = commit.get("author")
+        git_committer = commit.get("committer")
+        verification = commit.get("verification")
+        parents = value.get("parents")
+        if not all(
+            isinstance(item, dict)
+            for item in (author, committer, git_author, git_committer, verification)
+        ):
+            return False
+        if not isinstance(parents, list) or len(parents) != 1:
+            return False
+        parent_sha = parents[0].get("sha")
+        if (
+            not isinstance(parent_sha, str)
+            or not _SHA_RE.fullmatch(parent_sha)
+            or (
+                expected_parent_sha is not None
+                and parent_sha != expected_parent_sha
+            )
+        ):
+            return False
+
+        return (
+            value.get("sha") == commit_sha
+            and author.get("login") == GITHUB_ACTIONS_BOT_LOGIN
+            and type(author.get("id")) is int
+            and author.get("id") == GITHUB_ACTIONS_BOT_ID
+            and committer.get("login") == GITHUB_WEB_FLOW_LOGIN
+            and type(committer.get("id")) is int
+            and committer.get("id") == GITHUB_WEB_FLOW_ID
+            and git_author.get("name") == GITHUB_ACTIONS_BOT_LOGIN
+            and git_author.get("email") == GITHUB_ACTIONS_BOT_EMAIL
+            and git_committer.get("name") == "GitHub"
+            and git_committer.get("email") == GITHUB_WEB_FLOW_EMAIL
+            and verification.get("verified") is True
+            and verification.get("reason") == "valid"
+        )
 
     def _commit_tree_sha(
         self,
@@ -923,7 +1010,13 @@ class GitHubGitDataPort:
         expected_head: str,
         message: str,
         branch: str = MEMORY_BRANCH,
+        require_trusted_memory_commit: bool = False,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
+        if type(require_trusted_memory_commit) is not bool:
+            raise ValueError("require_trusted_memory_commit must be boolean")
+        if require_trusted_memory_commit and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("trusted memory commits require an invocation GET budget")
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
         if not updates:
@@ -966,6 +1059,14 @@ class GitHubGitDataPort:
         commit_sha = commit.get("sha")
         if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise GitDataError("GitHub did not acknowledge the new memory commit")
+        if require_trusted_memory_commit and not self.verify_trusted_memory_commit(
+            commit_sha,
+            expected_parent_sha=expected_head,
+            request_budget=request_budget,
+        ):
+            raise GitDataError(
+                "new memory commit is not a verified single-parent GitHub Actions commit"
+            )
 
         self._request(
             "PATCH",
