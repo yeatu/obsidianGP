@@ -690,13 +690,14 @@ def test_e1_snapshot_rejects_state_directory_replacement_between_file_reads(
                 verify_state=lambda verifier_root: verifier_calls.append(Path(verifier_root)) or manifest,
             )
     finally:
-        if state.exists():
-            state.rename(replacement)
-        if parked.exists():
-            parked.rename(state)
-        if replacement.exists():
-            import shutil
-            shutil.rmtree(replacement)
+        if swapped:
+            if state.exists():
+                state.rename(replacement)
+            if parked.exists():
+                parked.rename(state)
+            if replacement.exists():
+                import shutil
+                shutil.rmtree(replacement)
 
     assert swapped is True
     assert verifier_calls == []
