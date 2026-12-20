@@ -8,6 +8,11 @@ from pathlib import Path
 import pytest
 
 from sfra_search import SFRAIndex, ImportValidationError, calculate_content_hash
+from sfra_search.adapter import (
+    MAX_SOURCE_PATH_CHARS,
+    MAX_SOURCE_PATH_UTF8_BYTES,
+    validate_source_path,
+)
 from sfra_search.normalize import (
     MAX_SEARCH_ENTITY_CHARS,
     MAX_SEARCH_ENTITY_NAMES,
@@ -329,6 +334,53 @@ def test_source_path_rejects_non_posix_or_traversal(index):
 def test_source_path_rejects_drive_prefix_edge_whitespace_and_control_characters(index, bad_path):
     with pytest.raises(ImportValidationError):
         index.import_nodes([node("bad-path", bad_path, "x")])
+
+
+def test_source_path_snapshots_str_subclasses_before_string_methods():
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("caller-defined __getitem__ must not run")
+
+    observed = validate_source_path(HostileString("folder/note.md"))
+    assert type(observed) is str
+    assert observed == "folder/note.md"
+
+
+def test_source_path_rejects_overlong_subclass_before_string_copy():
+    class OversizedString(str):
+        def __str__(self):
+            raise AssertionError("oversized source path must be rejected before copying")
+
+    value = OversizedString("a" * (MAX_SOURCE_PATH_CHARS + 1))
+    with pytest.raises(ImportValidationError, match="configured length limit"):
+        validate_source_path(value)
+
+
+def test_source_path_enforces_utf8_byte_limit_even_when_character_count_is_below_limit():
+    value = "я" * (MAX_SOURCE_PATH_UTF8_BYTES // 2 + 1)
+    assert len(value) < MAX_SOURCE_PATH_CHARS
+    with pytest.raises(ImportValidationError, match="configured length limit"):
+        validate_source_path(value)
+
+
+@pytest.mark.parametrize("control", [chr(0x85), chr(0x9F)])
+def test_source_path_rejects_c1_controls(control):
+    with pytest.raises(ImportValidationError, match="control characters"):
+        validate_source_path("folder/" + control + "note.md")
+
+
+def test_source_path_rejects_unpaired_surrogate_before_path_normalization():
+    with pytest.raises(ImportValidationError, match="valid UTF-8"):
+        validate_source_path("folder/" + chr(0xD800) + "note.md")
 
 
 def test_mixed_text_and_number_query_requires_both_parts(index):
