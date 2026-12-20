@@ -1434,6 +1434,9 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
     budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    # Every exact-path read made by this append, including event/object and
+    # content-address collision probes, must consume the same aggregate budget.
+    assert len(port.budgeted_reads) == len(port.read_paths)
     event_head = json.loads(port.snapshots[HEAD_1][EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
     assert port.branch_head_budget_reads == 1
     assert CATALOGUE in budgeted_paths
