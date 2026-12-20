@@ -1599,8 +1599,18 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
             relative_path_bytes = relative_path.encode("utf-8", errors="strict")
         except UnicodeEncodeError:
             raise PilotFailure("source path is not valid UTF-8") from None
-        if len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES:
+        if len(relative_path) > _MAX_SOURCE_PATH_BYTES or len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES:
             raise PilotFailure("source path exceeds the configured byte limit")
+        path_parts = relative_path.split("/")
+        if (
+            relative_path != relative_path.strip()
+            or relative_path.startswith("/")
+            or chr(92) in relative_path
+            or relative_path[:2].endswith(":")
+            or any(part in {"", ".", ".."} for part in path_parts)
+            or any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in relative_path)
+        ):
+            raise PilotFailure("source path is not a canonical relative POSIX path")
         markdown_text = read_vault_markdown_file(vault_root, relative_path)
         if not isinstance(markdown_text, str):
             raise PilotFailure("Markdown reader returned a non-text document")
