@@ -1000,8 +1000,6 @@ def build_successor_predicate(
     child_root_bytes: bytes,
     inserted_digest: str,
     changed_node_paths: Mapping[str, str],
-    tree_get_budget: Any | None = None,
-    request_budget: Any | None = None,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
