@@ -641,6 +641,40 @@ def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp
 
 
 
+def test_e1_verifier_cannot_mutate_the_detached_pinned_snapshot(tmp_path) -> None:
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    database = b"synthetic-e1-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+
+    def mutating_verifier(snapshot_root):
+        snapshot_database = Path(snapshot_root) / "state" / "structure.sqlite3"
+        snapshot_database.write_bytes(b"modified by verifier")
+        return manifest
+
+    with pytest.raises(CaptureError, match="changed the detached pinned manifest/database snapshot"):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-reject-verifier-mutation",
+            state_dir=root,
+            source_binding=_source_binding(),
+            verify_state=mutating_verifier,
+        )
+
+    assert (state / "structure.sqlite3").read_bytes() == database
+
+
 def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
     import sfra_memory.capture as capture_module
 
