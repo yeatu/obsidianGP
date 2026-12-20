@@ -784,8 +784,8 @@ class GitHubGitDataPort:
         )
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
-        if request_budget is not None and not _safe_isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
         if request_budget is not None:
             if tree_get_budget is None:
                 raise ValueError(
@@ -1060,9 +1060,7 @@ class GitHubGitDataPort:
                 )
         else:
             ancestor = tree_get_budget.parent
-            while ancestor is not None and not _safe_isinstance(
-                ancestor, GitHubGetRequestBudget
-            ):
+            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
                 ancestor = ancestor.parent
             if ancestor is not None:
                 raise ValueError(
