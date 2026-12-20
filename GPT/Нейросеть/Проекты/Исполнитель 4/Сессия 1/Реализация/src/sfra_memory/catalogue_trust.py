@@ -965,9 +965,39 @@ def verify_catalogue_pair_path_copy(
 def build_successor_predicate(
     parent_attestation: VerifiedCatalogueRootAttestation,
     subject: ExactCatalogueSubject,
-    proof: CataloguePathCopyProof,
+    *,
+    port: Any,
+    family: str,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    inserted_digest: str,
+    changed_node_paths: Mapping[str, str],
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+    max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
 ) -> dict[str, Any]:
-    """Create the user-controlled predicate payload for a signed successor bundle."""
+    """Build a successor predicate only after recomputing its exact path-copy proof.
+
+    A `CataloguePathCopyProof` is an ordinary Python dataclass, not an
+    unforgeable capability. Therefore this public trust boundary accepts the
+    exact roots, complete commit-tree delta and bounded read port, then runs the
+    verifier itself. It never accepts a caller-supplied proof object.
+    """
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family=family,
+        parent_commit_sha=parent_commit_sha,
+        child_commit_sha=child_commit_sha,
+        parent_root_bytes=parent_root_bytes,
+        child_root_bytes=child_root_bytes,
+        inserted_digest=inserted_digest,
+        changed_node_paths=changed_node_paths,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+        max_node_reads=max_node_reads,
+    )
     parent_predicate = dict(parent_attestation.predicate)
     if (
         proof.parent_commit_sha != parent_attestation.subject.memory_commit_sha
@@ -1007,9 +1037,19 @@ def verify_successor_attestation(
     subject: ExactCatalogueSubject,
     *,
     parent_attestation: VerifiedCatalogueRootAttestation,
-    proof: CataloguePathCopyProof,
+    port: Any,
+    family: str,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    inserted_digest: str,
+    changed_node_paths: Mapping[str, str],
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+    max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
 ) -> VerifiedCatalogueRootAttestation:
     verified = verify_catalogue_root_attestation(
         bundle,
@@ -1017,7 +1057,21 @@ def verify_successor_attestation(
         policy=policy,
         verifier=verifier,
     )
-    expected = build_successor_predicate(parent_attestation, subject, proof)
+    expected = build_successor_predicate(
+        parent_attestation,
+        subject,
+        port=port,
+        family=family,
+        parent_commit_sha=parent_commit_sha,
+        child_commit_sha=child_commit_sha,
+        parent_root_bytes=parent_root_bytes,
+        child_root_bytes=child_root_bytes,
+        inserted_digest=inserted_digest,
+        changed_node_paths=changed_node_paths,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+        max_node_reads=max_node_reads,
+    )
     if dict(verified.predicate) != expected:
         raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
     return VerifiedCatalogueRootAttestation(
