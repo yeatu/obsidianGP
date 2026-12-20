@@ -995,6 +995,32 @@ def test_gitdata_catalogue_attestation_uses_exact_subject_and_shared_bounded_bud
     assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
 
 
+def test_gitdata_catalogue_attestation_requires_shared_budget_before_online_verifier():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+
+    class RecordingVerifier:
+        calls = 0
+
+        def verify(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("online verifier must not run without a shared GET budget")
+
+    verifier = RecordingVerifier()
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "synthetic-token",
+        catalogue_trust_policy=policy,
+        catalogue_attestation_verifier=verifier,
+    )
+
+    with pytest.raises(GitDataError, match="requires a shared GET request budget"):
+        port.verify_catalogue_root_attestation(subject)
+
+    assert verifier.calls == 0
+
+
 def test_gitdata_catalogue_attestation_sanitizes_verifier_errors():
     subject = make_subject("9" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
