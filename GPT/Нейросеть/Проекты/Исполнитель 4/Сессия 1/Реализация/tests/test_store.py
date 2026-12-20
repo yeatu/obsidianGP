@@ -1267,9 +1267,14 @@ def test_v3_store_accepts_a_verified_exact_root_attestation_before_path_copy():
     assert result.commit_sha == port.head
     assert result.commit_sha != original_head
     assert port.commits == 1
-    # One exact-parent check gates graph reads; the publication path verifies
-    # the same parent again immediately before the branch ref update.
+    # Authenticate the exact parent before any index-node reads, then
+    # authenticate the new single-parent commit before the branch ref update.
     assert len(port.provenance_reads) == 2
+    assert port.provenance_reads[0][0] == original_head
+    assert port.provenance_reads[0][1] is None
+    assert port.provenance_reads[1][0] == result.commit_sha
+    assert port.provenance_reads[1][1] == original_head
+    assert port.provenance_reads[0][2] is port.provenance_reads[1][2]
     assert len(port.catalogue_audit_attestation_checks) == 1
     assert port.catalogue_audit_index_node_reads_before_checks == [0]
     assert port.catalogue_root_descriptor_reads_before_checks == [4]
