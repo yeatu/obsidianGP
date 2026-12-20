@@ -3695,6 +3695,273 @@ def _verify_successor_event_ledger_transition(
     }
 
 
+
+
+def _build_successor_delta_audit_predicate(
+    port: Any,
+    parent_commit_sha: str,
+    subject: ExactCatalogueSubject,
+    parent_predicate: Mapping[str, Any],
+    child_snapshot_binding: Mapping[str, Any],
+    expected_memory_changes: Mapping[str, str],
+    node_paths_by_namespace: Mapping[str, tuple[str, ...]],
+    root_descriptor_additions: Mapping[str, int],
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+    tree_get_attempts_start: int,
+    api_get_attempts_start: int,
+) -> dict[str, Any]:
+    """Derive a signed child inventory from a full parent receipt plus exact bounded deltas."""
+    parent_sha = _require_git_sha(parent_commit_sha, "successor delta parent commit")
+    subject = _validated_catalogue_subject(subject)
+    if type(parent_predicate) is not dict:
+        raise CatalogueTrustError("successor delta parent predicate is not a detached object")
+    if parent_predicate.get("audit_mode") not in {
+        "full_exact_commit",
+        "parent_full_plus_child_delta",
+    }:
+        raise CatalogueTrustError(
+            "successor delta requires a previously verified full or inherited inventory receipt"
+        )
+    parent_audit_sha = _require_sha256(
+        parent_predicate.get("historical_index_audit_sha256"),
+        "parent full Historical Index audit receipt digest",
+    )
+    parent_counts = parent_predicate.get("historical_index_counts")
+    if type(parent_counts) is not dict:
+        raise CatalogueTrustError("parent Historical Index counters are malformed")
+    parent_namespace_counts = parent_counts.get("namespace_node_counts")
+    if (
+        type(parent_namespace_counts) is not dict
+        or set(parent_namespace_counts) != {"catalogue", "event_ledger", "facet_lineage"}
+        or any(type(value) is not int or value < 0 for value in parent_namespace_counts.values())
+        or sum(parent_namespace_counts.values()) != parent_counts.get("node_file_count")
+        or parent_counts.get("node_file_count") != parent_counts.get("reachable_node_count")
+        or parent_counts.get("orphan_node_count") != 0
+    ):
+        raise CatalogueTrustError(
+            "parent Historical Index receipt does not prove a complete reachable namespace inventory"
+        )
+
+    expected_node_namespaces = {"catalogue", "event_ledger", "facet_lineage"}
+    if (
+        type(node_paths_by_namespace) is not dict
+        or set(node_paths_by_namespace) != expected_node_namespaces
+        or any(
+            type(paths) is not tuple
+            or any(type(path) is not str for path in paths)
+            or len(paths) != len(set(paths))
+            for paths in node_paths_by_namespace.values()
+        )
+    ):
+        raise CatalogueTrustError("successor delta node namespace manifest is malformed")
+    node_prefixes = {
+        "catalogue": INDEX_NODE_PATH_PREFIX,
+        "event_ledger": EVENT_LEDGER_NODE_PATH_PREFIX,
+        "facet_lineage": FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    }
+    node_paths: set[str] = set()
+    for namespace, paths in node_paths_by_namespace.items():
+        prefix = node_prefixes[namespace]
+        if any(not path.startswith(prefix) for path in paths):
+            raise CatalogueTrustError(
+                "successor delta node path escaped its authenticated namespace"
+            )
+        node_paths.update(paths)
+    if sum(len(paths) for paths in node_paths_by_namespace.values()) != len(node_paths):
+        raise CatalogueTrustError("successor delta node namespaces contain duplicate paths")
+
+    if (
+        type(root_descriptor_additions) is not dict
+        or set(root_descriptor_additions) != expected_node_namespaces
+        or any(
+            type(value) is not int or value < 0
+            for value in root_descriptor_additions.values()
+        )
+        or root_descriptor_additions.get("catalogue") != 1
+        or root_descriptor_additions.get("event_ledger") != 1
+        or root_descriptor_additions.get("facet_lineage") not in {0, 1}
+    ):
+        raise CatalogueTrustError("successor delta root-descriptor additions are malformed")
+
+    if type(expected_memory_changes) is not dict or len(expected_memory_changes) > MAX_CHANGED_NODE_PATHS:
+        raise CatalogueTrustError("successor delta memory-path manifest is malformed")
+    if any(
+        type(path) is not str
+        or not path.startswith("memory/v1/")
+        or status not in {"added", "modified"}
+        for path, status in expected_memory_changes.items()
+    ):
+        raise CatalogueTrustError("successor delta memory-path manifest contains an unsafe path/status")
+    for node_path in node_paths:
+        if expected_memory_changes.get(node_path) != "added":
+            raise CatalogueTrustError(
+                "successor delta node proof is not represented by one exact added memory path"
+            )
+
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError(
+            "successor incremental Historical Index receipt requires exact Git tree-delta enumeration"
+        )
+    try:
+        changed_memory_paths = compare_trees(
+            parent_sha,
+            subject.memory_commit_sha,
+            "memory/v1/",
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=MAX_CHANGED_NODE_PATHS,
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "complete memory/v1 successor delta could not be enumerated"
+        ) from None
+    if type(changed_memory_paths) is not dict or changed_memory_paths != dict(expected_memory_changes):
+        raise CatalogueTrustError(
+            "memory/v1 successor delta contains a path outside the bounded trust proof"
+        )
+
+    added_node_bytes = 0
+    for node_path in sorted(node_paths):
+        raw = _read_exact_commit_file(
+            port,
+            subject.memory_commit_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if type(raw) is not bytes or not raw:
+            raise CatalogueTrustError(
+                "successor delta added node blob is missing or empty at its exact child commit"
+            )
+        added_node_bytes += len(raw)
+
+    tree_now = (
+        getattr(tree_get_budget, "used", tree_get_attempts_start)
+        if tree_get_budget is not None
+        else tree_get_attempts_start
+    )
+    api_now = (
+        getattr(request_budget, "used", api_get_attempts_start)
+        if request_budget is not None
+        else api_get_attempts_start
+    )
+    if (
+        type(tree_now) is not int
+        or type(api_now) is not int
+        or tree_now < tree_get_attempts_start
+        or api_now < api_get_attempts_start
+    ):
+        raise CatalogueTrustError("successor delta shared GET budget counters are invalid")
+    tree_get_attempts = tree_now - tree_get_attempts_start
+    api_get_attempts = max(api_now - api_get_attempts_start, tree_get_attempts)
+
+    child_namespace_counts = dict(parent_namespace_counts)
+    for namespace, paths in node_paths_by_namespace.items():
+        child_namespace_counts[namespace] += len(paths)
+    added_node_count = len(node_paths)
+    added_root_descriptor_count = sum(root_descriptor_additions.values())
+
+    child_counts = dict(parent_counts)
+    child_counts["namespace_node_counts"] = child_namespace_counts
+    child_counts["root_descriptor_count"] += added_root_descriptor_count
+    child_counts["catalogue_root_descriptor_count"] += root_descriptor_additions["catalogue"]
+    child_counts["event_ledger_root_descriptor_count"] += root_descriptor_additions["event_ledger"]
+    child_counts["facet_lineage_root_descriptor_count"] += root_descriptor_additions["facet_lineage"]
+    child_counts["node_file_count"] += added_node_count
+    child_counts["reachable_node_count"] += added_node_count
+    child_counts["orphan_node_count"] = 0
+    child_counts["node_total_bytes"] += added_node_bytes
+    child_counts["tree_get_attempts"] = tree_get_attempts
+    child_counts["api_get_attempts"] = api_get_attempts
+    if (
+        sum(child_namespace_counts.values()) != child_counts["node_file_count"]
+        or child_counts["node_file_count"] != child_counts["reachable_node_count"]
+        or child_counts["orphan_node_count"] != 0
+        or child_counts["api_get_attempts"] < child_counts["tree_get_attempts"]
+    ):
+        raise CatalogueTrustError(
+            "successor delta Historical Index counts do not reconcile with the inherited inventory"
+        )
+
+    if (
+        type(child_snapshot_binding) is not dict
+        or set(child_snapshot_binding) != {
+            "event_head_sha256",
+            "event_root_sha256",
+            "facet_assignment_lineage_head_sha256",
+            "facet_assignment_lineage_root_sha256",
+        }
+    ):
+        raise CatalogueTrustError("successor delta child snapshot binding is malformed")
+    snapshot = {
+        "repository": parent_predicate.get("repository"),
+        "memory_commit_sha": subject.memory_commit_sha,
+        "catalogue_descriptor_sha256": subject.catalogue_current_sha256,
+        "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+        **dict(child_snapshot_binding),
+    }
+    snapshot_sha256 = content_digest(canonical_json_bytes(snapshot))
+    changed_path_list = [
+        [path, status]
+        for path, status in sorted(changed_memory_paths.items())
+    ]
+    namespace_node_paths = {
+        namespace: list(paths)
+        for namespace, paths in sorted(node_paths_by_namespace.items())
+    }
+    historical_payload = {
+        "format": "sfra.successor-historical-index-delta.v1",
+        "parent_commit_sha": parent_sha,
+        "child_commit_sha": subject.memory_commit_sha,
+        "parent_historical_index_audit_sha256": parent_audit_sha,
+        "parent_historical_index_counts": parent_counts,
+        "child_historical_index_counts": child_counts,
+        "namespace_node_paths_added": namespace_node_paths,
+        "root_descriptor_additions": dict(root_descriptor_additions),
+        "changed_memory_paths": changed_path_list,
+    }
+    historical_audit_sha256 = content_digest(canonical_json_bytes(historical_payload))
+    receipt = {
+        **historical_payload,
+        "schema_version": 1,
+        "audit_snapshot_sha256": snapshot_sha256,
+        "added_node_bytes": added_node_bytes,
+        "tree_get_attempts": tree_get_attempts,
+        "api_get_attempts": api_get_attempts,
+    }
+    audit_report_sha256 = content_digest(canonical_json_bytes(receipt))
+    delta_phases = list(TRUST_SUCCESSOR_DELTA_AUDIT_PHASES)
+    return {
+        "format": PREDICATE_FORMAT,
+        "schema_version": 1,
+        "attestation_kind": "path_copy",
+        "audit_mode": "parent_full_plus_child_delta",
+        "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+        "repository": parent_predicate["repository"],
+        "memory_commit_sha": subject.memory_commit_sha,
+        "catalogue_current_sha256": subject.catalogue_current_sha256,
+        "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+        "event_head_sha256": child_snapshot_binding["event_head_sha256"],
+        "event_root_sha256": child_snapshot_binding["event_root_sha256"],
+        "facet_assignment_lineage_head_sha256": (
+            child_snapshot_binding["facet_assignment_lineage_head_sha256"]
+        ),
+        "facet_assignment_lineage_root_sha256": dict(
+            child_snapshot_binding["facet_assignment_lineage_root_sha256"]
+        ),
+        "audit_profile_sha256": parent_predicate["audit_profile_sha256"],
+        "audit_report_sha256": audit_report_sha256,
+        "audit_snapshot_sha256": snapshot_sha256,
+        "completed_phases": delta_phases,
+        "required_phases": delta_phases,
+        "historical_index_audit_sha256": historical_audit_sha256,
+        "historical_index_counts": child_counts,
+    }
+
+
 def build_successor_predicate(
     parent_bundle: bytes | None,
     parent_subject: ExactCatalogueSubject,
