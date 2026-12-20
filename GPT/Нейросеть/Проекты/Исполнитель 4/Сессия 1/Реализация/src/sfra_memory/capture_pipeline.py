@@ -678,7 +678,7 @@ def _load_capture_bundle(
                     request_file,
                 ) is None
                 or type(payload_file) is not str
-                or re.fullmatch(r"payloads/[0-9a-f]{64}\\.bin", payload_file) is None
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
             ):
                 raise CaptureError(
                     "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
