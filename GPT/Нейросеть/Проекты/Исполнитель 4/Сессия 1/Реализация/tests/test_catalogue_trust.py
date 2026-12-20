@@ -132,7 +132,13 @@ _SYNTHETIC_CATALOGUE_OBJECTS: dict[str, bytes] = {}
 
 
 def digest_number(value: int) -> str:
-    raw = f"synthetic-catalogue-object-{value}".encode("ascii")
+    raw = canonical_json_bytes(
+        {
+            "format": "sfra.synthetic-catalogue-object.v1",
+            "schema_version": 1,
+            "synthetic_value": value,
+        }
+    )
     digest = content_digest(raw)
     _SYNTHETIC_CATALOGUE_OBJECTS[digest] = raw
     return digest
