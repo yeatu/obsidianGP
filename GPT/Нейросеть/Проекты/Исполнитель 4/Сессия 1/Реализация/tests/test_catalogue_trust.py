@@ -752,6 +752,49 @@ def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject(
 
 
 
+
+@pytest.mark.parametrize(
+    ("field", "value_updates"),
+    [
+        ("root_descriptor_count", {"root_descriptor_count": 11}),
+        ("catalogue_root_descriptor_count", {"catalogue_root_descriptor_count": 3}),
+        ("root_descriptor_count", {"root_descriptor_count": 1_000_001}),
+        ("node_total_bytes", {"node_total_bytes": 16 * 1024 * 1024 * 1024 + 1}),
+        (
+            "node_file_count",
+            {"node_file_count": 5_000_001, "reachable_node_count": 5_000_001},
+        ),
+        ("tree_get_attempts", {"tree_get_attempts": 4097}),
+        ("api_get_attempts", {"api_get_attempts": 801}),
+        ("api_get_attempts", {"api_get_attempts": 18}),
+    ],
+)
+def test_signed_bootstrap_attestation_rejects_inconsistent_or_unbounded_historical_counts(
+    field: str,
+    value_updates: dict[str, int],
+) -> None:
+    subject = make_subject("8" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(subject, verifier)
+    forged_predicate = dict(predicate)
+    forged_counts = dict(forged_predicate["historical_index_counts"])
+    forged_counts.update(value_updates)
+    forged_predicate["historical_index_counts"] = forged_counts
+    forged_bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        forged_predicate,
+    )
+
+    with pytest.raises(CatalogueTrustError, match="historical-index counters"):
+        verify_catalogue_root_attestation(
+            forged_bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
 def test_catalogue_root_attestation_rejects_subclassed_verifier_results() -> None:
     subject = make_subject("7" * 40)
     profile, report, historical = make_audit_evidence(subject)
