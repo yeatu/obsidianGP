@@ -971,3 +971,21 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
 
     with pytest.raises(PilotFailure, match=expected_message):
         _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+
+
+def test_failure_report_never_serializes_exception_or_cause_details(
+    exception_type, expected_code
+) -> None:
+    source_marker = "SOURCE_SECRET_MARKER_DO_NOT_LOG"
+    cause_marker = "SOURCE_CAUSE_MARKER_DO_NOT_LOG"
+    error = exception_type(source_marker)
+    error.__cause__ = RuntimeError(cause_marker)
+
+    report = format_failure_report(error)
+
+    assert source_marker not in report
+    assert cause_marker not in report
+    assert json.loads(report) == {
+        "status": "failed",
+        "error_code": expected_code,
+    }
