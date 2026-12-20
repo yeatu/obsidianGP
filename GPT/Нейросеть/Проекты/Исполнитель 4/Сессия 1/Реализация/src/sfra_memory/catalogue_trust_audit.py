@@ -8,8 +8,10 @@ sign or publish an attestation.
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 from .audit_contract import (
     MAX_AUDIT_ITEMS_PER_INVOCATION,
@@ -21,11 +23,18 @@ from .audit_contract import (
 )
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_trust import (
+    CATALOGUE_FAMILIES,
+    MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
     MEMORY_CATALOGUE_PATH,
     TRUST_REQUIRED_AUDIT_PHASES,
+    ArtifactAttestationVerifier,
     CatalogueTrustError,
     ExactCatalogueSubject,
+    TrustedSignerPolicy,
+    _read_exact_commit_file,
+    _strict_json_object,
     build_bootstrap_predicate,
+    build_successor_predicate,
 )
 from .event_ledger import (
     DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
@@ -38,6 +47,11 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
 )
+
+MAX_SUCCESSOR_PROOF_API_GETS = 4096
+MAX_SUCCESSOR_PROOF_TREE_GETS = 2048
+DEFAULT_SUCCESSOR_PROOF_API_GETS = 1200
+DEFAULT_SUCCESSOR_PROOF_TREE_GETS = 512
 from .historical_index_audit import (
     DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
     HistoricalIndexAuditError,
@@ -56,6 +70,28 @@ class CatalogueBootstrapAuditEvidence:
     audit_report_sha256: str
     historical_index_audit_sha256: str
     predicate_bytes: bytes
+    historical_index_result: HistoricalIndexAuditResult
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueSuccessorAuditEvidence:
+    """Exact child audit and path-copy proof ready for a separate trusted signer."""
+
+    parent_subject: ExactCatalogueSubject
+    subject: ExactCatalogueSubject
+    family: str
+    inserted_digest: str
+    audit_profile: AuditProfile
+    audit_report_bytes: bytes
+    audit_report_sha256: str
+    predicate_bytes: bytes
+    parent_attestation_bundle_sha256: str
+    bootstrap_attestation_bundle_sha256: str
+    path_copy_proof_sha256: str
+    event_ledger_transition_sha256: str
+    proof_api_get_attempts: int
+    proof_tree_get_attempts: int
+    path_copy_node_reads: int
 
 
 def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
@@ -339,4 +375,5 @@ def build_exact_catalogue_bootstrap_audit_evidence(
         audit_report_sha256=content_digest(report_bytes),
         historical_index_audit_sha256=predicate["historical_index_audit_sha256"],
         predicate_bytes=predicate_bytes,
+        historical_index_result=historical,
     )
