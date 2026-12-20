@@ -591,6 +591,8 @@ def validate_verified_catalogue_root_attestation(
     ):
         return False
     predicate = dict(value.predicate)
+    if any(type(key) is not str for key in predicate):
+        return False
     family_roots = predicate.get("catalogue_family_root_sha256")
     if type(family_roots) is not dict:
         return False
