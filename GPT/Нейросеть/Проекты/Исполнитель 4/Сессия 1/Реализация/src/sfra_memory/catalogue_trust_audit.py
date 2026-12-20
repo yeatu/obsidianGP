@@ -464,6 +464,10 @@ def build_exact_catalogue_successor_audit_evidence(
         max_historical_api_gets=max_historical_api_gets,
     )
     child_subject = child_audit.subject
+    if child_audit.audit_profile.sha256 != policy.audit_profile_sha256:
+        raise CatalogueTrustError(
+            "successor signer policy is pinned to a different complete audit profile"
+        )
     try:
         audit_report = json.loads(
             child_audit.audit_report_bytes.decode("utf-8", errors="strict")
