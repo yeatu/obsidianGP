@@ -2364,6 +2364,11 @@ def _verify_event_ledger_index_append_delta(
             item["unchanged_sibling_refs"] for item in tree_proofs.values()
         ),
         "tree_proofs": tree_proofs,
+        "added_node_paths": tuple(sorted(expected_node_additions)),
+        "root_path": child_root_path,
+        "event_record_path": child_event_path,
+        "payload_object_path": payload_object_path,
+        "payload_object_added": payload_object_path in expected_payload_object_delta,
         "payload_record": payload_record,
     }
 
@@ -3397,6 +3402,9 @@ def _verify_facet_assignment_lineage_index_append_delta(
             item["unchanged_sibling_refs"] for item in tree_proofs.values()
         ),
         "tree_proofs": tree_proofs,
+        "added_node_paths": tuple(sorted(expected_node_additions)),
+        "root_path": child_root_path,
+        "reference_path": reference_path,
         "reference_sha256": child_reference_sha,
     }
 
@@ -3661,6 +3669,29 @@ def _verify_successor_event_ledger_transition(
         "sha256": content_digest(canonical_json_bytes(transition)),
         "parent_audit_snapshot": parent_audit_snapshot,
         "child_audit_snapshot": child_audit_snapshot,
+        "event_index_delta": event_index_delta,
+        "event_root_path": child_head["root_path"],
+        "event_record_path": event_record_path(child_head["event_sha256"]),
+        "event_payload_object_path": event_index_delta["payload_object_path"],
+        "event_payload_object_added": event_index_delta["payload_object_added"],
+        "lineage_index_delta": (
+            lineage_index_delta if record_kind == "facet_assignment" else None
+        ),
+        "lineage_head_status": (
+            "added"
+            if parent_lineage_raw is None and child_lineage_raw is not None
+            else "modified"
+            if parent_lineage_raw is not None and child_lineage_raw is not None
+            else None
+        ),
+        "lineage_root_path": (
+            None if child_lineage is None else child_lineage["lineage_root_path"]
+        ),
+        "lineage_reference_path": (
+            None
+            if record_kind != "facet_assignment"
+            else lineage_index_delta["reference_path"]
+        ),
     }
 
 
