@@ -22,7 +22,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
-from .github_gitdata import GitDataError, MAX_BLOB_BYTES
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
+)
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -130,6 +136,26 @@ def _validate_tree_group_snapshot_binding(
 
     tree_get_budget = first._read_tree_get_budget
     request_budget = getattr(first, "_read_api_request_budget", None)
+    network_backed = isinstance(first._read_port, GitHubGitDataPort) or any(
+        getattr(first._read_port, marker, False) is True
+        for marker in ("network_backed", "is_network_backed")
+    )
+    if (tree_get_budget is None) != (request_budget is None):
+        raise CatalogueIndexError(
+            f"{label} must use both an invocation API budget and a Tree GET budget"
+        )
+    if network_backed and tree_get_budget is None:
+        raise CatalogueIndexError(
+            f"{label} network-backed reads require a linked API/Tree GET budget pair"
+        )
+    if tree_get_budget is not None and (
+        type(request_budget) is not GitHubGetRequestBudget
+        or type(tree_get_budget) is not GitTreeRequestBudget
+        or tree_get_budget.parent is not request_budget
+    ):
+        raise CatalogueIndexError(
+            f"{label} budgets are not an exact matching API/Tree GET pair"
+        )
     for tree in trees:
         try:
             tree_commit_sha = _normalize_commit_sha(tree._read_commit_sha)
