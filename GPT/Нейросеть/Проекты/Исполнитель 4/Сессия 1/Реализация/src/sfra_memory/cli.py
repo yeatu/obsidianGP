@@ -7,6 +7,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 from .capture_pipeline import (
@@ -56,6 +57,224 @@ from .write_request import (
     process_write_request,
 )
 
+
+def _open_pinned_directory_path(path: Path) -> int:
+    """Open every directory component without following a substituted symlink."""
+    required_dir_fd = (os.open, os.stat, os.mkdir, os.unlink, os.rmdir)
+    supported = getattr(os, "supports_dir_fd", set())
+    if any(operation not in supported for operation in required_dir_fd):
+        raise OSError("descriptor-relative directory operations are unavailable")
+
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if not absolute.is_absolute() or not absolute.anchor:
+        raise OSError("evidence directory path is not absolute")
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    descriptor = os.open(absolute.anchor, flags)
+    try:
+        for component in absolute.parts[1:]:
+            if component in {"", ".", ".."}:
+                raise OSError("evidence directory path contains an unsafe component")
+            child_descriptor = os.open(
+                component,
+                flags,
+                dir_fd=descriptor,
+            )
+            try:
+                opened = os.fstat(child_descriptor)
+                named = os.stat(
+                    component,
+                    dir_fd=descriptor,
+                    follow_symlinks=False,
+                )
+                if (
+                    not stat.S_ISDIR(opened.st_mode)
+                    or not stat.S_ISDIR(named.st_mode)
+                    or stat.S_ISLNK(named.st_mode)
+                    or (opened.st_dev, opened.st_ino)
+                    != (named.st_dev, named.st_ino)
+                ):
+                    raise OSError("evidence directory component changed while opening")
+            except BaseException:
+                os.close(child_descriptor)
+                raise
+            os.close(descriptor)
+            descriptor = child_descriptor
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _verify_pinned_directory_path(path: Path, descriptor: int) -> None:
+    """Require the public parent pathname to still identify its pinned inode."""
+    observed_descriptor = _open_pinned_directory_path(path)
+    try:
+        expected = os.fstat(descriptor)
+        observed = os.fstat(observed_descriptor)
+        if (expected.st_dev, expected.st_ino) != (observed.st_dev, observed.st_ino):
+            raise OSError("evidence parent directory path no longer matches its pinned descriptor")
+    finally:
+        os.close(observed_descriptor)
+
+
+def _verify_pinned_child_directory(
+    parent_descriptor: int,
+    name: str,
+    child_descriptor: int,
+) -> None:
+    """Require one child name to retain the identity of its opened directory."""
+    opened = os.fstat(child_descriptor)
+    named = os.stat(
+        name,
+        dir_fd=parent_descriptor,
+        follow_symlinks=False,
+    )
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or stat.S_ISLNK(named.st_mode)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise OSError("evidence output directory changed after it was opened")
+
+
+def _write_catalogue_audit_evidence_files(
+    output_dir: Path,
+    files: dict[str, bytes],
+) -> None:
+    """Create one private evidence directory and write only through pinned FDs."""
+    bootstrap_names = {
+        "current.json",
+        "audit-report.json",
+        "predicate.json",
+    }
+    successor_names = bootstrap_names | {"parent-current.json"}
+    if (
+        type(files) is not dict
+        or set(files) not in (bootstrap_names, successor_names)
+        or any(type(payload) is not bytes for payload in files.values())
+        or not output_dir.name
+        or output_dir.name in {".", ".."}
+    ):
+        raise ValueError("Catalogue bootstrap evidence file set is invalid")
+
+    from .capture import _check_no_symlink_components
+
+    _check_no_symlink_components(output_dir)
+    parent_path = output_dir.parent
+    if (
+        not parent_path.exists()
+        or not parent_path.is_dir()
+        or parent_path.is_symlink()
+        or output_dir.exists()
+        or output_dir.is_symlink()
+    ):
+        raise ValueError("evidence output directory or parent is unsafe or already exists")
+
+    parent_descriptor = _open_pinned_directory_path(parent_path)
+    output_descriptor = -1
+    created_directory = False
+    created_files: list[str] = []
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+        os.mkdir(output_dir.name, 0o700, dir_fd=parent_descriptor)
+        created_directory = True
+        output_descriptor = os.open(
+            output_dir.name,
+            directory_flags,
+            dir_fd=parent_descriptor,
+        )
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+
+        for name, payload in files.items():
+            _verify_pinned_child_directory(
+                parent_descriptor,
+                output_dir.name,
+                output_descriptor,
+            )
+            _verify_pinned_directory_path(parent_path, parent_descriptor)
+            descriptor = os.open(
+                name,
+                file_flags,
+                0o600,
+                dir_fd=output_descriptor,
+            )
+            created_files.append(name)
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    descriptor = -1
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+        os.fsync(output_descriptor)
+        os.fsync(parent_descriptor)
+        _verify_pinned_child_directory(
+            parent_descriptor,
+            output_dir.name,
+            output_descriptor,
+        )
+        _verify_pinned_directory_path(parent_path, parent_descriptor)
+    except BaseException:
+        if output_descriptor >= 0:
+            for name in reversed(created_files):
+                try:
+                    os.unlink(name, dir_fd=output_descriptor)
+                except OSError:
+                    pass
+            try:
+                os.fsync(output_descriptor)
+            except OSError:
+                pass
+            if created_directory:
+                try:
+                    _verify_pinned_child_directory(
+                        parent_descriptor,
+                        output_dir.name,
+                        output_descriptor,
+                    )
+                    os.rmdir(output_dir.name, dir_fd=parent_descriptor)
+                    os.fsync(parent_descriptor)
+                except OSError:
+                    pass
+        raise
+    finally:
+        if output_descriptor >= 0:
+            os.close(output_descriptor)
+        os.close(parent_descriptor)
 
 _CATALOGUE_TRUST_ENV_FIELDS = {
     "repository_id": "SFRA_CATALOGUE_TRUST_REPOSITORY_ID",
@@ -1621,30 +1840,13 @@ def main(argv: list[str] | None = None) -> int:
                 max_proof_tree_gets=args.max_proof_tree_gets,
                 max_path_node_reads=args.max_path_node_reads,
             )
-            output_dir.mkdir(parents=False, exist_ok=False, mode=0o700)
-            _check_no_symlink_components(output_dir)
             files = {
                 "parent-current.json": evidence.parent_subject.current_bytes,
                 "current.json": evidence.subject.current_bytes,
                 "audit-report.json": evidence.audit_report_bytes,
                 "predicate.json": evidence.predicate_bytes,
             }
-            for name, payload in files.items():
-                target = output_dir / name
-                descriptor = os.open(
-                    target,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-                try:
-                    with os.fdopen(descriptor, "wb") as handle:
-                        descriptor = -1
-                        handle.write(payload)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                finally:
-                    if descriptor >= 0:
-                        os.close(descriptor)
+            _write_catalogue_audit_evidence_files(output_dir, files)
         except Exception:
             print("SFRA_MEMORY_CATALOGUE_SUCCESSOR_AUDIT_FAILED", file=sys.stderr)
             return 1
@@ -1700,29 +1902,12 @@ def main(argv: list[str] | None = None) -> int:
                 max_event_api_gets=args.max_event_api_gets,
                 max_historical_api_gets=args.max_historical_api_gets,
             )
-            output_dir.mkdir(parents=False, exist_ok=False, mode=0o700)
-            _check_no_symlink_components(output_dir)
             files = {
                 "current.json": evidence.subject.current_bytes,
                 "audit-report.json": evidence.audit_report_bytes,
                 "predicate.json": evidence.predicate_bytes,
             }
-            for name, payload in files.items():
-                target = output_dir / name
-                descriptor = os.open(
-                    target,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-                try:
-                    with os.fdopen(descriptor, "wb") as handle:
-                        descriptor = -1
-                        handle.write(payload)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                finally:
-                    if descriptor >= 0:
-                        os.close(descriptor)
+            _write_catalogue_audit_evidence_files(output_dir, files)
         except Exception:
             print("SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED", file=sys.stderr)
             return 1
