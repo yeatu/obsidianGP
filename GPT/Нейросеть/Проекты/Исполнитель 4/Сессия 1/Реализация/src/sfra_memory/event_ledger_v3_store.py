@@ -21,9 +21,14 @@ from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
+    EVENT_LEDGER_ROOT_PATH_PREFIX,
+    EVENT_RECORD_PATH_PREFIX,
+    EVENT_OBJECT_PATH_PREFIX,
     EventLedgerIndexError,
     EventLedgerIndexPair,
     event_id_key,
+    event_ledger_node_path,
     event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
@@ -34,6 +39,7 @@ from .event_ledger_v3_writer_index import (
     PayloadChunkLocationRef,
 )
 from .payload_chunk_location_objects import (
+    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
     PayloadChunkLocationObjectError,
     build_payload_chunk_location_object,
     parse_payload_chunk_location_object,
@@ -47,7 +53,9 @@ from .payload_chunk_manifest import (
 )
 from .github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -58,6 +66,10 @@ from .payload_chunks import SHA256_PREFIX_2_V1
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+# One immutable budget pair bounds the complete eight-namespace inventory for
+# the synthetic empty-V2 bootstrap. Deep/empty directory trees fail closed.
+MAX_EMPTY_V2_NAMESPACE_INVENTORY_API_GETS = 128
+MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS = 128
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -150,6 +162,90 @@ def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> N
         )
 
 
+def _verify_empty_v2_ledger_namespace_inventory(
+    store: Any,
+    head: str,
+    pair: EventLedgerIndexPair,
+    root_path: str,
+) -> None:
+    """Reject orphaned files in all legacy EventLedger namespaces under one shared GET cap.
+
+    The candidate writer is synthetic-only. Inventory is read from the exact
+    immutable commit through file-entry enumeration. One Tree/API budget pair
+    is shared by every namespace; an unbudgeted adapter or an exhausted walk
+    cannot authorize an empty-ledger bootstrap.
+    """
+    from .store import MemoryStoreError
+
+    iter_entries = getattr(store.port, "iter_file_entries", None)
+    if not callable(iter_entries):
+        raise MemoryStoreError(
+            "empty candidate EventLedger bootstrap requires exact-commit namespace inventory"
+        )
+    request_budget = GitHubGetRequestBudget(
+        limit=MAX_EMPTY_V2_NAMESPACE_INVENTORY_API_GETS,
+        purpose="empty V2 EventLedger namespace inventory API GETs",
+    )
+    tree_get_budget = GitTreeRequestBudget(
+        limit=MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS,
+        purpose="empty V2 EventLedger namespace inventory Tree GETs",
+        parent=request_budget,
+    )
+
+    expected_node_paths = {
+        event_ledger_node_path(tree.root.sha256)
+        for tree in (
+            pair.ordered,
+            pair.event_ids,
+            pair.event_digests,
+            pair.payload_chunks,
+        )
+    }
+    namespaces = (
+        (EVENT_LEDGER_NODE_PATH_PREFIX, expected_node_paths),
+        (EVENT_LEDGER_ROOT_PATH_PREFIX, {root_path}),
+        (EVENT_RECORD_PATH_PREFIX, set()),
+        (EVENT_OBJECT_PATH_PREFIX, set()),
+        (f"{MEMORY_ROOT}events/", set()),
+        (f"{MEMORY_ROOT}interactions/chunks/", set()),
+        (f"{MEMORY_ROOT}artifacts/chunks/", set()),
+        (PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX, set()),
+    )
+    for prefix, expected_paths in namespaces:
+        observed_paths: set[str] = set()
+        try:
+            entries = iter_entries(
+                head,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            for entry in entries:
+                entry_commit = getattr(entry, "commit_sha", None)
+                path = getattr(entry, "path", None)
+                if (
+                    type(entry_commit) is not str
+                    or entry_commit != head
+                    or type(path) is not str
+                    or not path.startswith(prefix)
+                    or path in observed_paths
+                ):
+                    raise ValueError("namespace entry is not bound to the exact commit/path")
+                observed_paths.add(path)
+                # The exact expected set is tiny. Stop after the first extra
+                # entry rather than walking an unbounded orphan namespace.
+                if len(observed_paths) > len(expected_paths):
+                    raise ValueError("empty EventLedger namespace contains extra files")
+        except Exception:
+            raise MemoryStoreError(
+                "empty candidate EventLedger bootstrap namespace inventory is invalid or exceeded its shared GET budget"
+            ) from None
+        if observed_paths != expected_paths:
+            raise MemoryStoreError(
+                "empty candidate EventLedger bootstrap namespace contains missing or orphaned files"
+            )
+
+
 def _load_empty_v2_ledger_for_v3_bootstrap(
     store: Any,
     head: str,
@@ -237,6 +333,12 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
         raise MemoryStoreError(
             "candidate EventLedger v2 indexes are not completely empty"
         )
+    _verify_empty_v2_ledger_namespace_inventory(
+        store,
+        head,
+        pair,
+        ledger_head["root_path"],
+    )
 
     # Do not let an empty V2 index descriptor hide a populated legacy ledger
     # or a Catalogue that has already advanced beyond generation zero.
