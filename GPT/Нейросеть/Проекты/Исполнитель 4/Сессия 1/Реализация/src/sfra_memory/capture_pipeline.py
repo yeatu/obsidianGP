@@ -173,7 +173,7 @@ def build_capture_from_producers(
                 raise CaptureError("E2 search report contains a malformed result")
             node_id = hit.get("node_id")
             content_hash = hit.get("content_hash")
-            if not isinstance(node_id, str) or not isinstance(content_hash, str):
+            if type(node_id) is not str or type(content_hash) is not str:
                 raise CaptureError("E2 result is missing exact Node ID + Content Hash")
             source_node = get_source_node(source_db, node_id, content_hash)
             if source_node is None:
