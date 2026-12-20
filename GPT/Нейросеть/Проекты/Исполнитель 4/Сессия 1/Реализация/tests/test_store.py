@@ -3901,3 +3901,48 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+def test_v3_store_rejects_mixed_family_root_formats_before_any_node_reads() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    snapshot = port.snapshots[port.head]
+    family = "knowledge_records"
+    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+    v3_root_digest = content_digest(v3_root_bytes)
+    v3_root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{v3_root_digest.split(':', 1)[1]}.json"
+    )
+    snapshot[v3_root_path] = v3_root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    catalogue["catalogue_indexes"][family] = {
+        "path": v3_root_path,
+        "sha256": v3_root_digest,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    original_head = port.head
+
+    # The incoming interaction selects the still-legacy V2 family. A gate
+    # based only on the selected family would skip attestation and continue.
+    with pytest.raises(
+        MemoryStoreError,
+        match="mix legacy V2 and height-aware V3",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-mixed-family-root-formats",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_audit_attestation_checks == []
+    assert port.index_node_reads == []
+
