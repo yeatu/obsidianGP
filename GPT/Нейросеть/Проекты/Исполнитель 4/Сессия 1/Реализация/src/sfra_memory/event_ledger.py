@@ -5008,6 +5008,7 @@ def empty_event_ledger_pair_for_commit(
             for marker in ("network_backed", "is_network_backed")
         )
         or callable(budgeted_reader)
+        or callable(getattr(port, "branch_head_with_budget", None))
     )
     if tree_get_budget is None:
         if request_budget is not None:
