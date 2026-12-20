@@ -3,6 +3,7 @@ import json
 import pytest
 
 from sfra_memory import cli
+from sfra_memory.catalogue_trust import CatalogueTrustError
 
 
 def test_audit_cli_checks_repository_and_prints_json_report(monkeypatch, capsys):
@@ -127,6 +128,6 @@ def test_catalogue_trust_environment_rejects_an_invalid_signer_pin(monkeypatch):
     for variable, value in expected.items():
         monkeypatch.setenv(variable, value)
 
-    with pytest.raises(ValueError, match="workflow digest"):
+    with pytest.raises(CatalogueTrustError, match="workflow digest"):
         cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
 
