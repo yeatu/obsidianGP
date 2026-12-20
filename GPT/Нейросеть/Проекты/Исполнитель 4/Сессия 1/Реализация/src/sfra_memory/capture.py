@@ -171,7 +171,7 @@ def _snapshot_write_request(value: Mapping[str, Any]) -> dict[str, Any]:
         allowed_fields=_WRITE_REQUEST_FIELDS,
         required_fields=_WRITE_REQUEST_REQUIRED_FIELDS,
         label="request",
-        snapshot_fields=frozenset({"record", "payload_ref"}),
+        snapshot_fields=frozenset({"record", "payload_ref", "taxonomy_action"}),
     )
 
 
