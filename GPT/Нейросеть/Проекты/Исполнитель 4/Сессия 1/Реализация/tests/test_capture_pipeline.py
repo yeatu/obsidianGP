@@ -110,6 +110,42 @@ def test_stage_cleanup_removes_failed_temporary_tree_using_pinned_descriptors(
     assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
 
 
+def test_stage_cleanup_rolls_back_bundle_when_post_publish_verification_fails(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-post-publish-cleanup",
+        "E2",
+        "other",
+        b'{"fixture":"post-publish"}',
+    )
+    output = tmp_path / "post-publish-bundle"
+    original_verify = capture_pipeline._verify_pinned_directory_path
+    published_checks = []
+
+    def fail_final_published_check(path, descriptor):
+        if Path(path) == output.absolute():
+            published_checks.append(path)
+            raise CaptureError("injected post-publish verification failure")
+        return original_verify(path, descriptor)
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_verify_pinned_directory_path",
+        fail_final_published_check,
+    )
+
+    with pytest.raises(CaptureError, match="injected post-publish verification failure"):
+        stage_capture_bundle(output, [artifact])
+
+    assert len(published_checks) == 1
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
 def test_stage_cleanup_never_removes_directory_replaced_at_temporary_path(
     tmp_path,
     monkeypatch,
