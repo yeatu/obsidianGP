@@ -292,6 +292,107 @@ def load_node_identity_inventory(database_path):
         connection.close()
 
 
+def verify_source_node_identity_inventory(database_path, vault_root, markdown_files=None):
+    """Match every source node to its exact persisted E1 identity without a corpus-sized set."""
+    from sfra_indexer import parse_markdown, read_vault_markdown_file, source_address_node_ids
+
+    namespace = "github:yeatu/obsidianGP@main:ГП"
+    if markdown_files is None:
+        markdown_files = list_markdown_files(vault_root)
+
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        verified_nodes = 0
+        for source_file in markdown_files:
+            relative_path = source_file.relative_to(vault_root).as_posix()
+            markdown_text = read_vault_markdown_file(vault_root, relative_path)
+            if not isinstance(markdown_text, str):
+                raise PilotFailure("Markdown reader returned a non-text document")
+            markdown_text = str.__str__(markdown_text)
+            line_separators = (
+                markdown_text.count("\\n")
+                + markdown_text.count("\\r")
+                - markdown_text.count("\\r\\n")
+            )
+            line_count = line_separators + (
+                1 if markdown_text and not markdown_text.endswith(("\\n", "\\r")) else 0
+            )
+            if line_count > _MAX_MARKDOWN_LINES_PER_DOCUMENT:
+                raise PilotFailure(
+                    "Markdown document exceeds the configured line-count limit: "
+                    + relative_path
+                )
+
+            try:
+                parsed = parse_markdown(markdown_text, relative_path)
+                nodes = []
+                for node in parsed.iter_nodes():
+                    if len(nodes) >= _MAX_NODES_PER_DOCUMENT:
+                        raise PilotFailure(
+                            "Markdown document exceeds the configured structural-node limit: "
+                            + relative_path
+                        )
+                    nodes.append(node)
+                final_by_key = source_address_node_ids(namespace, parsed)
+            except PilotFailure:
+                raise
+            except Exception:
+                raise PilotFailure(
+                    "Markdown document source identities could not be reconstructed safely: "
+                    + relative_path
+                ) from None
+
+            if len(final_by_key) != len(nodes):
+                raise PilotFailure(
+                    "source identity reconstruction did not cover every document node: "
+                    + relative_path
+                )
+
+            # The persisted unique index makes each lookup bounded. Comparing
+            # path and content hash prevents a same-shaped but unrelated ID
+            # from being mistaken for coverage of this exact source fragment.
+            for node in nodes:
+                node_id = final_by_key.get(node.local_key)
+                if (
+                    not isinstance(node_id, str)
+                    or re.fullmatch(r"node_[0-9a-f]{64}", node_id) is None
+                ):
+                    raise PilotFailure(
+                        "source identity reconstruction produced a malformed Node ID: "
+                        + relative_path
+                    )
+                persisted = connection.execute(
+                    """
+                    SELECT documents.source_path, structural_nodes.content_hash
+                    FROM structural_nodes INDEXED BY idx_nodes_node_id
+                    JOIN documents USING (document_pk)
+                    WHERE structural_nodes.node_id = ?
+                    """,
+                    (node_id,),
+                ).fetchone()
+                if (
+                    persisted is None
+                    or persisted[0] != relative_path
+                    or persisted[1] != sha256_text(node.raw_text)
+                ):
+                    raise PilotFailure(
+                        "persisted E1 identity does not match the exact source node inventory"
+                    )
+                verified_nodes += 1
+
+        database_node_count = connection.execute(
+            "SELECT COUNT(*) FROM structural_nodes"
+        ).fetchone()[0]
+        if verified_nodes != database_node_count:
+            raise PilotFailure(
+                "source-derived identities do not cover the complete persisted E1 node inventory"
+            )
+        return verified_nodes
+    finally:
+        connection.close()
+
+
 def make_runtime(snapshot):
     from sfra_indexer import read_source_scope, resolve_current_node
     from sfra_search.runtime import search_structural_database
@@ -1041,12 +1142,23 @@ def main():
             raise PilotFailure(
                 "persisted E1 Node ID index does not prove unique coverage of the full source scan"
             )
+        source_verified_node_count = verify_source_node_identity_inventory(
+            first.index_result.database_path,
+            source_root,
+            markdown_files,
+        )
+        if source_verified_node_count != first_inventory["node_count"]:
+            raise PilotFailure(
+                "source identity verification does not cover the complete persisted E1 inventory"
+            )
         full_corpus_identity_stability = {
             "first_node_count": first_inventory["node_count"],
             "second_node_count": second_inventory["node_count"],
             "unique_node_ids": first_inventory["unique_node_ids"],
             "source_path_node_id_content_hash_inventory_sha256": first_inventory["sha256"],
             "source_path_node_id_content_hash_inventory_matches": True,
+            "source_scan_matches_persisted_inventory": True,
+            "source_nodes_verified_against_persisted_e1": source_verified_node_count,
         }
 
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
