@@ -170,6 +170,7 @@ class FakeGitDataPort:
         self.commits = 0
         self.force_used = False
         self.budgeted_reads = []
+        self.budgeted_branch_head_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
         self.catalogue_root_attestation_mode = "valid"
@@ -186,6 +187,12 @@ class FakeGitDataPort:
 
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
+        return self.head
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        assert branch == BRANCH
+        self.budgeted_branch_head_reads.append((branch, request_budget))
+        request_budget.consume()
         return self.head
 
     def verify_trusted_memory_commit(
@@ -1425,12 +1432,16 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
     assert api_budget.used == (
-        len(port.budgeted_reads)
+        len(port.budgeted_branch_head_reads)
+        + len(port.budgeted_reads)
         + len(port.provenance_reads)
         + len(port.catalogue_root_attestation_reads)
     )
+    assert len(port.budgeted_branch_head_reads) == 1
+    assert port.budgeted_branch_head_reads[0][1] is api_budget
     assert len(port.provenance_reads) == 2
     assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.catalogue_root_attestation_reads[0][1] is api_budget
     assert port.catalogue_root_node_reads_before_attestation == [0]
     assert port.all_index_node_reads_before_attestation == [0]
     assert port.catalogue_root_descriptors_before_attestation == [4]
