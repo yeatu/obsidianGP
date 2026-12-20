@@ -945,30 +945,24 @@ def make_persisted_index_port(
             fanout=8,
         )
     else:
-        # Legacy v2 roots have no authenticated height fields. Build through
-        # the incremental writer in its legacy mode to exercise the bounded
-        # whole-tree admission scan without paying for synthetic bulk metadata.
-        ordered = PersistentBPlusTree(
+        # Legacy v2 roots have no authenticated height fields. Build an exactly
+        # full balanced layout so the next append splits the rightmost leaf,
+        # every internal level, and finally the root. This guarantees the
+        # bounded legacy height-admission DFS is exercised.
+        ordered = PersistentBPlusTree.bulk_load(
             "ordered",
+            enumerate(values),
             leaf_capacity=16,
             fanout=8,
+            height_metadata_enabled=False,
         )
-        membership = PersistentBPlusTree(
+        membership = PersistentBPlusTree.bulk_load(
             "membership",
+            ((digest, digest) for digest in sorted(values)),
             leaf_capacity=16,
             fanout=8,
+            height_metadata_enabled=False,
         )
-        for tree in (ordered, membership):
-            tree._height_metadata_enabled = False
-            tree.nodes.clear()
-            tree.refs.clear()
-            tree.created_nodes.clear()
-            tree._transaction_created = None
-            tree.root = tree._store_leaf([])
-            tree._maximum_height_cache = (tree.root, 0)
-        for digest in values:
-            ordered.append(digest)
-            membership.insert(digest, digest)
         root_bytes = CatalogueIndexPair(ordered, membership).root_descriptor()
 
     files: dict[str, bytes] = {}
@@ -1968,7 +1962,6 @@ def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
     # The insertion path may be loaded before the admission scan starts, but
     # the complete scan itself cannot fetch an unbounded sibling set.
     assert len(port.calls) <= 3 + MAX_INDEX_TREE_HEIGHT + 2
-
 
 def test_pinned_reader_rejects_underfull_nonroot_internal_node_at_larger_fanout() -> None:
     from sfra_memory.canonical import canonical_json_bytes
