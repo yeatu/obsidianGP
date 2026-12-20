@@ -84,6 +84,19 @@ _MAX_RETRIES = 4
 # full provider allowance on one catalogue append.
 MAX_CATALOGUE_INDEX_API_GETS = 800
 MAX_CATALOGUE_INDEX_TREE_GETS = 800
+CATALOGUE_V3_AUDIT_ATTESTATION_PATH = (
+    f"{MEMORY_ROOT}catalogue/v3-writer-attestation.json"
+)
+CATALOGUE_V3_AUDIT_ATTESTATION_FORMAT = (
+    "sfra.memory.catalogue-v3-writer-attestation.v1"
+)
+CATALOGUE_V3_WRITER_CONTRACT = "sfra.memory.catalogue-v3-path-copy.v1"
+_CANDIDATE_CATALOGUE_FAMILIES = frozenset({
+    "knowledge_records",
+    "interaction_records",
+    "facet_assignments",
+    "computation_artifacts",
+})
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
@@ -128,6 +141,239 @@ _MAX_WRITE_JSON_ITEMS = 50_000
 
 
 _MAX_WRITE_JSON_DEPTH = 64
+
+
+def _catalogue_root_pointer_snapshot(
+    catalogue: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Return all four canonical family root pointers as detached builtin data."""
+    indexes = catalogue.get("catalogue_indexes")
+    if not isinstance(indexes, Mapping) or set(indexes) != _CANDIDATE_CATALOGUE_FAMILIES:
+        raise MemoryStoreError("V3 catalogue attestation requires all four family root pointers")
+    pointers: dict[str, dict[str, Any]] = {}
+    for family in sorted(_CANDIDATE_CATALOGUE_FAMILIES):
+        pointer = indexes.get(family)
+        if (
+            not isinstance(pointer, Mapping)
+            or set(pointer) != {"count", "path", "sha256"}
+        ):
+            raise MemoryStoreError(f"V3 catalogue attestation found a malformed {family} root pointer")
+        digest = pointer.get("sha256")
+        count = pointer.get("count")
+        expected_path = (
+            f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            f"{digest.split(':', 1)[1]}.json"
+            if isinstance(digest, str) and re.fullmatch(r"^sha256:[0-9a-f]{64}$", digest)
+            else None
+        )
+        if (
+            type(count) is not int
+            or count < 0
+            or expected_path is None
+            or pointer.get("path") != expected_path
+        ):
+            raise MemoryStoreError(f"V3 catalogue attestation found an invalid {family} root pointer")
+        pointers[family] = {
+            "count": count,
+            "path": expected_path,
+            "sha256": digest,
+        }
+    return pointers
+
+
+def _catalogue_v3_audit_anchor_from_result(
+    result: Any,
+    *,
+    catalogue_sha256: str,
+    root_pointers: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Freeze a complete exact-commit Historical Index Audit result."""
+    report = {
+        "api_get_attempts": result.api_get_attempts,
+        "catalogue_root_descriptor_count": result.catalogue_root_descriptor_count,
+        "commit_sha": result.commit_sha,
+        "event_ledger_root_descriptor_count": result.event_ledger_root_descriptor_count,
+        "facet_lineage_root_descriptor_count": result.facet_lineage_root_descriptor_count,
+        "namespace_node_counts": [
+            [namespace, count]
+            for namespace, count in result.namespace_node_counts
+        ],
+        "node_file_count": result.node_file_count,
+        "node_total_bytes": result.node_total_bytes,
+        "orphan_node_count": result.orphan_node_count,
+        "reachable_node_count": result.reachable_node_count,
+        "root_descriptor_count": result.root_descriptor_count,
+        "tree_get_attempts": result.tree_get_attempts,
+    }
+    return {
+        "catalogue_root_pointers": root_pointers,
+        "catalogue_sha256": catalogue_sha256,
+        "commit_sha": result.commit_sha,
+        "report": report,
+        "report_sha256": content_digest(canonical_json_bytes(report)),
+    }
+
+
+def _validate_catalogue_v3_audit_anchor(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or set(value) != {
+        "catalogue_root_pointers",
+        "catalogue_sha256",
+        "commit_sha",
+        "report",
+        "report_sha256",
+    }:
+        return None
+    report = value.get("report")
+    expected_report_fields = {
+        "api_get_attempts",
+        "catalogue_root_descriptor_count",
+        "commit_sha",
+        "event_ledger_root_descriptor_count",
+        "facet_lineage_root_descriptor_count",
+        "namespace_node_counts",
+        "node_file_count",
+        "node_total_bytes",
+        "orphan_node_count",
+        "reachable_node_count",
+        "root_descriptor_count",
+        "tree_get_attempts",
+    }
+    if (
+        not isinstance(report, dict)
+        or set(report) != expected_report_fields
+        or not isinstance(value.get("commit_sha"), str)
+        or re.fullmatch(r"[0-9a-f]{40}", value["commit_sha"]) is None
+        or report.get("commit_sha") != value["commit_sha"]
+        or not isinstance(value.get("catalogue_sha256"), str)
+        or re.fullmatch(r"^sha256:[0-9a-f]{64}$", value["catalogue_sha256"]) is None
+        or not isinstance(value.get("report_sha256"), str)
+        or re.fullmatch(r"^sha256:[0-9a-f]{64}$", value["report_sha256"]) is None
+        or content_digest(canonical_json_bytes(report)) != value["report_sha256"]
+        or type(report.get("orphan_node_count")) is not int
+        or report["orphan_node_count"] != 0
+        or type(report.get("catalogue_root_descriptor_count")) is not int
+        or report["catalogue_root_descriptor_count"] < 4
+        or type(report.get("root_descriptor_count")) is not int
+        or report["root_descriptor_count"] < report["catalogue_root_descriptor_count"]
+        or type(report.get("node_file_count")) is not int
+        or report["node_file_count"] < 0
+        or type(report.get("reachable_node_count")) is not int
+        or report["reachable_node_count"] < 0
+        or type(report.get("node_total_bytes")) is not int
+        or report["node_total_bytes"] < 0
+        or type(report.get("api_get_attempts")) is not int
+        or report["api_get_attempts"] < 0
+        or type(report.get("tree_get_attempts")) is not int
+        or report["tree_get_attempts"] < 0
+        or not isinstance(report.get("namespace_node_counts"), list)
+        or any(
+            not isinstance(item, list)
+            or len(item) != 2
+            or type(item[0]) is not str
+            or type(item[1]) is not int
+            or item[1] < 0
+            for item in report["namespace_node_counts"]
+        )
+    ):
+        return None
+    try:
+        roots = _catalogue_root_pointer_snapshot(
+            {"catalogue_indexes": value["catalogue_root_pointers"]}
+        )
+    except (MemoryStoreError, TypeError, ValueError):
+        return None
+    return {
+        "catalogue_root_pointers": roots,
+        "catalogue_sha256": value["catalogue_sha256"],
+        "commit_sha": value["commit_sha"],
+        "report": report,
+        "report_sha256": value["report_sha256"],
+    }
+
+
+def _validate_catalogue_v3_writer_attestation(
+    raw: bytes,
+    *,
+    catalogue_raw: bytes,
+    catalogue: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Check that the signed exact HEAD binds its current Catalogue to a prior audit."""
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"))
+        if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+            return None
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        return None
+    if set(value) != {
+        "audit_anchor",
+        "format",
+        "parent_catalogue_sha256",
+        "parent_commit_sha",
+        "parent_root_pointers",
+        "result_catalogue_sha256",
+        "result_root_pointers",
+        "schema_version",
+        "writer_contract",
+    }:
+        return None
+    if (
+        value.get("format") != CATALOGUE_V3_AUDIT_ATTESTATION_FORMAT
+        or type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 1
+        or value.get("writer_contract") != CATALOGUE_V3_WRITER_CONTRACT
+        or not isinstance(value.get("parent_commit_sha"), str)
+        or re.fullmatch(r"[0-9a-f]{40}", value["parent_commit_sha"]) is None
+        or not isinstance(value.get("parent_catalogue_sha256"), str)
+        or re.fullmatch(r"^sha256:[0-9a-f]{64}$", value["parent_catalogue_sha256"]) is None
+        or not isinstance(value.get("result_catalogue_sha256"), str)
+        or value["result_catalogue_sha256"] != content_digest(catalogue_raw)
+    ):
+        return None
+    try:
+        expected_result_roots = _catalogue_root_pointer_snapshot(catalogue)
+        parent_roots = _catalogue_root_pointer_snapshot(
+            {"catalogue_indexes": value["parent_root_pointers"]}
+        )
+        result_roots = _catalogue_root_pointer_snapshot(
+            {"catalogue_indexes": value["result_root_pointers"]}
+        )
+    except (MemoryStoreError, TypeError, ValueError):
+        return None
+    if result_roots != expected_result_roots:
+        return None
+    anchor = _validate_catalogue_v3_audit_anchor(value.get("audit_anchor"))
+    if anchor is None:
+        return None
+    return {
+        "audit_anchor": anchor,
+        "parent_catalogue_sha256": value["parent_catalogue_sha256"],
+        "parent_commit_sha": value["parent_commit_sha"],
+        "parent_root_pointers": parent_roots,
+        "result_catalogue_sha256": value["result_catalogue_sha256"],
+        "result_root_pointers": result_roots,
+    }
+
+
+def _build_catalogue_v3_writer_attestation(
+    *,
+    parent_commit_sha: str,
+    parent_catalogue_raw: bytes,
+    parent_root_pointers: dict[str, dict[str, Any]],
+    result_catalogue_raw: bytes,
+    result_root_pointers: dict[str, dict[str, Any]],
+    audit_anchor: dict[str, Any],
+) -> bytes:
+    return canonical_json_bytes({
+        "audit_anchor": audit_anchor,
+        "format": CATALOGUE_V3_AUDIT_ATTESTATION_FORMAT,
+        "parent_catalogue_sha256": content_digest(parent_catalogue_raw),
+        "parent_commit_sha": parent_commit_sha,
+        "parent_root_pointers": parent_root_pointers,
+        "result_catalogue_sha256": content_digest(result_catalogue_raw),
+        "result_root_pointers": result_root_pointers,
+        "schema_version": 1,
+        "writer_contract": CATALOGUE_V3_WRITER_CONTRACT,
+    })
 _MAX_STREAMING_JSON_DEPTH = _MAX_WRITE_JSON_DEPTH
 _MAX_WRITE_JSON_CONTENT_BYTES = MAX_BLOB_BYTES
 
