@@ -659,3 +659,37 @@ def test_submit_bundle_rejects_symlink_inserted_during_pinned_root_creation(
     assert not (outside / "new").exists()
     assert not (outside / "requests").exists()
     assert not (outside / "payloads").exists()
+
+def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path) -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled length must not run")
+
+        def strip(self):
+            raise AssertionError("caller-controlled strip must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    def build(**overrides):
+        arguments = {
+            "e1_state_dir": tmp_path / "missing-e1",
+            "e2_source_database": tmp_path / "missing-e2.sqlite3",
+            "query": "bounded query",
+            "source_commit_sha": "a" * 40,
+            "request_prefix": "capture",
+        }
+        arguments.update(overrides)
+        return build_capture_from_producers(**arguments)
+
+    with pytest.raises(CaptureError, match="query must be non-empty"):
+        build(query=HostileString("bounded query"))
+
+    with pytest.raises(CaptureError, match="source_commit_sha"):
+        build(source_commit_sha=HostileString("a" * 40))
+
+    with pytest.raises(CaptureError, match="request_prefix"):
+        build(request_prefix=HostileString("capture"))
+
+    with pytest.raises(CaptureError, match="created_at"):
+        build(created_at=HostileString("2026-12-20T12:00:00Z"))
