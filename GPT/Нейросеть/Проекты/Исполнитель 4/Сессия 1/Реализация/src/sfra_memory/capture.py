@@ -729,7 +729,7 @@ def build_e1_index_snapshot_request(
         )
     except MemoryWriteRequestError:
         raise CaptureError(
-            "E1 state manifest or database is unreadable, oversized or changed"
+            "E1 state manifest or database is unreadable or oversized or changed"
         ) from None
     finally:
         if state_descriptor >= 0:
