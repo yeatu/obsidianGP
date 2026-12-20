@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -100,3 +101,500 @@ def test_plan_rejects_unexpected_paths_and_symlinks(tmp_path):
     (root / "requests" / "linked.json").symlink_to(target)
     with pytest.raises(InboxPlanError, match="symlink"):
         build_inbox_plan(root)
+
+
+
+def test_rejection_schema_version_rejects_boolean_one(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", schema_version=True)
+
+    with pytest.raises(InboxPlanError, match="unsupported"):
+        build_inbox_plan(root)
+
+
+def test_rejection_deep_json_is_normalized_to_inbox_plan_error(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    raw = path.read_text(encoding="utf-8")
+    nested = "[" * 1_500 + "0" + "]" * 1_500
+    raw = raw.replace(
+        '"request_id": ',
+        '"nested": ' + nested + ', "request_id": ',
+    )
+    path.write_text(raw, encoding="utf-8")
+
+    assert path.stat().st_size <= 4096
+    with pytest.raises(
+        InboxPlanError,
+        match="JSON decoding limits",
+    ):
+        build_inbox_plan(root)
+
+
+def test_plan_rejects_inbox_tree_entry_overflow(tmp_path, monkeypatch):
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["one"])
+    payload = root / "payloads" / f"{'a' * 64}.bin"
+    payload.touch()
+    metadata = payload.stat()
+
+    def repeated_payload_entries(_root_descriptor):
+        for _ in range(10_001):
+            yield f"payloads/{payload.name}", metadata
+
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        repeated_payload_entries,
+    )
+    with pytest.raises(
+        InboxPlanError,
+        match="tree entry count exceeds",
+    ):
+        build_inbox_plan(root)
+
+
+@pytest.mark.parametrize("reason_code", [[], {}, True, None])
+def test_rejection_reason_code_rejects_non_string_json_values(tmp_path, reason_code):
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good", reason_code=reason_code)
+
+    with pytest.raises(InboxPlanError, match="reason_code is unsupported"):
+        build_inbox_plan(root)
+
+
+
+def test_plan_validates_bounded_tree_in_deterministic_path_order(tmp_path, monkeypatch):
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["one"])
+    unexpected_directory = root / "a-unexpected"
+    unexpected_directory.mkdir()
+    unexpected_file = root / "z-unexpected.txt"
+    unexpected_file.touch()
+
+    def reverse_tree_entries(_root_descriptor):
+        yield "z-unexpected.txt", unexpected_file.stat()
+        yield "a-unexpected", unexpected_directory.stat()
+
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        reverse_tree_entries,
+    )
+    with pytest.raises(InboxPlanError, match="unexpected directory"):
+        build_inbox_plan(root)
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="Python does not expose the integer-string conversion limit",
+)
+def test_rejection_oversized_integer_json_token_is_normalized(tmp_path):
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    raw = path.read_text(encoding="utf-8")
+    oversized_integer = "9" * 700
+    raw = raw.replace(
+        '"request_id": "bad",',
+        '"oversized": ' + oversized_integer + ', "request_id": "bad",',
+    )
+    path.write_text(raw, encoding="utf-8")
+    assert path.stat().st_size <= 4096
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        with pytest.raises(InboxPlanError, match="JSON decoding limits"):
+            build_inbox_plan(root)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+
+def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    path.write_bytes(b" " * (inbox_module._MAX_REJECTION_BYTES + 1024))
+
+    original_fstat = os.fstat
+    original_lstat = path.lstat
+    original_read = os.read
+    read_sizes: list[int] = []
+    read_bytes: list[int] = []
+
+    class StaleSmallStat:
+        def __init__(self, value):
+            self._value = value
+            self.st_size = 1
+
+        def __getattr__(self, name):
+            return getattr(self._value, name)
+
+    def stale_fstat(descriptor):
+        return StaleSmallStat(original_fstat(descriptor))
+
+    original_lstat_for = type(path).lstat
+
+    def stale_lstat(self):
+        return (
+            StaleSmallStat(original_lstat())
+            if self == path
+            else original_lstat_for(self)
+        )
+
+    def observe_bounded_read(descriptor, size):
+        read_sizes.append(size)
+        chunk = original_read(descriptor, size)
+        read_bytes.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(inbox_module.os, "fstat", stale_fstat)
+    monkeypatch.setattr(type(path), "lstat", stale_lstat)
+    monkeypatch.setattr(inbox_module.os, "read", observe_bounded_read)
+
+    with pytest.raises(InboxPlanError, match="size is outside the configured limit"):
+        build_inbox_plan(root)
+
+    assert read_sizes
+    assert max(read_sizes) <= inbox_module._MAX_REJECTION_BYTES + 1
+    assert sum(read_bytes) <= inbox_module._MAX_REJECTION_BYTES + 1
+
+
+def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["one"])
+    expected_entry = root / "requests" / "one.json"
+
+    def failing_tree_scan(_root_descriptor):
+        yield "requests/one.json", expected_entry.stat()
+        raise PermissionError("private filesystem path")
+
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        failing_tree_scan,
+    )
+    with pytest.raises(
+        InboxPlanError,
+        match="inbox tree could not be enumerated safely",
+    ) as exc:
+        build_inbox_plan(root)
+
+    assert "private filesystem path" not in str(exc.value)
+
+
+def test_rejection_file_rejects_same_size_mutation_during_bounded_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    path = _write_rejection(root, "bad", "good")
+    original_bytes = path.read_bytes()
+    original_stat = path.stat()
+    mutated_bytes = original_bytes.replace(b'"good"', b'"evil"')
+    assert len(mutated_bytes) == len(original_bytes)
+
+    original_read = os.read
+    read_sizes: list[int] = []
+    read_bytes: list[int] = []
+    mutated = False
+    same_inode = False
+
+    def mutate_after_first_read(descriptor, size):
+        nonlocal mutated, same_inode
+        read_sizes.append(size)
+        chunk = original_read(descriptor, size)
+        read_bytes.append(len(chunk))
+        if chunk and not mutated:
+            mutated = True
+            path.write_bytes(mutated_bytes)
+            current = path.stat()
+            same_inode = (
+                current.st_dev == original_stat.st_dev
+                and current.st_ino == original_stat.st_ino
+            )
+            # Make the mtime difference observable even on filesystems with
+            # coarse timestamp resolution; the content size and inode remain
+            # unchanged by the in-place rewrite.
+            os.utime(
+                path,
+                ns=(current.st_atime_ns, current.st_mtime_ns + 2_000_000_000),
+            )
+        return chunk
+
+    monkeypatch.setattr(inbox_module.os, "read", mutate_after_first_read)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record changed during bounded read",
+    ):
+        build_inbox_plan(root)
+
+    assert mutated is True
+    assert same_inode is True
+    assert path.stat().st_size == len(original_bytes)
+    assert read_sizes
+    assert sum(read_bytes) <= inbox_module._MAX_REJECTION_BYTES + 1
+
+
+def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+    import sfra_memory.inbox as inbox_module
+
+    root = tmp_path / "inbox"
+    (root / "requests" / "nested").mkdir(parents=True)
+    (root / "requests" / "nested" / "deeper").touch()
+    enumerated: list[str] = []
+    original_scandir = inbox_module.os.scandir
+
+    class ObservedScandir:
+        def __init__(self, descriptor):
+            self._iterator = original_scandir(descriptor)
+
+        def __enter__(self):
+            self._iterator.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._iterator.__exit__(*args)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            item = next(self._iterator)
+            enumerated.append(item.name)
+            return item
+
+    monkeypatch.setattr(inbox_module.os, "scandir", ObservedScandir)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="directory-depth limit of 2",
+    ):
+        inbox_module.build_inbox_plan(root)
+
+    assert "nested" in enumerated
+    assert "deeper" not in enumerated
+
+def test_rejection_parent_directory_symlink_swap_is_rejected_before_file_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    from pathlib import Path
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    parent = rejection.parent
+    parked_parent = root / "rejections-original"
+    outside = tmp_path / "outside-rejections"
+    outside.mkdir()
+    (outside / rejection.name).write_bytes(rejection.read_bytes())
+    original_open = os.open
+    observed: list[tuple[str, bool]] = []
+
+    def swap_parent_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        # The reader now pins inbox_root first and opens "rejections"
+        # relative to that descriptor. Swap precisely that relative child.
+        if dir_fd is not None and file == "rejections":
+            parent.rename(parked_parent)
+            parent.symlink_to(outside, target_is_directory=True)
+            observed.append(("parent", bool(flags & getattr(os, "O_NOFOLLOW", 0))))
+            return original_open(file, flags, mode, dir_fd=dir_fd)
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(inbox_module.os, "open", swap_parent_before_open)
+    try:
+        with pytest.raises(
+            InboxPlanError,
+            match="inbox directory changed or is unsafe during tree enumeration",
+        ):
+            build_inbox_plan(root)
+    finally:
+        if parent.is_symlink():
+            parent.unlink()
+        if parked_parent.exists():
+            parked_parent.rename(parent)
+
+    assert observed == [("parent", True)]
+    assert outside.joinpath(rejection.name).read_bytes() == rejection.read_bytes()
+
+
+def test_rejection_root_symlink_swap_before_root_open_is_rejected(
+    tmp_path,
+    monkeypatch,
+):
+    import os
+    import shutil
+    from pathlib import Path
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good")
+    outside = tmp_path / "outside-inbox"
+    shutil.copytree(root, outside)
+    outside_record = outside / "rejections" / "bad.json"
+    value = json.loads(outside_record.read_text(encoding="utf-8"))
+    value["reason_code"] = "not-an-allowed-reason"
+    outside_record.write_text(json.dumps(value), encoding="utf-8")
+
+    original_root = root.with_name("inbox-original")
+    original_open = os.open
+    observed_root_flags: list[int] = []
+
+    def swap_root_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        path_value = Path(file) if isinstance(file, (str, Path)) else None
+        if dir_fd is None and path_value == root:
+            root.rename(original_root)
+            root.symlink_to(outside, target_is_directory=True)
+            observed_root_flags.append(flags)
+            return original_open(file, flags, mode)
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(inbox_module.os, "open", swap_root_before_open)
+    try:
+        with pytest.raises(InboxPlanError, match="inbox root changed"):
+            build_inbox_plan(root)
+    finally:
+        if root.is_symlink():
+            root.unlink()
+        if original_root.exists():
+            original_root.rename(root)
+
+    assert len(observed_root_flags) == 1
+    assert observed_root_flags[0] & getattr(os, "O_NOFOLLOW", 0)
+    assert outside_record.read_text(encoding="utf-8") == json.dumps(value)
+
+
+def test_tree_inventory_is_anchored_when_root_path_is_swapped_and_restored(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["one"])
+    target = tmp_path / "target.json"
+    target.write_text("{}", encoding="utf-8")
+    (root / "requests" / "linked.json").symlink_to(target)
+
+    outside = tmp_path / "outside-inbox"
+    shutil.copytree(root, outside, symlinks=False)
+    assert (outside / "requests" / "linked.json").is_file()
+    assert not (outside / "requests" / "linked.json").is_symlink()
+
+    parked_root = root.with_name("inbox-original")
+    original_scandir = inbox_module.os.scandir
+    swapped = False
+    restored = False
+
+    class RestoreRootAfterAnchoredScan:
+        def __init__(self, descriptor):
+            self._iterator = original_scandir(descriptor)
+
+        def __enter__(self):
+            self._iterator.__enter__()
+            return self
+
+        def _restore(self):
+            nonlocal restored
+            if restored:
+                return
+            if root.is_symlink():
+                root.unlink()
+            if parked_root.exists():
+                parked_root.rename(root)
+            restored = True
+
+        def __exit__(self, *args):
+            try:
+                return self._iterator.__exit__(*args)
+            finally:
+                self._restore()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            try:
+                return next(self._iterator)
+            except StopIteration:
+                self._restore()
+                raise
+
+    def swap_root_during_fd_scan(descriptor):
+        nonlocal swapped
+        if isinstance(descriptor, int) and not swapped:
+            root.rename(parked_root)
+            root.symlink_to(outside, target_is_directory=True)
+            swapped = True
+            return RestoreRootAfterAnchoredScan(descriptor)
+        return original_scandir(descriptor)
+
+    monkeypatch.setattr(
+        inbox_module.os,
+        "scandir",
+        swap_root_during_fd_scan,
+    )
+    try:
+        with pytest.raises(InboxPlanError, match="inbox tree contains a symlink"):
+            build_inbox_plan(root)
+    finally:
+        if root.is_symlink():
+            root.unlink()
+        if parked_root.exists():
+            parked_root.rename(root)
+
+    assert swapped is True
+    assert restored is True
+    assert (root / "requests" / "linked.json").is_symlink()
+    assert (outside / "requests" / "linked.json").is_file()
+
+
+def test_rejection_file_replacement_after_inventory_is_rejected(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    original_path = rejection.with_name("bad.original.json")
+    original_open = os.open
+    replaced = False
+
+    def replace_before_rejection_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal replaced
+        if dir_fd is not None and file == rejection.name and not replaced:
+            rejection.rename(original_path)
+            rejection.write_bytes(original_path.read_bytes())
+            replaced = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(inbox_module.os, "open", replace_before_rejection_open)
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record changed during bounded read",
+    ):
+        build_inbox_plan(root)
+
+    assert replaced is True
+    assert original_path.is_file()
+    assert rejection.is_file()
