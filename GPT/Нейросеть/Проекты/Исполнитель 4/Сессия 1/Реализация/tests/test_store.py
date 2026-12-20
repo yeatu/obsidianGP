@@ -9,6 +9,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.catalogue_audit_attestation import (
     CATALOGUE_AUDIT_PREDICATE_FORMAT,
     CATALOGUE_AUDIT_PREDICATE_TYPE,
+    CatalogueAuditAttestationError,
     VerifiedCatalogueAuditAttestation,
     build_catalogue_audit_subject,
     validate_verified_catalogue_audit_attestation,
@@ -1284,6 +1285,45 @@ def test_v3_store_refuses_a_missing_exact_root_audit_attestation_before_commit()
         port.snapshots[original_head][CATALOGUE]
     )
     assert port.trusted_commit_publications == 0
+
+
+@pytest.mark.parametrize(
+    ("repository", "commit_sha"),
+    [
+        ("", "a" * 40),
+        ("owner/name/extra", "a" * 40),
+        ("owner name/repo", "a" * 40),
+        ("yeatu/obsidianGP", "a" * 39),
+        ("yeatu/obsidianGP", "A" * 40),
+        (None, "a" * 40),
+    ],
+)
+def test_catalogue_audit_subject_rejects_malformed_repository_and_commit_identity(
+    repository,
+    commit_sha: str,
+):
+    port = make_v2_fake_port()
+    with pytest.raises(CatalogueAuditAttestationError):
+        build_catalogue_audit_subject(
+            repository,
+            commit_sha,
+            port.snapshots[port.head][CATALOGUE],
+        )
+
+
+def test_catalogue_audit_subject_rejects_noncanonical_current_catalogue_bytes():
+    port = make_v2_fake_port()
+    catalogue_bytes = port.snapshots[port.head][CATALOGUE]
+
+    with pytest.raises(
+        CatalogueAuditAttestationError,
+        match="not canonical UTF-8 JSON",
+    ):
+        build_catalogue_audit_subject(
+            port.repository,
+            port.head,
+            catalogue_bytes + b" ",
+        )
 
 
 def test_catalogue_audit_subject_and_predicate_bind_every_family_root_and_profile():
