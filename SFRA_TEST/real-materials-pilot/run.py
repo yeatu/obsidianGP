@@ -772,7 +772,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     visible_lines = []
     fence_char = None
     fence_length = 0
-    for line in raw_text.splitlines():
+    for line in re.split(r"\r\n|\r|\n", raw_text):
         if fence_char is not None:
             closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
             if (
@@ -794,6 +794,36 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 continue
         visible_lines.append(line)
     return visible_lines
+
+
+def _markdown_bullet_inventory(raw_text):
+    """Return exact top-level Markdown task bullets outside fenced examples."""
+    return tuple(
+        line for line in _markdown_lines_outside_fenced_blocks(raw_text)
+        if line.startswith("- ")
+    )
+
+
+def _markdown_heading_texts(raw_text):
+    """Return exact ATX Markdown heading titles, excluding prose and fenced examples."""
+    headings = set()
+    for line in _markdown_lines_outside_fenced_blocks(raw_text):
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) > 3:
+            continue
+        marker_count = len(stripped) - len(stripped.lstrip("#"))
+        if (
+            marker_count < 1
+            or marker_count > 6
+            or marker_count >= len(stripped)
+            or stripped[marker_count] not in " \t"
+        ):
+            continue
+        heading_text = stripped[marker_count:].strip()
+        heading_text = re.sub(r"[ \t]+#+[ \t]*$", "", heading_text).strip()
+        if heading_text:
+            headings.add(heading_text)
+    return headings
 
 
 def require_expected_search_content(
@@ -855,14 +885,8 @@ def require_expected_search_content(
         if not isinstance(raw_text, str):
             raise PilotFailure(case_label + ": " + label + " omitted exact source text")
 
-    def bullet_inventory(raw_text):
-        return tuple(
-            line for line in _markdown_lines_outside_fenced_blocks(raw_text)
-            if line.startswith("- ")
-        )
-
     def bullet_count(raw_text):
-        return len(bullet_inventory(raw_text))
+        return len(_markdown_bullet_inventory(raw_text))
 
     if expected_bullet_count is not None:
         for label, raw_text in (
@@ -883,38 +907,17 @@ def require_expected_search_content(
             ("B1 Context Pack", b1_text),
             ("W1 search projection", w1_text),
         ):
-            actual_bullets = bullet_inventory(raw_text)
+            actual_bullets = _markdown_bullet_inventory(raw_text)
             if actual_bullets != required_bullets:
                 raise PilotFailure(
                     case_label + ": " + label
                     + " task bullet inventory does not match the exact expected list"
                 )
 
-    def markdown_heading_texts(raw_text):
-        """Return exact ATX Markdown heading titles, excluding prose mentions."""
-        headings = set()
-        for line in _markdown_lines_outside_fenced_blocks(raw_text):
-            stripped = line.lstrip(" ")
-            if len(line) - len(stripped) > 3:
-                continue
-            marker_count = len(stripped) - len(stripped.lstrip("#"))
-            if (
-                marker_count < 1
-                or marker_count > 6
-                or marker_count >= len(stripped)
-                or stripped[marker_count] not in " \t"
-            ):
-                continue
-            heading_text = stripped[marker_count:].strip()
-            heading_text = re.sub(r"[ \t]+#+[ \t]*$", "", heading_text).strip()
-            if heading_text:
-                headings.add(heading_text)
-        return headings
-
     heading_sets = (
-        ("SearchVault result", markdown_heading_texts(candidate_text)),
-        ("B1 Context Pack", markdown_heading_texts(b1_text)),
-        ("W1 search projection", markdown_heading_texts(w1_text)),
+        ("SearchVault result", _markdown_heading_texts(candidate_text)),
+        ("B1 Context Pack", _markdown_heading_texts(b1_text)),
+        ("W1 search projection", _markdown_heading_texts(w1_text)),
     )
     for subheading in required_subheadings:
         for label, headings in heading_sets:
