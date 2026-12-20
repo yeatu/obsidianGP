@@ -285,6 +285,65 @@ def test_historical_orphan_node_prevents_complete_bootstrap_predicate(monkeypatc
         )
 
 
+def test_unexpected_event_auditor_errors_are_sanitized(monkeypatch):
+    current_bytes = _current_bytes()
+    port = BudgetedCurrentReader(current_bytes)
+
+    def unexpected_event_failure(*_args, **_kwargs):
+        raise RuntimeError("PRIVATE_SOURCE_PATH_DO_NOT_EXPOSE")
+
+    monkeypatch.setattr(
+        trust_audit,
+        "audit_event_ledger_stream",
+        unexpected_event_failure,
+    )
+    monkeypatch.setattr(
+        trust_audit,
+        "audit_historical_index_nodes",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Historical Index scan must not run after EventLedger failure"
+        ),
+    )
+
+    with pytest.raises(CatalogueTrustError) as raised:
+        trust_audit.build_exact_catalogue_bootstrap_audit_evidence(
+            port,
+            COMMIT_SHA,
+        )
+    assert "PRIVATE_SOURCE_PATH_DO_NOT_EXPOSE" not in str(raised.value)
+    assert "EventLedger and inventory audit failed" in str(raised.value)
+
+
+def test_unexpected_historical_auditor_errors_are_sanitized(monkeypatch):
+    current_bytes = _current_bytes()
+    port = BudgetedCurrentReader(current_bytes)
+    monkeypatch.setattr(
+        trust_audit,
+        "audit_event_ledger_stream",
+        lambda _port, commit_sha, **_kwargs: _event_result(
+            commit_sha,
+            current_bytes,
+        ),
+    )
+
+    def unexpected_historical_failure(*_args, **_kwargs):
+        raise RuntimeError("PRIVATE_HISTORICAL_PATH_DO_NOT_EXPOSE")
+
+    monkeypatch.setattr(
+        trust_audit,
+        "audit_historical_index_nodes",
+        unexpected_historical_failure,
+    )
+
+    with pytest.raises(CatalogueTrustError) as raised:
+        trust_audit.build_exact_catalogue_bootstrap_audit_evidence(
+            port,
+            COMMIT_SHA,
+        )
+    assert "PRIVATE_HISTORICAL_PATH_DO_NOT_EXPOSE" not in str(raised.value)
+    assert "Historical Index reachability audit failed" in str(raised.value)
+
+
 def test_audit_subject_and_both_auditors_must_share_one_exact_commit(monkeypatch):
     current_bytes = _current_bytes()
     port = BudgetedCurrentReader(current_bytes)
