@@ -572,8 +572,13 @@ def build_exact_catalogue_successor_audit_evidence(
     # shared proof budget before invoking it; no hidden network work may sit
     # outside the caller-visible ceiling.
     if parent_bundle is None:
-        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
-            proof_api_budget.consume()
+        try:
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                proof_api_budget.consume()
+        except Exception:
+            raise CatalogueTrustError(
+                "successor proof API budget cannot cover the bounded parent-attestation lookup"
+            ) from None
 
     try:
         predicate = build_successor_predicate(
