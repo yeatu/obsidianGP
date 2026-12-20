@@ -1669,6 +1669,8 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         expected_head=base_head,
         message="Synthetic v2 catalogue and empty legacy event-head fixture",
         branch=MEMORY_BRANCH,
+        require_trusted_memory_commit=True,
+        request_budget=GitHubGetRequestBudget(limit=8),
     )
 
     # The complete Store -> catalogue indexes -> four event roots -> chunk
@@ -1905,6 +1907,8 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         expected_head=port.branch_head(),
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
         branch=MEMORY_BRANCH,
+        require_trusted_memory_commit=True,
+        request_budget=GitHubGetRequestBudget(limit=8),
     )
 
     monkeypatch.setattr(
@@ -2544,6 +2548,8 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
         ]
 
     class TreeDeltaPort:
+        compare_commit_tree_paths = GitHubGitDataPort.compare_commit_tree_paths
+
         def _commit_tree_sha(self, commit_sha, *, request_budget=None):
             return parent_ids[0] if commit_sha == parent_commit else child_ids[0]
 
