@@ -27,12 +27,13 @@ import os
 import re
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
+from .audit_contract import SUPPORTED_AUDIT_PHASES
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
     CatalogueIndexError,
@@ -61,6 +62,7 @@ MAX_VERIFICATION_RESULTS = 30
 MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS = 8
 ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
+_VERIFIED_ROOT_ATTESTATION_SEAL = object()
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
 
@@ -588,12 +590,186 @@ class GhAttestationVerifier:
             return matches[0]
 
 
+def _thaw_verified_json_value(value: Any) -> Any:
+    """Detach immutable verified JSON into fresh builtin dictionaries/lists."""
+    if type(value) in (dict, _MAPPING_PROXY_TYPE):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) in (list, tuple):
+        return [_thaw_verified_json_value(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate contains a non-JSON value")
+
+
+def _freeze_verified_json_value(value: Any) -> Any:
+    """Recursively freeze one detached JSON tree before exposing it as trusted."""
+    if type(value) is dict:
+        return MappingProxyType({
+            key: _freeze_verified_json_value(item)
+            for key, item in value.items()
+        })
+    if type(value) is list:
+        return tuple(_freeze_verified_json_value(item) for item in value)
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCatalogueRootAttestation:
     subject: ExactCatalogueSubject
     predicate: Mapping[str, Any]
     bundle_sha256: str
     bootstrap_bundle_sha256: str
+    _verification_seal: object | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        # A MappingProxyType only freezes its outer mapping. Detach first, then
+        # freeze every nested object so verifier-owned aliases cannot mutate a
+        # predicate after signature validation and before Store admission.
+        try:
+            detached = _thaw_verified_json_value(self.predicate)
+            if type(detached) is not dict:
+                raise CatalogueTrustError("verified predicate must be a JSON object")
+            encoded = canonical_json_bytes(detached)
+            normalized = _strict_json_value(
+                encoded.decode("utf-8", errors="strict"),
+                "verified Catalogue predicate snapshot",
+            )
+            if type(normalized) is not dict:
+                raise CatalogueTrustError("verified predicate snapshot must be a JSON object")
+            frozen = _freeze_verified_json_value(normalized)
+        except CatalogueTrustError:
+            raise
+        except Exception:
+            raise CatalogueTrustError(
+                "verified Catalogue predicate could not be detached and frozen"
+            ) from None
+        object.__setattr__(self, "predicate", frozen)
+
+
+def validate_verified_catalogue_root_attestation(
+    value: object,
+    expected_subject: ExactCatalogueSubject,
+) -> bool:
+    """Rebind a verifier result to the Store's exact commit/current-root bytes.
+
+    Cryptographic verification and signer-policy validation happen in
+    `verify_catalogue_root_attestation()`. This boundary check prevents a
+    caller from returning a well-typed result for a different commit/root or
+    constructing a mutable/custom predicate that changes after verification.
+    """
+    if (
+        type(value) is not VerifiedCatalogueRootAttestation
+        or value._verification_seal is not _VERIFIED_ROOT_ATTESTATION_SEAL
+    ):
+        return False
+    try:
+        expected = _validated_catalogue_subject(expected_subject)
+        observed = _validated_catalogue_subject(value.subject)
+    except CatalogueTrustError:
+        return False
+    if (
+        observed.memory_commit_sha != expected.memory_commit_sha
+        or observed.catalogue_current_sha256 != expected.catalogue_current_sha256
+        or observed.current_bytes != expected.current_bytes
+        or dict(observed.family_root_sha256) != dict(expected.family_root_sha256)
+    ):
+        return False
+    if type(value.predicate) is not _MAPPING_PROXY_TYPE:
+        return False
+    if (
+        type(value.bundle_sha256) is not str
+        or not _SHA256_REF_RE.fullmatch(value.bundle_sha256)
+        or type(value.bootstrap_bundle_sha256) is not str
+        or not _SHA256_REF_RE.fullmatch(value.bootstrap_bundle_sha256)
+    ):
+        return False
+    try:
+        predicate = _thaw_verified_json_value(value.predicate)
+    except CatalogueTrustError:
+        return False
+    if type(predicate) is not dict or any(type(key) is not str for key in predicate):
+        return False
+    family_roots = predicate.get("catalogue_family_root_sha256")
+    if type(family_roots) is not dict:
+        return False
+    if any(type(key) is not str or type(digest) is not str for key, digest in family_roots.items()):
+        return False
+    attestation_kind = predicate.get("attestation_kind")
+    memory_commit_sha = predicate.get("memory_commit_sha")
+    catalogue_current_sha256 = predicate.get("catalogue_current_sha256")
+    if (
+        type(predicate.get("format")) is not str
+        or predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or type(predicate.get("auditor_protocol_version")) is not str
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(attestation_kind) is not str
+        or attestation_kind not in {"bootstrap", "path_copy"}
+        or type(memory_commit_sha) is not str
+        or memory_commit_sha != expected.memory_commit_sha
+        or type(catalogue_current_sha256) is not str
+        or catalogue_current_sha256 != expected.catalogue_current_sha256
+        or family_roots != dict(expected.family_root_sha256)
+    ):
+        return False
+
+    # The outer MappingProxyType is not enough on its own: the signed
+    # predicate contains nested dictionaries. Require the exact key schema and
+    # rebind the bootstrap receipt field to the verifier result so a port
+    # cannot return two individually well-formed but mutually inconsistent
+    # bundle digests.
+    expected_keys = _BOOTSTRAP_KEYS if attestation_kind == "bootstrap" else _SUCCESSOR_KEYS
+    if set(predicate) != expected_keys:
+        return False
+    for field in (
+        "audit_profile_sha256",
+        "audit_report_sha256",
+        "audit_snapshot_sha256",
+        "historical_index_audit_sha256",
+    ):
+        if type(predicate.get(field)) is not str or not _SHA256_REF_RE.fullmatch(predicate[field]):
+            return False
+
+    if attestation_kind == "bootstrap":
+        if value.bootstrap_bundle_sha256 != value.bundle_sha256:
+            return False
+    else:
+        parent_commit = predicate.get("parent_memory_commit_sha")
+        parent_bundle = predicate.get("parent_attestation_bundle_sha256")
+        bootstrap_bundle = predicate.get("bootstrap_attestation_bundle_sha256")
+        proof_digest = predicate.get("path_copy_proof_sha256")
+        path_copy_family = predicate.get("path_copy_family")
+        inserted_digest = predicate.get("path_copy_inserted_digest")
+        if (
+            type(parent_commit) is not str
+            or _GIT_SHA_RE.fullmatch(parent_commit) is None
+            or parent_commit == expected.memory_commit_sha
+            or type(parent_bundle) is not str
+            or _SHA256_REF_RE.fullmatch(parent_bundle) is None
+            or type(bootstrap_bundle) is not str
+            or _SHA256_REF_RE.fullmatch(bootstrap_bundle) is None
+            or bootstrap_bundle != value.bootstrap_bundle_sha256
+            or type(proof_digest) is not str
+            or _SHA256_REF_RE.fullmatch(proof_digest) is None
+            or type(path_copy_family) is not str
+            or path_copy_family not in CATALOGUE_FAMILIES
+            or type(inserted_digest) is not str
+            or _SHA256_REF_RE.fullmatch(inserted_digest) is None
+        ):
+            return False
+    return True
 
 
 def _historical_audit_payload(result: Any) -> dict[str, Any]:
@@ -850,6 +1026,9 @@ def _validate_predicate(
         type(required) is not list
         or not required
         or any(type(item) is not str for item in required)
+        or len(set(required)) != len(required)
+        or any(phase not in SUPPORTED_AUDIT_PHASES for phase in required)
+        or type(completed) is not list
         or completed != required
         or any(phase not in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
     ):
@@ -940,17 +1119,41 @@ def verify_catalogue_root_attestation(
     ):
         raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
 
-    kind = _validate_predicate(verified.predicate, subject, policy)
+    # Capture one detached canonical predicate snapshot before validation.
+    # The verifier may retain references to its nested dictionaries/lists; do
+    # not validate one mutable object and freeze a potentially changed one later.
+    try:
+        predicate_snapshot = _thaw_verified_json_value(verified.predicate)
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+        predicate_bytes = canonical_json_bytes(predicate_snapshot)
+        if len(predicate_bytes) > MAX_ATTESTATION_BYTES:
+            raise CatalogueTrustError("attestation predicate exceeds its byte limit")
+        predicate_snapshot = _strict_json_value(
+            predicate_bytes.decode("utf-8", errors="strict"),
+            "verified signer predicate",
+        )
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError(
+            "attestation predicate could not be detached from verifier-owned data"
+        ) from None
+
+    kind = _validate_predicate(predicate_snapshot, subject, policy)
     bootstrap_digest = (
         verified.bundle_sha256
         if kind == "bootstrap"
-        else verified.predicate["bootstrap_attestation_bundle_sha256"]
+        else predicate_snapshot["bootstrap_attestation_bundle_sha256"]
     )
     return VerifiedCatalogueRootAttestation(
         subject=subject,
-        predicate=MappingProxyType(dict(verified.predicate)),
+        predicate=predicate_snapshot,
         bundle_sha256=verified.bundle_sha256,
         bootstrap_bundle_sha256=bootstrap_digest,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
 
 
@@ -1487,7 +1690,7 @@ def build_successor_predicate(
         or type(subject) is not ExactCatalogueSubject
     ):
         raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
-    parent_predicate = dict(parent_attestation.predicate)
+    parent_predicate = _thaw_verified_json_value(parent_attestation.predicate)
     parent_roots = dict(parent_attestation.subject.family_root_sha256)
     child_roots = dict(subject.family_root_sha256)
     if (
@@ -1667,7 +1870,7 @@ def verify_successor_attestation(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
-    if dict(verified.predicate) != expected:
+    if _thaw_verified_json_value(verified.predicate) != expected:
         raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
     return VerifiedCatalogueRootAttestation(
         subject=verified.subject,
@@ -1678,4 +1881,5 @@ def verify_successor_attestation(
             if verified.predicate["attestation_kind"] == "path_copy"
             else verified.bundle_sha256
         ),
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
