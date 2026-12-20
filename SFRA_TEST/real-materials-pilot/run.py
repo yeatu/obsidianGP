@@ -908,7 +908,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     fence_length = 0
     for line in raw_text.splitlines():
         if fence_char is not None:
-            closing = re.match(r"^ {0,3}([\x60~]+)[ \\t]*$", line)
+            closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
             if (
                 closing is not None
                 and closing.group(1)[0] == fence_char
@@ -918,7 +918,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_length = 0
             continue
 
-        opening = re.match(r"^ {0,3}([\x60~]{3,})(.*)$", line)
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         if opening is not None:
             marker = opening.group(1)
             info = opening.group(2)
