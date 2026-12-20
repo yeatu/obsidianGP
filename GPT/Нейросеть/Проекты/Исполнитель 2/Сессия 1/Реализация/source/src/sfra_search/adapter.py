@@ -28,7 +28,7 @@ def validate_source_path(value: Any) -> str:
     byte_length = 0
     for char in value:
         codepoint = ord(char)
-        if codepoint < 32 or codepoint == 127:
+        if codepoint < 32 or 0x7F <= codepoint <= 0x9F:
             raise ImportValidationError("source_path must not contain control characters")
         if 0xD800 <= codepoint <= 0xDFFF:
             raise ImportValidationError("source_path must be valid UTF-8")
