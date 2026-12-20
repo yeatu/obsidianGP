@@ -612,6 +612,15 @@ def validate_verified_catalogue_root_attestation(
         or family_roots != dict(expected.family_root_sha256)
     ):
         return False
+
+    # The outer MappingProxyType is not enough on its own: the signed
+    # predicate contains nested dictionaries. Require the exact key schema and
+    # rebind the bootstrap receipt field to the verifier result so a port
+    # cannot return two individually well-formed but mutually inconsistent
+    # bundle digests.
+    expected_keys = _BOOTSTRAP_KEYS if attestation_kind == "bootstrap" else _SUCCESSOR_KEYS
+    if set(predicate) != expected_keys:
+        return False
     for field in (
         "audit_profile_sha256",
         "audit_report_sha256",
@@ -619,6 +628,34 @@ def validate_verified_catalogue_root_attestation(
         "historical_index_audit_sha256",
     ):
         if type(predicate.get(field)) is not str or not _SHA256_REF_RE.fullmatch(predicate[field]):
+            return False
+
+    if attestation_kind == "bootstrap":
+        if value.bootstrap_bundle_sha256 != value.bundle_sha256:
+            return False
+    else:
+        parent_commit = predicate.get("parent_memory_commit_sha")
+        parent_bundle = predicate.get("parent_attestation_bundle_sha256")
+        bootstrap_bundle = predicate.get("bootstrap_attestation_bundle_sha256")
+        proof_digest = predicate.get("path_copy_proof_sha256")
+        path_copy_family = predicate.get("path_copy_family")
+        inserted_digest = predicate.get("path_copy_inserted_digest")
+        if (
+            type(parent_commit) is not str
+            or _GIT_SHA_RE.fullmatch(parent_commit) is None
+            or parent_commit == expected.memory_commit_sha
+            or type(parent_bundle) is not str
+            or _SHA256_REF_RE.fullmatch(parent_bundle) is None
+            or type(bootstrap_bundle) is not str
+            or _SHA256_REF_RE.fullmatch(bootstrap_bundle) is None
+            or bootstrap_bundle != value.bootstrap_bundle_sha256
+            or type(proof_digest) is not str
+            or _SHA256_REF_RE.fullmatch(proof_digest) is None
+            or type(path_copy_family) is not str
+            or path_copy_family not in CATALOGUE_FAMILIES
+            or type(inserted_digest) is not str
+            or _SHA256_REF_RE.fullmatch(inserted_digest) is None
+        ):
             return False
     return True
 
