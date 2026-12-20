@@ -206,6 +206,8 @@ class GitHubGitDataPort:
         *,
         api_url: str = "https://api.github.com",
         timeout: float = 20.0,
+        catalogue_trust_policy: Any | None = None,
+        catalogue_attestation_verifier: Any | None = None,
     ) -> None:
         if not isinstance(repository, str) or not _REPO_RE.fullmatch(repository):
             raise ValueError("repository must use owner/name syntax")
@@ -217,6 +219,29 @@ class GitHubGitDataPort:
         self._token = token
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
+        if catalogue_trust_policy is None:
+            if catalogue_attestation_verifier is not None:
+                raise ValueError(
+                    "a Catalogue attestation verifier requires a pinned trust policy"
+                )
+            self._catalogue_trust_policy = None
+            self._catalogue_attestation_verifier = None
+        else:
+            from .catalogue_trust import GhAttestationVerifier, TrustedSignerPolicy
+
+            if (
+                type(catalogue_trust_policy) is not TrustedSignerPolicy
+                or catalogue_trust_policy.repository != repository
+            ):
+                raise ValueError(
+                    "Catalogue attestation policy must be pinned to this exact repository"
+                )
+            if catalogue_attestation_verifier is None:
+                catalogue_attestation_verifier = GhAttestationVerifier(token=token)
+            if not callable(getattr(catalogue_attestation_verifier, "verify", None)):
+                raise ValueError("Catalogue attestation verifier does not expose verify()")
+            self._catalogue_trust_policy = catalogue_trust_policy
+            self._catalogue_attestation_verifier = catalogue_attestation_verifier
         # Entries are short-lived capabilities: only this adapter instance may
         # dereference the exact commit/path/blob tuple it emitted.
         self._blob_entry_signing_key = secrets.token_bytes(32)
@@ -416,6 +441,51 @@ class GitHubGitDataPort:
             and verification.get("verified") is True
             and verification.get("reason") == "valid"
         )
+
+
+    def verify_catalogue_root_attestation(
+        self,
+        subject: Any,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> Any | None:
+        """Verify one exact Catalogue subject with an optional pinned online signer.
+
+        Missing policy deliberately returns no evidence: Store then fails closed.
+        Online lookup is bounded by the verifier's result limit, wall-clock
+        timeout and stdout cap. The shared request budget is charged for the
+        maximum bounded lookup cost, not merely one shell invocation.
+        """
+        policy = self._catalogue_trust_policy
+        verifier = self._catalogue_attestation_verifier
+        if policy is None or verifier is None:
+            return None
+        if request_budget is not None:
+            if not isinstance(request_budget, GitHubGetRequestBudget):
+                raise GitDataError("Catalogue attestation request budget is invalid")
+            from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                request_budget.consume()
+        from .catalogue_trust import (
+            CatalogueTrustError,
+            ExactCatalogueSubject,
+            verify_catalogue_root_attestation,
+        )
+
+        if type(subject) is not ExactCatalogueSubject:
+            raise GitDataError("Catalogue trust subject is not an exact captured descriptor")
+        try:
+            return verify_catalogue_root_attestation(
+                None,
+                subject,
+                policy=policy,
+                verifier=verifier,
+            )
+        except CatalogueTrustError:
+            raise GitDataError(
+                "exact-root Catalogue attestation signature, signer or subject verification failed"
+            ) from None
 
     def _commit_tree_sha(
         self,
