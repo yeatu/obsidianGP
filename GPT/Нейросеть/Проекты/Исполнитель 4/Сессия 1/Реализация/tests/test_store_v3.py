@@ -626,6 +626,102 @@ def test_v3_store_reuses_exact_chunk_locations_and_replays_without_another_commi
     assert first.commit_sha != second.commit_sha
 
 
+
+
+def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_get_budget() -> None:
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-shared-budget", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert len(port.budgeted_branch_head_reads) == 1
+    assert len(port.budgeted_reads) == len(port.read_paths)
+    assert len(port.budgeted_tree_entry_scans) == 8
+    assert len(port.budgeted_tree_gets) > len(port.budgeted_tree_entry_scans)
+
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    scan_budgets = {id(item[2]): item[2] for item in port.budgeted_tree_entry_scans}
+    api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_entry_scans})
+    api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_gets})
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.parent is api_budget
+    assert port.budgeted_branch_head_reads[0][1] is api_budget
+    assert all(
+        tree is tree_budget and api is api_budget
+        for _commit, _path, tree, api in port.budgeted_reads
+    )
+    assert all(
+        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
+    )
+    assert all(
+        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        for _commit, _directory, tree, api in port.budgeted_tree_gets
+    )
+    assert tree_budget.used == len(port.budgeted_tree_gets)
+    assert api_budget.used == 2 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
+    assert api_budget.used <= api_budget.limit
+    assert tree_budget.used <= tree_budget.limit
+
+    child_budgets = [budget for budget in scan_budgets.values() if budget is not tree_budget]
+    assert len(child_budgets) == 3
+    assert all(budget.parent is tree_budget and budget.used <= budget.limit for budget in child_budgets)
+
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
+    assert "memory/v1/catalogue/current.json" in budgeted_paths
+    assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
+    assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
+    assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
+
+
+def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branch_or_file_reads() -> None:
+    port = _candidate_port()
+    port.network_backed = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-budgeted-reader", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_v3_store_rejects_budgeted_reader_without_budgeted_branch_head_before_io() -> None:
+    port = _candidate_port()
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate v3 writes require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-budgeted-branch-head", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
 def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict():
     class AdvanceHeadOncePort(FakeGitDataPort):
         def __init__(self):
