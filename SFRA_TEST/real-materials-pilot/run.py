@@ -856,14 +856,17 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_length = 0
             continue
 
-
-        # Markdown headings/lists inside HTML comments are not visible source
-        # structure. Carry comment state across lines and preserve visible text
-        # before and after an inline or multiline comment.
+        # Remove HTML comments, but do not promote text following a leading
+        # comment to the beginning of a Markdown line. A block comment is not
+        # whitespace: `<!-- -->#### heading` is not an ATX heading, and the
+        # same applies to task-list markers after the comment.
         visible_parts = []
         position = 0
+        commented_prefix = False
         while position < len(line):
             if in_html_comment:
+                if not "".join(visible_parts).strip():
+                    commented_prefix = True
                 closing_index = line.find("-->", position)
                 if closing_index < 0:
                     position = len(line)
@@ -876,6 +879,8 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 visible_parts.append(line[position:])
                 break
             visible_parts.append(line[position:opening_index])
+            if not "".join(visible_parts).strip():
+                commented_prefix = True
             closing_index = line.find("-->", opening_index + 4)
             if closing_index < 0:
                 in_html_comment = True
@@ -883,6 +888,8 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 break
             position = closing_index + 3
         visible_line = "".join(visible_parts)
+        if commented_prefix:
+            visible_line = "\x00" + visible_line
         opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", visible_line)
         if opening is not None:
             marker = opening.group(1)
@@ -893,7 +900,6 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 continue
         visible_lines.append(visible_line)
     return visible_lines
-
 
 def _markdown_bullet_inventory(raw_text):
     """Return exact top-level Markdown task bullets outside fenced examples."""
