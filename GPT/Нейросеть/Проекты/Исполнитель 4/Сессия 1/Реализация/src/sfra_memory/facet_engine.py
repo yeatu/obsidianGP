@@ -1451,13 +1451,24 @@ def _snapshot_facet_taxonomy_for_continuity(
                     if canonical_key in keys:
                         raise ValueError(f"{path} contains duplicate canonical mapping keys")
                     keys.append(canonical_key)
+                # Snapshot each selected value recursively before invoking
+                # the next custom Mapping lookup. A later sibling callback may
+                # mutate an already-returned nested Mapping/list/dict.
+                result: dict[str, Any] = {}
                 for key in keys:
                     try:
                         item_value = value[key]
                     except Exception:
                         raise ValueError(f"{path} mapping lookup failed safely") from None
                     expected_entries.append((key, item_value))
+                    if key in result:
+                        raise ValueError(f"{path} contains duplicate canonical mapping keys")
+                    # Keys are short builtin strings and are charged as part of
+                    # the same total text budget as all scalar values.
+                    result[key] = copy_text(key, f"{path} mapping key")
+                    result[key] = copy_value(item_value, f"{path}.{key}", depth + 1)
                 mapping_guards.append(("mapping", value, tuple(expected_entries)))
+                return result
 
             result: dict[str, Any] = {}
             for key, item_value in expected_entries:
@@ -2594,7 +2605,9 @@ def filter_candidates_by_facets(
     if include_descendants and has_facet_queries:
         if taxonomy is None:
             raise ValueError("taxonomy is required when include_descendants is enabled")
-        query_taxonomy = _snapshot_facet_query_taxonomy(taxonomy)
+        # Use the full detached JSON snapshot so nested custom Mappings are
+        # recursively captured before a later parent callback can mutate them.
+        query_taxonomy = _snapshot_facet_taxonomy_for_continuity(taxonomy)
     elif (
         has_facet_queries
         and taxonomy is not None

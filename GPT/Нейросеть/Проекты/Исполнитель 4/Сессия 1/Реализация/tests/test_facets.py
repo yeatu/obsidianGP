@@ -3629,6 +3629,62 @@ def test_facet_descendants_reads_each_parent_link_once_in_reverse_order(monkeypa
     assert CountingFacet.parent_reads == count
 
 
+def test_query_taxonomy_snapshots_nested_custom_mapping_before_later_parent_callbacks() -> None:
+    from collections.abc import Mapping
+
+    import sfra_memory.facet_engine as facet_module
+
+    nested_value = {"value_id": "person"}
+
+    class CustomValue(Mapping):
+        def __iter__(self):
+            return iter(("value_id",))
+
+        def __len__(self):
+            raise AssertionError("custom value Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return nested_value[key]
+
+    raw = taxonomy()
+    raw_facet = raw["facets"][0]
+    raw_facet["values"] = [CustomValue()]
+    field_order = (
+        "facet_id",
+        "values",
+        "label",
+        "definition",
+        "kind",
+        "value_type",
+        "cardinality",
+        "parent_id",
+        "applies_to",
+    )
+
+    class MutatingFacet(Mapping):
+        def __iter__(self):
+            return iter(field_order)
+
+        def __len__(self):
+            raise AssertionError("custom facet Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "label":
+                # This parent callback occurs after values has been returned.
+                nested_value["value_id"] = "wizard"
+            return raw_facet[key]
+
+    raw["facets"][0] = MutatingFacet()
+
+    with pytest.raises(
+        FacetValidationError,
+        match="changed during continuity snapshot",
+    ):
+        facet_module._snapshot_facet_taxonomy_for_continuity(raw)
+
+    assert nested_value["value_id"] == "wizard"
+
+
 def test_query_taxonomy_guards_nested_builtin_list_before_later_custom_mapping_callbacks() -> None:
     from collections.abc import Mapping
 
