@@ -7,6 +7,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Iterable
 
 WORD_RE = re.compile(r"[^\W_]+(?:['’ʼ-][^\W_]+)*", re.UNICODE)
+MAX_SEARCH_QUERY_CHARS = 4_096
+MAX_SEARCH_QUERY_TERMS = 64
+MAX_SEARCH_ENTITY_NAMES = 32
+MAX_SEARCH_ENTITY_CHARS = 256
+MAX_SEARCH_RESULTS = 500
 SUBWORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 # Grouped integer or decimal. Spaces are permitted only as 3-digit group separators.
 NUMBER_RE = re.compile(
@@ -132,3 +137,75 @@ def build_morph_fts_query(text: str, morphology: Morphology) -> str:
         quoted = f'"{part.replace(chr(34), chr(34) * 2)}"'
         clauses.append("(" + " OR ".join(f"{column} : {quoted}" for column in columns) + ")")
     return " AND ".join(clauses)
+
+
+
+def validate_search_request(
+    query: object,
+    entities: Iterable[str] | None = None,
+) -> list[str]:
+    """Validate and bound user-controlled lexical query and entity filters.
+
+    Entity iterables are consumed only up to the configured maximum plus one
+    item, so an oversized or unbounded iterator cannot be materialized before
+    the search starts.
+    """
+    if type(query) is not str:
+        raise TypeError("query must be a built-in string")
+    if len(query) > MAX_SEARCH_QUERY_CHARS:
+        raise ValueError(
+            f"query exceeds the {MAX_SEARCH_QUERY_CHARS}-character search limit"
+        )
+    unique_lexical_terms = set(_non_numeric_query_tokens(query))
+    unique_numeric_terms = {
+        key for key, _surface, _start, _end in extract_numbers(query)
+    }
+    if len(unique_lexical_terms) + len(unique_numeric_terms) > MAX_SEARCH_QUERY_TERMS:
+        raise ValueError(
+            f"query exceeds the {MAX_SEARCH_QUERY_TERMS}-term search limit"
+        )
+
+    if entities is None:
+        return []
+    if isinstance(entities, (str, bytes, bytearray)):
+        raise TypeError("entities must be an iterable of entity-name strings, not text")
+
+    try:
+        iterator = iter(entities)
+    except TypeError:
+        raise TypeError("entities must be an iterable of entity-name strings") from None
+    except Exception:
+        raise ValueError("entities could not be enumerated safely") from None
+
+    names: list[str] = []
+    for _ in range(MAX_SEARCH_ENTITY_NAMES + 1):
+        try:
+            name = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            # Iterator callbacks are caller-controlled. Do not leak arbitrary
+            # exceptions or continue to database access after partial input.
+            raise ValueError("entity iterable could not be consumed safely") from None
+        if len(names) >= MAX_SEARCH_ENTITY_NAMES:
+            raise ValueError(
+                f"entities exceeds the {MAX_SEARCH_ENTITY_NAMES}-name search limit"
+            )
+        if type(name) is not str:
+            raise TypeError("each entity name must be a built-in string")
+        if len(name) > MAX_SEARCH_ENTITY_CHARS:
+            raise ValueError(
+                f"entity name exceeds the {MAX_SEARCH_ENTITY_CHARS}-character search limit"
+            )
+        if not name.strip():
+            raise ValueError("entity names must be non-empty")
+        names.append(name)
+    return names
+
+
+
+def validate_search_limit(value: object) -> int:
+    """Return a clamped result count without invoking caller-defined conversions."""
+    if type(value) is not int:
+        raise TypeError("limit must be a built-in integer")
+    return max(1, min(value, MAX_SEARCH_RESULTS))
