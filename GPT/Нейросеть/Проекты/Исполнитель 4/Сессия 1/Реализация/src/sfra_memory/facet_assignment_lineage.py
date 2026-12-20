@@ -500,7 +500,7 @@ class FacetAssignmentLineageIndex:
                 request_budget=request_budget,
                 network_backed=network_backed,
             )
-    
+
         except CatalogueIndexError as exc:
             raise FacetAssignmentLineageError(
                 f"persisted lineage root initialization failed: {exc}"
