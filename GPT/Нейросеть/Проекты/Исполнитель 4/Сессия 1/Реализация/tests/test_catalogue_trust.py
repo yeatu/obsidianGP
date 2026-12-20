@@ -654,6 +654,8 @@ def test_path_copy_proof_rejects_a_forged_untouched_sibling_height():
             child_root_bytes=forged_root_bytes,
             inserted_digest=digest_number(999),
             changed_node_paths=changed,
+            policy=policy,
+            verifier=verifier,
         )
 
 
@@ -743,7 +745,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         selected_root=parent_root,
         selected_count=32,
     )
-    parent_policy, _parent_bundle, parent_attestation, _parent_predicate = make_bootstrap(
+    parent_policy, parent_bundle, parent_attestation, _parent_predicate = make_bootstrap(
         parent_subject,
         verifier,
     )
@@ -778,7 +780,8 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         updated_at="2026-12-20T12:00:00Z",
     )
     successor_predicate = build_successor_predicate(
-        parent_attestation,
+        parent_bundle,
+        parent_subject,
         child_subject,
         port=port,
         family="knowledge_records",
@@ -788,6 +791,8 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
         changed_node_paths=changed,
+        policy=parent_policy,
+        verifier=verifier,
     )
     successor_bundle = verifier.sign(
         child_subject.current_bytes,
@@ -797,7 +802,8 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     successor = verify_successor_attestation(
         successor_bundle,
         child_subject,
-        parent_attestation=parent_attestation,
+        parent_bundle=parent_bundle,
+        parent_subject=parent_subject,
         port=port,
         family="knowledge_records",
         parent_commit_sha=parent_sha,
@@ -861,8 +867,22 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
     )
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=5)
 
-    with pytest.raises(TypeError):
-        build_successor_predicate(parent_attestation, child_subject, forged_proof)
+    with pytest.raises(CatalogueTrustError, match="bundle is missing"):
+        build_successor_predicate(
+            parent_attestation,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            changed_node_paths=changed,
+            policy=_policy,
+            verifier=verifier,
+        )
 
 
 def test_successor_proof_rejects_a_changed_non_selected_family_root():
@@ -882,7 +902,7 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         selected_root=parent_root,
         selected_count=16,
     )
-    _policy, _bundle, parent_attestation, _predicate = make_bootstrap(
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
     )
@@ -917,7 +937,8 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         match="non-selected catalogue family root",
     ):
         build_successor_predicate(
-            parent_attestation,
+            parent_bundle,
+            parent_subject,
             child_subject,
             port=port,
             family="knowledge_records",
@@ -947,7 +968,7 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
         selected_root=parent_root,
         selected_count=16,
     )
-    _policy, _bundle, parent_attestation, _predicate = make_bootstrap(
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
     )
@@ -1009,7 +1030,7 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=16)
-    policy, _bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
     child_root, changed = append_pair(
         port,
         parent_sha,
