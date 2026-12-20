@@ -707,3 +707,73 @@ def test_e1_snapshot_normalizes_excessive_manifest_json_nesting(tmp_path):
             source_binding=_source_binding(),
             verify_state=lambda root: {},
         )
+
+
+
+def test_node_reference_mapping_rejects_unbounded_key_iterators_early() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    digest = "sha256:" + "a" * 64
+
+    class UnboundedMapping(Mapping):
+        def __getitem__(self, key):
+            return {
+                "node_id": "node-1",
+                "content_hash": digest,
+                "role": "retrieved",
+            }[key]
+
+        def __iter__(self):
+            yield "node_id"
+            yield "content_hash"
+            yield "role"
+            index = 0
+            while True:
+                yield f"unexpected-{index}"
+                index += 1
+
+        def __len__(self):
+            return 3
+
+    with pytest.raises(CaptureError, match="bounded contract"):
+        capture_module._node_refs([UnboundedMapping()])
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "fields"),
+    [
+        ("source_binding", ("repository", "branch", "commit_sha", "scope", "source_inventory_sha256", "snapshot_id")),
+        ("producer", ("component", "version", "schema_version", "configuration_sha256")),
+    ],
+)
+def test_capture_mapping_normalizers_stop_after_the_allowlist(
+    normalizer: str,
+    fields: tuple[str, ...],
+) -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    class UnboundedMapping(Mapping):
+        def __getitem__(self, key):
+            return {
+                "repository": "yeatu/obsidianGP",
+                "branch": "main",
+                "commit_sha": "a" * 40,
+                "scope": "ГП/",
+                "component": "fixture",
+                "version": "1",
+            }.get(key, "synthetic")
+
+        def __iter__(self):
+            yield from fields
+            index = 0
+            while True:
+                yield f"unexpected-{index}"
+                index += 1
+
+        def __len__(self):
+            return len(fields)
+
+    with pytest.raises(CaptureError, match="bounded contract"):
+        getattr(capture_module, f"_{normalizer}")(UnboundedMapping())
