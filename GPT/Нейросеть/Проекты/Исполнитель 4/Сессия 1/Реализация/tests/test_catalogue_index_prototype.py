@@ -2300,3 +2300,76 @@ def test_catalogue_strict_json_normalizes_non_nfc_unicode() -> None:
     raw = '{"format":"é"}'.encode("utf-8")
     with pytest.raises(CatalogueIndexError, match="not canonical JSON"):
         catalogue_index._strict_json_object(raw, "catalogue index root")
+
+
+def test_catalogue_strict_json_snapshots_hostile_bytes_subclasses() -> None:
+    import sfra_memory.catalogue_index as catalogue_index
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not run")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not run")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode override must not run")
+
+    payload = {"format": "synthetic.catalogue-root"}
+    raw = HostileBytes(canonical_json_bytes(payload))
+
+    assert catalogue_index._strict_json_object(
+        raw,
+        "catalogue index root",
+    ) == payload
+
+
+def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("bytes subclass length override must not run")
+
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness override must not run")
+
+        def __bytes__(self):
+            raise AssertionError("bytes subclass conversion override must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode override must not run")
+
+    class HostileBytesPort(InMemoryPinnedReadPort):
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            raw = super().read_file(commit_sha, path)
+            return None if raw is None else HostileBytes(raw)
+
+    values, ordered, _membership, root_bytes, normal_port, _reader = make_pinned_reader(37)
+    commit_sha = "a" * 40
+    port = HostileBytesPort(normal_port.files)
+
+    reader = PersistentCatalogueIndexReader(
+        port,
+        commit_sha,
+        HostileBytes(root_bytes),
+    )
+    assert reader.page(30, 7) == [
+        (sequence, values[sequence]) for sequence in range(30, 37)
+    ]
+
+    # The lazy mutation view has a separate node loader. It must normalize
+    # exact-commit read-port bytes before size, digest, or UTF-8 processing too.
+    lazy_port = HostileBytesPort(normal_port.files)
+    lazy = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=lazy_port,
+        commit_sha=commit_sha,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+    assert lazy.get(17) == values[17]
