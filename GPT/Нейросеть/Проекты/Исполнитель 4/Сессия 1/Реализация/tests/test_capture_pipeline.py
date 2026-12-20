@@ -491,6 +491,49 @@ def test_bundle_loader_rejects_malformed_payload_reference_before_payload_read(
     assert payload_reads == []
 
 
+def test_bundle_loader_rejects_payload_bytes_with_a_different_content_digest(
+    tmp_path,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-payload-digest-integrity"
+    request, payload = _artifact(
+        "payload-digest-integrity-check",
+        "E2",
+        "other",
+        b"payload-digest-integrity-check-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    request_path = bundle / entry["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+
+    wrong_digest = "sha256:" + "f" * 64
+    wrong_payload_path = f"payloads/{wrong_digest.split(':', 1)[1]}.bin"
+    original_payload_path = bundle / entry["payload_file"]
+    (bundle / wrong_payload_path).write_bytes(original_payload_path.read_bytes())
+    entry["payload_file"] = wrong_payload_path
+    stored_request["payload_ref"]["path"] = wrong_payload_path
+    stored_request["payload_ref"]["sha256"] = wrong_digest
+
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="payload bytes do not match their declared size and SHA-256",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+
 def test_bundle_loader_rejects_payload_bytes_that_disagree_with_declared_size_and_digest(
     tmp_path,
 ):
