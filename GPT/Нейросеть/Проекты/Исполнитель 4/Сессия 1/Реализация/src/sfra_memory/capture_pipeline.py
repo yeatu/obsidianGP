@@ -400,12 +400,27 @@ def _load_capture_bundle(
             payload_ref = request.get("payload_ref")
             if (
                 type(request_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
                 or request_file != f"requests/{request_id}.json"
                 or type(payload_ref) is not dict
+                or set(payload_ref) != {"path", "sha256", "byte_size", "media_type"}
                 or payload_ref.get("path") != payload_file
             ):
                 raise CaptureError(
                     "capture bundle manifest paths do not match the request identity and payload reference"
+                )
+
+            payload_sha256 = payload_ref.get("sha256")
+            payload_byte_size = payload_ref.get("byte_size")
+            if (
+                type(payload_sha256) is not str
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", payload_sha256) is None
+                or payload_file != f"payloads/{payload_sha256.split(':', 1)[1]}.bin"
+                or type(payload_byte_size) is not int
+                or not 1 <= payload_byte_size <= MAX_PAYLOAD_BYTES
+            ):
+                raise CaptureError(
+                    "capture bundle payload reference is not a canonical, bounded content address"
                 )
 
             remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
