@@ -7540,7 +7540,7 @@ def test_event_ledger_public_read_rejects_noncanonical_shared_path_mode() -> Non
     port = LedgerPort(persist_all_nodes(source_pair))
     pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
     for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree._read_path_streaming = False
+        tree._read_path_streaming = True
     port.calls.clear()
 
     with pytest.raises(
