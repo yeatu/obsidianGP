@@ -80,6 +80,9 @@ MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+# The successor transition helpers use the historical name for the same
+# canonical sha256:<hex> digest format.
+_SHA256_RE = _SHA256_REF_RE
 TRUST_REQUIRED_AUDIT_PHASES = (
     "events",
     "index_reconciliation",
