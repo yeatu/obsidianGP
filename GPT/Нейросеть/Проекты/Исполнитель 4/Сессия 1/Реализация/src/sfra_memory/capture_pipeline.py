@@ -32,6 +32,9 @@ from .write_request import (
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
     _open_pinned_directory,
+    _open_pinned_child_directory,
+    _stat_signature,
+    _verify_pinned_read_directories,
     _parse_json_object,
     _read_regular_file,
 )
@@ -289,12 +292,23 @@ def _load_capture_bundle(
     except MemoryWriteRequestError:
         raise CaptureError("capture bundle root is unsafe") from None
 
+    parent_descriptors: dict[str, int] = {}
+    parent_signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
     try:
+        root_signature = _stat_signature(os.fstat(root_descriptor))
+        for name in ("requests", "payloads"):
+            descriptor, signature = _open_pinned_child_directory(root_descriptor, name)
+            parent_descriptors[name] = descriptor
+            parent_signatures[name] = signature
+
         manifest_raw = _read_regular_file(
             root / "capture-manifest.json",
             root,
             max_bytes=MAX_REQUEST_BYTES,
             root_descriptor=root_descriptor,
+            expected_root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
         )
         manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
         if (
@@ -325,18 +339,33 @@ def _load_capture_bundle(
                 root,
                 max_bytes=MAX_REQUEST_BYTES,
                 root_descriptor=root_descriptor,
+                expected_root_signature=root_signature,
+                parent_descriptors=parent_descriptors,
+                parent_signatures=parent_signatures,
             )
             payload = _read_regular_file(
                 root / item["payload_file"],
                 root,
                 max_bytes=MAX_PAYLOAD_BYTES,
                 root_descriptor=root_descriptor,
+                expected_root_signature=root_signature,
+                parent_descriptors=parent_descriptors,
+                parent_signatures=parent_signatures,
             )
             request = _parse_json_object(request_raw, "write request")
             artifacts.append((request, payload))
         preview = preview_computation_artifact_batch(artifacts)
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
         return artifacts, preview
     finally:
+        for descriptor in parent_descriptors.values():
+            os.close(descriptor)
         os.close(root_descriptor)
 
 
