@@ -20,8 +20,8 @@ def calculate_content_hash(raw_text: str) -> str:
 
 
 def validate_source_path(value: Any) -> str:
-    if not isinstance(value, str) or not value:
-        raise ImportValidationError("source_path must be a non-empty string")
+    if type(value) is not str or not value:
+        raise ImportValidationError("source_path must be a non-empty built-in string")
     if value != value.strip():
         raise ImportValidationError("source_path must not have leading or trailing whitespace")
     if value[:2].endswith(":"):

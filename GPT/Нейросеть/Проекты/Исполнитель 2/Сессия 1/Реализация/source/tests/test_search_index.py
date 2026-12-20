@@ -331,6 +331,18 @@ def test_source_path_rejects_drive_prefix_edge_whitespace_and_control_characters
         index.import_nodes([node("bad-path", bad_path, "x")])
 
 
+def test_source_path_rejects_str_subclasses_before_calling_overrides(index):
+    class HostilePath(str):
+        def strip(self):
+            raise AssertionError("overridden strip must not be called")
+
+    bad = node("bad-path-subclass", "safe/entry.md", "x")
+    bad["source_path"] = HostilePath("safe/entry.md")
+    with pytest.raises(ImportValidationError, match="built-in string"):
+        index.import_nodes([bad])
+    assert index.check()["active_nodes"] == 0
+
+
 def test_mixed_text_and_number_query_requires_both_parts(index):
     index.import_nodes([
         node("n1", "docs/one.md", "Население составляет 18 518 магов."),
