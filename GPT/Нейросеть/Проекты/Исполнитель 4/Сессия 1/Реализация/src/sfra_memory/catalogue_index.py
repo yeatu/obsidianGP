@@ -168,6 +168,12 @@ def _validate_tree_group_snapshot_binding(
         raise CatalogueIndexError(
             f"{label} linked Tree/API GET budgets require streaming persisted reads"
         )
+    if tree_get_budget is not None and not callable(
+        getattr(first._read_port, "read_file_streaming_with_budget", None)
+    ):
+        raise CatalogueIndexError(
+            f"{label} bounded reads require read_file_streaming_with_budget()"
+        )
     if tree_get_budget is not None and (
         type(request_budget) is not GitHubGetRequestBudget
         or type(tree_get_budget) is not GitTreeRequestBudget
