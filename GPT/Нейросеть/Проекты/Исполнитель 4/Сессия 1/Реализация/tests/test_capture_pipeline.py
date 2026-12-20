@@ -491,7 +491,7 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
         return original_reader(path, root, **kwargs)
 
     monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
-    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+    with pytest.raises(CaptureError, match="aggregate byte limit"):
         capture_pipeline._load_capture_bundle(bundle)
 
     # First payload uses the full per-file allowance. Before the second body
