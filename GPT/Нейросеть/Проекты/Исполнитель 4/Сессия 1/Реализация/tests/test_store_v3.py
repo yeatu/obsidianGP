@@ -36,6 +36,7 @@ from sfra_memory.github_gitdata import (
 )
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
+import sfra_memory.event_ledger_v3_store as v3_store_module
 from sfra_memory.event_ledger_v3_store import _load_v3_writer
 from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
 from types import SimpleNamespace
@@ -2823,3 +2824,45 @@ def test_v3_store_rejects_budgeted_reader_without_budgeted_branch_head_before_io
     assert port.budgeted_branch_head_reads == []
     assert port.read_paths == []
     assert port.budgeted_reads == []
+
+
+
+def test_v3_empty_ledger_namespace_inventory_fails_closed_when_shared_tree_budget_is_exhausted():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    ledger_head = json.loads(
+        port.read_file(HEAD_1, EVENT_LEDGER_HEAD_PATH).decode("utf-8")
+    )
+    root_bytes = port.read_file(HEAD_1, ledger_head["root_path"])
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        HEAD_1,
+        root_bytes,
+    )
+    api_budget = GitHubGetRequestBudget(
+        limit=16,
+        purpose="direct empty-ledger namespace budget regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=1,
+        purpose="single Tree GET for empty-ledger namespace regression",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace inventory is invalid",
+    ):
+        v3_store_module._verify_empty_v2_ledger_namespace_inventory(
+            store,
+            HEAD_1,
+            pair,
+            ledger_head["root_path"],
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+    assert port.commits == 0
+
