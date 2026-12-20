@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from .canonical import canonical_json_bytes, content_digest
 from .capture import (
     CaptureError,
+    MAX_CAPTURE_BATCH_PAYLOAD_BYTES,
     _check_no_symlink_components,
     _write_new_file,
     build_b1_context_pack_request,
@@ -322,6 +323,7 @@ def _load_capture_bundle(
         raise CaptureError("capture bundle manifest does not match the v1 contract")
 
     artifacts: list[tuple[dict[str, Any], bytes]] = []
+    total_payload_bytes = 0
     for item in manifest["artifacts"]:
         if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
             raise CaptureError("capture bundle manifest entry is malformed")
@@ -338,10 +340,24 @@ def _load_capture_bundle(
         request_raw = _read_regular_file(
             root / item["request_file"], root, max_bytes=MAX_REQUEST_BYTES
         )
-        payload = _read_regular_file(
-            root / item["payload_file"], root, max_bytes=MAX_PAYLOAD_BYTES
-        )
+        remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+        if remaining_payload_bytes <= 0:
+            raise CaptureError(
+                "capture bundle exceeds the aggregate payload byte limit of "
+                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
+            )
+        try:
+            payload = _read_regular_file(
+                root / item["payload_file"],
+                root,
+                max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError(
+                "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
+            ) from None
         request = _parse_json_object(request_raw, "write request")
+        total_payload_bytes += len(payload)
         artifacts.append((request, payload))
     preview = preview_computation_artifact_batch(artifacts)
     return artifacts, preview
