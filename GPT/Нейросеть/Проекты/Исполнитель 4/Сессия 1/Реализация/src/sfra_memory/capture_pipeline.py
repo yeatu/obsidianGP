@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import stat
 from typing import Any, Mapping, Sequence
 
@@ -243,6 +242,149 @@ def build_capture_from_producers(
     return artifacts, preview
 
 
+_MAX_STAGING_CLEANUP_DEPTH = 32
+_MAX_STAGING_CLEANUP_ENTRIES_PER_DIRECTORY = 4096
+
+
+def _remove_pinned_directory_entry(
+    parent_descriptor: int,
+    name: str,
+    *,
+    depth: int,
+) -> None:
+    """Best-effort removal of one entry without following substituted paths.
+
+    Directories are opened relative to their pinned parent and checked against
+    the no-follow stat result before any recursive cleanup. A replaced name is
+    never traversed or removed. Files and symlinks are unlinked relative to the
+    parent descriptor, which removes a link rather than following its target.
+    """
+    if (
+        type(name) is not str
+        or not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or depth > _MAX_STAGING_CLEANUP_DEPTH
+    ):
+        return
+    try:
+        named_before = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+    except OSError:
+        return
+
+    if not stat.S_ISDIR(named_before.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_descriptor)
+        except OSError:
+            pass
+        return
+
+    child_descriptor = -1
+    try:
+        child_descriptor = os.open(
+            name,
+            _pinned_directory_flags(),
+            dir_fd=parent_descriptor,
+        )
+        opened = os.fstat(child_descriptor)
+        named_after = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named_after.st_mode)
+            or (opened.st_dev, opened.st_ino)
+            != (named_after.st_dev, named_after.st_ino)
+        ):
+            return
+        _clear_pinned_directory_contents(
+            child_descriptor,
+            depth=depth + 1,
+        )
+    except OSError:
+        return
+    finally:
+        if child_descriptor >= 0:
+            try:
+                os.close(child_descriptor)
+            except OSError:
+                pass
+
+    # Re-check the name after recursive work. If it now identifies anything
+    # other than the directory we opened, leave it untouched.
+    try:
+        named_after_cleanup = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            stat.S_ISDIR(named_after_cleanup.st_mode)
+            and (opened.st_dev, opened.st_ino)
+            == (named_after_cleanup.st_dev, named_after_cleanup.st_ino)
+        ):
+            os.rmdir(name, dir_fd=parent_descriptor)
+    except OSError:
+        pass
+
+
+def _clear_pinned_directory_contents(
+    directory_descriptor: int,
+    *,
+    depth: int = 0,
+) -> None:
+    """Remove bounded children from a directory held by an open descriptor."""
+    if depth > _MAX_STAGING_CLEANUP_DEPTH:
+        return
+    try:
+        with os.scandir(directory_descriptor) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _MAX_STAGING_CLEANUP_ENTRIES_PER_DIRECTORY:
+                    break
+                _remove_pinned_directory_entry(
+                    directory_descriptor,
+                    entry.name,
+                    depth=depth,
+                )
+    except OSError:
+        # Cleanup must not mask the original staging failure. Anything that
+        # could not be safely opened remains in the temporary directory.
+        return
+
+
+def _remove_pinned_directory_name(
+    parent_descriptor: int,
+    name: str | None,
+    directory_descriptor: int,
+) -> None:
+    """Remove a directory name only while it still refers to the pinned inode."""
+    if type(name) is not str or not name or "/" in name or name in {".", ".."}:
+        return
+    try:
+        opened = os.fstat(directory_descriptor)
+        named = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            stat.S_ISDIR(opened.st_mode)
+            and stat.S_ISDIR(named.st_mode)
+            and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
+        ):
+            os.rmdir(name, dir_fd=parent_descriptor)
+    except OSError:
+        pass
+
+
 def stage_capture_bundle(
     bundle_root: str | Path,
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
@@ -288,6 +430,7 @@ def stage_capture_bundle(
     payloads_descriptor = -1
     temporary_name: str | None = None
     temporary_root: Path | None = None
+    published = False
     entries: list[dict[str, str]] = []
     manifest_bytes = b""
     try:
@@ -430,6 +573,7 @@ def stage_capture_bundle(
             src_dir_fd=parent_descriptor,
             dst_dir_fd=parent_descriptor,
         )
+        published = True
         os.fsync(parent_descriptor)
         _verify_pinned_directory_path(root, temporary_descriptor)
         final_named = os.stat(root.name, dir_fd=parent_descriptor, follow_symlinks=False)
@@ -440,8 +584,18 @@ def stage_capture_bundle(
         ):
             raise CaptureError("published capture bundle root does not match its pinned directory")
     except Exception:
-        if temporary_root is not None:
-            shutil.rmtree(temporary_root, ignore_errors=True)
+        if temporary_descriptor >= 0:
+            # Clean only through the directory descriptor we created. The
+            # pathname may have been replaced between the last verification
+            # and exception handling, so never recurse through temporary_root.
+            _clear_pinned_directory_contents(temporary_descriptor)
+            if parent_descriptor >= 0:
+                cleanup_name = root.name if published else temporary_name
+                _remove_pinned_directory_name(
+                    parent_descriptor,
+                    cleanup_name,
+                    temporary_descriptor,
+                )
         raise
     finally:
         if payloads_descriptor >= 0:
