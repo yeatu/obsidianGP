@@ -21,6 +21,8 @@ from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexError,
+    EventLedgerIndexPair,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -148,6 +150,95 @@ def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> N
         )
 
 
+def _load_empty_v2_ledger_for_v3_bootstrap(
+    store: Any,
+    head: str,
+    catalogue: Mapping[str, Any],
+    ledger_head: Mapping[str, Any],
+) -> EventLedgerV3IndexWriter:
+    """Accept only a fully empty, exact-commit v2 ledger as a V3 bootstrap source.
+
+    An empty v2 HEAD is a valid candidate state produced by the V2 Store
+    bootstrap. It is not a populated V2-to-V3 migration: every index root must
+    be empty, the root bytes must match the HEAD digest, and the legacy V1 HEAD
+    plus Catalogue generation must independently prove that no event exists.
+    """
+    from .store import MemoryStoreError
+
+    required = {
+        "event_count",
+        "event_id_key",
+        "event_sha256",
+        "format",
+        "previous_event_sha256",
+        "root_path",
+        "root_sha256",
+        "schema_version",
+        "sequence",
+    }
+    root_sha = ledger_head.get("root_sha256")
+    if (
+        set(ledger_head) != required
+        or ledger_head.get("format") != "sfra.memory.event-ledger-head.v2"
+        or type(ledger_head.get("schema_version")) is not int
+        or ledger_head["schema_version"] != 2
+        or type(ledger_head.get("event_count")) is not int
+        or ledger_head["event_count"] != 0
+        or type(ledger_head.get("sequence")) is not int
+        or ledger_head["sequence"] != 0
+        or ledger_head.get("event_id_key") is not None
+        or ledger_head.get("event_sha256") is not None
+        or ledger_head.get("previous_event_sha256") is not None
+        or type(root_sha) is not str
+        or not _SHA256_RE.fullmatch(root_sha)
+        or ledger_head.get("root_path") != event_ledger_root_path(root_sha)
+    ):
+        raise MemoryStoreError(
+            "candidate EventLedger v2 HEAD is not an exact empty bootstrap state"
+        )
+
+    root_bytes = _read_exact(store, head, ledger_head["root_path"])
+    if (
+        type(root_bytes) is not bytes
+        or not root_bytes
+        or content_digest(root_bytes) != root_sha
+    ):
+        raise MemoryStoreError(
+            "empty candidate EventLedger v2 root is missing or corrupt"
+        )
+    try:
+        pair = EventLedgerIndexPair.from_root_descriptor(
+            store.port,
+            head,
+            root_bytes,
+        )
+        verified_count = pair.validate()
+    except (EventLedgerIndexError, CatalogueIndexError):
+        raise MemoryStoreError(
+            "empty candidate EventLedger v2 root failed exact index validation"
+        ) from None
+    if (
+        pair.commit_sha != head
+        or pair.root_sha != root_sha
+        or pair.event_count != 0
+        or pair.payload_chunk_count != 0
+        or verified_count != 0
+    ):
+        raise MemoryStoreError(
+            "candidate EventLedger v2 indexes are not completely empty"
+        )
+
+    # Do not let an empty V2 index descriptor hide a populated legacy ledger
+    # or a Catalogue that has already advanced beyond generation zero.
+    _empty_legacy_head(store, head, catalogue)
+    try:
+        return EventLedgerV3IndexWriter.empty_for_commit(store.port, head)
+    except EventLedgerV3WriterError as exc:
+        raise MemoryStoreError(
+            f"empty candidate v3 EventLedger bootstrap failed: {exc}"
+        ) from None
+
+
 def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> EventLedgerV3IndexWriter:
     from .store import MemoryStoreError
 
@@ -160,6 +251,13 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
             raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
 
     ledger_head = _parse_object(store, raw_head, "candidate EventLedger HEAD")
+    if ledger_head.get("event_count") == 0:
+        return _load_empty_v2_ledger_for_v3_bootstrap(
+            store,
+            head,
+            catalogue,
+            ledger_head,
+        )
     required = {
         "event_count",
         "event_id_key",
