@@ -35,6 +35,7 @@ from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
+    _open_pinned_directory,
     _parse_json_object,
     _read_regular_file,
 )
@@ -309,58 +310,87 @@ def _load_capture_bundle(
     _check_no_symlink_components(root)
     if root.is_symlink() or not root.is_dir():
         raise CaptureError("capture bundle root must be a regular directory")
-    manifest_raw = _read_regular_file(
-        root / "capture-manifest.json", root, max_bytes=MAX_REQUEST_BYTES
-    )
-    manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
-    if (
-        set(manifest) != {"format", "schema_version", "artifacts"}
-        or manifest.get("format") != _MANIFEST_FORMAT
-        or manifest.get("schema_version") != 1
-        or not isinstance(manifest.get("artifacts"), list)
-        or not 1 <= len(manifest["artifacts"]) <= 100
-    ):
-        raise CaptureError("capture bundle manifest does not match the v1 contract")
+    try:
+        root_descriptor = _open_pinned_directory(root)
+    except MemoryWriteRequestError:
+        raise CaptureError("capture bundle root is unsafe") from None
 
-    artifacts: list[tuple[dict[str, Any], bytes]] = []
-    total_payload_bytes = 0
-    for item in manifest["artifacts"]:
-        if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
-            raise CaptureError("capture bundle manifest entry is malformed")
-        for field in ("request_file", "payload_file"):
-            value = item[field]
-            path = Path(value) if isinstance(value, str) else Path("")
-            if (
-                not isinstance(value, str)
-                or not value
-                or path.is_absolute()
-                or any(part in {"", ".", ".."} for part in path.parts)
-            ):
-                raise CaptureError("capture bundle manifest contains an unsafe path")
-        request_raw = _read_regular_file(
-            root / item["request_file"], root, max_bytes=MAX_REQUEST_BYTES
+    try:
+        manifest_raw = _read_regular_file(
+            root / "capture-manifest.json",
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+            root_descriptor=root_descriptor,
         )
-        remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
-        if remaining_payload_bytes <= 0:
-            raise CaptureError(
-                "capture bundle exceeds the aggregate payload byte limit of "
-                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
-            )
-        try:
-            payload = _read_regular_file(
-                root / item["payload_file"],
+        manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
+        if (
+            set(manifest) != {"format", "schema_version", "artifacts"}
+            or manifest.get("format") != _MANIFEST_FORMAT
+            or manifest.get("schema_version") != 1
+            or not isinstance(manifest.get("artifacts"), list)
+            or not 1 <= len(manifest["artifacts"]) <= 100
+        ):
+            raise CaptureError("capture bundle manifest does not match the v1 contract")
+
+        artifacts: list[tuple[dict[str, Any], bytes]] = []
+        for item in manifest["artifacts"]:
+            if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
+                raise CaptureError("capture bundle manifest entry is malformed")
+            request_file = item["request_file"]
+            payload_file = item["payload_file"]
+            request_path = Path(request_file) if isinstance(request_file, str) else Path("")
+            payload_path = Path(payload_file) if isinstance(payload_file, str) else Path("")
+            if (
+                not isinstance(request_file, str)
+                or not request_file
+                or request_path.is_absolute()
+                or request_path.as_posix() != request_file
+                or len(request_path.parts) != 2
+                or request_path.parts[0] != "requests"
+                or request_path.suffix != ".json"
+                or any(part in {"", ".", ".."} for part in request_path.parts)
+                or not isinstance(payload_file, str)
+                or not payload_file
+                or payload_path.is_absolute()
+                or payload_path.as_posix() != payload_file
+                or len(payload_path.parts) != 2
+                or payload_path.parts[0] != "payloads"
+                or payload_path.suffix != ".bin"
+                or any(part in {"", ".", ".."} for part in payload_path.parts)
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths must be requests/<request-id>.json "
+                    "and payloads/<sha256>.bin"
+                )
+            request_raw = _read_regular_file(
+                root / request_file,
                 root,
-                max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                max_bytes=MAX_REQUEST_BYTES,
+                root_descriptor=root_descriptor,
             )
-        except MemoryWriteRequestError:
-            raise CaptureError(
-                "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
-            ) from None
-        request = _parse_json_object(request_raw, "write request")
-        total_payload_bytes += len(payload)
-        artifacts.append((request, payload))
-    preview = preview_computation_artifact_batch(artifacts)
-    return artifacts, preview
+            request = _parse_json_object(request_raw, "write request")
+            request_id = request.get("request_id")
+            payload_ref = request.get("payload_ref")
+            if (
+                type(request_id) is not str
+                or request_file != f"requests/{request_id}.json"
+                or type(payload_ref) is not dict
+                or payload_ref.get("path") != payload_file
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths do not match the request identity and payload reference"
+                )
+            payload = _read_regular_file(
+                root / payload_file,
+                root,
+                max_bytes=MAX_PAYLOAD_BYTES,
+                root_descriptor=root_descriptor,
+            )
+            artifacts.append((request, payload))
+        preview = preview_computation_artifact_batch(artifacts)
+        return artifacts, preview
+    finally:
+        os.close(root_descriptor)
 
 
 def submit_capture_bundle(
