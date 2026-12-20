@@ -8,7 +8,38 @@
 
 # SFRA — оперативная панель проекта
 
-## Current state override — 2026-12-14 (live GitHub state)
+## Current state override — 2026-12-20 (live GitHub state)
+
+**Main:** `353bff07a141fbd0fc1c1080dea714661fcbcd74`.  
+**Working scope:** SFRA core and durable-memory implementation. Gateway is excluded from the current work by the owner's 13 December directive; it is not a dependency or blocker for the main task.
+
+### Completed on main since the 14 December snapshot
+
+- **Entity Registry revalidation allocation bound:** [PR #1447](https://github.com/yeatu/obsidianGP/pull/1447) merged at the current main commit. Exact PR HEAD `fba5211b11c13a57a190e7a99e330219ee1034ca`; Foundation run [50504965550](https://github.com/yeatu/obsidianGP/actions/runs/50504965550) and Synthetic Producer Integration run [50504965530](https://github.com/yeatu/obsidianGP/actions/runs/50504965530) both succeeded. The change adds regression coverage for bounding revalidation allocation after a callback mutates state.
+- **SFRA operational panel refresh:** [PR #1448](https://github.com/yeatu/obsidianGP/pull/1448) merged at `f26dc777f55123b8500cf0be24e3dddd26fc3787`. It marks the 14 December panel historical and records live Catalogue/Auditor implementation state.
+
+### Active SFRA implementation
+
+All active code candidates below are candidate/synthetic-only. Existing v1 memory remains authoritative. CI status applies only to the exact HEAD listed for each PR.
+
+- **Catalogue B+ Tree / Store / scalable height metadata — parent:** [PR #1446](https://github.com/yeatu/obsidianGP/pull/1446), exact HEAD `d0a9b06de1cc1e0239efed7e885d48e00afadfa5`, based on `main` `f26dc777f55123b8500cf0be24e3dddd26fc3787`. New Catalogue writes use explicit v3 node/root formats with authenticated relative subtree heights; generic B+ trees remain V2 by default, preserving EventLedger v2 and Facet Assignment Lineage v1. The million-entry synthetic persisted append proves bounded path-local reads and seven-node path-copy per tree; legacy V2 roots retain a bounded 8,192-node scan and shared Store GET budgets, failing atomically when exhausted. Exact-head Synthetic Producer Integration **passed** (run [50555157298](https://github.com/yeatu/obsidianGP/actions/runs/50555157298)); Foundation is still running its unit-test step (run [50555157291](https://github.com/yeatu/obsidianGP/actions/runs/50555157291)). The PR remains Draft pending Foundation and independent B+ / Store / Reader review.
+- **Historical Index Auditor — child of #1446:** [PR #1440](https://github.com/yeatu/obsidianGP/pull/1440), exact HEAD `704afd1c43312c568f7ce7d0c8e4588cf18a64a2`, base is parent #1446 at `d0a9b06de1cc1e0239efed7e885d48e00afadfa5`. The SQLite-backed iterative Auditor recomputes v3 subtree heights from retained immutable graphs, checks node and parent metadata, and rechecks shared nodes at each retained-root depth; legacy v2 trees use disk-backed recomputation. Exact-head Synthetic Producer Integration **passed** (run [50555399634](https://github.com/yeatu/obsidianGP/actions/runs/50555399634)); Foundation is still in progress (run [50555399542](https://github.com/yeatu/obsidianGP/actions/runs/50555399542)). This PR must not merge before #1446; after parent merge it must be restacked and retested on new main.
+- **V1 Entity Registry streaming metadata in Auditor:** [PR #1445](https://github.com/yeatu/obsidianGP/pull/1445), exact HEAD `798cb1504645f0cdbd0dfc7e8c00efaa30506927`, based on current main. It streams bounded identity/revision metadata and releases full record payload references after normal event processing; hostile builtin-dict string-subclass keys are handled without invoking overridden equality during pre-snapshot dispatch. Exact-head Producer Integration **passed** (run [50555021380](https://github.com/yeatu/obsidianGP/actions/runs/50555021380)); Foundation is still running (run [50555021377](https://github.com/yeatu/obsidianGP/actions/runs/50555021377)). Independent Auditor review remains required.
+- **Reader explicit exact-SHA preflight:** [PR #1443](https://github.com/yeatu/obsidianGP/pull/1443), exact HEAD `9e8327e6c7c7f4e4c3d92eb6190c97e80cf80087`, based on current main. Invalid explicit SHAs are rejected before branch-head lookup or file GET; `None` alone selects the moving branch head. Exact-head Foundation and Synthetic Producer Integration both **passed** (runs [50553170580](https://github.com/yeatu/obsidianGP/actions/runs/50553170580) and [50553170578](https://github.com/yeatu/obsidianGP/actions/runs/50553170578)). Ready for independent Reader/API review; not independently approved or merged.
+- **W1 pinned runtime/build dependencies and gated pilot setup:** [PR #1449](https://github.com/yeatu/obsidianGP/pull/1449), current exact HEAD `9d5d13ee7d98860aa3b112aae4c0aae97f41794b`, based on current main. Runtime/build constraints are applied to worker, real-materials harness, synthetic Issue probe and W1 fixtures. The latest exact-head real-materials workflow harness passed while its `real-materials-pilot` execution was skipped because this is not approved PR #505; this is not real-corpus acceptance (run [50556282731](https://github.com/yeatu/obsidianGP/actions/runs/50556282731)). Fixture workflow is pending (run [50556282740](https://github.com/yeatu/obsidianGP/actions/runs/50556282740)); Synthetic Issue workflow is queued (run [50556282757](https://github.com/yeatu/obsidianGP/actions/runs/50556282757)). No W1 production activation or source/Vault write is included.
+
+Do not transfer CI results between SHAs. The Catalogue/Auditor chain remains Draft pending exact-head Foundation and independent review; #1440 depends on #1446.
+
+### Acceptance and production gates
+
+- These candidates do not change production state, activate candidate memory, migrate v1, or write to the source Vault. They do not implement or depend on Gateway.
+- The standing read-only authorization for `ГП/` remains in force. It does not imply a new real-corpus acceptance has run or passed.
+- W1 production activation and any live memory writes, migration, taxonomy activation or deployment remain subject to the runbook and gates in Issue [#483](https://github.com/yeatu/obsidianGP/issues/483) and SFRA regulation 2.1.
+- Continue independent SFRA core work while Gateway remains paused.
+
+---
+
+## Historical state override — 2026-12-14 (superseded by 2026-12-20)
 
 **Main:** `1f14250041820807d0cd0b8318ab996255ba65d8`.  
 **Working scope:** SFRA core and durable-memory implementation. The user has explicitly paused GitHub Gateway implementation; do not take Gateway issues or PRs as work.
