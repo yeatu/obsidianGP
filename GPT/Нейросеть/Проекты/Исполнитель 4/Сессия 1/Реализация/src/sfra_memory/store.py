@@ -14,6 +14,11 @@ from typing import Any, Iterator, Mapping, Protocol, Sequence
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
 from .canonical import CanonicalizationError, canonical_json_bytes, content_digest, logical_record_id
+from .catalogue_audit_attestation import (
+    CatalogueAuditAttestationError,
+    build_catalogue_audit_subject,
+    validate_verified_catalogue_audit_attestation,
+)
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
@@ -1242,6 +1247,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_audit_attestation(
+        self,
+        subject_bytes: bytes,
+        *,
+        request_budget: Any | None = None,
+    ) -> Any | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -3135,6 +3146,48 @@ class MemoryStore:
                     if trusted_parent is not True:
                         raise MemoryStoreError(
                             "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                        )
+
+                    # Writer provenance authenticates who created the parent
+                    # commit; it does not prove that the exact immutable V3
+                    # catalogue graph passed the full Historical Index Auditor.
+                    # Bind the audit statement to this exact commit, canonical
+                    # current.json bytes, every family root and one fixed profile.
+                    try:
+                        repository = getattr(self.port, "repository", None)
+                        audit_subject = build_catalogue_audit_subject(
+                            repository,
+                            head,
+                            catalogue_raw,
+                        )
+                    except CatalogueAuditAttestationError:
+                        raise MemoryStoreError(
+                            "V3 catalogue append could not construct an exact-root audit subject"
+                        ) from None
+                    verify_audit_attestation = getattr(
+                        self.port,
+                        "verify_catalogue_root_audit_attestation",
+                        None,
+                    )
+                    if not callable(verify_audit_attestation):
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a verified exact-root Historical Index Auditor attestation"
+                        )
+                    try:
+                        audit_attestation = verify_audit_attestation(
+                            audit_subject.canonical_bytes,
+                            request_budget=index_api_get_budget,
+                        )
+                    except Exception:
+                        raise MemoryStoreError(
+                            "V3 catalogue append could not verify the exact-root Historical Index Auditor attestation"
+                        ) from None
+                    if not validate_verified_catalogue_audit_attestation(
+                        audit_subject,
+                        audit_attestation,
+                    ):
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
                         )
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
