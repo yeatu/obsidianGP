@@ -631,3 +631,35 @@ def test_stream_auditor_snapshots_builtin_dict_with_hostile_str_subclass_key_bef
 
     assert audit.entity_revision_count == 1
     assert audit._entities[0].record_id == source["record_id"]
+
+
+def test_stream_auditor_does_not_skip_duplicate_normalized_record_kind_keys() -> None:
+    class ShadowRecordKind(str):
+        def __hash__(self):
+            # Keep this key distinct from the equal builtin str key so both
+            # entries can coexist in one dict without invoking __eq__.
+            return str.__hash__(self) + 1
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined key equality must not run")
+
+    source = entity_record("duplicate-record-kind", "Duplicate Record Kind")
+    supplied = {
+        key: value
+        for key, value in source.items()
+        if key != "record_kind"
+    }
+    supplied[ShadowRecordKind("record_kind")] = "note"
+    supplied["record_kind"] = "entity"
+
+    assert len(supplied) == len(source) + 1
+
+    audit = EntityRegistryStreamAudit()
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="duplicate keys after canonical normalization",
+    ):
+        audit.add_knowledge_record(supplied)
+
+    assert audit.entity_revision_count == 0
+    assert audit.relation_revision_count == 0

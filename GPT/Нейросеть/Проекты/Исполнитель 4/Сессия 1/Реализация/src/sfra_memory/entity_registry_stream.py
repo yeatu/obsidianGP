@@ -75,23 +75,32 @@ class EntityRegistryStreamAudit:
             # Parsed V1 EventLedger records are builtin dictionaries. Keep the
             # unrelated-Knowledge fast-skip without invoking caller overrides.
             record_kind_hint = None
+            record_kind_key_count = 0
+            unsafe_record_kind_key = False
             try:
                 # A base dict lookup can still invoke equality hooks on a
                 # stored str-subclass key. Walk builtin storage and compare
-                # through str.__eq__ before the bounded snapshot.
+                # through str.__eq__ instead. The fast skip is safe only when
+                # exactly one exact builtin str key names record_kind: a
+                # str-subclass key with a different hash can coexist beside
+                # the canonical key and normalize to a duplicate later.
                 for key, value in dict.items(record):
                     if isinstance(key, str) and str.__eq__(key, "record_kind") is True:
-                        record_kind_hint = value
-                        break
+                        record_kind_key_count += 1
+                        if type(key) is not str or record_kind_key_count > 1:
+                            unsafe_record_kind_key = True
+                        else:
+                            record_kind_hint = value
             except Exception:
                 raise EntityRegistryStreamAuditError(
                     "knowledge record kind could not be read safely"
                 ) from None
-            if not isinstance(record_kind_hint, str):
-                return
-            record_kind_hint = str.__str__(record_kind_hint)
-            if record_kind_hint not in {"entity", "relation"}:
-                return
+            if not unsafe_record_kind_key:
+                if not isinstance(record_kind_hint, str):
+                    return
+                record_kind_hint = str.__str__(record_kind_hint)
+                if record_kind_hint not in {"entity", "relation"}:
+                    return
         elif not isinstance(record, Mapping):
             raise EntityRegistryStreamAuditError(
                 "knowledge record kind could not be read safely"
