@@ -2864,3 +2864,30 @@ def test_gitdata_commit_snapshots_bytes_subclass_before_truthiness_and_length(mo
     stored = fake.blobs[blob_sha]
     assert stored == expected
     assert type(stored) is bytes
+
+def test_gitdata_commit_rejects_unsafe_paths_before_any_github_request(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError, match="memory path contains an unsafe component"):
+        port.commit_files(
+            {"memory/v1/objects/../escape.json": b'{"blocked":true}'},
+            expected_head=fake.branch_head,
+            message="reject unsafe path before network access",
+        )
+
+    assert fake.calls == []
+
+
+def test_gitdata_commit_rejects_oversized_blob_before_any_github_request(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError, match="memory blob exceeds the configured size limit"):
+        port.commit_files(
+            {"memory/v1/objects/oversized.bin": b"x" * (MAX_BLOB_BYTES + 1)},
+            expected_head=fake.branch_head,
+            message="reject oversized blob before network access",
+        )
+
+    assert fake.calls == []
