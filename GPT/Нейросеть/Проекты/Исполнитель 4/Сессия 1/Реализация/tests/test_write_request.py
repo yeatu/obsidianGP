@@ -988,7 +988,7 @@ def test_write_request_rejects_payload_directory_change_after_request_read(
     )
     store = FakeStore()
 
-    with pytest.raises(MemoryWriteRequestError, match="pinned inbox input directory changed"):
+    with pytest.raises(MemoryWriteRequestError, match="inbox subdirectory changed during the operation|pinned inbox input directory changed"):
         process_write_request(
             request_path,
             inbox_root=root,
