@@ -1313,3 +1313,82 @@ def test_artifact_batch_detaches_earlier_nested_list_before_later_mapping_callba
     ]
     assert snapshot[0][0] is not first
 
+
+
+
+def test_write_request_nested_record_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    payload = b'{"bounded":"fixture"}'
+    request = build_computation_artifact_request(
+        request_id="capture-nested-bound-before-encode",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+    request["record"]["untrusted_large_value"] = "x" * (capture_module.MAX_REQUEST_BYTES + 128)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized nested request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._snapshot_write_request(request)
+
+
+
+
+def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized nested payload must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON UTF-8 byte limit"):
+        capture_module._snapshot_json_mapping(
+            {"nested": {"content": "x" * 128}},
+            label="bounded nested payload",
+        )
+
+
+
+
+def test_json_mapping_snapshot_rejects_custom_callback_mutating_prior_builtin_descendant() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    earlier = {"state": "before"}
+
+    class MutatingMapping(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            raise AssertionError("bounded copier must not trust custom Mapping.__len__")
+
+        def __getitem__(self, _key):
+            earlier["state"] = "after"
+            return "callback"
+
+    supplied = {
+        "a_builtin_descendant": earlier,
+        "z_custom_callback": MutatingMapping(),
+    }
+    with pytest.raises(CaptureError, match="cannot be snapshotted as bounded JSON"):
+        capture_module._snapshot_json_mapping(
+            supplied,
+            label="nested mutation fixture",
+        )
+
+    assert earlier == {"state": "after"}
+
+
