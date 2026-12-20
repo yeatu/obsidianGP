@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -137,6 +138,257 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             f"{label} is not canonical, unique-key UTF-8 JSON"
         ) from None
     return value
+
+
+def _run_bounded_attestation_verifier(
+    command: list[str],
+    *,
+    popen_factory: Any,
+) -> tuple[int, str]:
+    """Run gh while retaining at most the configured stdout bytes in memory."""
+    try:
+        process = popen_factory(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
+
+    stream = getattr(process, "stdout", None)
+    if stream is None:
+        try:
+            process.kill()
+            process.wait()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier stdout pipe is unavailable")
+
+    output = bytearray()
+    output_exceeded = threading.Event()
+    read_errors: list[BaseException] = []
+
+    def drain_stdout() -> None:
+        try:
+            while True:
+                remaining_with_probe = MAX_VERIFICATION_OUTPUT_BYTES + 1 - len(output)
+                if remaining_with_probe <= 0:
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                chunk = stream.read(min(64 * 1024, remaining_with_probe))
+                if not chunk:
+                    return
+                if type(chunk) is not bytes:
+                    raise TypeError("verifier stdout pipe did not return bytes")
+                if len(chunk) > MAX_VERIFICATION_OUTPUT_BYTES - len(output):
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                output.extend(chunk)
+        except Exception as exc:
+            read_errors.append(exc)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    reader = threading.Thread(
+        target=drain_stdout,
+        name="sfra-attestation-stdout",
+        daemon=True,
+    )
+    reader.start()
+
+    def finish_reader() -> bool:
+        reader.join(timeout=5)
+        if reader.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
+            reader.join(timeout=1)
+        return reader.is_alive()
+
+    try:
+        returncode = process.wait(timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier timed out") from None
+    except OSError:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier execution failed") from None
+
+    if finish_reader():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier stdout pipe did not close after process exit"
+        )
+    try:
+        stream.close()
+    except Exception:
+        pass
+    if output_exceeded.is_set():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier output exceeds its streaming byte limit"
+        )
+    if read_errors:
+        raise CatalogueTrustError("GitHub attestation verifier stdout could not be read safely")
+    try:
+        stdout = bytes(output).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError("GitHub attestation verifier output is not valid UTF-8") from None
+    return returncode, stdout
+
+
+class GhAttestationVerifier:
+    """Use GitHub CLI to verify the bundle against an exact subject and signer.
+
+    The CLI is invoked with --repo, --predicate-type, --signer-workflow and
+    --signer-digest. These flags are security requirements, not optional
+    display filters. The signed predicate is still validated by this module
+    because predicate contents are user-controlled metadata.
+    """
+
+    def __init__(self, *, popen_factory=subprocess.Popen) -> None:
+        self._popen_factory = popen_factory
+
+    def verify(
+        self,
+        bundle: bytes,
+        *,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+    ) -> VerifiedArtifactAttestation:
+        if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
+            raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
+        if (
+            type(subject_bytes) is not bytes
+            or not subject_bytes
+            or len(subject_bytes) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError(
+                "attestation subject is empty or exceeds its byte limit"
+            )
+        _strict_json_object(subject_bytes, "attestation subject")
+
+        with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
+            subject_path = Path(directory) / "current.json"
+            bundle_path = Path(directory) / "attestation.jsonl"
+            subject_path.write_bytes(subject_bytes)
+            bundle_path.write_bytes(bundle)
+            command = [
+                "gh",
+                "attestation",
+                "verify",
+                str(subject_path),
+                "--repo",
+                policy.repository,
+                "--predicate-type",
+                policy.predicate_type,
+                "--signer-workflow",
+                policy.signer_workflow,
+                "--signer-digest",
+                policy.signer_digest,
+                "--deny-self-hosted-runners",
+                "--bundle",
+                str(bundle_path),
+                "--format",
+                "json",
+            ]
+            returncode, stdout = _run_bounded_attestation_verifier(
+                command,
+                popen_factory=self._popen_factory,
+            )
+            if returncode != 0:
+                raise CatalogueTrustError(
+                    "GitHub attestation signature or signer verification failed"
+                )
+            results = _strict_json_value(
+                stdout,
+                "GitHub attestation verifier output",
+            )
+            if type(results) is not list or len(results) > MAX_VERIFICATION_RESULTS:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier returned an unexpected or oversized result list"
+                )
+
+            matches: list[VerifiedArtifactAttestation] = []
+            for item in results:
+                if type(item) is not dict:
+                    continue
+                verification = item.get("verificationResult")
+                if type(verification) is not dict:
+                    continue
+                statement = verification.get("statement")
+                signature = verification.get("signature")
+                if type(statement) is not dict or type(signature) is not dict:
+                    continue
+                subjects = statement.get("subject")
+                if type(subjects) is not list or len(subjects) != 1:
+                    continue
+                subject = subjects[0]
+                if type(subject) is not dict:
+                    continue
+                digest = subject.get("digest")
+                if type(digest) is not dict or type(digest.get("sha256")) is not str:
+                    continue
+                certificate = signature.get("certificate")
+                timestamps = verification.get("verifiedTimestamps")
+                if type(certificate) is not dict or type(timestamps) is not list or not timestamps:
+                    continue
+                if any(type(timestamp) is not dict for timestamp in timestamps):
+                    continue
+                repository_id = certificate.get("sourceRepositoryIdentifier")
+                repository_owner_id = certificate.get("sourceRepositoryOwnerIdentifier")
+                if (
+                    type(repository_id) is not str
+                    or repository_id != policy.repository_id
+                    or type(repository_owner_id) is not str
+                    or repository_owner_id != policy.repository_owner_id
+                ):
+                    continue
+                predicate = statement.get("predicate")
+                if type(predicate) is not dict:
+                    continue
+                matches.append(
+                    VerifiedArtifactAttestation(
+                        bundle_sha256=content_digest(bundle),
+                        subject_name=subject.get("name"),
+                        subject_sha256=digest["sha256"],
+                        predicate_type=statement.get("predicateType"),
+                        predicate=predicate,
+                        signer_repository=policy.repository,
+                        signer_repository_id=repository_id,
+                        signer_repository_owner_id=repository_owner_id,
+                        signer_workflow=policy.signer_workflow,
+                        signer_digest=policy.signer_digest,
+                        signature_verified=True,
+                        transparency_verified=True,
+                    )
+                )
+
+            if len(matches) != 1:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier did not return one unambiguous exact subject"
+                )
+            return matches[0]
 
 
 @dataclass(frozen=True, slots=True)
