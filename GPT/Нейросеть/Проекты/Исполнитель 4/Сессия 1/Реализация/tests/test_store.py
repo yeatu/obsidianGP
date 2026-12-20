@@ -1474,7 +1474,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="lazy path-copy validation",
+        match="shared index GET budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
