@@ -30,6 +30,7 @@ from sfra_memory.facet_assignment_lineage import (
 from sfra_memory.github_gitdata import (
     BranchConflict,
     GitDataError,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -59,7 +60,10 @@ class FakeGitHubApi:
         self.trees = {self.initial_tree: {}}
         self.subtrees = {}
         self.subtree_ids = {}
-        self.commits = {self.branch_head: {"tree": self.initial_tree, "parent": None}}
+        self.commits = {
+            self.branch_head: {"tree": self.initial_tree, "parent": "0" * 40}
+        }
+        self.created_commit_verified = True
         self.blobs = {}
         self.modes = {}
         self.counter = 10
@@ -117,6 +121,48 @@ class FakeGitHubApi:
             commit = self.commits[commit_sha]
             return FakeResponse({"tree": {"sha": commit["tree"]}})
 
+        if method == "GET" and route.startswith("/repos/yeatu/obsidianGP/commits/"):
+            commit_sha = route.rsplit("/", 1)[1]
+            commit = self.commits[commit_sha]
+            verified = commit.get("verified", True)
+            parents = []
+            if commit.get("parent") is not None:
+                parents.append({"sha": commit["parent"]})
+            if commit.get("second_parent") is not None:
+                parents.append({"sha": commit["second_parent"]})
+            return FakeResponse({
+                "sha": commit.get("reported_sha", commit_sha),
+                "author": {
+                    "login": commit.get("author_login", "github-actions[bot]"),
+                    "id": commit.get("author_id", 41898282),
+                },
+                "committer": {
+                    "login": commit.get("committer_login", "web-flow"),
+                    "id": commit.get("committer_id", 19864447),
+                },
+                "commit": {
+                    "author": {
+                        "name": commit.get("author_name", "github-actions[bot]"),
+                        "email": commit.get(
+                            "author_email",
+                            "41898282+github-actions[bot]@users.noreply.github.com",
+                        ),
+                    },
+                    "committer": {
+                        "name": commit.get("committer_name", "GitHub"),
+                        "email": commit.get("committer_email", "noreply@github.com"),
+                    },
+                    "verification": {
+                        "verified": verified,
+                        "reason": commit.get(
+                            "verification_reason",
+                            "valid" if verified else "unsigned",
+                        ),
+                    },
+                },
+                "parents": parents,
+            })
+
         if method == "GET" and "/git/trees/" in route:
             tree_sha = route.rsplit("/", 1)[1]
             if tree_sha in self.trees:
@@ -161,10 +207,17 @@ class FakeGitHubApi:
 
         if method == "POST" and route.endswith("/git/commits"):
             payload = json.loads(request.data)
+            # Omit explicit author/committer/signature fields so GitHub applies
+            # the authenticated Actions bot identity and signs the commit.
+            assert set(payload) == {"message", "tree", "parents"}
             assert len(payload["parents"]) == 1
             parent = payload["parents"][0]
             commit_sha = self._sha()
-            self.commits[commit_sha] = {"tree": payload["tree"], "parent": parent}
+            self.commits[commit_sha] = {
+                "tree": payload["tree"],
+                "parent": parent,
+                "verified": self.created_commit_verified,
+            }
             return FakeResponse({"sha": commit_sha})
 
         if method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory"):
@@ -240,6 +293,114 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     ]
     assert tree_reads
     assert all(call[2] != "recursive=1" for call in tree_reads)
+
+
+def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(monkeypatch):
+    # Existing sfra-memory commits are authored by github-actions[bot] and
+    # GitHub's web-flow committer. Keep this exact verified identity pair;
+    # neither identity is supplied manually in the Git Data API create request.
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    assert port.verify_trusted_memory_commit(
+        fake.branch_head,
+        request_budget=budget,
+    ) is True
+
+    assert budget.used == 1
+    assert any(
+        method == "GET" and route.endswith("/commits/" + fake.branch_head)
+        for method, route, *_ in fake.calls
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"verified": False},
+        {"verification_reason": "unsigned"},
+        {"author_login": "yeatu"},
+        {"author_id": 80479754},
+        {"author_email": "owner@example.com"},
+        {"committer_login": "yeatu"},
+        {"committer_id": 80479754},
+        {"committer_email": "owner@example.com"},
+        {"committer_name": "Other Committer"},
+        {"committer_email": "other@example.com"},
+        {"parent": None},
+        {"parent": "not-a-full-sha"},
+        {"second_parent": "f" * 40},
+        {"reported_sha": "2" * 40},
+    ],
+)
+def test_gitdata_rejects_untrusted_memory_commit_provenance(monkeypatch, override):
+    fake = FakeGitHubApi()
+    fake.commits[fake.branch_head].update(override)
+    port = make_port(monkeypatch, fake)
+
+    assert port.verify_trusted_memory_commit(fake.branch_head) is False
+
+
+def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    assert port.verify_trusted_memory_commit(
+        fake.branch_head,
+        expected_parent_sha="3" * 40,
+    ) is False
+
+
+def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verification(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+    original_head = fake.branch_head
+
+    commit_sha = port.commit_files(
+        {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+        expected_head=original_head,
+        message="verified memory writer commit",
+        require_trusted_memory_commit=True,
+        request_budget=budget,
+    )
+
+    assert fake.branch_head == commit_sha
+    assert budget.used == 1
+    commit_read = next(
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and call[1].endswith("/commits/" + commit_sha)
+    )
+    ref_update = next(
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "PATCH" and call[1].endswith("/git/refs/heads/sfra-memory")
+    )
+    assert commit_read < ref_update
+
+
+def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
+    fake = FakeGitHubApi()
+    fake.created_commit_verified = False
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=1)
+
+    with pytest.raises(GitDataError, match="verified single-parent"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="unverified memory writer commit",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert fake.branch_head == original_head
+    assert budget.used == 1
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
 
 
 def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
