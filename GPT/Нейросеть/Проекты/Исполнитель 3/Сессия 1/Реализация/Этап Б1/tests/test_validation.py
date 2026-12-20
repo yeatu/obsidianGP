@@ -5,6 +5,7 @@ import pytest
 from sfra_context_builder.validation import (
     ContractValidationError,
     has_literal_task_marker,
+    parse_candidate,
     parse_search_batch,
     parse_search_request,
 )
@@ -575,3 +576,46 @@ def test_literal_task_marker_recognizes_outer_close_after_split_raw_text_opener(
     )
 
     assert has_literal_task_marker(raw_text, ("- [ ]",))
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/absolute.md",
+        "../outside.md",
+        "a/../outside.md",
+        "a//b.md",
+        "a" + chr(92) + "b.md",
+        "./relative.md",
+        "folder/" + chr(127) + "note.md",
+        "C:/outside.md",
+        " leading.md",
+        "trailing.md ",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
+        "x" * 1025,
+    ],
+)
+def test_candidate_rejects_noncanonical_source_paths(path):
+    candidate = make_candidate("n1", "text", source_path=path)
+    with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
+        parse_candidate(candidate, original_order=0)
+
+
+def test_candidate_detaches_string_subclass_source_path_before_use():
+    class HostilePath(str):
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+        __hash__ = str.__hash__
+
+    candidate = make_candidate(
+        "n1", "text", source_path=HostilePath("tasks/guide.md")
+    )
+    parsed = parse_candidate(candidate, original_order=0)
+
+    assert type(parsed.source_path) is str
+    assert parsed.source_path == "tasks/guide.md"
+
