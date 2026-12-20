@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -136,6 +137,123 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             f"{label} is not canonical, unique-key UTF-8 JSON"
         ) from None
     return value
+
+
+def _run_bounded_attestation_verifier(
+    command: list[str],
+    *,
+    popen_factory: Any,
+) -> tuple[int, str]:
+    """Run gh while retaining at most the configured stdout bytes in memory."""
+    try:
+        process = popen_factory(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:
+        raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
+
+    stream = getattr(process, "stdout", None)
+    if stream is None:
+        try:
+            process.kill()
+            process.wait()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier stdout pipe is unavailable")
+
+    output = bytearray()
+    output_exceeded = threading.Event()
+    read_errors: list[BaseException] = []
+
+    def drain_stdout() -> None:
+        try:
+            while True:
+                remaining_with_probe = MAX_VERIFICATION_OUTPUT_BYTES + 1 - len(output)
+                if remaining_with_probe <= 0:
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                chunk = stream.read(min(64 * 1024, remaining_with_probe))
+                if not chunk:
+                    return
+                if type(chunk) is not bytes:
+                    raise TypeError("verifier stdout pipe did not return bytes")
+                if len(chunk) > MAX_VERIFICATION_OUTPUT_BYTES - len(output):
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                output.extend(chunk)
+        except Exception as exc:
+            read_errors.append(exc)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    reader = threading.Thread(
+        target=drain_stdout,
+        name="sfra-attestation-stdout",
+        daemon=True,
+    )
+    reader.start()
+
+    def finish_reader() -> bool:
+        reader.join(timeout=5)
+        if reader.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
+            reader.join(timeout=1)
+        return reader.is_alive()
+
+    try:
+        returncode = process.wait(timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier timed out") from None
+    except OSError:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier execution failed") from None
+
+    if finish_reader():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier stdout pipe did not close after process exit"
+        )
+    try:
+        stream.close()
+    except Exception:
+        pass
+    if output_exceeded.is_set():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier output exceeds its streaming byte limit"
+        )
+    if read_errors:
+        raise CatalogueTrustError("GitHub attestation verifier stdout could not be read safely")
+    try:
+        stdout = bytes(output).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError("GitHub attestation verifier output is not valid UTF-8") from None
+    return returncode, stdout
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,8 +420,8 @@ class GhAttestationVerifier:
     because predicate contents are user-controlled metadata.
     """
 
-    def __init__(self, *, runner=subprocess.run) -> None:
-        self._runner = runner
+    def __init__(self, *, popen_factory=subprocess.Popen) -> None:
+        self._popen_factory = popen_factory
 
     def verify(
         self,
@@ -348,37 +466,12 @@ class GhAttestationVerifier:
                 "--format",
                 "json",
             ]
-            try:
-                completed = self._runner(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS,
-                )
-            except subprocess.TimeoutExpired:
-                raise CatalogueTrustError(
-                    "GitHub attestation verifier timed out"
-                ) from None
-            except OSError:
-                raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
-            if getattr(completed, "returncode", 1) != 0:
+            returncode, stdout = _run_bounded_attestation_verifier(
+                command,
+                popen_factory=self._popen_factory,
+            )
+            if returncode != 0:
                 raise CatalogueTrustError("GitHub attestation signature or signer verification failed")
-            stdout = getattr(completed, "stdout", None)
-            if type(stdout) is not str:
-                raise CatalogueTrustError(
-                    "GitHub attestation verifier output is missing or not text"
-                )
-            try:
-                output_bytes = stdout.encode("utf-8", errors="strict")
-            except UnicodeEncodeError:
-                raise CatalogueTrustError(
-                    "GitHub attestation verifier output contains invalid Unicode"
-                ) from None
-            if len(output_bytes) > MAX_VERIFICATION_OUTPUT_BYTES:
-                raise CatalogueTrustError(
-                    "GitHub attestation verifier output exceeds its byte limit"
-                )
             results = _strict_json_value(
                 stdout,
                 "GitHub attestation verifier output",
