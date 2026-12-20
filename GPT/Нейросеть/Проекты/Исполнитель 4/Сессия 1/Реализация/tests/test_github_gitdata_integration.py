@@ -411,8 +411,10 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
             prefix,
         )
 
-    assert "pa" not in reads and "pb" not in reads
-    assert "ca" not in reads and "cb" not in reads
+    assert parent_ids[len(components) + 1] not in reads
+    assert parent_ids[len(components) + 2] not in reads
+    assert child_ids[len(components) + 1] not in reads
+    assert child_ids[len(components) + 2] not in reads
 
 
 def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bounds(
