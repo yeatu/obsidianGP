@@ -169,6 +169,7 @@ class FakeGitDataPort:
         self.provenance_reads = []
         self.trusted_memory_commit = True
         self.catalogue_root_attestation_mode = "valid"
+        self.after_catalogue_attestation = None
         self.catalogue_root_attestation_reads = []
         self.catalogue_root_node_reads_before_attestation = []
         self.all_index_node_reads_before_attestation = []
@@ -288,7 +289,7 @@ class FakeGitDataPort:
             if self.catalogue_root_attestation_mode == "bootstrap_digest_mismatch"
             else bundle_sha256
         )
-        return VerifiedCatalogueRootAttestation(
+        result = VerifiedCatalogueRootAttestation(
             subject=attested_subject,
             predicate=predicate,
             bundle_sha256=bundle_sha256,
@@ -299,6 +300,9 @@ class FakeGitDataPort:
                 else _VERIFIED_ROOT_ATTESTATION_SEAL
             ),
         )
+        if callable(self.after_catalogue_attestation):
+            self.after_catalogue_attestation(files)
+        return result
 
     def read_file(self, commit_sha, path):
         self.read_paths.append(path)
