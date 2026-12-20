@@ -388,7 +388,7 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     indexer = ModuleType("sfra_indexer")
     indexer.__path__ = []
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
-    indexer.read_vault_markdown_file = lambda _root, _path: "# one\\n"
+    indexer.read_vault_markdown_file = lambda _root, _path: "# one\n"
     indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "node_" + "b" * 64}
     identity = ModuleType("sfra_indexer.identity")
     identity.deterministic_node_id = lambda _namespace, _node: "node_" + "c" * 64
@@ -1012,13 +1012,13 @@ def test_failure_report_never_serializes_exception_or_cause_details(
         (
             "note.md",
             "node_" + "a" * 64,
-            "sha256:" + __import__("hashlib").sha256(b"# note\\n").hexdigest(),
+            "sha256:" + __import__("hashlib").sha256(b"# note\n").hexdigest(),
             True,
         ),
         (
             "note.md",
             "node_" + "b" * 64,
-            "sha256:" + __import__("hashlib").sha256(b"# note\\n").hexdigest(),
+            "sha256:" + __import__("hashlib").sha256(b"# note\n").hexdigest(),
             False,
         ),
         (
@@ -1030,7 +1030,7 @@ def test_failure_report_never_serializes_exception_or_cause_details(
         (
             "other.md",
             "node_" + "a" * 64,
-            "sha256:" + __import__("hashlib").sha256(b"# note\\n").hexdigest(),
+            "sha256:" + __import__("hashlib").sha256(b"# note\n").hexdigest(),
             False,
         ),
     ],
@@ -1050,7 +1050,7 @@ def test_source_identity_inventory_must_match_persisted_node_id_path_and_hash(
     source_root = tmp_path / "ГП"
     source_root.mkdir()
     source_file = source_root / "note.md"
-    source_file.write_text("# note\\n", encoding="utf-8")
+    source_file.write_text("# note\n", encoding="utf-8")
     database = tmp_path / "identity.sqlite"
     connection = sqlite3.connect(database)
     try:
@@ -1079,7 +1079,7 @@ def test_source_identity_inventory_must_match_persisted_node_id_path_and_hash(
     finally:
         connection.close()
 
-    node = SimpleNamespace(local_key="note#root", raw_text="# note\\n")
+    node = SimpleNamespace(local_key="note#root", raw_text="# note\n")
 
     class ParsedDocument:
         def iter_nodes(self):
@@ -1087,7 +1087,7 @@ def test_source_identity_inventory_must_match_persisted_node_id_path_and_hash(
 
     indexer = ModuleType("sfra_indexer")
     indexer.__path__ = []
-    indexer.read_vault_markdown_file = lambda _root, _relative: "# note\\n"
+    indexer.read_vault_markdown_file = lambda _root, _relative: "# note\n"
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
     indexer.source_address_node_ids = lambda _namespace, _parsed: {
         "note#root": "node_" + "a" * 64
