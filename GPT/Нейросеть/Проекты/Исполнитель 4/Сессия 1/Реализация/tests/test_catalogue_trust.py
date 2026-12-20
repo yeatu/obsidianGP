@@ -5,6 +5,7 @@ import hmac
 import json
 import subprocess
 from types import MappingProxyType, SimpleNamespace
+from typing import Any
 
 from sfra_memory.catalogue_trust import CataloguePathCopyProof
 from sfra_memory.historical_index_audit import HistoricalIndexAuditResult
