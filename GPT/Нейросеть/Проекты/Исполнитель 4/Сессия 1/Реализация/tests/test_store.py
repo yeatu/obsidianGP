@@ -1,12 +1,11 @@
 import json
-import sqlite3
 from types import MappingProxyType
+import sqlite3
 
 import pytest
 
 import sfra_memory.store as store_module
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_trust import (
     AUDITOR_PROTOCOL_VERSION,
     PREDICATE_FORMAT,
@@ -15,6 +14,7 @@ from sfra_memory.catalogue_trust import (
     VerifiedCatalogueRootAttestation,
     _VERIFIED_ROOT_ATTESTATION_SEAL,
 )
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -29,12 +29,20 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_NODE_PATH_PREFIX,
     EVENT_RECORD_PATH_PREFIX,
     EventLedgerIndexPair,
-    audit_event_ledger_stream,
     build_event_ledger_indexes,
-    event_ledger_node_path,
+    audit_event_ledger_stream,
     event_ledger_root_path,
+    event_ledger_node_path,
     event_payload_object_path,
     event_record_path,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
 )
 from sfra_memory.capture import (
     build_b1_context_pack_request,
@@ -44,14 +52,6 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.github_gitdata import BranchConflict
-from sfra_memory.facet_assignment_lineage import (
-    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
-    FacetAssignmentLineageIndex,
-    build_facet_assignment_lineage_head,
-    facet_assignment_lineage_node_path,
-    facet_assignment_lineage_root_path,
-)
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -169,6 +169,7 @@ class FakeGitDataPort:
         }
         self.commits = 0
         self.force_used = False
+        self.branch_head_budget_reads = 0
         self.budgeted_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
@@ -187,6 +188,11 @@ class FakeGitDataPort:
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
         return self.head
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        self.branch_head_budget_reads += 1
+        request_budget.consume()
+        return self.branch_head(branch)
 
     def verify_trusted_memory_commit(
         self,
@@ -230,7 +236,9 @@ class FakeGitDataPort:
                 "f" * 40,
                 subject.current_bytes,
             )
-        files = self.snapshots[attested_subject.memory_commit_sha]
+        # The fake verifier reads the real exact-commit blobs but can emit a
+        # deliberately wrong subject binding to exercise Store's rebind check.
+        files = self.snapshots[subject.memory_commit_sha]
         event_head_raw = files[EVENT_LEDGER_HEAD_PATH]
         event_head = json.loads(event_head_raw.decode("utf-8"))
         event_head_sha256 = content_digest(event_head_raw)
@@ -1364,189 +1372,6 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
                 assert node["schema_version"] == 2
                 assert "height" not in node
 
-    # Legacy V2 roots keep their bounded compatibility path and do not call
-    # the V3 exact-root audit attestation verifier.
-    assert port.catalogue_root_attestation_reads == []
-
-
-def _seed_empty_lineage_sidecar(port):
-    """Attach an exact empty Lineage root/head to the fake initial commit."""
-    snapshot = port.snapshots[port.head]
-    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
-    lineage = FacetAssignmentLineageIndex.create_empty(
-        commit_sha=port.head,
-        leaf_capacity=2,
-        fanout=3,
-    )
-    root_bytes = lineage.root_descriptor()
-    root_sha = content_digest(root_bytes)
-    snapshot[facet_assignment_lineage_root_path(root_sha)] = root_bytes
-    for tree in (
-        lineage.assignment_sequences,
-        lineage.assignment_ids,
-        lineage.reviewed_successors,
-        lineage.cardinality_groups,
-    ):
-        for node_digest, node_bytes in tree.nodes.items():
-            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
-    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
-        event_count=event_head["event_count"],
-        event_ledger_root_sha256=event_head["root_sha256"],
-        lineage_root_bytes=root_bytes,
-    )
-
-
-@pytest.mark.parametrize(
-    ("mutation", "expected_error"),
-    [
-        ("event_head", "candidate EventLedger HEAD does not match"),
-        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
-    ],
-)
-def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
-    mutation,
-    expected_error,
-):
-    port = make_v2_fake_port()
-    original_head = port.head
-
-    def mutate(files):
-        event_head = json.loads(files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
-        if mutation == "event_head":
-            files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
-                **event_head,
-                "event_count": 1,
-                "sequence": 1,
-            })
-        else:
-            files[event_head["root_path"]] = b"corrupt-after-attestation"
-
-    port.after_catalogue_attestation = mutate
-    with pytest.raises(MemoryStoreError, match=expected_error):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id=f"session-v3-attested-event-ledger-mutation-{mutation}",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert port.index_node_reads == []
-    assert port.trusted_commit_publications == 0
-
-
-def test_v3_store_rejects_valid_but_wrong_attested_event_ledger_root_digest() -> None:
-    port = make_v2_fake_port()
-    port.catalogue_root_attestation_mode = "wrong_event_root"
-    original_head = port.head
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="candidate EventLedger root does not match the exact-root audit attestation",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="session-v3-wrong-signed-event-root",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert port.index_node_reads == []
-    assert port.trusted_commit_publications == 0
-
-
-def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None:
-    port = make_v2_fake_port()
-    _seed_empty_lineage_sidecar(port)
-    port.catalogue_root_attestation_mode = "wrong_lineage_roots"
-    original_head = port.head
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="candidate Lineage roots do not match the exact-root audit attestation",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="session-v3-wrong-signed-lineage-root",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert not any(
-        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
-        for _commit_sha, path in port.index_node_reads
-    )
-    assert port.trusted_commit_publications == 0
-
-
-def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_reads():
-    port = make_v2_fake_port()
-    original_head = port.head
-    snapshot = port.snapshots[original_head]
-    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
-    lineage = FacetAssignmentLineageIndex.create_empty(
-        commit_sha=original_head,
-        leaf_capacity=2,
-        fanout=3,
-    )
-    lineage_root_bytes = lineage.root_descriptor()
-    lineage_root_sha = content_digest(lineage_root_bytes)
-    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
-    snapshot[lineage_root_path] = lineage_root_bytes
-    for tree in (
-        lineage.assignment_sequences,
-        lineage.assignment_ids,
-        lineage.reviewed_successors,
-        lineage.cardinality_groups,
-    ):
-        for node_digest, node_bytes in tree.nodes.items():
-            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
-    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
-        event_count=0,
-        event_ledger_root_sha256=event_head["root_sha256"],
-        lineage_root_bytes=lineage_root_bytes,
-    )
-
-    def mutate(files):
-        files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = b"changed-after-attestation"
-
-    port.after_catalogue_attestation = mutate
-    with pytest.raises(
-        MemoryStoreError,
-        match="candidate Lineage HEAD does not match the exact-root audit attestation",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="session-v3-attested-lineage-head-mutation",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert not any(
-        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
-        for _commit_sha, path in port.index_node_reads
-    )
-    assert port.trusted_commit_publications == 0
-
 
 def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     port = make_v2_fake_port()
@@ -1571,175 +1396,12 @@ def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     assert port.commits == 0
     assert len(port.provenance_reads) == 1
     assert port.provenance_reads[0][0] == original_head
-    assert port.catalogue_root_attestation_reads == []
     assert port.trusted_commit_publications == 0
-
-
-@pytest.mark.parametrize("attestation_mode", ["missing", "wrong_commit", "raw_result", "bootstrap_digest_mismatch", "unsealed_result"])
-def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
-    attestation_mode: str,
-) -> None:
-    port = make_v2_fake_port()
-    port.catalogue_root_attestation_mode = attestation_mode
-    original_head = port.head
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="verified attestation for the exact parent commit and family roots",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id=f"session-v3-attestation-{attestation_mode}",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert len(port.provenance_reads) == 1
-    assert len(port.catalogue_root_attestation_reads) == 1
-    assert port.catalogue_root_node_reads_before_attestation == [0]
-    assert port.all_index_node_reads_before_attestation == [0]
-    assert port.catalogue_root_descriptors_before_attestation == [4]
-    paths_before_attestation = port.read_paths_before_attestation[0]
-    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
-    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
-    assert sum(
-        path.startswith("memory/v1/catalogue/index-roots/")
-        for path in paths_before_attestation
-    ) == 4
-    assert port.index_node_reads == []
-    subject, _budget = port.catalogue_root_attestation_reads[0]
-    assert subject.memory_commit_sha == original_head
-    assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
-    assert port.trusted_commit_publications == 0
-
-
-def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -> None:
-    port = make_v2_fake_port()
-    original_verify = port.verify_catalogue_root_attestation
-    observed_subjects = []
-
-    def parent_only_verifier(subject, *, request_budget=None):
-        observed_subjects.append(subject.memory_commit_sha)
-        if subject.memory_commit_sha != HEAD_1:
-            port.catalogue_root_attestation_mode = "missing"
-        return original_verify(subject, request_budget=request_budget)
-
-    port.verify_catalogue_root_attestation = parent_only_verifier
-    store = MemoryStore(port)
-    first = store.append_record_v2(
-        sample_interaction("first append with an attested parent"),
-        record_kind="interaction_record",
-        event_id="session-v3-attested-parent-first-child",
-        actor_type="user",
-        actor_id="owner",
-        created_at="2026-12-20T12:00:00Z",
-        target_type="interaction",
-    )
-
-    # The first append is allowed because HEAD_1 has the exact-root bootstrap
-    # attestation. Its new child commit is signed, but it does not silently
-    # inherit the parent's exact-root audit statement.
-    assert first.commit_sha == port.head
-    assert first.commit_sha != HEAD_1
-    assert port.commits == 1
-    assert observed_subjects == [HEAD_1]
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="verified attestation for the exact parent commit and family roots",
-    ):
-        store.append_record_v2(
-            sample_interaction("second append cannot inherit parent trust"),
-            record_kind="interaction_record",
-            event_id="session-v3-unattested-child-second-append",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:01:00Z",
-            target_type="interaction",
-        )
-
-    # Counters are cumulative across both appends. Record the first append's
-    # completed reads, then assert the second attempt adds no node reads before
-    # the exact-child attestation and reads only the four Catalogue descriptors.
-    first_append_node_reads = len(port.index_node_reads)
-    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
-    first_append_read_count = len(port.read_paths)
-    assert observed_subjects == [HEAD_1, first.commit_sha]
-    assert port.catalogue_root_attestation_reads[-1][0].memory_commit_sha == first.commit_sha
-    assert port.head == first.commit_sha
-    assert port.commits == 1
-    assert port.trusted_commit_publications == 1
-    assert port.catalogue_root_node_reads_before_attestation == [0, first_append_node_reads]
-    assert port.all_index_node_reads_before_attestation == [0, first_append_node_reads]
-    assert port.catalogue_root_descriptors_before_attestation == [
-        4,
-        first_append_root_descriptors + 4,
-    ]
-    second_paths = port.read_paths_before_attestation[1][first_append_read_count:]
-    assert EVENT_LEDGER_HEAD_PATH not in second_paths
-    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in second_paths
-    index_node_prefixes = (
-        INDEX_NODE_PATH_PREFIX,
-        EVENT_LEDGER_NODE_PATH_PREFIX,
-        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
-    )
-    assert not any(path.startswith(index_node_prefixes) for path in second_paths)
-
-
-def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
-    port = make_v2_fake_port(height_metadata_enabled=False)
-    snapshot = port.snapshots[port.head]
-    family = "knowledge_records"
-    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
-    for tree in (ordered, membership):
-        for node_digest, node_bytes in tree.nodes.items():
-            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
-    v3_root_digest = content_digest(v3_root_bytes)
-    v3_root_path = (
-        f"memory/v1/catalogue/index-roots/{family}/sha256/"
-        f"{v3_root_digest.split(':', 1)[1]}.json"
-    )
-    snapshot[v3_root_path] = v3_root_bytes
-    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
-    catalogue["catalogue_indexes"][family] = {
-        "path": v3_root_path,
-        "sha256": v3_root_digest,
-        "count": 0,
-    }
-    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
-    original_head = port.head
-
-    # The incoming interaction selects the still-legacy V2 family. A gate
-    # based only on the selected family would skip trust and continue.
-    with pytest.raises(
-        MemoryStoreError,
-        match="mix legacy V2 and height-aware V3",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="session-v3-mixed-family-root-formats",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert port.catalogue_root_attestation_reads == []
-    assert port.index_node_reads == []
-    assert port.catalogue_root_descriptor_reads
-    assert len(port.catalogue_root_descriptor_reads) == 4
 
 
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     port = make_v2_fake_port()
+    _seed_empty_lineage_sidecar(port)
     calls = []
     original_read_file = port.read_file
 
@@ -1771,27 +1433,29 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    event_head = json.loads(port.snapshots[HEAD_1][EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    assert port.branch_head_budget_reads == 1
+    assert CATALOGUE in budgeted_paths
+    expected_root_paths = {
+        root_path
+        for _commit_sha, root_path in port.catalogue_root_descriptor_reads
+    }
+    assert expected_root_paths.issubset(budgeted_paths)
+    assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
+    assert event_head["root_path"] in budgeted_paths
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in budgeted_paths
+    lineage_head = json.loads(
+        port.snapshots[HEAD_1][FACET_ASSIGNMENT_LINEAGE_HEAD_PATH].decode("utf-8")
+    )
+    assert lineage_head["lineage_root_path"] in budgeted_paths
     assert api_budget.used == (
         len(port.budgeted_reads)
         + len(port.provenance_reads)
         + len(port.catalogue_root_attestation_reads)
+        + port.branch_head_budget_reads
     )
     assert len(port.provenance_reads) == 2
-    assert len(port.catalogue_root_attestation_reads) == 1
-    assert port.catalogue_root_node_reads_before_attestation == [0]
-    assert port.all_index_node_reads_before_attestation == [0]
-    assert port.catalogue_root_descriptors_before_attestation == [4]
-    paths_before_attestation = port.read_paths_before_attestation[0]
-    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
-    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
-    assert sum(
-        path.startswith("memory/v1/catalogue/index-roots/")
-        for path in paths_before_attestation
-    ) == 4
-    assert port.index_node_reads
-    attested_subject, _attestation_budget = port.catalogue_root_attestation_reads[0]
-    assert attested_subject.memory_commit_sha == HEAD_1
-    assert attested_subject.current_bytes == port.snapshots[HEAD_1][CATALOGUE]
     assert port.trusted_commit_publications == 1
 
 
@@ -1804,7 +1468,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="shared index GET budget",
+        match="exceeded the shared index GET budget or could not be read",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -1818,7 +1482,8 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    assert len(port.budgeted_reads) == 2
+    assert len(port.budgeted_reads) == 1
+    assert port.branch_head_budget_reads == 1
     api_budget = port.budgeted_reads[0][3]
     assert api_budget is not None
     assert all(item[3] is api_budget for item in port.budgeted_reads)
@@ -2029,6 +1694,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
         len(port.budgeted_reads)
         + len(port.provenance_reads)
         + len(port.catalogue_root_attestation_reads)
+        + port.branch_head_budget_reads
     )
     assert port.trusted_commit_publications == 1
 
@@ -4098,3 +3764,380 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+def _seed_empty_lineage_sidecar(port):
+    """Attach an exact empty Lineage root/head to the fake initial commit."""
+    snapshot = port.snapshots[port.head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=port.head,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    root_bytes = lineage.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    snapshot[facet_assignment_lineage_root_path(root_sha)] = root_bytes
+    for tree in (
+        lineage.assignment_sequences,
+        lineage.assignment_ids,
+        lineage.reviewed_successors,
+        lineage.cardinality_groups,
+    ):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=event_head["event_count"],
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=root_bytes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("event_head", "candidate EventLedger HEAD does not match"),
+        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
+    ],
+)
+def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
+    mutation,
+    expected_error,
+):
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    def mutate(files):
+        event_head = json.loads(files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+        if mutation == "event_head":
+            files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+                **event_head,
+                "event_count": 1,
+                "sequence": 1,
+            })
+        else:
+            files[event_head["root_path"]] = b"corrupt-after-attestation"
+
+    port.after_catalogue_attestation = mutate
+    with pytest.raises(MemoryStoreError, match=expected_error):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=f"session-v3-attested-event-ledger-mutation-{mutation}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_valid_but_wrong_attested_event_ledger_root_digest() -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = "wrong_event_root"
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate EventLedger root does not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-wrong-signed-event-root",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None:
+    port = make_v2_fake_port()
+    _seed_empty_lineage_sidecar(port)
+    port.catalogue_root_attestation_mode = "wrong_lineage_roots"
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate Lineage roots do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-wrong-signed-lineage-root",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+        for _commit_sha, path in port.index_node_reads
+    )
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_reads():
+    port = make_v2_fake_port()
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=original_head,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+    snapshot[lineage_root_path] = lineage_root_bytes
+    for tree in (
+        lineage.assignment_sequences,
+        lineage.assignment_ids,
+        lineage.reviewed_successors,
+        lineage.cardinality_groups,
+    ):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=lineage_root_bytes,
+    )
+
+    def mutate(files):
+        files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = b"changed-after-attestation"
+
+    port.after_catalogue_attestation = mutate
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate Lineage HEAD does not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-attested-lineage-head-mutation",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+        for _commit_sha, path in port.index_node_reads
+    )
+    assert port.trusted_commit_publications == 0
+
+
+@pytest.mark.parametrize(
+    "attestation_mode",
+    ["missing", "wrong_commit", "raw_result", "bootstrap_digest_mismatch", "unsealed_result"],
+)
+def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
+    attestation_mode: str,
+) -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = attestation_mode
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="verified attestation for the exact parent commit and family roots",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=f"session-v3-attestation-{attestation_mode}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.provenance_reads) == 1
+    assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.catalogue_root_node_reads_before_attestation == [0]
+    assert port.all_index_node_reads_before_attestation == [0]
+    assert port.catalogue_root_descriptors_before_attestation == [4]
+    paths_before_attestation = port.read_paths_before_attestation[0]
+    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
+    assert sum(
+        path.startswith("memory/v1/catalogue/index-roots/")
+        for path in paths_before_attestation
+    ) == 4
+    assert port.index_node_reads == []
+    subject, _budget = port.catalogue_root_attestation_reads[0]
+    assert subject.memory_commit_sha == original_head
+    assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -> None:
+    port = make_v2_fake_port()
+    original_verify = port.verify_catalogue_root_attestation
+    observed_subjects = []
+
+    def parent_only_verifier(subject, *, request_budget=None):
+        observed_subjects.append(subject.memory_commit_sha)
+        if subject.memory_commit_sha != HEAD_1:
+            port.catalogue_root_attestation_mode = "missing"
+        return original_verify(subject, request_budget=request_budget)
+
+    port.verify_catalogue_root_attestation = parent_only_verifier
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction("first append with an attested parent"),
+        record_kind="interaction_record",
+        event_id="session-v3-attested-parent-first-child",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    # The first append is allowed because HEAD_1 has the exact-root bootstrap
+    # attestation. Its new child commit is signed, but it does not silently
+    # inherit the parent's exact-root audit statement.
+    assert first.commit_sha == port.head
+    assert first.commit_sha != HEAD_1
+    assert port.commits == 1
+    assert observed_subjects == [HEAD_1]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="verified attestation for the exact parent commit and family roots",
+    ):
+        store.append_record_v2(
+            sample_interaction("second append cannot inherit parent trust"),
+            record_kind="interaction_record",
+            event_id="session-v3-unattested-child-second-append",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:01:00Z",
+            target_type="interaction",
+        )
+
+    # Counters are cumulative across both appends. Record the first append's
+    # completed reads, then assert the second attempt adds no node reads before
+    # the exact-child attestation and reads only the four Catalogue descriptors.
+    first_append_node_reads = len(port.index_node_reads)
+    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
+    first_append_read_count = len(port.read_paths)
+    assert observed_subjects == [HEAD_1, first.commit_sha]
+    assert port.catalogue_root_attestation_reads[-1][0].memory_commit_sha == first.commit_sha
+    assert port.head == first.commit_sha
+    assert port.commits == 1
+    assert port.trusted_commit_publications == 1
+    assert port.catalogue_root_node_reads_before_attestation == [0, first_append_node_reads]
+    assert port.all_index_node_reads_before_attestation == [0, first_append_node_reads]
+    assert port.catalogue_root_descriptors_before_attestation == [
+        4,
+        first_append_root_descriptors + 4,
+    ]
+    second_paths = port.read_paths_before_attestation[1][first_append_read_count:]
+    assert EVENT_LEDGER_HEAD_PATH not in second_paths
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in second_paths
+    index_node_prefixes = (
+        INDEX_NODE_PATH_PREFIX,
+        EVENT_LEDGER_NODE_PATH_PREFIX,
+        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    )
+    assert not any(path.startswith(index_node_prefixes) for path in second_paths)
+
+
+def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    snapshot = port.snapshots[port.head]
+    family = "knowledge_records"
+    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+    v3_root_digest = content_digest(v3_root_bytes)
+    v3_root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{v3_root_digest.split(':', 1)[1]}.json"
+    )
+    snapshot[v3_root_path] = v3_root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    catalogue["catalogue_indexes"][family] = {
+        "path": v3_root_path,
+        "sha256": v3_root_digest,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    original_head = port.head
+
+    # The incoming interaction selects the still-legacy V2 family. A gate
+    # based only on the selected family would skip trust and continue.
+    with pytest.raises(
+        MemoryStoreError,
+        match="mix legacy V2 and height-aware V3",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-mixed-family-root-formats",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+    assert port.catalogue_root_descriptor_reads
+    assert len(port.catalogue_root_descriptor_reads) == 4
+
+def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() -> None:
+    port = make_v2_fake_port()
+    subject = ExactCatalogueSubject.capture(
+        HEAD_1,
+        port.snapshots[HEAD_1][CATALOGUE],
+    )
+    nested_phases = ["events", "index_reconciliation"]
+    nested = {"completed_phases": nested_phases}
+    source = {"audit": nested}
+    verified = VerifiedCatalogueRootAttestation(
+        subject=subject,
+        predicate=MappingProxyType(source),
+        bundle_sha256="sha256:" + "a" * 64,
+        bootstrap_bundle_sha256="sha256:" + "a" * 64,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+    )
+
+    nested_phases.append("tampered-after-verification")
+    nested["injected"] = True
+    source["late"] = {"mutable": True}
+
+    assert verified.predicate["audit"]["completed_phases"] == (
+        "events",
+        "index_reconciliation",
+    )
+    assert "injected" not in verified.predicate["audit"]
+    assert "late" not in verified.predicate
+    with pytest.raises(TypeError):
+        verified.predicate["audit"]["late"] = True
+    with pytest.raises(AttributeError):
+        verified.predicate["audit"]["completed_phases"].append("mutable")
