@@ -392,6 +392,18 @@ def _exact_root_fixture():
         "updated_at": "2026-12-20T00:00:00Z",
     }
     subject = canonical_json_bytes(descriptor)
+    lineage_roots = {
+        root: f"sha256:{index + 10:064x}"
+        for index, root in enumerate(
+            (
+                "assignment_event_sequence",
+                "assignment_id",
+                "reviewed_successor",
+                "cardinality_group",
+            ),
+            start=1,
+        )
+    }
     snapshot = AuditSnapshot(
         repository=REPOSITORY,
         memory_commit_sha="a" * 40,
@@ -399,6 +411,8 @@ def _exact_root_fixture():
         event_root_sha256="sha256:" + "c" * 64,
         catalogue_descriptor_sha256=content_digest(subject),
         catalogue_family_root_sha256=family_roots,
+        facet_assignment_lineage_head_sha256="sha256:" + "d" * 64,
+        facet_assignment_lineage_root_sha256=lineage_roots,
     )
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
     report = build_audit_report(
