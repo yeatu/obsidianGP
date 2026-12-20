@@ -1079,11 +1079,16 @@ def test_bundle_loader_rejects_manifest_paths_outside_typed_layout_before_file_r
     bundle = tmp_path / "bundle-typed-paths"
     stage_capture_bundle(
         bundle,
-        [_artifact("typed-path-request", "E1", "other", b"typed-path-payload")],
+        [
+            _artifact("typed-path-request", "E1", "other", b"typed-path-payload"),
+            _artifact("valid-before-invalid", "E1", "other", b"second-payload"),
+        ],
     )
     manifest_path = bundle / "capture-manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["artifacts"][0]["request_file"] = "preview.json"
+    # The second path is malformed. The loader must preflight the whole
+    # manifest before reading the first otherwise-valid request or payload.
+    manifest["artifacts"][1]["request_file"] = "preview.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     original_reader = capture_pipeline._read_regular_file

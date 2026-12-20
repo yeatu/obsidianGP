@@ -661,9 +661,11 @@ def _load_capture_bundle(
         ):
             raise CaptureError("capture bundle manifest does not match the v1 contract")
 
-        artifacts: list[tuple[dict[str, Any], bytes]] = []
-        seen_request_files: set[str] = set()
-        total_payload_bytes = 0
+        # Validate every manifest path before opening any manifest-declared
+        # request or payload file. A malformed later entry must not cause
+        # earlier entries to be partially consumed.
+        manifest_entries: list[tuple[dict[str, Any], str, str]] = []
+        manifest_request_files: set[str] = set()
         for item in manifest["artifacts"]:
             if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
                 raise CaptureError("capture bundle manifest entry is malformed")
@@ -672,16 +674,24 @@ def _load_capture_bundle(
             if (
                 type(request_file) is not str
                 or re.fullmatch(
-                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.json",
                     request_file,
                 ) is None
                 or type(payload_file) is not str
-                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\\.bin", payload_file) is None
             ):
                 raise CaptureError(
                     "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
                 )
+            if request_file in manifest_request_files:
+                raise CaptureError("capture bundle manifest contains duplicate request paths")
+            manifest_request_files.add(request_file)
+            manifest_entries.append((item, request_file, payload_file))
 
+        artifacts: list[tuple[dict[str, Any], bytes]] = []
+        seen_request_files: set[str] = set()
+        total_payload_bytes = 0
+        for item, request_file, payload_file in manifest_entries:
             request_raw = _read_regular_file(
                 root / request_file,
                 root,
