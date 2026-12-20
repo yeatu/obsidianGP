@@ -2159,6 +2159,203 @@ def test_successor_delta_audit_rejects_an_unaccounted_memory_v1_path():
         )
 
 
+
+def _build_synthetic_successor_delta_case(
+    *,
+    parent_sha: str,
+    child_sha: str,
+    event_id: str,
+    add_unexpected_path: bool = False,
+):
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=4,
+    )
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    policy, parent_bundle, parent_attestation, _parent_predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+        port=port,
+    )
+
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_event_bytes, child_event_head = make_synthetic_event(
+        event_id,
+        record_kind="interaction_record",
+        sequence=1,
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=5,
+        generation=1,
+        event_head=child_event_head,
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
+    if add_unexpected_path:
+        port.snapshots[child_sha]["memory/v1/unexpected/extra.json"] = b"unaccounted"
+    return (
+        verifier,
+        port,
+        parent_root,
+        child_root,
+        parent_subject,
+        child_subject,
+        policy,
+        parent_bundle,
+        parent_attestation,
+    )
+
+
+def test_successor_delta_audit_inherits_full_parent_inventory_without_child_full_scan():
+    (
+        verifier,
+        port,
+        parent_root,
+        child_root,
+        parent_subject,
+        child_subject,
+        policy,
+        parent_bundle,
+        parent_attestation,
+    ) = _build_synthetic_successor_delta_case(
+        parent_sha="b" * 40,
+        child_sha="c" * 40,
+        event_id="synthetic-delta-successor-event",
+    )
+
+    predicate = build_successor_predicate(
+        parent_bundle,
+        parent_subject,
+        child_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_subject.memory_commit_sha,
+        child_commit_sha=child_subject.memory_commit_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=None,
+        audit_report=None,
+        historical_index_result=None,
+        policy=policy,
+        audit_mode="parent_full_plus_child_delta",
+        verifier=verifier,
+    )
+    bundle = verifier.sign(child_subject.current_bytes, policy, predicate)
+    verified = verify_successor_attestation(
+        bundle,
+        child_subject,
+        parent_bundle=parent_bundle,
+        parent_subject=parent_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_subject.memory_commit_sha,
+        child_commit_sha=child_subject.memory_commit_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=None,
+        audit_report=None,
+        historical_index_result=None,
+        policy=policy,
+        audit_mode="parent_full_plus_child_delta",
+        verifier=verifier,
+    )
+
+    assert verified.predicate["audit_mode"] == "parent_full_plus_child_delta"
+    assert verified.predicate["attestation_kind"] == "path_copy"
+    assert verified.predicate["audit_profile_sha256"] == parent_attestation.predicate[
+        "audit_profile_sha256"
+    ]
+    assert verified.predicate["historical_index_audit_sha256"] != parent_attestation.predicate[
+        "historical_index_audit_sha256"
+    ]
+    parent_counts = parent_attestation.predicate["historical_index_counts"]
+    child_counts = verified.predicate["historical_index_counts"]
+    assert child_counts["node_file_count"] > parent_counts["node_file_count"]
+    assert child_counts["root_descriptor_count"] == parent_counts["root_descriptor_count"] + 2
+    assert child_counts["catalogue_root_descriptor_count"] == (
+        parent_counts["catalogue_root_descriptor_count"] + 1
+    )
+    assert child_counts["event_ledger_root_descriptor_count"] == (
+        parent_counts["event_ledger_root_descriptor_count"] + 1
+    )
+    assert child_counts["facet_lineage_root_descriptor_count"] == (
+        parent_counts["facet_lineage_root_descriptor_count"]
+    )
+    assert child_counts["orphan_node_count"] == 0
+    assert sum(child_counts["namespace_node_counts"].values()) == child_counts[
+        "node_file_count"
+    ]
+    assert verified.predicate["completed_phases"] == list(
+        trust_module.TRUST_SUCCESSOR_DELTA_AUDIT_PHASES
+    )
+    assert verified.bootstrap_bundle_sha256 == parent_attestation.bundle_sha256
+
+
+def test_successor_delta_audit_rejects_an_unaccounted_memory_v1_path():
+    (
+        verifier,
+        port,
+        parent_root,
+        child_root,
+        parent_subject,
+        child_subject,
+        policy,
+        parent_bundle,
+        _parent_attestation,
+    ) = _build_synthetic_successor_delta_case(
+        parent_sha="d" * 40,
+        child_sha="e" * 40,
+        event_id="synthetic-delta-unaccounted-event",
+        add_unexpected_path=True,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="memory/v1 successor delta contains a path outside the bounded trust proof",
+    ):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_subject.memory_commit_sha,
+            child_commit_sha=child_subject.memory_commit_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=None,
+            audit_report=None,
+            historical_index_result=None,
+            policy=policy,
+            audit_mode="parent_full_plus_child_delta",
+            verifier=verifier,
+        )
+
+
 def test_successor_refuses_parent_audit_as_child_evidence():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
