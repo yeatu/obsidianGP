@@ -2345,3 +2345,32 @@ def test_source_identity_inventory_rejects_noncanonical_path_before_reader(
         )
 
     assert reader_calls == []
+
+
+def test_node_id_collision_scan_rejects_file_outside_pinned_root_before_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    outside_file = tmp_path / "outside.md"
+    reader_calls: list[str] = []
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, path: reader_calls.append(path)
+    indexer.parse_markdown = lambda *_args, **_kwargs: None
+    indexer.source_address_node_ids = lambda *_args, **_kwargs: {}
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = lambda *_args, **_kwargs: "node_" + "a" * 64
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    scan = _RUNNER_NAMESPACE["scan_node_id_collisions"]
+    with pytest.raises(PilotFailure, match="source Markdown path is outside the pinned root"):
+        scan(source_root, [outside_file])
+
+    assert reader_calls == []
