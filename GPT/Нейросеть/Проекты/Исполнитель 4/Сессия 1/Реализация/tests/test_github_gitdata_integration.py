@@ -8,6 +8,11 @@ from urllib.parse import urlparse
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_audit_attestation import (
+    CATALOGUE_AUDIT_PREDICATE_FORMAT,
+    CATALOGUE_AUDIT_PREDICATE_TYPE,
+    VerifiedCatalogueAuditAttestation,
+)
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
     build_catalogue_indexes,
@@ -256,6 +261,34 @@ def make_port(monkeypatch, fake):
         api_url="https://api.github.com",
         timeout=1.0,
     )
+
+
+def install_synthetic_catalogue_audit_verifier(monkeypatch, port):
+    """Replace only the unavailable signer with a deterministic test-only result."""
+    def verify(subject_bytes, *, request_budget=None):
+        if request_budget is not None:
+            request_budget.consume()
+        subject = json.loads(subject_bytes.decode("utf-8"))
+        predicate = {
+            "format": CATALOGUE_AUDIT_PREDICATE_FORMAT,
+            "schema_version": 1,
+            "audit_complete": True,
+            "auditor_contract": subject["auditor_contract"],
+            "memory_commit_sha": subject["memory_commit_sha"],
+            "catalogue_sha256": subject["catalogue_sha256"],
+            "catalogue_family_root_sha256": subject["catalogue_family_root_sha256"],
+            "audit_profile_sha256": subject["audit_profile_sha256"],
+            "audit_result_sha256": content_digest(
+                b"synthetic complete exact-root Historical Index Auditor result"
+            ),
+        }
+        return VerifiedCatalogueAuditAttestation(
+            subject_sha256=content_digest(subject_bytes),
+            predicate_type=CATALOGUE_AUDIT_PREDICATE_TYPE,
+            predicate=predicate,
+        )
+
+    monkeypatch.setattr(port, "verify_catalogue_root_audit_attestation", verify)
 
 
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
@@ -1493,6 +1526,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
 def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    install_synthetic_catalogue_audit_verifier(monkeypatch, port)
     base_head = port.branch_head()
 
     families = (
@@ -1683,6 +1717,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
 def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_without_global_tree_index(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
+    install_synthetic_catalogue_audit_verifier(monkeypatch, port)
 
     # Bootstrap an empty candidate catalogue/EventLedger v2 plus the canonical
     # sfra.core v1 draft. All following reads must be exact-path streaming reads.
