@@ -1450,20 +1450,20 @@ class MemoryStore:
                 expected_roots = expected_attestation_predicate.get(
                     "facet_assignment_lineage_root_sha256"
                 )
-                observed_roots = {
-                    "assignment_event_sequence": root_descriptor.get(
-                        "assignment_event_sequence_root", {}
-                    ).get("sha256"),
-                    "assignment_id": root_descriptor.get(
-                        "assignment_id_root", {}
-                    ).get("sha256"),
-                    "reviewed_successor": root_descriptor.get(
-                        "reviewed_successor_root", {}
-                    ).get("sha256"),
-                    "cardinality_group": root_descriptor.get(
-                        "cardinality_group_root", {}
-                    ).get("sha256"),
+                observed_roots = {}
+                lineage_root_fields = {
+                    "assignment_event_sequence": "assignment_event_sequence_root",
+                    "assignment_id": "assignment_id_root",
+                    "reviewed_successor": "reviewed_successor_root",
+                    "cardinality_group": "cardinality_group_root",
                 }
+                for root_name, field_name in lineage_root_fields.items():
+                    root_ref = root_descriptor.get(field_name)
+                    if not isinstance(root_ref, Mapping):
+                        raise FacetAssignmentLineageError(
+                            "facet-assignment lineage root reference is malformed"
+                        )
+                    observed_roots[root_name] = root_ref.get("sha256")
                 if observed_roots != expected_roots:
                     raise MemoryStoreError(
                         "candidate Lineage roots do not match the exact-root audit attestation"
