@@ -17,8 +17,10 @@ from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
+    CatalogueIndexError,
     CatalogueIndexReadPort,
     GIT_SHA_RE,
+    _normalize_commit_sha,
     MAX_BLOB_BYTES,
     NodeRef,
     PersistentBPlusTree,
@@ -295,10 +297,13 @@ class FacetAssignmentLineageIndex:
             or last_assignment_event_sequence < sequence_count
         ):
             raise FacetAssignmentLineageError("lineage last sequence is inconsistent with its event count")
-        if commit_sha is not None and (
-            not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
-        ):
-            raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
+        if commit_sha is not None:
+            try:
+                commit_sha = _normalize_commit_sha(commit_sha)
+            except CatalogueIndexError:
+                raise FacetAssignmentLineageError(
+                    "lineage memory commit SHA is invalid"
+                ) from None
         if root_sha is not None:
             _require_sha256(root_sha, "lineage root digest")
         self.assignment_sequences = assignment_sequences
@@ -340,8 +345,12 @@ class FacetAssignmentLineageIndex:
         request_budget: Any | None = None,
         network_backed: bool = False,
     ) -> "FacetAssignmentLineageIndex":
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise FacetAssignmentLineageError(
+                "lineage memory commit SHA is invalid"
+            ) from None
         from .github_gitdata import (
             GitHubGetRequestBudget,
             GitHubGitDataPort,
