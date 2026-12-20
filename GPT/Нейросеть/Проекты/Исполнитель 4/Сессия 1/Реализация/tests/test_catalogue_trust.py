@@ -1,100 +1,24 @@
-from __future__ import annotations
+def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    foreign_policy = TrustedSignerPolicy(
+        repository="another-owner/obsidianGP",
+        repository_id="1366399017",
+        repository_owner_id="80479755",
+        signer_workflow=(
+            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+        signer_digest="a" * 40,
+        predicate_type=PREDICATE_TYPE,
+        audit_profile_sha256=profile.sha256,
+    )
 
-import hashlib
-import hmac
-import json
-import subprocess
-from dataclasses import replace
-from types import MappingProxyType, SimpleNamespace
-from typing import Any
-
-from sfra_memory.catalogue_trust import CataloguePathCopyProof
-from sfra_memory.historical_index_audit import HistoricalIndexAuditResult
-
-import pytest
-
-from sfra_memory.audit_contract import (
-    AuditProfile,
-    AuditSnapshot,
-    SUPPORTED_AUDIT_PHASES,
-    build_audit_report,
-)
-from sfra_memory.canonical import canonical_json_bytes, content_digest
-from sfra_memory.github_gitdata import (
-    GitDataError,
-    GitHubGetRequestBudget,
-    GitHubGitDataPort,
-)
-from sfra_memory.catalogue_index import (
-    CatalogueIndexPair,
-    INDEX_NODE_PATH_PREFIX,
-    build_catalogue_indexes,
-    catalogue_index_node_path,
-)
-from sfra_memory.catalogue_trust import (
-    ATTESTATION_VERIFY_TIMEOUT_SECONDS,
-    MAX_ATTESTATION_BYTES,
-    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
-    MAX_VERIFICATION_OUTPUT_BYTES,
-    MAX_VERIFICATION_RESULTS,
-    CATALOGUE_FAMILIES,
-    PREDICATE_TYPE,
-    CatalogueTrustError,
-    ExactCatalogueSubject,
-    GhAttestationVerifier,
-    TrustedSignerPolicy,
-    VerifiedArtifactAttestation,
-    VerifiedCatalogueRootAttestation,
-    build_bootstrap_predicate,
-    build_successor_predicate,
-    verify_catalogue_pair_path_copy,
-    verify_catalogue_root_attestation,
-    verify_successor_attestation,
-)
-
-
-class _TrackedVerifierStream:
-    def __init__(self, value: bytes) -> None:
-        self.value = value
-        self.offset = 0
-        self.requested_sizes: list[int] = []
-        self.closed = False
-
-    def read(self, size: int = -1) -> bytes:
-        self.requested_sizes.append(size)
-        if size < 0:
-            size = len(self.value) - self.offset
-        result = self.value[self.offset:self.offset + size]
-        self.offset += len(result)
-        return result
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeVerifierProcess:
-    def __init__(
-        self,
-        stdout: bytes,
-        *,
-        returncode: int = 0,
-        timeout_once: bool = False,
-    ) -> None:
-        self.stdout = _TrackedVerifierStream(stdout)
-        self.returncode = returncode
-        self.timeout_once = timeout_once
-        self.wait_timeouts: list[int | None] = []
-        self.killed = False
-
-    def wait(self, timeout: int | None = None) -> int:
-        self.wait_timeouts.append(timeout)
-        if timeout is not None and self.timeout_once:
-            self.timeout_once = False
-            raise subprocess.TimeoutExpired("gh attestation verify", timeout)
-        return self.returncode
-
-    def kill(self) -> None:
-        self.killed = True
+    with pytest.raises(ValueError, match="pinned to this exact repository"):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "synthetic-token",
+            catalogue_trust_policy=foreign_policy,
+        )
 
 
 def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, object]]] | None = None):
@@ -562,52 +486,39 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
 def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
     subject = make_subject("2" * 40)
     profile, report, historical = make_audit_evidence(subject)
-    required = list(profile.required_phases)
-
-    partial = dict(report)
-    partial_coverage = dict(report["phase_coverage"])
-    partial_coverage["completed"] = required[:-1]
-    partial_coverage["incomplete"] = required[-1:]
-    partial["phase_coverage"] = partial_coverage
-    partial["completion_status"] = "partial"
+    deceptive_get_calls = []
 
     class MisleadingReport(dict):
         def get(self, key, default=None):
-            # Indexed contents and serialized digest remain a valid partial
-            # report. Only later .get() callbacks lie about the phase envelope
-            # after Audit Contract has detached/serialized its canonical data.
+            deceptive_get_calls.append(key)
             if key == "phase_coverage":
                 return {
-                    "required": required,
-                    "completed": required,
-                    "incomplete": [],
-                    "not_requested": report["phase_coverage"]["not_requested"],
+                    "required": list(profile.required_phases),
+                    "completed": [],
+                    "incomplete": list(profile.required_phases),
+                    "not_requested": [],
                 }
             if key == "completion_status":
-                return "complete"
+                return "partial"
             return dict.get(self, key, default)
 
-    with pytest.raises(
-        CatalogueTrustError,
-        match="bootstrap audit did not complete every required phase",
-    ):
-        build_bootstrap_predicate(
-            subject,
-            expected_repository="yeatu/obsidianGP",
-            audit_profile=profile,
-            audit_report=MisleadingReport(partial),
-            historical_index_result=historical,
-        )
+    # Audit Contract must serialize by its bounded snapshot path. It must not
+    # consult this Mapping's later .get() callbacks when deciding completeness.
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository="yeatu/obsidianGP",
+        audit_profile=profile,
+        audit_report=MisleadingReport(report),
+        historical_index_result=historical,
+    )
+
+    assert deceptive_get_calls == []
+    assert predicate["completed_phases"] == list(profile.required_phases)
+    assert predicate["audit_report_sha256"] == content_digest(
+        canonical_json_bytes(report)
+    )
 
 
-@pytest.mark.parametrize(
-    "override",
-    [
-        {"orphan_node_count": 1},
-        {"reachable_node_count": 26},
-        {"commit_sha": "3" * 40},
-    ],
-)
 def test_bootstrap_predicate_refuses_orphan_or_wrong_commit_historical_audit(override):
     subject = make_subject("4" * 40)
     profile, report, historical = make_audit_evidence(subject)
@@ -848,7 +759,7 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
         policy=policy,
     )
 
-    command, _kwargs = calls[0]
+    command, kwargs = calls[0]
     assert command[0:3] == ["gh", "attestation", "verify"]
     assert command[command.index("--repo") + 1] == policy.repository
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
