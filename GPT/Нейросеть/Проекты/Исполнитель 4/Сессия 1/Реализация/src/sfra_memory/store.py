@@ -3288,15 +3288,19 @@ class MemoryStore:
                 ):
                     raise MemoryStoreError("v2 event-ledger HEAD is malformed or diverges from catalogue generation")
 
-                root_bytes = (
+                event_root_bytes = (
                     pinned_sidecar_snapshot[1]
                     if pinned_sidecar_snapshot is not None
                     else read_exact(head, event_ledger_head["root_path"])
                 )
-                if root_bytes is None or content_digest(root_bytes) != root_sha:
+                if event_root_bytes is None or content_digest(event_root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
-                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        event_root_bytes,
+                    )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
                     if empty_event_ledger:
