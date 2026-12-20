@@ -22,6 +22,7 @@ from .catalogue_audit_attestation import (
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    PersistentCatalogueIndexReader,
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
 )
@@ -2944,41 +2945,78 @@ class MemoryStore:
             indexes = catalogue.get("catalogue_indexes")
             if not isinstance(indexes, Mapping) or set(indexes) != family_names:
                 raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
-            pointer = indexes.get(catalogue_key)
-            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
-                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is malformed")
-            root_digest = pointer.get("sha256")
-            root_count = pointer.get("count")
-            root_path = pointer.get("path")
-            if (
-                not isinstance(root_digest, str)
-                or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_digest)
-                or type(root_count) is not int
-                or root_count < 0
-                or root_path != (
-                    f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
-                    f"{root_digest.split(':', 1)[1]}.json"
-                )
-            ):
-                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is invalid")
-            root_bytes = read_exact(head, root_path)
-            if root_bytes is None or content_digest(root_bytes) != root_digest:
-                raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
-            try:
-                index_pair = CatalogueIndexPair.from_root_descriptor(
-                    self.port,
-                    head,
-                    root_bytes,
-                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
-                    tree_get_budget=index_tree_get_budget,
-                    request_budget=index_api_get_budget,
-                )
-                if index_pair.ordered.root.count != root_count:
-                    raise MemoryStoreError("v2 catalogue root pointer count mismatch")
-            except CatalogueIndexError:
-                raise MemoryStoreError("v2 catalogue index failed lazy path-copy validation") from None
 
-            if index_pair.ordered._height_metadata_enabled:
+            root_metadata: dict[str, tuple[Mapping[str, Any], bytes, PersistentCatalogueIndexReader]] = {}
+            height_modes: set[bool] = set()
+            for family in sorted(family_names):
+                family_pointer = indexes.get(family)
+                if (
+                    not isinstance(family_pointer, Mapping)
+                    or set(family_pointer) != {"count", "path", "sha256"}
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer for {family} is malformed"
+                    )
+                family_digest = family_pointer.get("sha256")
+                family_count = family_pointer.get("count")
+                family_path = family_pointer.get("path")
+                if (
+                    not isinstance(family_digest, str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", family_digest)
+                    or type(family_count) is not int
+                    or family_count < 0
+                    or family_path != (
+                        f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+                        f"{family_digest.split(':', 1)[1]}.json"
+                    )
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer for {family} is invalid"
+                    )
+                family_root_bytes = read_exact(head, family_path)
+                if (
+                    not isinstance(family_root_bytes, bytes)
+                    or content_digest(family_root_bytes) != family_digest
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue index root for {family} is missing or corrupt"
+                    )
+                try:
+                    # This reader validates only the immutable root descriptor
+                    # and its two NodeRef envelopes. It does not fetch either
+                    # B+ root node; that happens only after the V3 audit gate.
+                    family_reader = PersistentCatalogueIndexReader(
+                        self.port,
+                        head,
+                        family_root_bytes,
+                    )
+                except CatalogueIndexError:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root descriptor for {family} is malformed"
+                    ) from None
+                if family_reader.record_count != family_count:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer count for {family} does not match its descriptor"
+                    )
+                root_metadata[family] = (
+                    family_pointer,
+                    family_root_bytes,
+                    family_reader,
+                )
+                height_modes.add(family_reader.height_metadata_enabled)
+
+            if len(height_modes) != 1:
+                raise MemoryStoreError(
+                    "catalogue family roots mix legacy V2 and height-aware V3 index formats"
+                )
+
+            pointer, root_bytes, selected_root_reader = root_metadata[catalogue_key]
+            root_digest = pointer["sha256"]
+            root_count = pointer["count"]
+            root_path = pointer["path"]
+
+
+            if selected_root_reader.height_metadata_enabled:
                 verify_commit = getattr(
                     self.port,
                     "verify_trusted_memory_commit",
@@ -3043,6 +3081,22 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
                     )
+
+            # Opening CatalogueIndexPair loads the two root B+ node blobs.
+            # Delay it until after exact-root attestation for height-aware V3.
+            try:
+                index_pair = CatalogueIndexPair.from_root_descriptor(
+                    self.port,
+                    head,
+                    root_bytes,
+                    read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
+                if index_pair.ordered.root.count != root_count:
+                    raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+            except CatalogueIndexError:
+                raise MemoryStoreError("v2 catalogue index failed lazy path-copy validation") from None
 
             event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
             if event_ledger_head_raw is None:
