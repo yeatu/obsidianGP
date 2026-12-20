@@ -316,6 +316,21 @@ def test_source_path_rejects_non_posix_or_traversal(index):
         index.import_nodes([bad2])
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "C:/outside.md",
+        " leading.md",
+        "trailing.md ",
+        "folder/" + chr(1) + "note.md",
+        "folder/" + chr(127) + "note.md",
+    ],
+)
+def test_source_path_rejects_drive_prefix_edge_whitespace_and_control_characters(index, bad_path):
+    with pytest.raises(ImportValidationError):
+        index.import_nodes([node("bad-path", bad_path, "x")])
+
+
 def test_mixed_text_and_number_query_requires_both_parts(index):
     index.import_nodes([
         node("n1", "docs/one.md", "Население составляет 18 518 магов."),
