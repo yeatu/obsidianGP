@@ -343,6 +343,27 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
 
+    def branch_head_with_budget(
+        self,
+        branch: str = MEMORY_BRANCH,
+        *,
+        request_budget: GitHubGetRequestBudget,
+    ) -> str:
+        """Resolve the moving memory ref while charging the caller's GET budget."""
+        if not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if branch != MEMORY_BRANCH:
+            raise ValueError("only the sfra-memory branch is supported")
+        ref = self._request(
+            "GET",
+            f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}",
+            request_budget=request_budget,
+        )
+        sha = ref.get("object", {}).get("sha")
+        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+            raise GitDataError("GitHub returned an invalid memory branch head")
+        return sha
+
     def verify_trusted_memory_commit(
         self,
         commit_sha: str,
