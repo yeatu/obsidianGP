@@ -1442,18 +1442,21 @@ def test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1() ->
     )
     candidate = SimpleNamespace(
         node_id="register-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](raw_text),
         heading_path=(heading,),
         raw_text=raw_text,
     )
     included = [{
         "node_id": "register-node",
         "source_path": "Хоггвартс/Устройство Хогвартса.md",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](raw_text),
         "heading_path": [heading],
         "raw_text": raw_text,
     }]
     projected = [{
         "node_id": "register-node",
         "source_path": "Хоггвартс/Устройство Хогвартса.md",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](raw_text),
         "heading_path": [heading],
         "raw_text": raw_text,
     }]
@@ -1586,16 +1589,19 @@ def test_require_expected_search_content_requires_actual_markdown_subheadings(
     w1_text = prose_mention if missing_layer == "W1 search projection" else actual_heading
     candidate = SimpleNamespace(
         node_id="register-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
         heading_path=(heading,),
         raw_text=candidate_text,
     )
     included = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
         "heading_path": [heading],
         "raw_text": b1_text,
     }]
     projected = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
         "heading_path": [heading],
         "raw_text": w1_text,
     }]
@@ -1632,16 +1638,19 @@ def test_require_expected_search_content_rejects_replaced_task_bullet_even_when_
     w1_text = replaced_text if mismatch_layer == "W1 search projection" else complete_text
     candidate = SimpleNamespace(
         node_id="register-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
         heading_path=(heading,),
         raw_text=candidate_text,
     )
     included = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
         "heading_path": [heading],
         "raw_text": b1_text,
     }]
     projected = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
         "heading_path": [heading],
         "raw_text": w1_text,
     }]
@@ -1670,21 +1679,24 @@ def test_require_expected_search_content_rejects_truncated_w1_task_register() ->
     full_text = "#### 7.1. Alpha\n- first task\n#### 7.2. Beta\n- second task\n"
     candidate = SimpleNamespace(
         node_id="register-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](full_text),
         heading_path=(heading,),
         raw_text=full_text,
     )
     included = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](full_text),
         "heading_path": [heading],
         "raw_text": full_text,
     }]
     projected = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](full_text),
         "heading_path": [heading],
         "raw_text": "#### 7.1. Alpha\n- first task\n",
     }]
 
-    with pytest.raises(PilotFailure, match="W1 search projection expected 2 task bullets, got 1"):
+    with pytest.raises(PilotFailure, match="W1 search projection raw text does not match its content hash"):
         require(
             "synthetic-register",
             candidate,
@@ -1706,17 +1718,20 @@ def test_require_expected_search_content_rejects_semantic_content_in_sibling_nod
     )
     candidate = SimpleNamespace(
         node_id="student-memory-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](source_text),
         heading_path=(heading,),
         raw_text=source_text,
     )
     sibling_text = "Приобретённые привычки и практические навыки обсуждаются в другой части."
     included = [{
         "node_id": "student-memory-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](source_text),
         "heading_path": [heading],
         "raw_text": source_text,
     }]
     projected = [{
         "node_id": "sibling-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](sibling_text),
         "heading_path": [heading],
         "raw_text": sibling_text,
     }]
@@ -1738,16 +1753,19 @@ def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() 
     source_text = "Приобретённые привычки и практические навыки после пробуждения."
     candidate = SimpleNamespace(
         node_id="student-memory-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](source_text),
         heading_path=(heading,),
         raw_text=source_text,
     )
     included = [{
         "node_id": "student-memory-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"]("Unrelated content without expected terms."),
         "heading_path": [heading],
         "raw_text": "Unrelated content without expected terms.",
     }]
     projected = [{
         "node_id": "student-memory-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](source_text),
         "heading_path": [heading],
         "raw_text": source_text,
     }]
@@ -1761,6 +1779,45 @@ def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() 
             expected_heading=heading,
             expected_content_terms=("приобретённые привычки",),
         )
+
+
+
+
+@pytest.mark.parametrize(
+    "missing_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_rejects_missing_content_digests(missing_layer: str) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    raw_text = "Expected verified content."
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        heading_path=("Expected heading",),
+        raw_text=raw_text,
+    )
+    b1_item = {"node_id": "selected-node", "heading_path": ["Expected heading"], "raw_text": raw_text}
+    w1_item = {"node_id": "selected-node", "heading_path": ["Expected heading"], "raw_text": raw_text}
+    if missing_layer != "SearchVault result":
+        candidate.content_hash = digest
+    if missing_layer != "B1 Context Pack":
+        b1_item["content_hash"] = digest
+    if missing_layer != "W1 search projection":
+        w1_item["content_hash"] = digest
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "missing-content-digest",
+            candidate,
+            [b1_item],
+            [w1_item],
+            expected_heading="Expected heading",
+        )
+
+    if missing_layer == "SearchVault result":
+        assert "SearchVault candidate has no canonical content hash" in str(error.value)
+    else:
+        assert missing_layer + " content hash does not match the SearchVault candidate" in str(error.value)
 
 
 def test_build_search_vault_payload_preserves_typed_filters_and_budget() -> None:
@@ -1915,16 +1972,19 @@ def test_require_expected_search_content_ignores_fenced_code_when_matching_subhe
     w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
     candidate = SimpleNamespace(
         node_id="register-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
         heading_path=(heading,),
         raw_text=candidate_text,
     )
     included = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
         "heading_path": [heading],
         "raw_text": b1_text,
     }]
     projected = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
         "heading_path": [heading],
         "raw_text": w1_text,
     }]
@@ -1957,16 +2017,19 @@ def test_require_expected_search_content_ignores_fenced_code_when_counting_task_
     w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
     candidate = SimpleNamespace(
         node_id="register-node",
+        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
         heading_path=(heading,),
         raw_text=candidate_text,
     )
     included = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
         "heading_path": [heading],
         "raw_text": b1_text,
     }]
     projected = [{
         "node_id": "register-node",
+        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
         "heading_path": [heading],
         "raw_text": w1_text,
     }]
