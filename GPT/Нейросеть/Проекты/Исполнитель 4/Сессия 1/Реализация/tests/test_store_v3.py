@@ -2643,3 +2643,36 @@ def test_empty_event_ledger_inventory_uses_one_child_of_append_level_get_budgets
     assert inventory_tree_budget.parent is append_tree_budget
     assert append_tree_budget.used == 8
     assert append_api_budget.used == 8
+
+
+def test_network_empty_event_ledger_inventory_requires_append_level_get_budgets_before_walk() -> None:
+    from types import SimpleNamespace
+
+    from sfra.memory.canonical import content_digest
+    from sfra.memory.event_ledger import build_event_ledger_indexes, event_ledger_root_path
+    from sfra.memory.event_ledger_v3_store import _verify_empty_v2_ledger_namespace_inventory
+    from sfra_memory.store import MemoryStoreError
+
+    pair, root_bytes = build_event_ledger_indexes([])
+    root_path = event_ledger_root_path(content_digest(root_bytes))
+    calls = []
+
+    class NetworkPort:
+        network_backed = True
+
+        def iter_file_entries(self, *_args, **_kwargs):
+            calls.append("iter_file_entries")
+            return iter(())
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed empty EventLedger inventory requires the append-level GET budget",
+    ):
+        _verify_empty_v2_ledger_namespace_inventory(
+            SimpleNamespace(port=NetworkPort()),
+            "a" * 40,
+            pair,
+            root_path,
+        )
+
+    assert calls == []
