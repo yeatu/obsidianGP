@@ -383,7 +383,7 @@ def _walk_tree(
         descriptor = canonical_json_bytes(ref.as_json())
         row = connection.execute(
             """
-            SELECT descriptor, state, subtree_height, internal_child_count
+            SELECT descriptor, state, subtree_height, node_is_leaf, node_arity
             FROM reachable_nodes
             WHERE namespace = ? AND kind = ? AND digest = ?
             """,
@@ -474,13 +474,20 @@ def _walk_tree(
             # two children. If the same immutable node is later reused below
             # another root, validate its intrinsic child arity in that
             # non-root context before accepting the SQLite dedup hit.
-            if (
-                not is_root
-                and row[3] is not None
-                and row[3] < (tree.fanout + 1) // 2
-            ):
+            if row[3] == 1:
+                if row[4] > tree.leaf_capacity:
+                    raise HistoricalIndexAuditError(
+                        "historical B+ leaf exceeds its retained-root capacity"
+                    )
+            elif row[3] == 0:
+                minimum_children = 2 if is_root else (tree.fanout + 1) // 2
+                if not minimum_children <= row[4] <= tree.fanout:
+                    raise HistoricalIndexAuditError(
+                        "historical B+ internal node occupancy is invalid in retained-root context"
+                    )
+            else:
                 raise HistoricalIndexAuditError(
-                    "historical B+ internal node is underfull in retained child context"
+                    "historical B+ node occupancy metadata is malformed"
                 )
             absolute_leaf_depth = depth + row[2]
             if absolute_leaf_depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
@@ -516,25 +523,27 @@ def _walk_tree(
             else expected_height
         )
 
-        internal_child_count = (
-            len(node["children"])
-            if node["leaf"] is False
-            else None
+        node_is_leaf = 1 if node["leaf"] is True else 0
+        node_arity = (
+            len(node["entries"])
+            if node["leaf"] is True
+            else len(node["children"])
         )
         connection.execute(
             """
             INSERT INTO reachable_nodes(
                 namespace, kind, digest, descriptor, state,
-                subtree_height, internal_child_count
+                subtree_height, node_is_leaf, node_arity
             )
-            VALUES (?, ?, ?, ?, 1, NULL, ?)
+            VALUES (?, ?, ?, ?, 1, NULL, ?, ?)
             """,
             (
                 namespace,
                 tree.kind,
                 ref.sha256,
                 descriptor,
-                internal_child_count,
+                node_is_leaf,
+                node_arity,
             ),
         )
         newly_reachable += 1
@@ -1210,7 +1219,8 @@ def audit_historical_index_nodes(
                         descriptor BLOB NOT NULL,
                         state INTEGER NOT NULL,
                         subtree_height INTEGER,
-                        internal_child_count INTEGER,
+                        node_is_leaf INTEGER NOT NULL,
+                        node_arity INTEGER NOT NULL,
                         PRIMARY KEY(namespace, kind, digest)
                     ) WITHOUT ROWID
                     """
