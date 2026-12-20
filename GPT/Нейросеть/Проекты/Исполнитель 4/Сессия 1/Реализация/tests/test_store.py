@@ -169,6 +169,7 @@ class FakeGitDataPort:
         }
         self.commits = 0
         self.force_used = False
+        self.branch_head_budget_reads = 0
         self.budgeted_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
@@ -187,6 +188,11 @@ class FakeGitDataPort:
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
         return self.head
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        self.branch_head_budget_reads += 1
+        request_budget.consume()
+        return self.branch_head(branch)
 
     def verify_trusted_memory_commit(
         self,
@@ -1440,6 +1446,7 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
         len(port.budgeted_reads)
         + len(port.provenance_reads)
         + len(port.catalogue_root_attestation_reads)
+        + port.branch_head_budget_reads
     )
     assert len(port.provenance_reads) == 2
     assert port.trusted_commit_publications == 1
@@ -1468,7 +1475,8 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     assert port.head == original_head
     assert port.commits == 0
-    assert len(port.budgeted_reads) == 2
+    assert len(port.budgeted_reads) == 1
+    assert port.branch_head_budget_reads == 1
     api_budget = port.budgeted_reads[0][3]
     assert api_budget is not None
     assert all(item[3] is api_budget for item in port.budgeted_reads)
@@ -1679,6 +1687,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
         len(port.budgeted_reads)
         + len(port.provenance_reads)
         + len(port.catalogue_root_attestation_reads)
+        + port.branch_head_budget_reads
     )
     assert port.trusted_commit_publications == 1
 
