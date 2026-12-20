@@ -4245,3 +4245,37 @@ def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io(
     assert port.budgeted_branch_head_reads == []
     assert port.read_paths == []
     assert port.budgeted_reads == []
+
+
+@pytest.mark.parametrize(
+    ("container_kind", "deepest"),
+    [
+        ("mapping", {"first": "a", "second": "b"}),
+        ("list", ["a", "b"]),
+        ("tuple", ("a", "b")),
+    ],
+)
+def test_bounded_json_graph_capture_rejects_max_depth_container_before_scanning_children(
+    monkeypatch: pytest.MonkeyPatch,
+    container_kind: str,
+    deepest: object,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_DEPTH", 4)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 5)
+
+    # Four wrapper containers consume the depth-0..3 allowance. The deepest
+    # builtin container at depth 4 is invalid regardless of its contents. Its
+    # two children also exceed the remaining graph-capture item budget, so a
+    # traversal that snapshots children before checking depth would report the
+    # wrong limit first.
+    value: object = deepest
+    for _ in range(4):
+        value = [value]
+
+    with pytest.raises(ValueError, match="configured JSON nesting limit"):
+        store_module._copy_bounded_json_value(
+            value,
+            label=f"preflight depth-before-capture {container_kind} regression",
+        )
