@@ -689,20 +689,45 @@ def _source_paths_from_items(items):
     )
 
 
+def _verified_content_identities(items):
+    """Return exact path/Node-ID/digest triples only when projected bytes verify."""
+    identities = []
+    for item in items:
+        source_path = _projection_item_value(item, "source_path")
+        node_id = _projection_item_value(item, "node_id")
+        content_hash = _projection_item_value(item, "content_hash")
+        raw_text = _projection_item_value(item, "raw_text")
+        if (
+            type(source_path) is not str
+            or not source_path
+            or type(node_id) is not str
+            or re.fullmatch(r"node_[0-9a-f]{64}", node_id) is None
+            or type(content_hash) is not str
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash) is None
+            or type(raw_text) is not str
+            or sha256_text(raw_text) != content_hash
+        ):
+            continue
+        identities.append((source_path, node_id, content_hash))
+    return tuple(identities)
+
+
 def require_prior_unfiltered_hit(case_label, query, excluded_paths, prior_case, observations):
-    """Prove the exact excluded path was visible through Search, B1 and W1 first."""
+    """Prove one identical, digest-verified node was visible on all three surfaces."""
     prior = observations.get(prior_case)
     if prior is None:
         raise PilotFailure(case_label + ": prior unfiltered case was not executed")
     if prior.get("query") != query:
         raise PilotFailure(case_label + ": prior unfiltered query does not match the filtered query")
-    common = set(prior.get("candidate_paths", ()))
-    common.intersection_update(prior.get("b1_paths", ()))
-    common.intersection_update(prior.get("w1_paths", ()))
-    matched = sorted(common.intersection(excluded_paths))
+    common = set(prior.get("candidate_content_identities", ()))
+    common.intersection_update(prior.get("b1_content_identities", ()))
+    common.intersection_update(prior.get("w1_content_identities", ()))
+    matched = sorted(
+        identity[0] for identity in common if identity[0] in excluded_paths
+    )
     if not matched or prior.get("w1_content_status") != "included":
         raise PilotFailure(
-            case_label + ": excluded path was not previously visible in Search, B1 and W1"
+            case_label + ": excluded path was not previously visible with identical verified content in Search, B1 and W1"
         )
     return matched[0]
 
@@ -1407,6 +1432,9 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "candidate_paths": _source_paths_from_items(candidate_items),
             "b1_paths": _source_paths_from_items(included_items),
             "w1_paths": _source_paths_from_items(search_projection.get("items", [])),
+            "candidate_content_identities": _verified_content_identities(candidate_items),
+            "b1_content_identities": _verified_content_identities(included_items),
+            "w1_content_identities": _verified_content_identities(search_projection.get("items", [])),
             "w1_content_status": search_projection.get("content_status"),
         }
         results.append({
