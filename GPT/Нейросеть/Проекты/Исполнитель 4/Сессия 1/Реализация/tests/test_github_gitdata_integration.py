@@ -484,6 +484,41 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     )
 
 
+def test_gitdata_trusted_write_preflights_base64_graphql_size_before_staging(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=10)
+    updates = {
+        f"memory/v1/objects/encoded-size-{index:02d}.bin": b"x" * MAX_BLOB_BYTES
+        for index in range(24)
+    }
+    assert sum(map(len, updates.values())) < 16 * 1024 * 1024
+
+    with pytest.raises(
+        GitDataError,
+        match="GitHub GraphQL request exceeded the configured size limit",
+    ):
+        port.commit_files(
+            updates,
+            expected_head=original_head,
+            message="reject Base64-expanded GraphQL body before staging",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert fake.branch_head == original_head
+    assert budget.used == 1
+    assert not any(
+        method == "POST" and route.endswith("/git/refs")
+        for method, route, *_ in fake.calls
+    )
+    assert not any(
+        method == "POST" and route.endswith("/graphql")
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_trusted_commit_readback_budget_exhaustion_prevents_publication(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
