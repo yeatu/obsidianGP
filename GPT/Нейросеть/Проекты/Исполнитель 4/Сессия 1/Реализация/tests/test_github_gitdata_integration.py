@@ -2921,3 +2921,27 @@ def test_gitdata_untrusted_commit_charges_every_get_to_shared_budget(monkeypatch
         route.endswith("/git/commits/" + commit_sha)
         for method, route, *_rest in actual_gets
     )
+
+def test_gitdata_untrusted_commit_base_tree_budget_exhaustion_prevents_staging(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+    original_head = fake.branch_head
+
+    with pytest.raises(
+        GitDataError,
+        match=r"GitHub REST API exceeded its 1-request GitHub GET budget",
+    ):
+        port.commit_files(
+            {"memory/v1/objects/budget-exhaustion.json": b'{"blocked":true}'},
+            expected_head=original_head,
+            message="base tree lookup must obey the shared GET budget",
+            request_budget=budget,
+        )
+
+    assert budget.used == 1
+    assert fake.branch_head == original_head
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == "GET"
+    assert fake.calls[0][1].endswith("/git/ref/heads/sfra-memory")
+    assert not any(method == "POST" for method, *_rest in fake.calls)
