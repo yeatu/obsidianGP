@@ -25,6 +25,7 @@ module does not grant OIDC or attestation workflow permissions.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import threading
@@ -60,6 +61,7 @@ _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_VERIFICATION_RESULTS = 30
+MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS = 8
 ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 _VERIFIED_ROOT_ATTESTATION_SEAL = object()
@@ -291,7 +293,7 @@ class VerifiedArtifactAttestation:
 class ArtifactAttestationVerifier(Protocol):
     def verify(
         self,
-        bundle: bytes,
+        bundle: bytes | None,
         *,
         subject_bytes: bytes,
         policy: TrustedSignerPolicy,
@@ -304,15 +306,18 @@ def _run_bounded_attestation_verifier(
     command: list[str],
     *,
     popen_factory: Any,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run gh while retaining at most the configured stdout bytes in memory."""
     try:
-        process = popen_factory(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
+        process_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "bufsize": 0,
+        }
+        if environment is not None:
+            process_kwargs["env"] = dict(environment)
+        process = popen_factory(command, **process_kwargs)
     except OSError:
         raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
 
@@ -418,25 +423,38 @@ def _run_bounded_attestation_verifier(
 
 
 class GhAttestationVerifier:
-    """Use GitHub CLI to verify the bundle against an exact subject and signer.
+    """Verify an exact subject using an offline bundle or bounded online lookup.
 
-    The CLI is invoked with --repo, --predicate-type, --signer-workflow and
-    --signer-digest. These flags are security requirements, not optional
-    display filters. The signed predicate is still validated by this module
-    because predicate contents are user-controlled metadata.
+    Both paths pin repository, predicate type, signer workflow and digest.
+    Online lookup also requires an explicit token so ambient credentials are
+    never silently selected by the verifier.
     """
 
-    def __init__(self, *, popen_factory=subprocess.Popen) -> None:
+    def __init__(
+        self,
+        *,
+        popen_factory=subprocess.Popen,
+        token: str | None = None,
+    ) -> None:
+        if token is not None and (type(token) is not str or not token.strip()):
+            raise ValueError("attestation verifier token must be a non-empty string")
         self._popen_factory = popen_factory
+        self._token = token
 
     def verify(
         self,
-        bundle: bytes,
+        bundle: bytes | None,
         *,
         subject_bytes: bytes,
         policy: TrustedSignerPolicy,
     ) -> VerifiedArtifactAttestation:
-        if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
+        if bundle is None and self._token is None:
+            raise CatalogueTrustError(
+                "online attestation verification requires an explicit GitHub token"
+            )
+        if bundle is not None and (
+            type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+        ):
             raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
         if (
             type(subject_bytes) is not bytes
@@ -450,9 +468,7 @@ class GhAttestationVerifier:
 
         with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
             subject_path = Path(directory) / "current.json"
-            bundle_path = Path(directory) / "attestation.jsonl"
             subject_path.write_bytes(subject_bytes)
-            bundle_path.write_bytes(bundle)
             command = [
                 "gh",
                 "attestation",
@@ -467,14 +483,22 @@ class GhAttestationVerifier:
                 "--signer-digest",
                 policy.signer_digest,
                 "--deny-self-hosted-runners",
-                "--bundle",
-                str(bundle_path),
-                "--format",
-                "json",
             ]
+            environment = None
+            if bundle is None:
+                command.extend(["--limit", str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)])
+                environment = os.environ.copy()
+                assert self._token is not None
+                environment["GH_TOKEN"] = self._token
+            else:
+                bundle_path = Path(directory) / "attestation.jsonl"
+                bundle_path.write_bytes(bundle)
+                command.extend(["--bundle", str(bundle_path)])
+            command.extend(["--format", "json"])
             returncode, stdout = _run_bounded_attestation_verifier(
                 command,
                 popen_factory=self._popen_factory,
+                environment=environment,
             )
             if returncode != 0:
                 raise CatalogueTrustError(
@@ -527,9 +551,21 @@ class GhAttestationVerifier:
                 predicate = statement.get("predicate")
                 if type(predicate) is not dict:
                     continue
+                if bundle is None:
+                    attestation_bundle = item.get("attestation")
+                    if type(attestation_bundle) is not dict:
+                        continue
+                    try:
+                        verified_bundle_sha256 = content_digest(
+                            canonical_json_bytes(attestation_bundle)
+                        )
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                else:
+                    verified_bundle_sha256 = content_digest(bundle)
                 matches.append(
                     VerifiedArtifactAttestation(
-                        bundle_sha256=content_digest(bundle),
+                        bundle_sha256=verified_bundle_sha256,
                         subject_name=subject.get("name"),
                         subject_sha256=digest["sha256"],
                         predicate_type=statement.get("predicateType"),
@@ -1057,14 +1093,16 @@ def _validate_predicate(
 
 
 def verify_catalogue_root_attestation(
-    bundle: bytes,
+    bundle: bytes | None,
     subject: ExactCatalogueSubject,
     *,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
 ) -> VerifiedCatalogueRootAttestation:
     """Verify cryptographic signer identity and all user-controlled predicate fields."""
-    if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
+    if bundle is not None and (
+        type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+    ):
         raise CatalogueTrustError("attestation bundle is missing or exceeds its byte limit")
     subject = _validated_catalogue_subject(subject)
     try:
@@ -1090,7 +1128,12 @@ def verify_catalogue_root_attestation(
         or verified.predicate_type != policy.predicate_type
         or verified.subject_name != subject.subject_name
         or verified.subject_sha256 != subject.subject_sha256
-        or verified.bundle_sha256 != content_digest(bundle)
+        or (
+            bundle is not None
+            and verified.bundle_sha256 != content_digest(bundle)
+        )
+        or type(verified.bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(verified.bundle_sha256) is None
     ):
         raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
 
@@ -1538,7 +1581,7 @@ def _read_exact_commit_file(
 
 
 def build_successor_predicate(
-    parent_bundle: bytes,
+    parent_bundle: bytes | None,
     parent_subject: ExactCatalogueSubject,
     subject: ExactCatalogueSubject,
     *,
@@ -1801,7 +1844,7 @@ def verify_successor_attestation(
     bundle: bytes,
     subject: ExactCatalogueSubject,
     *,
-    parent_bundle: bytes,
+    parent_bundle: bytes | None,
     parent_subject: ExactCatalogueSubject,
     port: Any,
     family: str,
