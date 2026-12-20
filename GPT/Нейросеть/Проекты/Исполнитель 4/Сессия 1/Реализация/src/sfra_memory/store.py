@@ -1377,13 +1377,44 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        expected_attestation_predicate: Mapping[str, Any] | None = None,
+        pinned_lineage_snapshot: tuple[bytes | None, bytes | None] | None = None,
     ) -> FacetAssignmentLineageIndex | None:
-        """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-        )
+        """Open the exact-commit lineage sidecar, reusing any attested raw snapshot."""
+        if pinned_lineage_snapshot is None:
+            raw_head = self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
+            root_bytes = None
+        else:
+            if (
+                type(pinned_lineage_snapshot) is not tuple
+                or len(pinned_lineage_snapshot) != 2
+                or any(
+                    value is not None and type(value) is not bytes
+                    for value in pinned_lineage_snapshot
+                )
+            ):
+                raise MemoryStoreError("pinned facet-assignment lineage snapshot is malformed")
+            raw_head, root_bytes = pinned_lineage_snapshot
+
         if raw_head is None:
+            if expected_attestation_predicate is not None:
+                expected_lineage_head = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_head_sha256"
+                )
+                expected_lineage_roots = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_root_sha256"
+                )
+                if (
+                    expected_lineage_head is not None
+                    or not isinstance(expected_lineage_roots, Mapping)
+                    or any(value is not None for value in expected_lineage_roots.values())
+                ):
+                    raise MemoryStoreError(
+                        "candidate Lineage HEAD is missing from the exact-root audit attestation"
+                    )
             if incoming_record_kind != "facet_assignment":
                 return None
             if self._candidate_event_history_has_facet_assignments(head, event_pair):
@@ -1401,23 +1432,63 @@ class MemoryStore:
             raise MemoryStoreError(
                 "facet-assignment lineage sidecar exists without a persisted EventLedger v2 root"
             )
+        if expected_attestation_predicate is not None and (
+            content_digest(raw_head)
+            != expected_attestation_predicate.get(
+                "facet_assignment_lineage_head_sha256"
+            )
+        ):
+            raise MemoryStoreError(
+                "candidate Lineage HEAD does not match the exact-root audit attestation"
+            )
         try:
             sidecar_head = validate_facet_assignment_lineage_head(
                 raw_head,
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
-            )
+            if pinned_lineage_snapshot is None:
+                root_bytes = self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                )
             if (
-                not isinstance(root_bytes, bytes)
+                type(root_bytes) is not bytes
                 or content_digest(root_bytes) != sidecar_head["lineage_root_sha256"]
             ):
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            if expected_attestation_predicate is not None:
+                root_descriptor = self._json_object(
+                    root_bytes,
+                    "facet-assignment lineage root",
+                )
+                expected_roots = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_root_sha256"
+                )
+                if not isinstance(expected_roots, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "attested facet-assignment lineage roots are malformed"
+                    )
+                observed_roots: dict[str, Any] = {}
+                lineage_root_fields = {
+                    "assignment_event_sequence": "assignment_event_sequence_root",
+                    "assignment_id": "assignment_id_root",
+                    "reviewed_successor": "reviewed_successor_root",
+                    "cardinality_group": "cardinality_group_root",
+                }
+                for root_name, field_name in lineage_root_fields.items():
+                    root_ref = root_descriptor.get(field_name)
+                    if not isinstance(root_ref, Mapping):
+                        raise FacetAssignmentLineageError(
+                            "facet-assignment lineage root reference is malformed"
+                        )
+                    observed_roots[root_name] = root_ref.get("sha256")
+                if observed_roots != dict(expected_roots):
+                    raise MemoryStoreError(
+                        "candidate Lineage roots do not match the exact-root audit attestation"
+                    )
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
