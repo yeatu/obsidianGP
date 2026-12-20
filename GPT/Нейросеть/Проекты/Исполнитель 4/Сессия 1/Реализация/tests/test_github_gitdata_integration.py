@@ -2806,3 +2806,61 @@ def test_gitdata_request_budgets_reject_subclasses_that_can_override_consume(mon
         )
 
     assert fake.calls == []
+
+def test_gitdata_commit_snapshots_builtin_update_mapping_before_custom_methods(monkeypatch):
+    class HostileUpdates(dict):
+        def __bool__(self):
+            raise AssertionError("caller-defined mapping truthiness must not run")
+
+        def items(self):
+            raise AssertionError("caller-defined mapping items must not run")
+
+        def __iter__(self):
+            raise AssertionError("caller-defined mapping iteration must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = "memory/v1/objects/hostile-mapping.json"
+    content = b'{"snapshot":"builtin mapping"}'
+    updates = HostileUpdates({path: content})
+
+    result = port.commit_files(
+        updates,
+        expected_head=fake.branch_head,
+        message="snapshot hostile update mapping",
+    )
+
+    committed_tree = fake.trees[fake.commits[result]["tree"]]
+    blob_sha = committed_tree[path]
+    assert fake.blobs[blob_sha] == content
+    assert type(fake.blobs[blob_sha]) is bytes
+
+
+def test_gitdata_commit_snapshots_bytes_subclass_before_truthiness_and_length(monkeypatch):
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-defined byte truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined byte length must not run")
+
+        def __bytes__(self):
+            raise AssertionError("caller-defined bytes conversion must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = "memory/v1/objects/hostile-bytes.json"
+    expected = b'{"snapshot":"builtin bytes"}'
+    hostile = HostileBytes(expected)
+
+    result = port.commit_files(
+        {path: hostile},
+        expected_head=fake.branch_head,
+        message="snapshot hostile byte payload",
+    )
+
+    committed_tree = fake.trees[fake.commits[result]["tree"]]
+    blob_sha = committed_tree[path]
+    stored = fake.blobs[blob_sha]
+    assert stored == expected
+    assert type(stored) is bytes
