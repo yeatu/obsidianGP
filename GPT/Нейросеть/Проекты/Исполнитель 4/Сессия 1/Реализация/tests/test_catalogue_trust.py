@@ -2698,3 +2698,30 @@ def test_verified_attestation_validates_and_retains_one_detached_predicate_snaps
         verified.predicate["historical_index_counts"]["node_file_count"] = 1
     with pytest.raises(AttributeError):
         verified.predicate["completed_phases"].append("mutable")
+
+
+def test_catalogue_path_copy_rejects_budget_pair_without_budget_aware_reader_before_reads() -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue transitions require read_file_streaming_with_budget",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="3" * 40,
+            child_commit_sha="4" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(5),
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.read_order == []
