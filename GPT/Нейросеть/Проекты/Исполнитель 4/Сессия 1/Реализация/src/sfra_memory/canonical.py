@@ -19,6 +19,11 @@ class CanonicalizationError(ValueError):
     """A value cannot be represented as canonical SFRA JSON."""
 
 
+def _safe_isinstance(value: Any, expected_type: type) -> bool:
+    """Check runtime type without consulting a caller-controlled __class__."""
+    return issubclass(type(value), expected_type)
+
+
 def _canonical_json_string_size(
     value: str,
     path: str,
@@ -291,7 +296,7 @@ def _check_unicode(
                 "value exceeds the configured canonical JSON nesting depth"
             )
 
-        if isinstance(current, str):
+        if _safe_isinstance(current, str):
             charge_string(current, current_path)
             parent[parent_key] = current
             continue
@@ -306,7 +311,7 @@ def _check_unicode(
             parent[parent_key] = current
             continue
 
-        if isinstance(current, int):
+        if _safe_isinstance(current, int):
             bit_length = int.bit_length(current)
             decimal_upper_bound = (
                 1 if bit_length == 0
@@ -333,7 +338,7 @@ def _check_unicode(
             parent[parent_key] = normalized_integer
             continue
 
-        if isinstance(current, float):
+        if _safe_isinstance(current, float):
             normalized_float = float.__float__(current)
             if not math.isfinite(normalized_float):
                 raise CanonicalizationError("non-finite floats are not valid canonical JSON")
@@ -342,7 +347,7 @@ def _check_unicode(
             parent[parent_key] = normalized_float
             continue
 
-        if isinstance(current, dict):
+        if _safe_isinstance(current, dict):
             try:
                 source_size = dict.__len__(current)
                 if source_size > (MAX_CANONICAL_JSON_ITEMS - visited) // 2:
@@ -372,7 +377,7 @@ def _check_unicode(
             ))
             continue
 
-        if isinstance(current, list):
+        if _safe_isinstance(current, list):
             try:
                 source_size = list.__len__(current)
                 if source_size > MAX_CANONICAL_JSON_ITEMS - visited:
@@ -403,7 +408,7 @@ def _check_unicode(
             ))
             continue
 
-        if isinstance(current, tuple):
+        if _safe_isinstance(current, tuple):
             try:
                 source_size = tuple.__len__(current)
                 if source_size > MAX_CANONICAL_JSON_ITEMS - visited:
@@ -432,12 +437,13 @@ def _check_unicode(
             ))
             continue
 
-        if isinstance(current, Mapping):
+        if _safe_isinstance(current, Mapping):
             raise CanonicalizationError(
                 f"{current_path} is not a built-in JSON object"
             )
-        if isinstance(current, Sequence) and not isinstance(
-            current, (bytes, bytearray, str)
+        if _safe_isinstance(current, Sequence) and not any(
+            _safe_isinstance(current, excluded_type)
+            for excluded_type in (bytes, bytearray, str)
         ):
             raise CanonicalizationError(
                 f"{current_path} is not a built-in JSON array"
@@ -481,7 +487,7 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 
 def content_digest(payload: bytes) -> str:
-    if not isinstance(payload, bytes):
+    if not _safe_isinstance(payload, bytes):
         raise TypeError("payload must be bytes")
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
@@ -490,11 +496,11 @@ def logical_record_id(record: Mapping[str, Any], id_field: str) -> str:
     """Hash record content without its self-referential logical ID field."""
     if type(id_field) is not str or not id_field:
         raise ValueError("id_field must be a non-empty string")
-    if not isinstance(record, Mapping):
+    if not _safe_isinstance(record, Mapping):
         raise CanonicalizationError("record must be a mapping")
 
     unsigned_source: dict[str, Any] = {}
-    if isinstance(record, dict):
+    if _safe_isinstance(record, dict):
         expected_size = dict.__len__(record)
         if expected_size > MAX_CANONICAL_JSON_ITEMS:
             raise CanonicalizationError(

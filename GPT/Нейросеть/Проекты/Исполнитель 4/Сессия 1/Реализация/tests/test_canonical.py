@@ -484,3 +484,35 @@ def test_canonical_json_rejects_unsupported_scalar_before_encoder_attribute_acce
         canonical_json_bytes({"unsupported": HostileScalar()})
 
     assert attribute_callbacks == []
+
+
+def test_canonical_json_checks_hostile_mapping_type_without_instance_class_lookup() -> None:
+    from collections.abc import Mapping
+
+    attribute_callbacks: list[str] = []
+
+    class HostileMapping(Mapping):
+        def __getattribute__(self, name):
+            if name == "__class__":
+                attribute_callbacks.append(name)
+                raise AssertionError("snapshot must not inspect caller __class__")
+            return super().__getattribute__(name)
+
+        def __getitem__(self, key):
+            if key == "value":
+                return "safe"
+            raise KeyError(key)
+
+        def __iter__(self):
+            return iter(("value",))
+
+        def __len__(self):
+            return 1
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="not a built-in JSON object",
+    ):
+        canonical_json_bytes({"mapping": HostileMapping()})
+
+    assert attribute_callbacks == []
