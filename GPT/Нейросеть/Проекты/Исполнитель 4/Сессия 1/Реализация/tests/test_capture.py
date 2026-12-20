@@ -634,7 +634,10 @@ def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp
     with existing.open("wb") as handle:
         handle.truncate(capture_module.MAX_PAYLOAD_BYTES + 1)
 
-    with pytest.raises(CaptureError, match="unreadable or oversized"):
+    with pytest.raises(
+        CaptureError,
+        match="unreadable or oversized|unstable or outside its configured size limit",
+    ):
         capture_module.write_computation_artifact_to_inbox(inbox, request, payload)
 
     assert not (inbox / "requests" / "capture-existing-oversized-payload.json").exists()
