@@ -1254,7 +1254,7 @@ def test_artifact_batch_rejects_aggregate_payload_before_preview(monkeypatch) ->
         return original_preview(*args, **kwargs)
 
     monkeypatch.setattr(capture_module, "preview_computation_artifact", unexpected_preview)
-    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+    with pytest.raises(CaptureError, match="aggregate byte limit"):
         capture_module.preview_computation_artifact_batch(artifacts)
 
     assert preview_calls == []
