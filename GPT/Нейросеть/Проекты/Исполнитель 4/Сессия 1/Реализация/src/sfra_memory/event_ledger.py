@@ -4961,6 +4961,8 @@ def empty_event_ledger_pair_for_commit(
     *,
     leaf_capacity: int = 256,
     fanout: int = 128,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> EventLedgerIndexPair:
     """Create an empty four-root bootstrap draft pinned to one exact base commit.
 
@@ -4976,6 +4978,33 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or any(
+            getattr(port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
+        or callable(budgeted_reader)
+    )
+    if tree_get_budget is None:
+        if request_budget is not None:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
+            )
+        if network_backed:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
+            )
+    elif (
+        type(tree_get_budget) is not GitTreeRequestBudget
+        or type(request_budget) is not GitHubGetRequestBudget
+        or tree_get_budget.parent is not request_budget
+        or not callable(budgeted_reader)
+    ):
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
+        )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
@@ -4984,4 +5013,6 @@ def empty_event_ledger_pair_for_commit(
     pair.commit_sha = commit_sha
     pair.root_sha = None
     pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = tree_get_budget
+    pair._sidecar_read_request_budget = request_budget
     return pair
