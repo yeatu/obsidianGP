@@ -28,7 +28,7 @@ import json
 import re
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
@@ -62,6 +62,7 @@ MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_VERIFICATION_RESULTS = 30
 ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
+_VERIFIED_ROOT_ATTESTATION_SEAL = object()
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
 
@@ -585,6 +586,11 @@ class VerifiedCatalogueRootAttestation:
     predicate: Mapping[str, Any]
     bundle_sha256: str
     bootstrap_bundle_sha256: str
+    _verification_seal: object | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         # A MappingProxyType only freezes its outer mapping. Detach first, then
@@ -622,7 +628,10 @@ def validate_verified_catalogue_root_attestation(
     caller from returning a well-typed result for a different commit/root or
     constructing a mutable/custom predicate that changes after verification.
     """
-    if type(value) is not VerifiedCatalogueRootAttestation:
+    if (
+        type(value) is not VerifiedCatalogueRootAttestation
+        or value._verification_seal is not _VERIFIED_ROOT_ATTESTATION_SEAL
+    ):
         return False
     try:
         expected = _validated_catalogue_subject(expected_subject)
@@ -1119,6 +1128,7 @@ def verify_catalogue_root_attestation(
         predicate=predicate_snapshot,
         bundle_sha256=verified.bundle_sha256,
         bootstrap_bundle_sha256=bootstrap_digest,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
 
 
@@ -1846,4 +1856,5 @@ def verify_successor_attestation(
             if verified.predicate["attestation_kind"] == "path_copy"
             else verified.bundle_sha256
         ),
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
