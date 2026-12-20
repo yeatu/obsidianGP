@@ -4409,6 +4409,7 @@ def build_successor_predicate(
         "format": PREDICATE_FORMAT,
         "schema_version": 1,
         "attestation_kind": "path_copy",
+        "audit_mode": child_audit_predicate["audit_mode"],
         "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
         "repository": child_audit_predicate["repository"],
         "memory_commit_sha": subject.memory_commit_sha,
