@@ -3265,6 +3265,29 @@ def test_record_writers_reject_deep_mutation_of_revisited_json_containers(
     assert len(port.snapshots) == 1
 
 
+def test_bounded_json_graph_capture_rejects_max_depth_container_before_scanning_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_DEPTH", 4)
+    monkeypatch.setattr(store_module, "_MAX_WRITE_JSON_ITEMS", 5)
+
+    # Four wrapper containers consume the depth-0..3 allowance. The mapping at
+    # depth 4 is invalid regardless of its contents. Its two fields also exceed
+    # the remaining graph-capture item budget, so a traversal that snapshots
+    # children before checking depth would report the wrong limit first.
+    value: object = {"first": "a", "second": "b"}
+    for _ in range(4):
+        value = [value]
+
+    with pytest.raises(ValueError, match="configured JSON nesting limit"):
+        store_module._copy_bounded_json_value(
+            value,
+            label="preflight depth-before-capture regression",
+        )
+
+
 def test_bounded_json_preflight_matches_streaming_container_depth_boundary() -> None:
     from sfra_memory.store import (
         _MAX_WRITE_JSON_DEPTH,
