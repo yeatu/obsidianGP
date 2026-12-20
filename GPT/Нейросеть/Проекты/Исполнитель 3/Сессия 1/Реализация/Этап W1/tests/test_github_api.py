@@ -155,6 +155,45 @@ def test_comment_body_rejects_unpaired_surrogates_before_rest_request(monkeypatc
     assert calls == []
 
 
+def test_rest_client_rejects_string_subclasses_for_connection_identity():
+    class HostileText(str):
+        def __eq__(self, other):
+            raise AssertionError("caller-defined equality must not run")
+
+        def rstrip(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined rstrip must not run")
+
+    with pytest.raises(ValueError, match="token"):
+        GitHubREST(token=HostileText("token"), repository="yeatu/obsidianGP")
+    with pytest.raises(ValueError, match="allowlisted"):
+        GitHubREST(token="token", repository=HostileText("yeatu/obsidianGP"))
+    with pytest.raises(ValueError, match="endpoint"):
+        GitHubREST(
+            token="token",
+            repository="yeatu/obsidianGP",
+            api_url=HostileText("https://api.github.com"),
+        )
+
+
+def test_rest_client_rejects_integer_subclasses_before_url_formatting():
+    class HostileIssueNumber(int):
+        def __format__(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined issue-number formatting must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined issue-number stringification must not run")
+
+    instance = client()
+    calls = []
+    with pytest.raises(ValueError, match="positive built-in integer"):
+        instance.get_issue(HostileIssueNumber(9))
+    with pytest.raises(ValueError, match="positive built-in integer"):
+        instance.list_comments(HostileIssueNumber(9))
+    with pytest.raises(ValueError, match="positive built-in integer"):
+        instance.create_comment(HostileIssueNumber(9), "bounded")
+    assert calls == []
+
+
 class FakeComments:
     def __init__(self):
         self.comments = []
