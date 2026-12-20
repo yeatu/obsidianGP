@@ -1109,7 +1109,7 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
     assert command[command.index("--signer-digest") + 1] == policy.signer_digest
     assert command[command.index("--predicate-type") + 1] == policy.predicate_type
     assert command[command.index("--limit") + 1] == str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)
-    assert kwargs["env"]["GH_TOKEN"] == "synthetic-github-token"
+    assert _kwargs["env"]["GH_TOKEN"] == "synthetic-github-token"
     assert "--deny-self-hosted-runners" in command
     assert "--bundle" not in command
     assert verified.bundle_sha256 == content_digest(
@@ -1178,7 +1178,13 @@ def test_gitdata_catalogue_attestation_is_fail_closed_without_policy():
 def test_gitdata_catalogue_attestation_rejects_policy_for_another_repository():
     subject = make_subject("9" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
-    policy = replace(make_policy(profile.sha256), repository="another-owner/obsidianGP")
+    policy = replace(
+        make_policy(profile.sha256),
+        repository="another-owner/obsidianGP",
+        signer_workflow=(
+            "another-owner/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+    )
 
     with pytest.raises(ValueError, match="pinned to this exact repository"):
         GitHubGitDataPort(
