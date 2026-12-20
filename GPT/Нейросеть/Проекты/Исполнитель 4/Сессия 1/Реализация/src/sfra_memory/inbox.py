@@ -24,6 +24,11 @@ _ALLOWED_REASON_CODES = frozenset({
 })
 _MAX_REJECTION_BYTES = 4096
 _MAX_INBOX_TREE_ENTRIES = 10_000
+# Capture platform capabilities at import time. Tests and instrumentation may
+# wrap os.open/os.stat later; replacing those callables must not make a
+# supported dir_fd operation appear unsupported.
+_OS_OPEN_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", set())
+_OS_STAT_SUPPORTS_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
 
 
 class InboxPlanError(ValueError):
@@ -63,9 +68,7 @@ def _read_bounded_rejection_text(path: Path) -> str:
 
     # Anchor the read to the validated parent directory. O_NOFOLLOW on the
     # file alone is insufficient if the rejections directory is replaced.
-    if os.open not in getattr(os, "supports_dir_fd", set()) or os.stat not in getattr(
-        os, "supports_dir_fd", set()
-    ):
+    if not _OS_OPEN_SUPPORTS_DIR_FD or not _OS_STAT_SUPPORTS_DIR_FD:
         raise InboxPlanError(
             "safe relative rejection reads are unavailable on this platform"
         )
