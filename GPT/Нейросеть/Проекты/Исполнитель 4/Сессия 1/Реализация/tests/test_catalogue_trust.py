@@ -1113,13 +1113,15 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
             "status": "active",
         },
     )
+    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
 
     with pytest.raises(
         CatalogueTrustError,
         match="Catalogue metadata outside the append transition",
     ):
         build_successor_predicate(
-            parent_attestation,
+            parent_bundle,
+            parent_subject,
             child_subject,
             port=port,
             family="knowledge_records",
