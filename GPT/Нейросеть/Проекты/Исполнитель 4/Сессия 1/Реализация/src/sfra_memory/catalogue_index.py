@@ -542,6 +542,44 @@ class PersistentBPlusTree:
         *,
         is_root: bool | None = None,
     ) -> dict[str, Any]:
+        if self._read_port is not None:
+            tree_get_budget = getattr(self, "_read_tree_get_budget", None)
+            request_budget = getattr(self, "_read_api_request_budget", None)
+            budgeted_reader = getattr(
+                self._read_port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            network_backed = (
+                isinstance(self._read_port, GitHubGitDataPort)
+                or any(
+                    getattr(self._read_port, marker, False) is True
+                    for marker in ("network_backed", "is_network_backed")
+                )
+                or callable(budgeted_reader)
+            )
+            if (
+                (tree_get_budget is None) != (request_budget is None)
+                or (network_backed and tree_get_budget is None)
+            ):
+                raise CatalogueIndexError(
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                )
+            if tree_get_budget is not None and (
+                type(tree_get_budget) is not GitTreeRequestBudget
+                or type(request_budget) is not GitHubGetRequestBudget
+                or tree_get_budget.parent is not request_budget
+            ):
+                raise CatalogueIndexError(
+                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                )
+            if tree_get_budget is not None and (
+                self._read_path_streaming is not True
+                or not callable(budgeted_reader)
+            ):
+                raise CatalogueIndexError(
+                    "persisted B+ tree budget binding no longer matches its bounded reader"
+                )
         if is_root is None:
             is_root = ref == self.root
         raw = self.nodes.get(ref.sha256)
@@ -564,19 +602,20 @@ class PersistentBPlusTree:
                         "bounded persisted index reads require read_file_streaming_with_budget()"
                     )
                 request_budget = getattr(self, "_read_api_request_budget", None)
-                if request_budget is None:
-                    read_exact = lambda path: bounded_reader(
-                        self._read_commit_sha,
-                        path,
-                        tree_get_budget=tree_get_budget,
+                if (
+                    type(tree_get_budget) is not GitTreeRequestBudget
+                    or type(request_budget) is not GitHubGetRequestBudget
+                    or tree_get_budget.parent is not request_budget
+                ):
+                    raise CatalogueIndexError(
+                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                     )
-                else:
-                    read_exact = lambda path: bounded_reader(
-                        self._read_commit_sha,
-                        path,
-                        tree_get_budget=tree_get_budget,
-                        request_budget=request_budget,
-                    )
+                read_exact = lambda path: bounded_reader(
+                    self._read_commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
             else:
                 streaming_reader = (
                     getattr(self._read_port, "read_file_streaming", None)
