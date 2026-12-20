@@ -1426,6 +1426,11 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    event_head = json.loads(port.snapshots[HEAD_1][EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
+    assert event_head["root_path"] in budgeted_paths
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in budgeted_paths
     assert api_budget.used == (
         len(port.budgeted_reads)
         + len(port.provenance_reads)
