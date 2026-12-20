@@ -713,11 +713,17 @@ def test_successor_audit_evidence_rejects_untrusted_child_commit_before_root_pro
         audit_report_sha256=content_digest(report_bytes),
         historical_index_result=_historical_result(CHILD_COMMIT_SHA),
     )
+    audit_called = []
     predicate_called = []
+
+    def unexpected_audit(*_args, **_kwargs):
+        audit_called.append(True)
+        return child_audit
+
     monkeypatch.setattr(
         trust_audit,
         "build_exact_catalogue_bootstrap_audit_evidence",
-        lambda *_args, **_kwargs: child_audit,
+        unexpected_audit,
     )
     monkeypatch.setattr(
         trust_audit,
@@ -735,4 +741,7 @@ def test_successor_audit_evidence_rejects_untrusted_child_commit_before_root_pro
             policy=_successor_policy(),
             verifier=SimpleNamespace(verify=lambda *_args, **_kwargs: None),
         )
+    assert audit_called == []
     assert predicate_called == []
+    assert port.reads == []
+    assert port.provenance_calls == [(CHILD_COMMIT_SHA, PARENT_COMMIT_SHA)]
