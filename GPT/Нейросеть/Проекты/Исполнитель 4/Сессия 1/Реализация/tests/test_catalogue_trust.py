@@ -28,6 +28,7 @@ from sfra_memory.event_ledger import (
     event_ledger_node_path,
     event_ledger_root_path,
     event_record_path,
+    event_payload_object_path,
 )
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -566,6 +567,12 @@ def store_catalogue_subject(
             event_sha = content_digest(raw)
             events.append((event["event_id"], event_sha))
             files[event_record_path(event_sha)] = raw
+            payload_raw = (
+                b"synthetic event payload "
+                + str(expected_sequence).encode("ascii")
+            )
+            assert content_digest(payload_raw) == event["payload_sha256"]
+            files[event_payload_object_path(event["payload_sha256"])] = payload_raw
             previous_event_sha = event_sha
         catalogue_head = current["event_head"]
         assert type(catalogue_head) is dict
