@@ -1162,12 +1162,6 @@ def build_e1_index_snapshot_request(
             info.external_attr = 0o100600 << 16
             archive.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
     payload = buffer.getvalue()
-    version = manifest.get("indexer_version")
-    schema_version = manifest.get("format_version")
-    if not isinstance(version, str) or not version:
-        raise CaptureError("E1 manifest has no indexer_version")
-    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
-        raise CaptureError("E1 manifest format_version is invalid")
     request = build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="e1_index_snapshot",
