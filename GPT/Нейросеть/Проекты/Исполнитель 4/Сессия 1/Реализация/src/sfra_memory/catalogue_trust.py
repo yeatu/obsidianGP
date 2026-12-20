@@ -46,10 +46,17 @@ from .catalogue_index import (
 from .event_ledger import (
     EVENT_LEDGER_FORMAT,
     EVENT_LEDGER_HEAD_PATH,
+    EVENT_LEDGER_NODE_PATH_PREFIX,
+    EVENT_LEDGER_ROOT_PATH_PREFIX,
+    EVENT_RECORD_PATH_PREFIX,
+    EVENT_OBJECT_PATH_PREFIX,
     EventLedgerIndexError,
+    EventLedgerIndexPair,
     _validated_event_record,
     event_id_key,
+    event_sequence_key,
     event_ledger_root_path,
+    event_payload_object_path,
     event_record_path,
 )
 from .facet_assignment_lineage import (
@@ -1794,7 +1801,452 @@ def _load_exact_event_ledger_head(
         or root["event_count"] != count
     ):
         raise CatalogueTrustError("exact EventLedger root descriptor does not match its HEAD")
-    return head, raw
+    return head, raw, root_raw
+
+
+
+
+def _verify_event_ledger_index_append_delta(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    child_event: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> dict[str, Any]:
+    """Prove one bounded path-copy append across the three EventLedger event indexes.
+
+    The payload-chunk index must remain identical for this fast path. New payload
+    chunks still require the complete Historical Index Auditor. The parent
+    bootstrap receipt establishes that every pre-existing node is reachable;
+    this proof verifies that the exact child commit adds only the new nodes
+    reachable from its three updated EventLedger roots.
+    """
+    parent_sha = _require_git_sha(parent_commit_sha, "EventLedger delta parent commit")
+    child_sha = _require_git_sha(child_commit_sha, "EventLedger delta child commit")
+    _validate_catalogue_transition_budgets(
+        port,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        not isinstance(parent_root_bytes, bytes)
+        or not parent_root_bytes
+        or content_digest(parent_root_bytes) == content_digest(child_root_bytes)
+        or not isinstance(child_root_bytes, bytes)
+        or not child_root_bytes
+    ):
+        raise CatalogueTrustError("EventLedger append delta root descriptors are invalid")
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError(
+            "EventLedger append delta requires exact Git tree-delta enumeration"
+        )
+
+    try:
+        old_pair = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            parent_sha,
+            parent_root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        new_pair = EventLedgerIndexPair.from_root_descriptor(
+            port,
+            child_sha,
+            child_root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    except EventLedgerIndexError:
+        raise CatalogueTrustError(
+            "exact EventLedger append delta root descriptors are malformed"
+        ) from None
+
+    if (
+        old_pair.event_count + 1 != new_pair.event_count
+        or new_pair.event_count != child_event.get("sequence")
+        or old_pair.payload_chunk_count != new_pair.payload_chunk_count
+        or old_pair.payload_chunks.root != new_pair.payload_chunks.root
+        or old_pair.ordered.leaf_capacity != new_pair.ordered.leaf_capacity
+        or old_pair.ordered.fanout != new_pair.ordered.fanout
+        or old_pair.event_ids.leaf_capacity != new_pair.event_ids.leaf_capacity
+        or old_pair.event_ids.fanout != new_pair.event_ids.fanout
+        or old_pair.event_digests.leaf_capacity != new_pair.event_digests.leaf_capacity
+        or old_pair.event_digests.fanout != new_pair.event_digout.fanout
+    ):
+        raise CatalogueTrustError(
+            "EventLedger append delta changed index geometry, payload chunks or event count unexpectedly"
+        )
+
+    event_sha = content_digest(canonical_json_bytes(dict(child_event)))
+    event_id_digest = event_id_key(child_event.get("event_id"))
+    sequence_digest = event_sequence_key(child_pair.event_count)
+
+    def parse_child_ref(value: Any) -> NodeRef:
+        try:
+            return PersistentCatalogueIndexReader._parse_ref(
+                value,
+                "EventLedger append child",
+            )
+        except CatalogueIndexError:
+            raise CatalogueTrustError(
+                "EventLedger append child reference is malformed"
+            ) from None
+
+    def prove_tree_append(
+        old_tree: Any,
+        new_tree: Any,
+        *,
+        expected_key: int | str,
+        expected_value: str,
+        max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+    ) -> dict[str, Any]:
+        if (
+            getattr(old_tree, "_read_commit_sha", None) != parent_sha
+            or getattr(new_tree, "_read_commit_sha", None) != child_sha
+            or getattr(old_tree, "_read_port", None) is not port
+            or getattr(new_tree, "_read_port", None) is not port
+            or old_tree.kind != new_tree.kind
+            or old_tree.leaf_capacity != new_tree.leaf_capacity
+            or old_tree.fanout != new_tree.fanout
+            or type(max_node_reads) is not int
+            or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+        ):
+            raise CatalogueTrustError(
+                "EventLedger append tree is not bound to the exact shared commit snapshot"
+            )
+
+        visited: set[tuple[str, str, str]] = set()
+        child_paths: set[str] = set()
+        sibling_refs = 0
+
+        def read_node(tree: Any, ref: NodeRef, *, is_root: bool) -> dict[str, Any]:
+            commit_sha = getattr(tree, "_read_commit_sha", None)
+            node = tree._load(ref, is_root=is_root)
+            identity = (commit_sha, tree.kind, ref.sha256)
+            visited.add(identity)
+            if commit_sha == child_sha:
+                child_paths.add(event_ledger_node_path(ref.sha256))
+            if len(visited) > max_node_reads:
+                raise CatalogueTrustError(
+                    "EventLedger append proof exceeded its B+ node-read ceiling"
+                )
+            return node
+
+        def tree_height(tree: Any) -> int:
+            ref = tree.root
+            depth = 0
+            is_root = True
+            while True:
+                node = read_node(tree, ref, is_root=is_root)
+                if node["leaf"] is True:
+                    return depth
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "EventLedger append tree has an empty internal node"
+                    )
+                ref = parse_child_ref(children[0])
+                depth += 1
+                is_root = False
+                if depth > MAX_INDEX_TREE_HEIGHT:
+                    raise CatalogueTrustError(
+                        "EventLedger append tree exceeds the configured height limit"
+                    )
+
+        def prove_node(
+            old_ref: NodeRef,
+            new_refs: list[NodeRef],
+            *,
+            old_is_root: bool,
+            new_refs_are_root: bool,
+            depth: int,
+        ) -> None:
+            nonlocal sibling_refs
+            if depth > MAX_INDEX_TREE_HEIGHT or not 1 <= len(new_refs) <= 2:
+                raise CatalogueTrustError(
+                    "EventLedger append path-copy replacement is outside its structural bound"
+                )
+            old_node = read_node(old_tree, old_ref, is_root=old_is_root)
+            new_nodes = [
+                read_node(
+                    new_tree,
+                    ref,
+                    is_root=new_refs_are_root and len(new_refs) == 1,
+                )
+                for ref in new_refs
+            ]
+            if type(old_node.get("leaf")) is not bool or any(
+                type(node.get("leaf")) is not bool for node in new_nodes
+            ):
+                raise CatalogueTrustError("EventLedger append node leaf marker is malformed")
+
+            if old_node["leaf"] is True:
+                if any(node["leaf"] is not True for node in new_nodes):
+                    raise CatalogueTrustError(
+                        "EventLedger append leaf was replaced by an internal node"
+                    )
+                old_entries = old_node.get("entries")
+                if type(old_entries) is not list:
+                    raise CatalogueTrustError(
+                        "parent EventLedger append leaf entries are malformed"
+                    )
+                new_entries = [
+                    entry
+                    for node in new_nodes
+                    for entry in node.get("entries", [])
+                ]
+                if old_tree.kind == "ordered":
+                    expected_entries = list(old_entries) + [
+                        [expected_key, expected_value]
+                    ]
+                elif old_tree.kind == "mapping":
+                    expected_entries = sorted(
+                        list(old_entries) + [[expected_key, expected_value]],
+                        key=lambda entry: entry[0],
+                    )
+                else:
+                    raise CatalogueTrustError(
+                        "EventLedger append tree kind is unsupported"
+                    )
+                if new_entries != expected_entries:
+                    raise CatalogueTrustError(
+                        "EventLedger append leaf is not exactly one expected insertion"
+                    )
+                return
+
+            if any(node["leaf"] is not False for node in new_nodes):
+                raise CatalogueTrustError(
+                    "EventLedger append internal node was replaced by a leaf"
+                )
+            old_children = old_node.get("children")
+            if type(old_children) is not list or not old_children:
+                raise CatalogueTrustError(
+                    "parent EventLedger append child list is malformed"
+                )
+            new_children: list[dict[str, Any]] = []
+            for node in new_nodes:
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "child EventLedger append child list is malformed"
+                    )
+                new_children.extend(children)
+
+            replacements: list[tuple[int, int]] = []
+            for index in range(len(old_children)):
+                for replacement_length in (1, 2):
+                    if len(new_children) != len(old_children) - 1 + replacement_length:
+                        continue
+                    if (
+                        new_children[:index] == old_children[:index]
+                        and new_children[index + replacement_length:]
+                        == old_children[index + 1:]
+                    ):
+                        replacements.append((index, replacement_length))
+            if len(replacements) != 1:
+                raise CatalogueTrustError(
+                    "EventLedger append changed an untouched sibling reference or has an ambiguous path"
+                )
+            index, replacement_length = replacements[0]
+            sibling_refs += len(old_children) - 1
+            old_changed = parse_child_ref(old_children[index])
+            new_changed = [
+                parse_child_ref(value)
+                for value in new_children[index:index + replacement_length]
+            ]
+            prove_node(
+                old_changed,
+                new_changed,
+                old_is_root=False,
+                new_refs_are_root=False,
+                depth=depth + 1,
+            )
+
+        old_height = tree_height(old_tree)
+        new_height = tree_height(new_tree)
+        if new_height == old_height:
+            prove_node(
+                old_tree.root,
+                [new_tree.root],
+                old_is_root=True,
+                new_refs_are_root=True,
+                depth=0,
+            )
+        elif new_height == old_height + 1:
+            root_node = read_node(new_tree, new_tree.root, is_root=True)
+            root_children = root_node.get("children")
+            if (
+                root_node.get("leaf") is not False
+                or type(root_children) is not list
+                or len(root_children) != 2
+            ):
+                raise CatalogueTrustError(
+                    "EventLedger append root split must contain exactly two children"
+                )
+            prove_node(
+                old_tree.root,
+                [parse_child_ref(value) for value in root_children],
+                old_is_root=True,
+                new_refs_are_root=False,
+                depth=0,
+            )
+        else:
+            raise CatalogueTrustError(
+                "EventLedger append changed B+ height by more than one"
+            )
+
+        return {
+            "added_node_candidates": sorted(child_paths),
+            "node_reads": len(visited),
+            "unchanged_sibling_refs": sibling_refs,
+            "old_root_sha256": old_tree.root.sha256,
+            "new_root_sha256": new_tree.root.sha256,
+            "old_count": old_tree.root.count,
+            "new_count": new_tree.root.count,
+        }
+
+    expected_trees = (
+        (
+            "ordered",
+            old_pair.ordered,
+            new_pair.ordered,
+            old_pair.event_count,
+            event_sha,
+        ),
+        (
+            "event_ids",
+            old_pair.event_ids,
+            new_pair.event_ids,
+            event_id_digest,
+            event_sha,
+        ),
+        (
+            "event_digests",
+            old_pair.event_digests,
+            new_pair.event_digests,
+            event_sha,
+            sequence_digest,
+        ),
+    )
+    tree_proofs: dict[str, Any] = {}
+    child_node_candidates: set[str] = set()
+    for name, old_tree, new_tree, inserted_key, inserted_value in expected_trees:
+        proof = prove_tree_append(
+            old_tree,
+            new_tree,
+            expected_key=inserted_key,
+            expected_value=inserted_value,
+        )
+        tree_proofs[name] = proof
+        child_node_candidates.update(proof["added_node_candidates"])
+
+    def exact_namespace_delta(prefix: str, expected: set[str]) -> None:
+        try:
+            changed = compare_trees(
+                parent_sha,
+                child_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                max_changed_paths=MAX_CHANGED_NODE_PATHS,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "EventLedger exact namespace delta could not be enumerated"
+            ) from None
+        if (
+            type(changed) is not dict
+            or len(changed) > MAX_CHANGED_NODE_PATHS
+            or any(
+                type(path) is not str
+                or not path.startswith(prefix)
+                or status != "added"
+                for path, status in changed.items()
+            )
+            or set(changed) != expected
+        ):
+            raise CatalogueTrustError(
+                "EventLedger namespace delta contains an unexpected addition, modification or deletion"
+            )
+
+    expected_node_additions: set[str] = set()
+    for node_path in child_node_candidates:
+        child_raw = _read_exact_commit_file(
+            port,
+            child_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        parent_raw = _read_exact_commit_file(
+            port,
+            parent_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if type(child_raw) is not bytes:
+            raise CatalogueTrustError("child EventLedger append node is missing")
+        if parent_raw is None:
+            expected_node_additions.add(node_path)
+        elif parent_raw != child_raw:
+            raise CatalogueTrustError(
+                "content-addressed EventLedger append node changed immutable bytes"
+            )
+    exact_namespace_delta(EVENT_LEDGER_NODE_PATH_PREFIX, expected_node_additions)
+
+    child_root_path = event_ledger_root_path(content_digest(child_root_bytes))
+    exact_namespace_delta(EVENT_LEDGER_ROOT_PATH_PREFIX, {child_root_path})
+    child_event_path = event_record_path(event_sha)
+    exact_namespace_delta(EVENT_RECORD_PATH_PREFIX, {child_event_path})
+
+    payload_object_digest = child_event.get("payload_sha256")
+    try:
+        payload_object_path = event_payload_object_path(payload_object_digest)
+    except Exception:
+        raise CatalogueTrustError(
+            "successor EventLedger payload-object digest is malformed"
+        ) from None
+    payload_object_raw = _read_exact_commit_file(
+        port,
+        child_sha,
+        payload_object_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(payload_object_raw) is not bytes
+        or content_digest(payload_object_raw) != payload_object_digest
+    ):
+        raise CatalogueTrustError(
+            "successor EventLedger payload object is missing or corrupt"
+        )
+    exact_namespace_delta(EVENT_OBJECT_PATH_PREFIX, {payload_object_path})
+    for namespace in ("interactions", "artifacts"):
+        exact_namespace_delta(f"memory/v1/{namespace}/chunks/", set())
+
+    payload = {
+        "child_commit_sha": child_sha,
+        "child_event_sha256": event_sha,
+        "child_event_root_sha256": content_digest(child_root_bytes),
+        "event_index_tree_proofs": tree_proofs,
+        "parent_commit_sha": parent_sha,
+        "parent_event_root_sha256": content_digest(parent_root_bytes),
+        "payload_chunk_root_sha256": new_pair.payload_chunks.root.sha256,
+        "payload_chunk_count": new_pair.payload_chunk_count,
+    }
+    return {
+        "sha256": content_digest(canonical_json_bytes(payload)),
+        "node_reads": sum(item["node_reads"] for item in tree_proofs.values()),
+        "unchanged_sibling_refs": sum(
+            item["unchanged_sibling_refs"] for item in tree_proofs.values()
+        ),
+    }
 
 
 def _load_exact_lineage_head(
@@ -1964,13 +2416,13 @@ def _verify_successor_event_ledger_transition(
     request_budget: Any | None,
 ) -> dict[str, Any]:
     """Bind the child Store commit and both Auditor snapshots to exact index roots."""
-    parent_head, parent_head_raw = _load_exact_event_ledger_head(
+    parent_head, parent_head_raw, parent_event_root_raw = _load_exact_event_ledger_head(
         port,
         parent_commit_sha,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
-    child_head, child_head_raw = _load_exact_event_ledger_head(
+    child_head, child_head_raw, child_event_root_raw = _load_exact_event_ledger_head(
         port,
         child_commit_sha,
         tree_get_budget=tree_get_budget,
@@ -2066,6 +2518,17 @@ def _verify_successor_event_ledger_transition(
     ):
         raise CatalogueTrustError("successor tail event does not match its exact EventLedger and Catalogue heads")
 
+    event_index_delta = _verify_event_ledger_index_append_delta(
+        port,
+        parent_commit_sha,
+        child_commit_sha,
+        parent_event_root_raw,
+        child_event_root_raw,
+        child_event,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+
     (
         parent_lineage,
         parent_lineage_raw,
@@ -2139,6 +2602,7 @@ def _verify_successor_event_ledger_transition(
         ),
         "parent_lineage_root_sha256": parent_lineage_root_sha,
         "tail_event_sha256": child_head["event_sha256"],
+        "event_ledger_index_delta_sha256": event_index_delta["sha256"],
     }
     parent_audit_snapshot = {
         "event_head_sha256": content_digest(parent_head_raw),
