@@ -1438,7 +1438,10 @@ def test_require_expected_search_content_rejects_stale_content_hash_binding(
             expected_content_terms=("Expected semantic content",),
         )
 
-    assert mismatch_layer + " content hash does not match the Sea@pytest.mark.parametrize(
+    assert mismatch_layer + " content hash does not match the SearchVault candidate" in str(error.value)
+
+
+@pytest.mark.parametrize(
     "mismatch_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
@@ -1485,9 +1488,6 @@ def test_require_expected_search_content_rejects_text_tampering_with_stale_diges
         assert "SearchVault result text does not match its content hash" in str(error.value)
     else:
         assert mismatch_layer + " raw text does not match its content hash" in str(error.value)
-
-
-rchVault candidate" in str(error.value)
 
 
 def test_require_expected_search_content_requires_actual_markdown_subheadings(
