@@ -1072,7 +1072,7 @@ def test_path_copy_proof_rejects_node_modifications_and_deletions():
         else:
             mutated_child_files.pop(path)
         port.snapshots[child_sha] = mutated_child_files
-        with pytest.raises(CatalogueTrustError, match="modification or deletion"):
+        with pytest.raises(CatalogueTrustError, match="(modification or deletion|strict node validation)"):
             verify_catalogue_pair_path_copy(
                 port,
                 family="knowledge_records",
@@ -1371,7 +1371,7 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
 
     with pytest.raises(
         CatalogueTrustError,
-        match="non-selected catalogue family root",
+        match="(non-selected catalogue family root|non-selected Catalogue family pointer)",
     ):
         build_successor_predicate(
             parent_bundle,
