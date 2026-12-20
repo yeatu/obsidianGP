@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import io
 import json
 import subprocess
 from types import MappingProxyType, SimpleNamespace
