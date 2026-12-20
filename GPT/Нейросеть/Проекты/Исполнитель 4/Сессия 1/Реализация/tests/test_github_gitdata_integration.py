@@ -2,12 +2,20 @@ import base64
 import hashlib
 import io
 import json
+from types import MappingProxyType
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
+    VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
+)
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
     build_catalogue_indexes,
@@ -258,6 +266,51 @@ def make_port(monkeypatch, fake):
     )
 
 
+def install_synthetic_catalogue_root_attestation(monkeypatch, port):
+    """Stand in for the separately verified signer at the synthetic Store boundary."""
+    def verify(subject, *, request_budget=None):
+        if request_budget is not None:
+            request_budget.consume()
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "attestation_kind": "bootstrap",
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "repository": "yeatu/obsidianGP",
+            "memory_commit_sha": subject.memory_commit_sha,
+            "catalogue_current_sha256": subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+            "audit_profile_sha256": content_digest(b"synthetic exact-root audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic historical audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic exact snapshot"),
+            "completed_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "required_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "historical_index_audit_sha256": content_digest(b"synthetic complete historical audit"),
+            "historical_index_counts": {
+                "root_descriptor_count": 4,
+                "catalogue_root_descriptor_count": 4,
+                "event_ledger_root_descriptor_count": 0,
+                "facet_lineage_root_descriptor_count": 0,
+                "node_file_count": 0,
+                "reachable_node_count": 0,
+                "orphan_node_count": 0,
+                "node_total_bytes": 0,
+                "tree_get_attempts": 0,
+                "api_get_attempts": 0,
+            },
+        })
+        bundle_sha256 = content_digest(b"synthetic verified attestation bundle")
+        return VerifiedCatalogueRootAttestation(
+            subject=subject,
+            predicate=predicate,
+            bundle_sha256=bundle_sha256,
+            bootstrap_bundle_sha256=bundle_sha256,
+            _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+        )
+
+    monkeypatch.setattr(port, "verify_catalogue_root_attestation", verify)
+
+
 def make_tree_diff_port(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -382,8 +435,8 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
     def tree_entry(name, sha):
         return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
 
-    parent_ids = [f"{index:040x}" for index in range(1, len(components) + 3)]
-    child_ids = [f"{index:040x}" for index in range(101, 101 + len(components) + 2)]
+    parent_ids = [f"{index:040x}" for index in range(1, len(components) + 4)]
+    child_ids = [f"{index:040x}" for index in range(101, 101 + len(components) + 3)]
 
     for identifiers in (parent_ids, child_ids):
         for depth, component in enumerate(components):
@@ -475,6 +528,21 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     ]
     assert tree_reads
     assert all(call[2] != "recursive=1" for call in tree_reads)
+
+
+def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    result = port.verify_catalogue_root_attestation(
+        object(),
+        request_budget=budget,
+    )
+
+    assert result is None
+    assert budget.used == 0
+    assert fake.calls == []
 
 
 def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(monkeypatch):
@@ -1745,6 +1813,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         message="Synthetic v2 catalogue and empty legacy event-head fixture",
         branch=MEMORY_BRANCH,
     )
+    install_synthetic_catalogue_root_attestation(monkeypatch, port)
 
     # The complete Store -> catalogue indexes -> four event roots -> chunk
     # references -> commit read-back -> audit path must not build a global
@@ -1981,6 +2050,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
         branch=MEMORY_BRANCH,
     )
+    install_synthetic_catalogue_root_attestation(monkeypatch, port)
 
     monkeypatch.setattr(
         port,
