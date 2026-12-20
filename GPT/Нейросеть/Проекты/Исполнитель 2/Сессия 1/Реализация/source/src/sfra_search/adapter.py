@@ -22,8 +22,14 @@ def calculate_content_hash(raw_text: str) -> str:
 def validate_source_path(value: Any) -> str:
     if not isinstance(value, str) or not value:
         raise ImportValidationError("source_path must be a non-empty string")
+    if value != value.strip():
+        raise ImportValidationError("source_path must not have leading or trailing whitespace")
+    if value[:2].endswith(":"):
+        raise ImportValidationError("source_path must not use a drive-letter prefix")
     if "\\" in value:
         raise ImportValidationError("source_path must use POSIX '/' separators")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ImportValidationError("source_path must not contain control characters")
     path = PurePosixPath(value)
     if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts) or path.as_posix() != value:
         raise ImportValidationError("source_path must be a normalized relative POSIX path without '.' or '..'")
