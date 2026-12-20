@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import subprocess
 from types import SimpleNamespace
 
 from sfra_memory.catalogue_trust import CataloguePathCopyProof
@@ -23,6 +24,10 @@ from sfra_memory.catalogue_index import (
     catalogue_index_node_path,
 )
 from sfra_memory.catalogue_trust import (
+    ATTESTATION_VERIFY_TIMEOUT_SECONDS,
+    MAX_ATTESTATION_BYTES,
+    MAX_VERIFICATION_OUTPUT_CHARS,
+    MAX_VERIFICATION_RESULTS,
     CATALOGUE_FAMILIES,
     PREDICATE_TYPE,
     CatalogueTrustError,
