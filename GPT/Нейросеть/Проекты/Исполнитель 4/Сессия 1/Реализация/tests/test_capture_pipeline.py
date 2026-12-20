@@ -241,10 +241,10 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     original_reader = capture_pipeline._read_regular_file
     payload_read_limits = []
 
-    def recording_reader(path, root, *, max_bytes):
+    def recording_reader(path, root, *, max_bytes, **kwargs):
         if path.suffix == ".bin":
             payload_read_limits.append(max_bytes)
-        return original_reader(path, root, max_bytes=max_bytes)
+        return original_reader(path, root, max_bytes=max_bytes, **kwargs)
 
     monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
     with pytest.raises(CaptureError, match="aggregate payload byte limit"):
