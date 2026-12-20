@@ -2147,3 +2147,16 @@ def test_markdown_heading_and_bullet_scanners_accept_actual_markdown_line_ending
     assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
         "- actual task bullet",
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["x" * 4096, "é" * 2048],
+)
+def test_structured_filter_projection_accepts_exact_4096_path_limits(path: str) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    assert verify(
+        "exact-path-limit",
+        [{"source_path": path, "raw_text": "- [ ] task"}],
+        literal_line_markers=("- [ ] ",),
+    ) == 1
