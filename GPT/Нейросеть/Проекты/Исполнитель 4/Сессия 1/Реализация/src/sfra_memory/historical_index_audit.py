@@ -34,7 +34,9 @@ from .event_ledger import (
     EVENT_LEDGER_ROOT_PATH_PREFIX,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    event_id_key,
     event_ledger_root_path,
+    event_sequence_key,
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -48,6 +50,7 @@ from .facet_assignment_lineage import (
 from .github_gitdata import (
     MAX_BLOB_BYTES,
     MAX_PENDING_TREE_NODES,
+    MEMORY_BRANCH,
     MEMORY_ROOT,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
@@ -65,6 +68,8 @@ MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS = 4_096
 MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 # Leave headroom below GitHub's 900 REST secondary-limit points per minute.
 DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS = 800
+# Bound every retained B+ root traversal independently of the inventory frontier.
+MAX_HISTORICAL_INDEX_TREE_HEIGHT = 64
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -119,7 +124,13 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
             raise ValueError("non-canonical object")
         return value
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ):
         raise HistoricalIndexAuditError(
             f"{label} is not a canonical UTF-8 JSON object"
         ) from None
@@ -336,22 +347,49 @@ def _walk_tree(
     max_pending_nodes: int,
     max_reachable_nodes: int,
 ) -> int:
-    """Validate every node under one retained root and record disk-backed reachability."""
-    pending: list[tuple[NodeRef, bool, bool]] = [(tree.root, True, False)]
+    """Validate every node under one retained root and record disk-backed reachability.
+
+    The optional v3 relative height travels alongside NodeRef rather than being
+    read from the reference object. This keeps the auditor compatible with the
+    v2 four-field NodeRef while preserving the parent-authenticated height
+    expectation when v3 nodes are available.
+    """
+    pending: list[
+        tuple[
+            NodeRef,
+            bool,
+            bool,
+            int,
+            tuple[tuple[str, int | None], ...] | None,
+            int | None,
+        ]
+    ] = [(
+        tree.root,
+        True,
+        False,
+        0,
+        None,
+        getattr(tree.root, "height", None),
+    )]
     tree.nodes.clear()
     tree.refs.clear()
     newly_reachable = 0
+    expected_leaf_depth: int | None = None
 
     while pending:
         if len(pending) > max_pending_nodes:
             raise HistoricalIndexAuditError(
                 "historical B+ traversal exceeded its pending-node frontier bound"
             )
-        ref, is_root, exiting = pending.pop()
+        ref, is_root, exiting, depth, children, expected_height = pending.pop()
+        if depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
+            raise HistoricalIndexAuditError(
+                "historical B+ traversal exceeded its configured tree-height limit"
+            )
         descriptor = canonical_json_bytes(ref.as_json())
         row = connection.execute(
             """
-            SELECT descriptor, state
+            SELECT descriptor, state, subtree_height, node_is_leaf, node_arity
             FROM reachable_nodes
             WHERE namespace = ? AND kind = ? AND digest = ?
             """,
@@ -359,14 +397,65 @@ def _walk_tree(
         ).fetchone()
 
         if exiting:
-            if row is None:
+            if row is None or row[1] != 1 or not children:
                 raise HistoricalIndexAuditError("historical B+ traversal lost an active node")
+            child_heights: list[int] = []
+            for child_sha, child_expected_height in children:
+                child_row = connection.execute(
+                    """
+                    SELECT state, subtree_height
+                    FROM reachable_nodes
+                    WHERE namespace = ? AND kind = ? AND digest = ?
+                    """,
+                    (
+                        namespace,
+                        tree.kind,
+                        child_sha,
+                    ),
+                ).fetchone()
+                if (
+                    child_row is None
+                    or child_row[0] != 2
+                    or type(child_row[1]) is not int
+                ):
+                    raise HistoricalIndexAuditError(
+                        "historical B+ traversal lost a completed child node"
+                    )
+                if (
+                    child_expected_height is not None
+                    and child_expected_height != child_row[1]
+                ):
+                    raise HistoricalIndexAuditError(
+                        "historical B+ child authenticated height disagrees with its immutable node"
+                    )
+                child_heights.append(child_row[1])
+            if any(height != child_heights[0] for height in child_heights[1:]):
+                raise HistoricalIndexAuditError(
+                    "historical B+ tree leaves are not at a uniform depth"
+                )
+            subtree_height = child_heights[0] + 1
+            if expected_height is not None and expected_height != subtree_height:
+                raise HistoricalIndexAuditError(
+                    "historical B+ node authenticated height disagrees with its audited subtree"
+                )
+            absolute_leaf_depth = depth + subtree_height
+            if absolute_leaf_depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
+                raise HistoricalIndexAuditError(
+                    "historical B+ traversal exceeded its configured tree-height limit"
+                )
+            if expected_leaf_depth is None:
+                expected_leaf_depth = absolute_leaf_depth
+            elif absolute_leaf_depth != expected_leaf_depth:
+                raise HistoricalIndexAuditError(
+                    "historical B+ tree leaves are not at a uniform depth"
+                )
             connection.execute(
                 """
-                UPDATE reachable_nodes SET state = 2
+                UPDATE reachable_nodes
+                SET state = 2, subtree_height = ?
                 WHERE namespace = ? AND kind = ? AND digest = ?
                 """,
-                (namespace, tree.kind, ref.sha256),
+                (subtree_height, namespace, tree.kind, ref.sha256),
             )
             tree.nodes.clear()
             tree.refs.clear()
@@ -379,21 +468,89 @@ def _walk_tree(
                 )
             if row[1] == 1:
                 raise HistoricalIndexAuditError("historical B+ index contains a cycle")
+            if type(row[2]) is not int:
+                raise HistoricalIndexAuditError(
+                    "historical B+ traversal found a node without completed height metadata"
+                )
+            if expected_height is not None and expected_height != row[2]:
+                raise HistoricalIndexAuditError(
+                    "historical B+ node descriptor height disagrees with its audited immutable node"
+                )
+            # A node first visited as a retained root may legally have only
+            # two children. If the same immutable node is later reused below
+            # another root, validate its intrinsic child arity in that
+            # non-root context before accepting the SQLite dedup hit.
+            if row[3] == 1:
+                if row[4] > tree.leaf_capacity:
+                    raise HistoricalIndexAuditError(
+                        "historical B+ leaf exceeds its retained-root capacity"
+                    )
+            elif row[3] == 0:
+                minimum_children = 2 if is_root else (tree.fanout + 1) // 2
+                if not minimum_children <= row[4] <= tree.fanout:
+                    raise HistoricalIndexAuditError(
+                        "historical B+ internal node occupancy is invalid in retained-root context"
+                    )
+            else:
+                raise HistoricalIndexAuditError(
+                    "historical B+ node occupancy metadata is malformed"
+                )
+            absolute_leaf_depth = depth + row[2]
+            if absolute_leaf_depth > MAX_HISTORICAL_INDEX_TREE_HEIGHT:
+                raise HistoricalIndexAuditError(
+                    "historical B+ traversal exceeded its configured tree-height limit"
+                )
+            if expected_leaf_depth is None:
+                expected_leaf_depth = absolute_leaf_depth
+            elif absolute_leaf_depth != expected_leaf_depth:
+                raise HistoricalIndexAuditError(
+                    "historical B+ tree leaves are not at a uniform depth"
+                )
             continue
 
         try:
-            node = tree._load(ref)
+            # Preserve the retained-root position. At fanout > 3 a valid root
+            # may have two children, while a non-root internal node needs the
+            # configured minimum occupancy.
+            node = tree._load(ref, is_root=is_root)
         except CatalogueIndexError as exc:
             raise HistoricalIndexAuditError(
                 f"historical B+ node failed structural or digest validation: {exc}"
             ) from None
 
+        node_height = node.get("height")
+        if expected_height is not None and node_height != expected_height:
+            raise HistoricalIndexAuditError(
+                "historical B+ child authenticated height disagrees with its immutable node"
+            )
+        effective_height = (
+            node_height
+            if type(node_height) is int
+            else expected_height
+        )
+
+        node_is_leaf = 1 if node["leaf"] is True else 0
+        node_arity = (
+            len(node["entries"])
+            if node["leaf"] is True
+            else len(node["children"])
+        )
         connection.execute(
             """
-            INSERT INTO reachable_nodes(namespace, kind, digest, descriptor, state)
-            VALUES (?, ?, ?, ?, 1)
+            INSERT INTO reachable_nodes(
+                namespace, kind, digest, descriptor, state,
+                subtree_height, node_is_leaf, node_arity
+            )
+            VALUES (?, ?, ?, ?, 1, NULL, ?, ?)
             """,
-            (namespace, tree.kind, ref.sha256, descriptor),
+            (
+                namespace,
+                tree.kind,
+                ref.sha256,
+                descriptor,
+                node_is_leaf,
+                node_arity,
+            ),
         )
         newly_reachable += 1
         if newly_reachable > max_reachable_nodes:
@@ -402,17 +559,49 @@ def _walk_tree(
             )
 
         if node["leaf"] is False:
-            children = [
-                NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+            child_descriptors = tuple(
+                (item["sha256"], item.get("height"))
                 for item in node["children"]
-            ]
-            pending.append((ref, is_root, True))
-            for child in reversed(children):
-                pending.append((child, False, False))
+            )
+            pending.append((
+                ref,
+                is_root,
+                True,
+                depth,
+                child_descriptors,
+                effective_height,
+            ))
+            for item in reversed(node["children"]):
+                child = NodeRef(
+                    item["sha256"],
+                    item["min"],
+                    item["max"],
+                    item["count"],
+                    item.get("height"),
+                )
+                pending.append((
+                    child,
+                    False,
+                    False,
+                    depth + 1,
+                    None,
+                    item.get("height"),
+                ))
         else:
+            if effective_height is not None and effective_height != 0:
+                raise HistoricalIndexAuditError(
+                    "historical B+ leaf authenticated height must be zero"
+                )
+            if expected_leaf_depth is None:
+                expected_leaf_depth = depth
+            elif depth != expected_leaf_depth:
+                raise HistoricalIndexAuditError(
+                    "historical B+ tree leaves are not at a uniform depth"
+                )
             connection.execute(
                 """
-                UPDATE reachable_nodes SET state = 2
+                UPDATE reachable_nodes
+                SET state = 2, subtree_height = 0
                 WHERE namespace = ? AND kind = ? AND digest = ?
                 """,
                 (namespace, tree.kind, ref.sha256),
@@ -421,7 +610,6 @@ def _walk_tree(
         tree.refs.clear()
 
     return newly_reachable
-
 
 def _catalogue_trees(
     port: _SQLiteNodePort,
@@ -606,52 +794,69 @@ def _verify_current_root_anchors(
         request_budget=request_budget,
         network_backed=network_backed,
     )
+    catalogue: dict[str, Any] | None = None
     if catalogue_raw is not None:
         catalogue = _strict_json_object(catalogue_raw, "current candidate catalogue")
-        if catalogue.get("format") == "sfra.memory.catalogue.v2":
-            indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+        if (
+            type(catalogue.get("format")) is not str
+            or catalogue.get("format") != "sfra.memory.catalogue.v2"
+            or type(catalogue.get("schema_version")) is not int
+            or catalogue.get("schema_version") != 2
+            or type(catalogue.get("generation")) is not int
+            or catalogue.get("generation") < 0
+            or catalogue.get("branch") != MEMORY_BRANCH
+            or catalogue.get("root") != "memory/v1"
+        ):
+            raise HistoricalIndexAuditError(
+                "current candidate catalogue format, version or identity is unsupported or malformed"
+            )
+        indexes = catalogue.get("catalogue_indexes")
+        if not isinstance(indexes, Mapping) or set(indexes) != set(CATALOGUE_FAMILIES):
+            raise HistoricalIndexAuditError(
+                "current candidate catalogue does not reference all four family roots"
+            )
+        for family in CATALOGUE_FAMILIES:
+            pointer = indexes.get(family)
+            if not isinstance(pointer, Mapping) or set(pointer) != {
+                "count",
+                "path",
+                "sha256",
+            }:
                 raise HistoricalIndexAuditError(
-                    "current candidate catalogue does not reference all four family roots"
+                    f"current catalogue pointer for {family} is malformed"
                 )
-            for family in CATALOGUE_FAMILIES:
-                pointer = indexes.get(family)
-                if not isinstance(pointer, Mapping):
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} is malformed"
-                    )
-                digest = pointer.get("sha256")
-                path = pointer.get("path")
-                count = pointer.get("count")
-                if (
-                    not isinstance(digest, str)
-                    or not SHA256_REF_RE.fullmatch(digest)
-                    or type(count) is not int
-                    or count < 0
-                ):
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} has an invalid root digest"
-                    )
-                expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
-                if path != expected_prefix + digest.split(":", 1)[1] + ".json":
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue pointer for {family} has a non-canonical root path"
-                    )
-                found = connection.execute(
-                    """
-                    SELECT item_count FROM root_files
-                    WHERE category = ? AND digest = ? AND path = ?
-                    """,
-                    (f"catalogue:{family}", digest, path),
-                ).fetchone()
-                if found is None:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root is absent from the retained root inventory"
-                    )
-                if found[0] != count:
-                    raise HistoricalIndexAuditError(
-                        f"current catalogue {family} root count disagrees with its immutable descriptor"
-                    )
+            digest = pointer.get("sha256")
+            path = pointer.get("path")
+            count = pointer.get("count")
+            if (
+                not isinstance(digest, str)
+                or not SHA256_REF_RE.fullmatch(digest)
+                or type(count) is not int
+                or count < 0
+            ):
+                raise HistoricalIndexAuditError(
+                    f"current catalogue pointer for {family} has an invalid root digest"
+                )
+            expected_prefix = f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+            if path != expected_prefix + digest.split(":", 1)[1] + ".json":
+                raise HistoricalIndexAuditError(
+                    f"current catalogue pointer for {family} has a non-canonical root path"
+                )
+            found = connection.execute(
+                """
+                SELECT item_count FROM root_files
+                WHERE category = ? AND digest = ? AND path = ?
+                """,
+                (f"catalogue:{family}", digest, path),
+            ).fetchone()
+            if found is None:
+                raise HistoricalIndexAuditError(
+                    f"current catalogue {family} root is absent from the retained root inventory"
+                )
+            if found[0] != count:
+                raise HistoricalIndexAuditError(
+                    f"current catalogue {family} root count disagrees with its immutable descriptor"
+                )
 
     event_head_raw = _read_exact(
         port,
@@ -667,8 +872,20 @@ def _verify_current_root_anchors(
         event_head = _strict_json_object(event_head_raw, "current EventLedger HEAD")
         root_sha = event_head.get("root_sha256")
         root_path = event_head.get("root_path")
+        required_event_head_fields = {
+            "event_count",
+            "event_id_key",
+            "event_sha256",
+            "format",
+            "previous_event_sha256",
+            "root_path",
+            "root_sha256",
+            "schema_version",
+            "sequence",
+        }
         if (
-            event_head.get("format") != "sfra.memory.event-ledger-head.v2"
+            set(event_head) != required_event_head_fields
+            or event_head.get("format") != "sfra.memory.event-ledger-head.v2"
             or type(event_head.get("schema_version")) is not int
             or event_head.get("schema_version") != 2
             or type(event_head.get("event_count")) is not int
@@ -680,6 +897,44 @@ def _verify_current_root_anchors(
             or root_path != event_ledger_root_path(root_sha)
         ):
             raise HistoricalIndexAuditError("current EventLedger HEAD root identity is malformed")
+        if event_head["event_count"] == 0:
+            if any(
+                event_head.get(field) is not None
+                for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+            ):
+                raise HistoricalIndexAuditError(
+                    "empty current EventLedger HEAD has non-empty tail metadata"
+                )
+        else:
+            previous_event_sha256 = event_head.get("previous_event_sha256")
+            if event_head["event_count"] == 1 and previous_event_sha256 is not None:
+                raise HistoricalIndexAuditError(
+                    "first current EventLedger event must have a null previous-event digest"
+                )
+            if event_head["event_count"] > 1 and previous_event_sha256 is None:
+                raise HistoricalIndexAuditError(
+                    "non-first current EventLedger event must have a previous-event digest"
+                )
+            if (
+                not isinstance(event_head.get("event_id_key"), str)
+                or not SHA256_REF_RE.fullmatch(event_head["event_id_key"])
+                or not isinstance(event_head.get("event_sha256"), str)
+                or not SHA256_REF_RE.fullmatch(event_head["event_sha256"])
+                or (
+                    previous_event_sha256 is not None
+                    and (
+                        not isinstance(previous_event_sha256, str)
+                        or not SHA256_REF_RE.fullmatch(previous_event_sha256)
+                    )
+                )
+                or (
+                    previous_event_sha256 is not None
+                    and previous_event_sha256 == event_head["event_sha256"]
+                )
+            ):
+                raise HistoricalIndexAuditError(
+                    "non-empty current EventLedger HEAD has invalid tail metadata"
+                )
         found = connection.execute(
             """
             SELECT item_count FROM root_files
@@ -695,6 +950,94 @@ def _verify_current_root_anchors(
             raise HistoricalIndexAuditError(
                 "current EventLedger event_count disagrees with its immutable root descriptor"
             )
+
+        if event_head["event_count"] > 0:
+            event_root_raw = _read_exact(
+                port,
+                commit_sha,
+                root_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=network_backed,
+            )
+            if (
+                event_root_raw is None
+                or content_digest(event_root_raw) != root_sha
+            ):
+                raise HistoricalIndexAuditError(
+                    "current EventLedger root descriptor cannot be read back by its exact digest"
+                )
+            node_port = _SQLiteNodePort(
+                connection,
+                commit_sha,
+                "event_ledger",
+                EVENT_NODE_PREFIXES,
+            )
+            try:
+                event_trees, indexed_event_count = _event_ledger_trees(
+                    node_port,
+                    commit_sha,
+                    event_root_raw,
+                )
+                ordered_tree, event_id_tree, event_digest_tree, _payload_chunk_tree = event_trees
+                tail_sequence = event_head["event_count"]
+                tail_digest = event_head["event_sha256"]
+                sequence_reference = event_sequence_key(tail_sequence)
+                if (
+                    indexed_event_count != tail_sequence
+                    or ordered_tree.get(tail_sequence - 1) != tail_digest
+                    or event_id_tree.get(event_head["event_id_key"]) != tail_digest
+                    or event_digest_tree.get(tail_digest) != sequence_reference
+                    or (
+                        tail_sequence > 1
+                        and ordered_tree.get(tail_sequence - 2) != previous_event_sha256
+                    )
+                ):
+                    raise HistoricalIndexAuditError(
+                        "current EventLedger HEAD tail does not match its immutable index roots"
+                    )
+            except HistoricalIndexAuditError:
+                raise
+            except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError):
+                raise HistoricalIndexAuditError(
+                    "current EventLedger HEAD cannot be reconciled with its immutable index roots"
+                ) from None
+
+    if catalogue is not None:
+        catalogue_event_head = catalogue.get("event_head")
+        event_count = 0 if event_head is None else event_head["event_count"]
+        if catalogue["generation"] != event_count:
+            raise HistoricalIndexAuditError(
+                "current catalogue generation disagrees with the current EventLedger event_count"
+            )
+        if event_count == 0:
+            if catalogue_event_head is not None:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head must be null for an empty EventLedger"
+                )
+        else:
+            if (
+                not isinstance(catalogue_event_head, Mapping)
+                or set(catalogue_event_head) != {"sequence", "event_id", "event_sha256"}
+                or type(catalogue_event_head.get("sequence")) is not int
+                or catalogue_event_head.get("sequence") != event_count
+                or not isinstance(catalogue_event_head.get("event_id"), str)
+                or not isinstance(catalogue_event_head.get("event_sha256"), str)
+                or catalogue_event_head.get("event_sha256") != event_head["event_sha256"]
+            ):
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head does not match the current EventLedger HEAD"
+                )
+            try:
+                expected_event_id_key = event_id_key(catalogue_event_head["event_id"])
+            except EventLedgerIndexError:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head event_id is invalid"
+                ) from None
+            if expected_event_id_key != event_head["event_id_key"]:
+                raise HistoricalIndexAuditError(
+                    "current catalogue event_head does not match the current EventLedger HEAD"
+                )
 
     lineage_head_raw = _read_exact(
         port,
@@ -881,6 +1224,9 @@ def audit_historical_index_nodes(
                         digest TEXT NOT NULL,
                         descriptor BLOB NOT NULL,
                         state INTEGER NOT NULL,
+                        subtree_height INTEGER,
+                        node_is_leaf INTEGER NOT NULL,
+                        node_arity INTEGER NOT NULL,
                         PRIMARY KEY(namespace, kind, digest)
                     ) WITHOUT ROWID
                     """
