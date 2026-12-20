@@ -81,6 +81,7 @@ MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SHA256_RE = _SHA256_REF_RE
 TRUST_REQUIRED_AUDIT_PHASES = (
     "events",
     "index_reconciliation",
@@ -2235,7 +2236,7 @@ def build_successor_predicate(
         or type(subject) is not ExactCatalogueSubject
     ):
         raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
-    parent_predicate = dict(parent_attestation.predicate)
+    parent_predicate = _thaw_verified_json_value(parent_attestation.predicate)
     parent_roots = dict(parent_attestation.subject.family_root_sha256)
     child_roots = dict(subject.family_root_sha256)
     for field, expected_value in parent_snapshot_binding.items():
@@ -2426,7 +2427,7 @@ def verify_successor_attestation(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
-    if dict(verified.predicate) != expected:
+    if _thaw_verified_json_value(verified.predicate) != expected:
         raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
     return VerifiedCatalogueRootAttestation(
         subject=verified.subject,
