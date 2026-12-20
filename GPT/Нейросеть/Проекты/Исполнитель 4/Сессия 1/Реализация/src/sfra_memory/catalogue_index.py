@@ -68,6 +68,16 @@ def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
+def _normalize_commit_sha(value: object) -> str:
+    """Detach a public commit SHA from caller-controlled str subclass hooks."""
+    if not isinstance(value, str) or str.__len__(value) != 40:
+        raise CatalogueIndexError("memory commit SHA is invalid")
+    normalized = str.__str__(value)
+    if type(normalized) is not str or GIT_SHA_RE.fullmatch(normalized) is None:
+        raise CatalogueIndexError("memory commit SHA is invalid")
+    return normalized
+
+
 def _validate_ref(value: str) -> str:
     if not isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
@@ -647,8 +657,7 @@ class PersistentBPlusTree:
         request_budget: Any | None = None,
     ) -> "PersistentBPlusTree":
         """Create a lazy mutation view over one immutable exact-commit root."""
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise CatalogueIndexError("memory commit SHA is invalid")
+        commit_sha = _normalize_commit_sha(commit_sha)
         tree = cls.__new__(cls)
         if kind not in {"ordered", "membership", "mapping"}:
             raise CatalogueIndexError("index kind is invalid")
@@ -1592,8 +1601,7 @@ class PersistentCatalogueIndexReader:
     """
 
     def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise CatalogueIndexError("memory commit SHA is invalid")
+        commit_sha = _normalize_commit_sha(commit_sha)
         if not isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
         root_size = bytes.__len__(root_bytes)
