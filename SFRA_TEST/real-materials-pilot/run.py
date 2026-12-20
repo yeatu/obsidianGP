@@ -901,6 +901,35 @@ def require_target_in_search_pack(
     return b1_matches[0], w1_matches[0]
 
 
+def _markdown_lines_outside_fenced_blocks(raw_text):
+    """Return Markdown lines while excluding fenced code examples."""
+    visible_lines = []
+    fence_char = None
+    fence_length = 0
+    for line in raw_text.splitlines():
+        if fence_char is not None:
+            closing = re.match(r"^ {0,3}([\x60~]+)[ \\t]*$", line)
+            if (
+                closing is not None
+                and closing.group(1)[0] == fence_char
+                and len(closing.group(1)) >= fence_length
+            ):
+                fence_char = None
+                fence_length = 0
+            continue
+
+        opening = re.match(r"^ {0,3}([\x60~]{3,})(.*)$", line)
+        if opening is not None:
+            marker = opening.group(1)
+            info = opening.group(2)
+            if marker[0] != "\x60" or "\x60" not in info:
+                fence_char = marker[0]
+                fence_length = len(marker)
+                continue
+        visible_lines.append(line)
+    return visible_lines
+
+
 def require_expected_search_content(
     case_label,
     candidate,
@@ -949,8 +978,14 @@ def require_expected_search_content(
         if not isinstance(raw_text, str):
             raise PilotFailure(case_label + ": " + label + " omitted exact source text")
 
+    def bullet_inventory(raw_text):
+        return tuple(
+            line for line in _markdown_lines_outside_fenced_blocks(raw_text)
+            if line.startswith("- ")
+        )
+
     def bullet_count(raw_text):
-        return sum(1 for line in raw_text.splitlines() if line.startswith("- "))
+        return len(bullet_inventory(raw_text))
 
     if expected_bullet_count is not None:
         for label, raw_text in (
@@ -971,9 +1006,7 @@ def require_expected_search_content(
             ("B1 Context Pack", b1_text),
             ("W1 search projection", w1_text),
         ):
-            actual_bullets = tuple(
-                line for line in raw_text.splitlines() if line.startswith("- ")
-            )
+            actual_bullets = bullet_inventory(raw_text)
             if actual_bullets != required_bullets:
                 raise PilotFailure(
                     case_label + ": " + label
@@ -983,7 +1016,7 @@ def require_expected_search_content(
     def markdown_heading_texts(raw_text):
         """Return exact ATX Markdown heading titles, excluding prose mentions."""
         headings = set()
-        for line in raw_text.splitlines():
+        for line in _markdown_lines_outside_fenced_blocks(raw_text):
             stripped = line.lstrip(" ")
             if len(line) - len(stripped) > 3:
                 continue
