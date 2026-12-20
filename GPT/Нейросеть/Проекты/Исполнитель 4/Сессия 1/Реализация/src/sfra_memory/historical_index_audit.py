@@ -124,7 +124,13 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
             raise ValueError("non-canonical object")
         return value
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ):
         raise HistoricalIndexAuditError(
             f"{label} is not a canonical UTF-8 JSON object"
         ) from None

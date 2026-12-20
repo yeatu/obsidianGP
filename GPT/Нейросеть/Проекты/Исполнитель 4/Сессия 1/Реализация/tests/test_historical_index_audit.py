@@ -1450,3 +1450,12 @@ def test_historical_tree_walk_accepts_legacy_v2_fanout_two_unary_internal_nodes(
     # that valid shape while recomputing actual depth without height claims.
     _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
 
+
+def test_strict_json_object_normalizes_excessive_json_nesting() -> None:
+    raw = b'{"nested":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}"
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="strict JSON is not a canonical UTF-8 JSON object",
+    ):
+        historical_index_audit._strict_json_object(raw, "strict JSON")
