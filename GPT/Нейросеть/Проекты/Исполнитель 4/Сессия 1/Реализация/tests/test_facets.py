@@ -3719,7 +3719,7 @@ def test_query_taxonomy_guards_nested_builtin_list_before_later_custom_mapping_c
     raw_taxonomy["facets"][0] = MutatingFacet()
     with pytest.raises(
         ValueError,
-        match="taxonomy array changed during query snapshot",
+        match="taxonomy changed during continuity snapshot",
     ):
         filter_candidates_by_facets(
             [],
