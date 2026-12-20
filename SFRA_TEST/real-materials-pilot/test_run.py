@@ -1309,8 +1309,15 @@ def test_require_expected_search_content_rejects_sibling_node_projection() -> No
     heading = "7. Что установлено и что ещё требует решения"
     candidate = SimpleNamespace(node_id="selected",source_path="Хогвартс/Состояние учеников.md",content_hash="sha256:selected",heading_path=(heading,),raw_text="Приобретённые привычки и практические навыки.")
     sibling = {"node_id":"sibling","source_path":candidate.source_path,"content_hash":"sha256:sibling","heading_path":[heading],"raw_text":"Приобретённые привычки и практические навыки."}
+    selected = {
+        "node_id": candidate.node_id,
+        "source_path": candidate.source_path,
+        "content_hash": candidate.content_hash,
+        "heading_path": [heading],
+        "raw_text": candidate.raw_text,
+    }
     with pytest.raises(PilotFailure,match="W1 omitted the selected content node"):
-        require("sibling",candidate,[sibling],[sibling],expected_content_terms=("привычки",))
+        require("sibling",candidate,[selected],[sibling],expected_content_terms=("привычки",))
 
 
 def test_require_expected_search_content_checks_student_memory_intervention_terms() -> None:
