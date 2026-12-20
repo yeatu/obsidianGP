@@ -671,6 +671,53 @@ def test_e1_snapshot_rejects_duplicate_manifest_keys_before_verifier(tmp_path) -
     assert verifier_calls == []
 
 
+def test_e1_snapshot_bounds_the_trusted_verifier_result_before_comparison(tmp_path):
+    import sfra_memory.capture as capture_module
+
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"synthetic-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_path = state / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_calls = []
+
+    def oversized_verifier(verifier_root):
+        verifier_calls.append(verifier_root)
+        verified = json.loads(
+            (verifier_root / "state" / "manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        verified["extra"] = "x" * (capture_module.MAX_REQUEST_BYTES + 1)
+        return verified
+
+    with pytest.raises(
+        CaptureError,
+        match="trusted E1 state verifier rejected the pinned snapshot",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-verifier-result",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=oversized_verifier,
+        )
+
+    assert len(verifier_calls) == 1
+
+
 def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
     import sfra_memory.capture as capture_module
 
