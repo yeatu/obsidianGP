@@ -703,8 +703,9 @@ def require_target_in_search_pack(
     context_pack_items,
     projected_items,
     projection_content_status,
+    target_content_hash=None,
 ):
-    """Require the exact selected Node ID in B1 and W1, not just its file."""
+    """Require the exact selected node identity and content digest in B1 and W1."""
     b1_matches = _items_for_node(context_pack_items, target_node_id)
     w1_matches = _items_for_node(projected_items, target_node_id)
     if len(b1_matches) != 1:
@@ -719,6 +720,13 @@ def require_target_in_search_pack(
         if _projection_item_value(item, "source_path") != target_path:
             raise PilotFailure(
                 case_label + ": selected Node ID has a mismatched source path in " + label
+            )
+        if (
+            target_content_hash is not None
+            and _projection_item_value(item, "content_hash") != target_content_hash
+        ):
+            raise PilotFailure(
+                case_label + ": selected Node ID has a mismatched content hash in " + label
             )
     if projection_content_status != "included":
         raise PilotFailure(
@@ -778,6 +786,17 @@ def require_expected_search_content(
     w1_matches = _items_for_node(projected_items, node_id)
     if len(b1_matches) != 1 or len(w1_matches) != 1:
         raise PilotFailure(case_label + ": exact selected Node ID is missing from B1 or W1")
+
+    candidate_content_hash = getattr(candidate, "content_hash", None)
+    if candidate_content_hash is not None:
+        for label, item in (
+            ("B1 Context Pack", b1_matches[0]),
+            ("W1 search projection", w1_matches[0]),
+        ):
+            if _projection_item_value(item, "content_hash") != candidate_content_hash:
+                raise PilotFailure(
+                    case_label + ": " + label + " content hash does not match the SearchVault candidate"
+                )
 
     candidate_heading = tuple(getattr(candidate, "heading_path", ()) or ())
     b1_heading = tuple(_projection_item_value(b1_matches[0], "heading_path") or ())
@@ -1278,6 +1297,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             included,
             search_projection.get("items", []),
             search_projection.get("content_status"),
+            target_content_hash=candidate.content_hash,
         )
         expected_content = require_expected_search_content(
             spec["label"],
