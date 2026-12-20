@@ -2619,3 +2619,20 @@ def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bou
             "memory/v1/../../outside/",
         )
     assert len(tree_reads) == prior_reads
+
+
+
+
+def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    result = port.verify_catalogue_root_attestation(
+        object(),
+        request_budget=budget,
+    )
+
+    assert result is None
+    assert budget.used == 0
+    assert fake.calls == []
