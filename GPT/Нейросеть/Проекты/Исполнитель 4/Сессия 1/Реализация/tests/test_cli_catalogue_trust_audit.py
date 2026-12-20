@@ -198,6 +198,7 @@ def test_audit_catalogue_successor_cli_writes_read_only_exact_child_evidence(
     class FakeVerifier:
         def __init__(self, *, token):
             calls["verifier_token"] = token
+            calls["verifier"] = self
 
     def build(port, parent_commit_sha, child_commit_sha, **kwargs):
         calls["build"] = (port, parent_commit_sha, child_commit_sha, kwargs)
@@ -252,7 +253,7 @@ def test_audit_catalogue_successor_cli_writes_read_only_exact_child_evidence(
         "family": "knowledge_records",
         "inserted_digest": "sha256:" + "3" * 64,
         "policy": policy,
-        "verifier": calls["build"][3]["verifier"],
+        "verifier": calls["verifier"],
         "parent_bundle": None,
         "repository": "yeatu/obsidianGP",
         "max_event_api_gets": 3200,
