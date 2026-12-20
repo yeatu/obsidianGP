@@ -45,6 +45,42 @@ def test_pipeline_timestamp_rejects_str_subclasses_before_custom_hooks() -> None
         capture_pipeline._created_at(HostileTimestamp("2026-12-20T12:00:00Z"))
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("query", None, "query must be non-empty"),
+        ("source_commit_sha", None, "source_commit_sha must be a 40-character Git SHA"),
+        ("request_prefix", None, "request_prefix is invalid"),
+    ],
+)
+def test_producer_entry_rejects_str_subclasses_before_string_hooks(
+    tmp_path,
+    field,
+    value,
+    message,
+) -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+    arguments = {
+        "e1_state_dir": tmp_path / "state",
+        "e2_source_database": tmp_path / "source.sqlite",
+        "query": "bounded query",
+        "source_commit_sha": "a" * 40,
+        "request_prefix": "capture",
+    }
+    arguments[field] = HostileString("hostile-value")
+    with pytest.raises(CaptureError, match=message):
+        build_capture_from_producers(**arguments)
+
+
 def test_stage_and_submit_are_separate_local_append_only_steps(tmp_path):
     artifacts = [
         _artifact("bundle-e1", "E1", "snapshot_manifest", b'{"fixture":"e1"}'),
