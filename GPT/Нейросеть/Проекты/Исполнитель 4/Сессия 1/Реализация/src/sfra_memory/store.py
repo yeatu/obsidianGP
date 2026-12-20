@@ -16,6 +16,7 @@ from jsonschema import Draft202012Validator, FormatChecker, SchemaError, Validat
 from .catalogue_trust import (
     ExactCatalogueSubject,
     VerifiedCatalogueRootAttestation,
+    read_exact_catalogue_sidecar_snapshot,
     validate_verified_catalogue_root_attestation,
 )
 
@@ -1409,32 +1410,48 @@ class MemoryStore:
         *,
         incoming_record_kind: str,
         expected_attestation_predicate: Mapping[str, Any] | None = None,
+        pinned_lineage_snapshot: tuple[bytes | None, bytes | None] | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> FacetAssignmentLineageIndex | None:
-        """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        if raw_head is None:
-            if expected_attestation_predicate is not None and (
-                expected_attestation_predicate.get(
-                    "facet_assignment_lineage_head_sha256"
-                ) is not None
+        """Open the exact-commit lineage sidecar, reusing any attested raw snapshot."""
+        if pinned_lineage_snapshot is None:
+            raw_head = self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=tree_get_budget is not None,
+            )
+            root_bytes = None
+        else:
+            if (
+                type(pinned_lineage_snapshot) is not tuple
+                or len(pinned_lineage_snapshot) != 2
                 or any(
-                    digest is not None
-                    for digest in expected_attestation_predicate.get(
-                        "facet_assignment_lineage_root_sha256",
-                        {},
-                    ).values()
+                    value is not None and type(value) is not bytes
+                    for value in pinned_lineage_snapshot
                 )
             ):
-                raise MemoryStoreError(
-                    "candidate Lineage HEAD is missing from the exact-root audit attestation"
+                raise MemoryStoreError("pinned facet-assignment lineage snapshot is malformed")
+            raw_head, root_bytes = pinned_lineage_snapshot
+
+        if raw_head is None:
+            if expected_attestation_predicate is not None:
+                expected_lineage_head = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_head_sha256"
                 )
+                expected_lineage_roots = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_root_sha256"
+                )
+                if (
+                    expected_lineage_head is not None
+                    or not isinstance(expected_lineage_roots, Mapping)
+                    or any(value is not None for value in expected_lineage_roots.values())
+                ):
+                    raise MemoryStoreError(
+                        "candidate Lineage HEAD is missing from the exact-root audit attestation"
+                    )
             if incoming_record_kind != "facet_assignment":
                 return None
             if self._candidate_event_history_has_facet_assignments(
@@ -1442,6 +1459,7 @@ class MemoryStore:
                 event_pair,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                network_backed=tree_get_budget is not None,
             ):
                 raise MemoryStoreError(
                     "candidate assignment history exists without its required lineage sidecar"
@@ -1472,14 +1490,15 @@ class MemoryStore:
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+            if pinned_lineage_snapshot is None:
+                root_bytes = self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
             if (
-                not isinstance(root_bytes, bytes)
+                type(root_bytes) is not bytes
                 or content_digest(root_bytes) != sidecar_head["lineage_root_sha256"]
             ):
                 raise FacetAssignmentLineageError(
@@ -1493,7 +1512,11 @@ class MemoryStore:
                 expected_roots = expected_attestation_predicate.get(
                     "facet_assignment_lineage_root_sha256"
                 )
-                observed_roots = {}
+                if not isinstance(expected_roots, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "attested facet-assignment lineage roots are malformed"
+                    )
+                observed_roots: dict[str, Any] = {}
                 lineage_root_fields = {
                     "assignment_event_sequence": "assignment_event_sequence_root",
                     "assignment_id": "assignment_id_root",
@@ -1507,7 +1530,7 @@ class MemoryStore:
                             "facet-assignment lineage root reference is malformed"
                         )
                     observed_roots[root_name] = root_ref.get("sha256")
-                if observed_roots != expected_roots:
+                if observed_roots != dict(expected_roots):
                     raise MemoryStoreError(
                         "candidate Lineage roots do not match the exact-root audit attestation"
                     )
@@ -1517,7 +1540,6 @@ class MemoryStore:
                 root_bytes,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
-                network_backed=tree_get_budget is not None,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
@@ -3091,6 +3113,12 @@ class MemoryStore:
             ] = {}
             height_modes: set[bool] = set()
             catalogue_attestation_predicate: Mapping[str, Any] | None = None
+            pinned_sidecar_snapshot: tuple[
+                bytes,
+                bytes,
+                bytes | None,
+                bytes | None,
+            ] | None = None
             budgeted_root_reader = getattr(
                 self.port,
                 "read_file_streaming_with_budget",
@@ -3234,8 +3262,24 @@ class MemoryStore:
                         "V3 catalogue append requires a verified attestation for the exact parent commit and family roots"
                     )
                 catalogue_attestation_predicate = catalogue_attestation.predicate
+                try:
+                    pinned_sidecar_snapshot = read_exact_catalogue_sidecar_snapshot(
+                        self.port,
+                        head,
+                        catalogue_attestation_predicate,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 EventLedger/Lineage sidecar bytes do not match the exact-root audit attestation"
+                    ) from None
 
-            event_ledger_head_raw = read_index_exact(head, EVENT_LEDGER_HEAD_PATH)
+            event_ledger_head_raw = (
+                pinned_sidecar_snapshot[0]
+                if pinned_sidecar_snapshot is not None
+                else read_index_exact(head, EVENT_LEDGER_HEAD_PATH)
+            )
             if catalogue_attestation_predicate is not None and (
                 not isinstance(event_ledger_head_raw, bytes)
                 or content_digest(event_ledger_head_raw)
@@ -3347,7 +3391,11 @@ class MemoryStore:
                 ):
                     raise MemoryStoreError("v2 event-ledger HEAD is malformed or diverges from catalogue generation")
 
-                root_bytes = read_index_exact(head, event_ledger_head["root_path"])
+                root_bytes = (
+                    pinned_sidecar_snapshot[1]
+                    if pinned_sidecar_snapshot is not None
+                    else read_index_exact(head, event_ledger_head["root_path"])
+                )
                 if root_bytes is None or content_digest(root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
@@ -3404,6 +3452,11 @@ class MemoryStore:
                 event_pair,
                 incoming_record_kind=record_kind,
                 expected_attestation_predicate=catalogue_attestation_predicate,
+                pinned_lineage_snapshot=(
+                    None
+                    if pinned_sidecar_snapshot is None
+                    else (pinned_sidecar_snapshot[2], pinned_sidecar_snapshot[3])
+                ),
                 tree_get_budget=index_tree_get_budget,
                 request_budget=index_api_get_budget,
             )
