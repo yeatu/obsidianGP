@@ -695,6 +695,10 @@ def _load_capture_bundle(
         # aggregate byte total have passed preflight.
         preflight_entries: list[tuple[dict[str, Any], str, int, str]] = []
         seen_request_files: set[str] = set()
+        # One content-addressed path can be referenced by multiple requests,
+        # but every reference must declare the same physical byte length.
+        # Reject inconsistent aliases during preflight, before opening any body.
+        seen_payload_sizes: dict[str, int] = {}
         declared_payload_bytes = 0
         for _item, request_file, payload_file in manifest_entries:
             request_raw = _read_regular_file(
@@ -739,6 +743,13 @@ def _load_capture_bundle(
                 raise CaptureError(
                     "capture bundle payload reference is not a canonical, bounded content address"
                 )
+
+            prior_payload_size = seen_payload_sizes.get(payload_file)
+            if prior_payload_size is not None and prior_payload_size != payload_byte_size:
+                raise CaptureError(
+                    "capture bundle repeats a content-addressed payload with conflicting declared byte sizes"
+                )
+            seen_payload_sizes[payload_file] = payload_byte_size
 
             remaining_declared_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - declared_payload_bytes
             if payload_byte_size > remaining_declared_bytes:
