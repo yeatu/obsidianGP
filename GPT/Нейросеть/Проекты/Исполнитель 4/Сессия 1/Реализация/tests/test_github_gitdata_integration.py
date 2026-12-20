@@ -3495,3 +3495,65 @@ def test_gitdata_compare_commit_tree_paths_rejects_hostile_or_unlinked_budgets_b
     ]
     assert tree_reads
     assert all(call[2] is shared_tree_budget for call in tree_reads if len(call) == 3)
+
+
+def test_gitdata_compare_commit_tree_paths_snapshots_hostile_string_inputs_before_methods(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, _tree_reads, _shared = make_tree_diff_port(monkeypatch)
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def endswith(self, *_args):
+            raise AssertionError("caller-defined endswith must not run")
+
+        def rstrip(self, *_args):
+            raise AssertionError("caller-defined rstrip must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+    changes = port.compare_commit_tree_paths(
+        HostileString(parent_commit),
+        HostileString(child_commit),
+        HostileString(INDEX_NODE_PATH_PREFIX),
+    )
+    assert f"{INDEX_NODE_PATH_PREFIX.rstrip('/')}/bb/added-node.json" in changes
+
+
+def test_gitdata_compare_commit_tree_paths_bounds_commit_and_prefix_strings_before_io(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
+    commit_reads = []
+    original_commit_tree = port._commit_tree_sha
+
+    def counted_commit_tree(commit_sha, *, request_budget=None):
+        commit_reads.append(commit_sha)
+        return original_commit_tree(commit_sha, request_budget=request_budget)
+
+    monkeypatch.setattr(port, "_commit_tree_sha", counted_commit_tree)
+
+    with pytest.raises(ValueError, match="exceeds the configured length limit"):
+        port.compare_commit_tree_paths(
+            "1" * 41,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+        )
+    with pytest.raises(ValueError, match="exceeds the configured length limit"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            "memory/v1/" + "x" * 4_087,
+        )
+
+    assert commit_reads == []
+    assert tree_reads == []
