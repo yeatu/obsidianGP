@@ -3677,6 +3677,66 @@ def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
     )
 
 
+
+def test_lineage_append_delta_proves_one_exact_reviewed_successor_edge() -> None:
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(
+        port,
+        reviewed_successor=True,
+    )
+
+    proof = trust_module._verify_facet_assignment_lineage_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_lineage_root_bytes"],
+        fixture["child_lineage_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        fixture["child_payload_record"],
+        fixture["parent_current"],
+        parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+        child_lineage_head_raw=fixture["child_lineage_head_raw"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    reviewed = proof["tree_proofs"]["reviewed_successor"]
+    assert reviewed["old_count"] == 0
+    assert reviewed["new_count"] == 1
+    assert reviewed["old_root_sha256"] != reviewed["new_root_sha256"]
+    assert reviewed["new_height"] == 0
+
+
+def test_lineage_append_delta_rejects_review_successor_with_mismatched_reviewer() -> None:
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(
+        port,
+        reviewed_successor=True,
+        reviewer_mismatch=True,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="reviewed facet assignment does not validly supersede its exact predecessor",
+    ):
+        trust_module._verify_facet_assignment_lineage_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_lineage_root_bytes"],
+            fixture["child_lineage_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            fixture["child_payload_record"],
+            fixture["parent_current"],
+            parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+            child_lineage_head_raw=fixture["child_lineage_head_raw"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
 def test_lineage_append_delta_rejects_unreferenced_added_node_blob():
     port = FakeGitDataPort()
     fixture = make_lineage_index_append_delta_fixture(port)
