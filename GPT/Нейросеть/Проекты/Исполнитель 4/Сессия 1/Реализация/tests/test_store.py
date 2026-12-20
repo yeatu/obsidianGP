@@ -4141,3 +4141,59 @@ def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() 
         verified.predicate["audit"]["late"] = True
     with pytest.raises(AttributeError):
         verified.predicate["audit"]["completed_phases"].append("mutable")
+
+def test_store_requires_budgeted_branch_head_when_index_get_budget_is_enabled() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="requires branch_head_with_budget\\(\\) for the shared GET budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-budgeted-branch-head-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.provenance_reads == []
+    assert port.budgeted_reads == []
+
+
+def test_store_requires_budgeted_exact_path_reader_after_budgeted_branch_head() -> None:
+    port = make_v2_fake_port()
+    original_head_reader = port.branch_head_with_budget
+
+    def remove_budgeted_file_reader_after_head(branch=BRANCH, *, request_budget):
+        head = original_head_reader(branch, request_budget=request_budget)
+        port.read_file_streaming_with_budget = None
+        return head
+
+    port.branch_head_with_budget = remove_budgeted_file_reader_after_head
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="require read_file_streaming_with_budget\\(\\)",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-budgeted-exact-path-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.branch_head_budget_reads == 1
+    assert port.provenance_reads == []
