@@ -1298,7 +1298,7 @@ class GitHubGitDataPort:
             "input": {
                 "branch": {
                     "repositoryNameWithOwner": self.repository,
-                    "refName": staging_branch,
+                    "branchName": staging_branch,
                 },
                 "expectedHeadOid": expected_head,
                 "message": commit_message,
@@ -2035,3 +2035,38 @@ class GitHubGitDataPort:
                         add_change(path, "type_changed")
 
         return dict(sorted(changes.items()))
+
+
+def is_network_backed_gitdata_port(port: object) -> bool:
+    """Fail closed for network-capable ports unless a local adapter opts out.
+
+    An explicit ``network_backed=False`` declaration is reserved for trusted
+    in-memory/test adapters. Real GitHub ports and explicit true markers always
+    win. Unmarked ports exposing budget-aware network capabilities are treated
+    as network-backed so callers cannot bypass shared request budgets merely
+    by omitting a marker.
+    """
+    if isinstance(port, GitHubGitDataPort):
+        return True
+
+    marker_values: list[object] = []
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            # An unreadable marker cannot be used to claim a port is local.
+            return True
+
+    if any(value is True for value in marker_values):
+        return True
+    if any(value is False for value in marker_values):
+        return False
+
+    for capability in ("read_file_streaming_with_budget", "branch_head_with_budget"):
+        try:
+            if callable(getattr(port, capability, None)):
+                return True
+        except Exception:
+            # An unreadable capability is ambiguous; retain the fail-closed rule.
+            return True
+    return False
