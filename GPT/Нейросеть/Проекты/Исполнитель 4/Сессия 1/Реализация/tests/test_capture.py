@@ -1350,7 +1350,7 @@ def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization
         raise AssertionError("oversized nested payload must fail before canonical materialization")
 
     monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
-    with pytest.raises(CaptureError, match="configured JSON UTF-8 byte limit"):
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
         capture_module._snapshot_json_mapping(
             {"nested": {"content": "x" * 128}},
             label="bounded nested payload",
