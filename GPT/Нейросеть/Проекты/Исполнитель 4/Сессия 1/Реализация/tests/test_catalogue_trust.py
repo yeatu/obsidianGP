@@ -32,6 +32,8 @@ from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
+    facet_assignment_cardinality_group_key,
+    facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
 from sfra_memory.github_gitdata import (
@@ -2309,6 +2311,145 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
             verifier=verifier,
         )
 
+
+def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append() -> None:
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "c" * 40
+    child_sha = "d" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=4,
+    )
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+        port=port,
+    )
+
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_event_bytes, child_event_head = make_synthetic_event(
+        "synthetic-facet-assignment-event",
+        record_kind="facet_assignment",
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=5,
+        generation=1,
+        event_head=child_event_head,
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
+
+    assignment_id = digest_number(91001)
+    assignment_sha = digest_number(91002)
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "synthetic-target",
+        "role",
+    )
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=2,
+        fanout=3,
+    )
+    assert lineage.append_assignment_event(
+        sequence=1,
+        event_sha256=child_event_head["event_sha256"],
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    child_files = port.snapshots[child_sha]
+    for node_digest, node_bytes in lineage.created_nodes.items():
+        child_files[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    child_files.update(lineage.reference_blobs)
+    child_files[facet_assignment_lineage_root_path(lineage_root_sha)] = lineage_root_bytes
+    child_event_head_raw = json.loads(child_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage_head_raw = build_facet_assignment_lineage_head(
+        event_count=1,
+        event_ledger_root_sha256=child_event_head_raw["root_sha256"],
+        lineage_root_bytes=lineage_root_bytes,
+    )
+    child_files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = lineage_head_raw
+
+    child_profile, child_report, child_historical = make_audit_evidence(
+        child_subject,
+        port=port,
+    )
+    predicate = build_successor_predicate(
+        parent_bundle,
+        parent_subject,
+        child_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=child_profile,
+        audit_report=child_report,
+        historical_index_result=child_historical,
+        policy=policy,
+        verifier=verifier,
+    )
+    bundle = verifier.sign(child_subject.current_bytes, policy, predicate)
+    verified = verify_successor_attestation(
+        bundle,
+        child_subject,
+        parent_bundle=parent_bundle,
+        parent_subject=parent_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=child_profile,
+        audit_report=child_report,
+        historical_index_result=child_historical,
+        policy=policy,
+        verifier=verifier,
+    )
+
+    assert verified.predicate["attestation_kind"] == "path_copy"
+    assert verified.predicate["event_head_sha256"] == content_digest(child_event_head_raw)
+    assert verified.predicate["event_root_sha256"] == child_event_head_raw["root_sha256"]
+    assert verified.predicate["facet_assignment_lineage_head_sha256"] == content_digest(
+        lineage_head_raw
+    )
+    assert verified.predicate["facet_assignment_lineage_root_sha256"] == {
+        "assignment_event_sequence": lineage.assignment_sequences.root.sha256,
+        "assignment_id": lineage.assignment_ids.root.sha256,
+        "reviewed_successor": lineage.reviewed_successors.root.sha256,
+        "cardinality_group": lineage.cardinality_groups.root.sha256,
+    }
+    assert verified.predicate["event_ledger_transition_sha256"] == predicate[
+        "event_ledger_transition_sha256"
+    ]
+    assert verified.bootstrap_bundle_sha256 == parent_attestation.bundle_sha256
 
 def test_gitdata_catalogue_attestation_requires_shared_budget_before_online_verifier():
     subject = make_subject("9" * 40)
