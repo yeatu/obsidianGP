@@ -99,7 +99,14 @@ class CatalogueTrustError(RuntimeError):
     """An exact-root attestation or bounded transition proof is invalid."""
 
 
-def _require_sha256(value: object, label: str) -> str:
+def _require_sha256(
+    value: object,
+    label: str,
+    *,
+    nullable: bool = False,
+) -> str | None:
+    if value is None and nullable is True:
+        return None
     if type(value) is not str or not _SHA256_REF_RE.fullmatch(value):
         raise CatalogueTrustError(f"{label} must be a canonical sha256:<hex> digest")
     return value
