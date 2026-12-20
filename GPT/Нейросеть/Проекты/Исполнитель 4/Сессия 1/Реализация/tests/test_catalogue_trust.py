@@ -886,6 +886,9 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         },
         updated_at="2026-12-20T12:00:00Z",
     )
+    child_audit_profile, child_audit_report, child_historical_result = make_audit_evidence(
+        child_subject
+    )
     store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
     successor_predicate = build_successor_predicate(
         parent_bundle,
@@ -898,6 +901,9 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_result,
         policy=parent_policy,
         verifier=verifier,
     )
@@ -918,12 +924,25 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_result,
         policy=parent_policy,
         verifier=verifier,
     )
     assert successor.predicate["attestation_kind"] == "path_copy"
     assert successor.predicate["parent_attestation_bundle_sha256"] == parent_attestation.bundle_sha256
-    assert successor.bootstrap_bundle_sha256 == parent_attestation.bundle_sha256
+    child_audit_predicate = build_bootstrap_predicate(
+        child_subject,
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_result,
+    )
+    assert successor.predicate["audit_report_sha256"] == child_audit_predicate["audit_report_sha256"]
+    assert successor.predicate["audit_snapshot_sha256"] == child_audit_predicate["audit_snapshot_sha256"]
+    assert successor.predicate["historical_index_audit_sha256"] == child_audit_predicate["historical_index_audit_sha256"]
+    assert successor.predicate["audit_report_sha256"] != parent_attestation.predicate["audit_report_sha256"]
+    assert successor.bootstrap_bundle_sha256 == parent_attestation.bootstrap_bundle_sha256
 
 
 def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof():
@@ -971,6 +990,9 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         proof_sha256=digest_number(123456),
     )
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=5)
+    child_audit_profile, child_audit_report, child_historical_result = make_audit_evidence(
+        child_subject
+    )
 
     with pytest.raises(CatalogueTrustError, match="bundle is missing"):
         build_successor_predicate(
@@ -984,6 +1006,9 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_result,
             policy=_policy,
             verifier=verifier,
         )
@@ -1036,6 +1061,9 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         updated_at="2026-12-20T12:00:00Z",
         root_overrides={"facet_assignments": forged_other_root},
     )
+    child_audit_profile, child_audit_report, child_historical_result = make_audit_evidence(
+        child_subject
+    )
     store_catalogue_subject(
         port,
         child_subject,
@@ -1060,6 +1088,9 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_result,
             policy=policy,
             verifier=verifier,
         )
@@ -1113,6 +1144,9 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
             "status": "active",
         },
     )
+    child_audit_profile, child_audit_report, child_historical_result = make_audit_evidence(
+        child_subject
+    )
     store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
 
     with pytest.raises(
@@ -1130,6 +1164,9 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_result,
             policy=policy,
             verifier=verifier,
         )
@@ -1178,6 +1215,9 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         },
         updated_at="2026-12-20T12:00:00Z",
     )
+    child_audit_profile, child_audit_report, child_historical_result = make_audit_evidence(
+        child_subject
+    )
     store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
     predicate = build_successor_predicate(
         parent_bundle,
@@ -1190,6 +1230,9 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_result,
         policy=policy,
         verifier=verifier,
     )
@@ -1209,6 +1252,72 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_result,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
+
+def test_successor_rejects_parent_audit_evidence_reused_for_child_commit() -> None:
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "9" * 40
+    child_sha = "a" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=16,
+    )
+    policy, parent_bundle, _parent_attestation, _parent_predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=17,
+        generation=1,
+        event_head={
+            "event_id": "synthetic-event-17",
+            "event_sha256": digest_number(17017),
+            "sequence": 1,
+        },
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    parent_profile, parent_report, parent_historical = make_audit_evidence(parent_subject)
+
+    with pytest.raises(CatalogueTrustError, match="exact catalogue subject"):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=parent_profile,
+            audit_report=parent_report,
+            historical_index_result=parent_historical,
             policy=policy,
             verifier=verifier,
         )
