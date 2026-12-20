@@ -4406,4 +4406,24 @@ def test_taxonomy_continuity_enforces_applies_to_scope_limit() -> None:
             assignment_value="person",
         )
 
+def test_taxonomy_continuity_preflights_applies_to_before_copying_scopes() -> None:
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        _snapshot_facet_taxonomy_for_continuity,
+    )
+
+    supplied = taxonomy()
+    supplied["facets"][0]["applies_to"] = [
+        "node" for _ in range(128)
+    ] + ["x" * 4_097]
+
+    # The 129th scope also exceeds the general per-string copy limit. The
+    # schema-specific count bound must reject the array before trying to copy
+    # or validate that scope.
+    with pytest.raises(
+        FacetValidationError,
+        match="configured applies_to scope-count limit",
+    ):
+        _snapshot_facet_taxonomy_for_continuity(supplied)
+
 

@@ -1552,6 +1552,13 @@ def _snapshot_facet_taxonomy_for_continuity(
             if not isinstance(value, list):
                 raise ValueError(f"{path} must be an array")
             size = list.__len__(value)
+            if path.endswith(".applies_to") and size > _MAX_FACET_APPLIES_TO_SCOPES:
+                # The narrow schema limit must win before copying/normalizing
+                # even the first oversized scope. The generic continuity JSON
+                # array budget is intentionally much larger.
+                raise ValueError(
+                    f"{path} exceeds the configured applies_to scope-count limit"
+                )
             if size > _MAX_FACET_CONTINUITY_ARRAY_ITEMS:
                 raise ValueError(f"{path} exceeds the configured array item-count limit")
             original_items = tuple(list.__getitem__(value, index) for index in range(size))
