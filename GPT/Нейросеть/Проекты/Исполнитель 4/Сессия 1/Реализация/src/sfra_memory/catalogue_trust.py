@@ -52,6 +52,9 @@ PREDICATE_TYPE = "https://yeatu.github.io/sfra/attestations/catalogue-root/v1"
 PREDICATE_FORMAT = "sfra.catalogue-root-trust.v1"
 AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v3"
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
+MAX_VERIFICATION_OUTPUT_CHARS = 1 * 1024 * 1024
+MAX_VERIFICATION_RESULTS = 30
+ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
@@ -87,29 +90,45 @@ def _require_git_sha(value: object, label: str) -> str:
     return value
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _strict_json_value(raw: str, label: str) -> Any:
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        raise CatalogueTrustError(f"{label} is malformed or contains duplicate keys") from None
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if type(raw) is not bytes or not raw or len(raw) > MAX_ATTESTATION_BYTES:
         raise CatalogueTrustError(f"{label} is empty or outside its byte limit")
 
-    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate key")
-            result[key] = value
-        return result
-
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
-            object_pairs_hook=reject_duplicates,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
         )
         if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
             raise ValueError("non-canonical object")
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
         raise CatalogueTrustError(f"{label} is not canonical, unique-key UTF-8 JSON") from None
     return value
-
 
 @dataclass(frozen=True, slots=True)
 class ExactCatalogueSubject:
@@ -273,8 +292,13 @@ class GhAttestationVerifier:
     ) -> VerifiedArtifactAttestation:
         if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
             raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
-        if type(subject_bytes) is not bytes or not subject_bytes:
-            raise CatalogueTrustError("attestation subject bytes are missing")
+        if (
+            type(subject_bytes) is not bytes
+            or not subject_bytes
+            or len(subject_bytes) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError("attestation subject is empty or exceeds its byte limit")
+        _strict_json_object(subject_bytes, "attestation subject")
 
         with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
             subject_path = Path(directory) / "current.json"
@@ -305,17 +329,20 @@ class GhAttestationVerifier:
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS,
                 )
+            except subprocess.TimeoutExpired:
+                raise CatalogueTrustError("GitHub attestation verifier timed out") from None
             except OSError:
                 raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
             if getattr(completed, "returncode", 1) != 0:
                 raise CatalogueTrustError("GitHub attestation signature or signer verification failed")
-            try:
-                results = json.loads(completed.stdout)
-            except (TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                raise CatalogueTrustError("GitHub attestation verifier returned invalid JSON") from None
-            if type(results) is not list:
-                raise CatalogueTrustError("GitHub attestation verifier returned an unexpected shape")
+            stdout = getattr(completed, "stdout", None)
+            if type(stdout) is not str or len(stdout) > MAX_VERIFICATION_OUTPUT_CHARS:
+                raise CatalogueTrustError("GitHub attestation verifier output is missing or exceeds its limit")
+            results = _strict_json_value(stdout, "GitHub attestation verifier output")
+            if type(results) is not list or len(results) > MAX_VERIFICATION_RESULTS:
+                raise CatalogueTrustError("GitHub attestation verifier returned an unexpected or oversized result list")
 
             matches: list[VerifiedArtifactAttestation] = []
             for item in results:
