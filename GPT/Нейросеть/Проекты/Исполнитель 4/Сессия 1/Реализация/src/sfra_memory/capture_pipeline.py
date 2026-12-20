@@ -234,11 +234,20 @@ def stage_capture_bundle(
     artifacts = _snapshot_artifact_batch(artifacts)
     computed_preview = preview_computation_artifact_batch(artifacts)
     if preview is not None:
-        if not isinstance(preview, Mapping) or preview.get("format") != "sfra.memory.capture-preview-batch.v1":
+        try:
+            preview_snapshot = _snapshot_mapping_fields(
+                preview,
+                allowed_fields=_BATCH_PREVIEW_FIELDS,
+                required_fields=_BATCH_PREVIEW_FIELDS,
+                label="batch preview",
+            )
+        except CaptureError:
+            raise CaptureError("a valid bounded batch preview report is required") from None
+        if preview_snapshot.get("format") != "sfra.memory.capture-preview-batch.v1":
             raise CaptureError("a valid batch preview report is required")
         try:
-            supplied_preview_bytes = canonical_json_bytes(dict(preview))
-        except (TypeError, ValueError, UnicodeError):
+            supplied_preview_bytes = canonical_json_bytes(preview_snapshot)
+        except (TypeError, ValueError, UnicodeError, RecursionError):
             raise CaptureError("supplied batch preview is not canonical JSON") from None
         if supplied_preview_bytes != canonical_json_bytes(computed_preview):
             raise CaptureError("supplied batch preview does not match the validated artifacts")
