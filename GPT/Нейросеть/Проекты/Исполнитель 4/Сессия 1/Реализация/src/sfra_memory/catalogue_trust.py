@@ -1338,15 +1338,19 @@ def _validate_catalogue_transition_budgets(
         GitTreeRequestBudget,
     )
 
-    network_backed = isinstance(port, GitHubGitDataPort) or any(
-        getattr(port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or any(
+            getattr(port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
+        or callable(budgeted_reader)
     )
     if tree_get_budget is None and request_budget is None:
         if network_backed:
             raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
         return
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
     if (
         type(request_budget) is not GitHubGetRequestBudget
         or type(tree_get_budget) is not GitTreeRequestBudget
