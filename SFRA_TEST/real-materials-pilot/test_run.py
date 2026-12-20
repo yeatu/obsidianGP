@@ -1856,3 +1856,122 @@ def test_required_context_is_exempt_from_task_markers_but_not_path_exclusions(
             excluded_paths=("Проекты/Контекст.md",),
             check_markers=False,
         )
+
+
+
+def test_prior_unfiltered_exclusion_requires_visibility_on_search_b1_and_w1() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
+    target = "Хоггвартс/Устройство Хогвартса.md"
+    observations = {
+        "hogwarts-profile-and-faculties": {
+            "query": "магический профиль ученика факультетская система распределяющая шляпа",
+            "candidate_paths": (target, "other.md"),
+            "b1_paths": ("other.md", target),
+            "w1_paths": (target,),
+            "w1_content_status": "included",
+        }
+    }
+
+    assert require(
+        "structured-exact-source-exclusion",
+        "магический профиль ученика факультетская система распределяющая шляпа",
+        (target,),
+        "hogwarts-profile-and-faculties",
+        observations,
+    ) == target
+
+
+@pytest.mark.parametrize(
+    "missing_surface",
+    ["candidate_paths", "b1_paths", "w1_paths"],
+)
+def test_prior_unfiltered_exclusion_rejects_vacuous_visibility_on_any_surface(
+    missing_surface: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
+    target = "Хоггвартс/Устройство Хогвартса.md"
+    observations = {
+        "unfiltered": {
+            "query": "same query",
+            "candidate_paths": (target,),
+            "b1_paths": (target,),
+            "w1_paths": (target,),
+            "w1_content_status": "included",
+        }
+    }
+    observations["unfiltered"][missing_surface] = ()
+
+    with pytest.raises(PilotFailure, match="not previously visible in Search, B1 and W1"):
+        require("filtered", "same query", (target,), "unfiltered", observations)
+
+
+def test_prior_unfiltered_exclusion_requires_same_query_and_included_w1_content() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
+    target = "Хоггвартс/Устройство Хогвартса.md"
+    observations = {
+        "unfiltered": {
+            "query": "same query",
+            "candidate_paths": (target,),
+            "b1_paths": (target,),
+            "w1_paths": (target,),
+            "w1_content_status": "omitted_too_large",
+        }
+    }
+
+    with pytest.raises(PilotFailure, match="query does not match"):
+        require("filtered", "different query", (target,), "unfiltered", observations)
+    with pytest.raises(PilotFailure, match="not previously visible in Search, B1 and W1"):
+        require("filtered", "same query", (target,), "unfiltered", observations)
+
+
+def test_selected_node_projection_rejects_mismatched_content_hash() -> None:
+    require = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    selected = {
+        "node_id": "selected-node",
+        "source_path": "Хогвартс/Состояние учеников.md",
+        "content_hash": "sha256:expected",
+    }
+    stale = dict(selected, content_hash="sha256:stale")
+
+    with pytest.raises(PilotFailure, match="mismatched content hash"):
+        require(
+            "student-memory-case",
+            "selected-node",
+            "Хогвартс/Состояние учеников.md",
+            [stale],
+            [selected],
+            "included",
+            target_content_hash="sha256:expected",
+        )
+
+
+def test_b1_deferred_paths_are_subject_to_exact_source_exclusions() -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    excluded = "Хогвартс/Устройство Хогвартса.md"
+    deferred = [{
+        "node_id": "deferred-node",
+        "source_path": excluded,
+        "reason": "budget_limit",
+    }]
+
+    with pytest.raises(PilotFailure, match="explicitly excluded path"):
+        verify(
+            "B1 Deferred",
+            deferred,
+            excluded_paths=(excluded,),
+            check_markers=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["folder/" + chr(127) + "note.md", "folder/" + chr(31) + "note.md"],
+)
+def test_structured_filter_projection_rejects_ascii_control_path_characters(path: str) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match="canonical source path"):
+        verify(
+            "control-path",
+            [{"source_path": path, "raw_text": "- [ ] task"}],
+            literal_line_markers=("- [ ] ",),
+        )
