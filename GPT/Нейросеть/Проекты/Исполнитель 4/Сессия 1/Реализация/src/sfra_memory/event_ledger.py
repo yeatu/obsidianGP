@@ -71,7 +71,12 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import (
+    MEMORY_ROOT,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -1083,20 +1088,63 @@ def prepare_event_ledger_commit(
     # boundary before any callback, lookup or equality operation can touch it.
     pair.commit_sha = pair_commit_sha
     if facet_assignment_lineage is None:
-        exact_port = getattr(pair.ordered, "_read_port", None)
+        exact_port = getattr(pair, "_sidecar_read_port", None)
+        sidecar_tree_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+        sidecar_api_budget = getattr(pair, "_sidecar_read_request_budget", None)
+        if exact_port is None:
+            exact_port = getattr(pair.ordered, "_read_port", None)
+            sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
+            sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
-            sidecar_reader = getattr(exact_port, "read_file_streaming", None)
-            if not callable(sidecar_reader):
-                sidecar_reader = getattr(exact_port, "read_file", None)
-            if callable(sidecar_reader):
-                existing_sidecar_head = sidecar_reader(
+            budgeted_sidecar_reader = getattr(
+                exact_port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if sidecar_tree_budget is not None:
+                if (
+                    type(sidecar_tree_budget) is not GitTreeRequestBudget
+                    or type(sidecar_api_budget) is not GitHubGetRequestBudget
+                    or sidecar_tree_budget.parent is not sidecar_api_budget
+                    or not callable(budgeted_sidecar_reader)
+                ):
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
+                    )
+                existing_sidecar_head = budgeted_sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                    tree_get_budget=sidecar_tree_budget,
+                    request_budget=sidecar_api_budget,
                 )
-                if existing_sidecar_head is not None:
-                    raise EventLedgerIndexError(
-                        "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+            else:
+                network_backed = (
+                    isinstance(exact_port, GitHubGitDataPort)
+                    or any(
+                        getattr(exact_port, marker, False) is True
+                        for marker in ("network_backed", "is_network_backed")
                     )
+                    or callable(budgeted_sidecar_reader)
+                )
+                if sidecar_api_budget is not None or network_backed:
+                    raise EventLedgerIndexError(
+                        "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
+                    )
+                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(exact_port, "read_file", None)
+                existing_sidecar_head = (
+                    sidecar_reader(
+                        expected_head_sha,
+                        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                    )
+                    if callable(sidecar_reader)
+                    else None
+                )
+            if existing_sidecar_head is not None:
+                raise EventLedgerIndexError(
+                    "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+                )
     if facet_assignment_lineage is not None:
         if facet_assignment_lineage.commit_sha is not None:
             try:
@@ -4935,10 +4983,5 @@ def empty_event_ledger_pair_for_commit(
     )
     pair.commit_sha = commit_sha
     pair.root_sha = None
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree._read_port = port
-        tree._read_commit_sha = commit_sha
-        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
-        tree._read_node_path_sharded = True
-        tree._read_path_streaming = True
+    pair._sidecar_read_port = port
     return pair
