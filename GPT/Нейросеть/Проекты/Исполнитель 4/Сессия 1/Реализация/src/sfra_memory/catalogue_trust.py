@@ -1884,8 +1884,13 @@ def _verify_event_ledger_index_append_delta(
         )
 
     event_sha = _require_sha256(child_event_sha256, "EventLedger appended event digest")
-    event_id_digest = event_id_key(child_event.get("event_id"))
-    sequence_digest = event_sequence_key(new_pair.event_count)
+    try:
+        event_id_digest = event_id_key(child_event.get("event_id"))
+        sequence_digest = event_sequence_key(new_pair.event_count)
+    except EventLedgerIndexError:
+        raise CatalogueTrustError(
+            "successor EventLedger appended event identity is malformed"
+        ) from None
 
     def parse_child_ref(value: Any) -> NodeRef:
         try:
@@ -2139,13 +2144,20 @@ def _verify_event_ledger_index_append_delta(
     node_reads_used = 0
     for name, old_tree, new_tree, inserted_key, inserted_value in expected_trees:
         remaining_node_reads = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS - node_reads_used
-        proof = prove_tree_append(
-            old_tree,
-            new_tree,
-            expected_key=inserted_key,
-            expected_value=inserted_value,
-            max_node_reads=remaining_node_reads,
-        )
+        try:
+            proof = prove_tree_append(
+                old_tree,
+                new_tree,
+                expected_key=inserted_key,
+                expected_value=inserted_value,
+                max_node_reads=remaining_node_reads,
+            )
+        except CatalogueTrustError:
+            raise
+        except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError, KeyError):
+            raise CatalogueTrustError(
+                "EventLedger append path-copy proof failed strict node validation"
+            ) from None
         tree_proofs[name] = proof
         node_reads_used += proof["node_reads"]
         child_node_candidates.update(proof["added_node_candidates"])
