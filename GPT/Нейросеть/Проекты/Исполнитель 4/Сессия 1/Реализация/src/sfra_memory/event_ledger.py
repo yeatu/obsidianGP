@@ -88,6 +88,7 @@ from .catalogue_index import (
     CatalogueIndexReadPort,
     GIT_SHA_RE,
     _normalize_commit_sha,
+    _validate_tree_group_snapshot_binding,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
     NodeRef,
@@ -383,6 +384,16 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger memory commit SHA is invalid"
                 ) from None
+        try:
+            _validate_tree_group_snapshot_binding(
+                (ordered, event_ids, event_digests, payload_chunks),
+                commit_sha,
+                label="event-ledger index group",
+            )
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+            ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
         ):
@@ -995,6 +1006,16 @@ def prepare_event_ledger_commit(
         ) from None
     if pair_commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    try:
+        _validate_tree_group_snapshot_binding(
+            (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks),
+            expected_head_sha,
+            label="event-ledger index group",
+        )
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "event-ledger indexes are not pinned to one exact shared memory snapshot"
+        ) from None
     # These public draft objects are mutable. A caller may replace a field
     # after construction, so detach the pinned identity again at the prepare
     # boundary before any callback, lookup or equality operation can touch it.
@@ -1029,6 +1050,21 @@ def prepare_event_ledger_commit(
                     "facet-assignment lineage index is not pinned to the exact expected commit"
                 )
             facet_assignment_lineage.commit_sha = lineage_commit_sha
+        try:
+            _validate_tree_group_snapshot_binding(
+                (
+                    facet_assignment_lineage.assignment_sequences,
+                    facet_assignment_lineage.assignment_ids,
+                    facet_assignment_lineage.reviewed_successors,
+                    facet_assignment_lineage.cardinality_groups,
+                ),
+                expected_head_sha,
+                label="facet-assignment lineage index group",
+            )
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "facet-assignment lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
         if (
             facet_assignment_lineage.root_sha is not None
             and content_digest(facet_assignment_lineage.root_descriptor())
