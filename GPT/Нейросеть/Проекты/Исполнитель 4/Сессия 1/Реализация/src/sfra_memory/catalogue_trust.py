@@ -1085,15 +1085,38 @@ def verify_catalogue_root_attestation(
     ):
         raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
 
-    kind = _validate_predicate(verified.predicate, subject, policy)
+    # Capture one detached canonical predicate snapshot before validation.
+    # The verifier may retain references to its nested dictionaries/lists; do
+    # not validate one mutable object and freeze a potentially changed one later.
+    try:
+        predicate_snapshot = _thaw_verified_json_value(verified.predicate)
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+        predicate_bytes = canonical_json_bytes(predicate_snapshot)
+        if len(predicate_bytes) > MAX_ATTESTATION_BYTES:
+            raise CatalogueTrustError("attestation predicate exceeds its byte limit")
+        predicate_snapshot = _strict_json_value(
+            predicate_bytes.decode("utf-8", errors="strict"),
+            "verified signer predicate",
+        )
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError(
+            "attestation predicate could not be detached from verifier-owned data"
+        ) from None
+
+    kind = _validate_predicate(predicate_snapshot, subject, policy)
     bootstrap_digest = (
         verified.bundle_sha256
         if kind == "bootstrap"
-        else verified.predicate["bootstrap_attestation_bundle_sha256"]
+        else predicate_snapshot["bootstrap_attestation_bundle_sha256"]
     )
     return VerifiedCatalogueRootAttestation(
         subject=subject,
-        predicate=MappingProxyType(dict(verified.predicate)),
+        predicate=predicate_snapshot,
         bundle_sha256=verified.bundle_sha256,
         bootstrap_bundle_sha256=bootstrap_digest,
     )
