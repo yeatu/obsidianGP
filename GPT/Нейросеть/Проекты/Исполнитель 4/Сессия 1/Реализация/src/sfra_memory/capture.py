@@ -667,6 +667,52 @@ def _open_pinned_directory_path(path: Path) -> int:
             os.close(descriptor)
 
 
+def _open_or_create_pinned_directory_path(path: Path) -> int:
+    """Create/open every path component relative to a pinned parent descriptor."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if not absolute.is_absolute() or not absolute.parts:
+        raise CaptureError("inbox root path is invalid")
+    flags = _pinned_directory_flags()
+    descriptor = -1
+    try:
+        descriptor = os.open(absolute.anchor or os.path.sep, flags)
+        for part in absolute.parts[1:]:
+            try:
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=descriptor)
+            try:
+                opened = os.fstat(child)
+                named = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+                if (
+                    not stat.S_ISDIR(opened.st_mode)
+                    or not stat.S_ISDIR(named.st_mode)
+                    or stat.S_ISLNK(named.st_mode)
+                    or _stat_signature(opened) != _stat_signature(named)
+                ):
+                    raise CaptureError(
+                        "inbox directory changed or contains a symlink"
+                    )
+            except Exception:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+        result = descriptor
+        descriptor = -1
+        return result
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError(
+            "inbox directory could not be created or opened safely"
+        ) from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
 def _open_or_create_pinned_child_directory(parent_descriptor: int, name: str) -> int:
     if type(name) is not str or name not in {"requests", "payloads"}:
         raise CaptureError("inbox child directory name is invalid")
@@ -881,11 +927,6 @@ def write_computation_artifact_to_inbox(
     digest = report["payload"]["sha256"]
     payload_ref = request_snapshot["payload_ref"]
     root = Path(inbox_root).expanduser()
-    _check_no_symlink_components(root)
-    root.mkdir(parents=True, exist_ok=True)
-    if root.is_symlink() or not root.is_dir():
-        raise CaptureError("inbox root is unsafe")
-
     request_name = f"{request_id}.json"
     payload_name = f"{digest.split(':', 1)[1]}.bin"
     relative = Path(str(payload_ref.get("path", "")))
@@ -895,7 +936,7 @@ def write_computation_artifact_to_inbox(
     if len(request_bytes) > MAX_REQUEST_BYTES:
         raise CaptureError("write request exceeds the configured size limit")
 
-    root_descriptor = _open_pinned_directory_path(root)
+    root_descriptor = _open_or_create_pinned_directory_path(root)
     requests_descriptor = -1
     payloads_descriptor = -1
     try:
