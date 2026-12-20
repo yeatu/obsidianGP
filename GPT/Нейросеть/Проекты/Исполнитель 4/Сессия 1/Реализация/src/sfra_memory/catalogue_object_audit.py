@@ -31,6 +31,7 @@ from .github_gitdata import (
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    is_network_backed_gitdata_port,
 )
 
 
@@ -301,12 +302,7 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit page size is outside the bounded range")
     if type(network_backed) is not bool:
         raise CatalogueObjectAuditError("catalogue object audit network-backed flag must be boolean")
-    network_backed = (
-        network_backed
-        or isinstance(port, GitHubGitDataPort)
-        or getattr(port, "network_backed", False) is True
-        or getattr(port, "is_network_backed", False) is True
-    )
+    network_backed = network_backed or is_network_backed_gitdata_port(port)
     if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
     if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
@@ -403,7 +399,10 @@ def audit_catalogue_object_files(
 
     pairs: dict[str, CatalogueIndexPair] = {}
     family_counts: dict[str, int] = {}
-    streaming_reads = callable(getattr(port, "read_file_streaming", None))
+    streaming_reads = (
+        callable(getattr(port, "read_file_streaming", None))
+        or callable(getattr(port, "read_file_streaming_with_budget", None))
+    )
     for family in CATALOGUE_FAMILIES:
         pointer = indexes.get(family)
         if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:

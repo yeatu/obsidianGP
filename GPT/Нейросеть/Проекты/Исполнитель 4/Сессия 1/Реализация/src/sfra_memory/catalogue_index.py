@@ -28,6 +28,7 @@ from .github_gitdata import (
     GitHubGitDataPort,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
+    is_network_backed_gitdata_port,
 )
 
 SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -148,15 +149,7 @@ def _validate_tree_group_snapshot_binding(
 
     tree_get_budget = first._read_tree_get_budget
     request_budget = getattr(first, "_read_api_request_budget", None)
-    network_backed = (
-        isinstance(first._read_port, GitHubGitDataPort)
-        or any(
-            getattr(first._read_port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
-        or callable(getattr(first._read_port, "branch_head_with_budget", None))
-    )
+    network_backed = is_network_backed_gitdata_port(first._read_port)
     if (tree_get_budget is None) != (request_budget is None):
         raise CatalogueIndexError(
             f"{label} must use both an invocation API budget and a Tree GET budget"
@@ -551,14 +544,7 @@ class PersistentBPlusTree:
                 "read_file_streaming_with_budget",
                 None,
             )
-            network_backed = (
-                isinstance(self._read_port, GitHubGitDataPort)
-                or any(
-                    getattr(self._read_port, marker, False) is True
-                    for marker in ("network_backed", "is_network_backed")
-                )
-                or callable(budgeted_reader)
-            )
+            network_backed = is_network_backed_gitdata_port(self._read_port)
             if (
                 (tree_get_budget is None) != (request_budget is None)
                 or (network_backed and tree_get_budget is None)
@@ -869,14 +855,7 @@ class PersistentBPlusTree:
         tree._read_node_path_sharded = node_path_sharded
         tree._read_path_streaming = read_path_streaming
         budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-        network_backed = (
-            isinstance(port, GitHubGitDataPort)
-            or any(
-                getattr(port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
-            )
-            or callable(budgeted_reader)
-        )
+        network_backed = is_network_backed_gitdata_port(port)
         if tree_get_budget is not None and not read_path_streaming:
             raise CatalogueIndexError(
                 "linked Tree/API GET budgets require streaming persisted reads"
