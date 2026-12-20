@@ -68,6 +68,15 @@ def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
+def _snapshot_blob_bytes(value: Any, label: str) -> bytes:
+    """Copy a caller/read-port bytes value through builtin descriptors only."""
+    if not isinstance(value, bytes) or bytes.__len__(value) > MAX_BLOB_BYTES:
+        raise CatalogueIndexError(f"{label} is not bytes or exceeds the Git blob size limit")
+    # bytes.__bytes__ returns an exact builtin bytes object without invoking a
+    # bytes subclass's __bytes__, __len__, __bool__, or decode overrides.
+    return bytes.__bytes__(value)
+
+
 def _validate_ref(value: str) -> str:
     if not isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
@@ -454,7 +463,10 @@ class PersistentBPlusTree:
             raise CatalogueIndexError(
                 f"referenced immutable index node is missing or corrupt at {requested_path or '<local index cache>'}"
             )
-        if len(raw) > MAX_BLOB_BYTES or _digest(raw) != ref.sha256:
+        if not isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
+        raw = bytes.__bytes__(raw)
+        if _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced immutable index node is missing or corrupt (size/digest check failed)")
         value = _strict_json_object(raw, "catalogue index node")
         is_leaf = value.get("leaf")
@@ -1224,7 +1236,14 @@ class PersistentBPlusTree:
             if sha in reachable:
                 continue
             raw = self.nodes.get(sha)
-            if raw is None or _digest(raw) != sha:
+            if (
+                raw is None
+                or not isinstance(raw, bytes)
+                or bytes.__len__(raw) > MAX_BLOB_BYTES
+            ):
+                raise CatalogueIndexError("historical root references a missing or corrupt node")
+            raw = bytes.__bytes__(raw)
+            if _digest(raw) != sha:
                 raise CatalogueIndexError("historical root references a missing or corrupt node")
             reachable.add(sha)
             node = json.loads(raw.decode("utf-8"))
@@ -1522,6 +1541,10 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
         raise CatalogueIndexError("cursor does not belong to the exact memory commit and index root")
     return value["next_sequence"]
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if not isinstance(raw, bytes) or bytes.__len__(raw) > MAX_BLOB_BYTES:
+        raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
+    raw = bytes.__bytes__(raw)
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -1569,8 +1592,12 @@ class PersistentCatalogueIndexReader:
     def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise CatalogueIndexError("memory commit SHA is invalid")
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        if not isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
+        root_size = bytes.__len__(root_bytes)
+        if root_size == 0 or root_size > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
+        root_bytes = bytes.__bytes__(root_bytes)
         root = _strict_json_object(root_bytes, "catalogue index root")
         required = {
             "fanout",
@@ -1717,8 +1744,12 @@ class PersistentCatalogueIndexReader:
                 path = legacy_path
                 if is_root:
                     self._node_path_sharded_by_kind[kind] = False
-        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        if not isinstance(raw, bytes):
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
+        raw_size = bytes.__len__(raw)
+        if raw_size == 0 or raw_size > MAX_BLOB_BYTES:
+            raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
+        raw = bytes.__bytes__(raw)
         if _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced index node digest verification failed")
         node = _strict_json_object(raw, "catalogue index node")
