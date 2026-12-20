@@ -1379,6 +1379,8 @@ class MemoryStore:
         incoming_record_kind: str,
         expected_attestation_predicate: Mapping[str, Any] | None = None,
         pinned_lineage_snapshot: tuple[bytes | None, bytes | None] | None = None,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit lineage sidecar, reusing any attested raw snapshot."""
         if pinned_lineage_snapshot is None:
@@ -1493,6 +1495,8 @@ class MemoryStore:
                 self.port,
                 head,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
@@ -3300,6 +3304,8 @@ class MemoryStore:
                         self.port,
                         head,
                         event_root_bytes,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
                     )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
@@ -3352,6 +3358,8 @@ class MemoryStore:
                     if pinned_sidecar_snapshot is None
                     else (pinned_sidecar_snapshot[2], pinned_sidecar_snapshot[3])
                 ),
+                tree_get_budget=index_tree_get_budget,
+                request_budget=index_api_get_budget,
             )
 
             # All family roots, signer evidence and EventLedger/Lineage sidecar
