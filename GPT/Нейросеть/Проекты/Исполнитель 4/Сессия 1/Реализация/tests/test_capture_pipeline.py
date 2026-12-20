@@ -147,6 +147,78 @@ def test_stage_cleanup_rolls_back_bundle_when_post_publish_verification_fails(
     assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
 
 
+def test_stage_cleanup_does_not_follow_child_directory_swapped_after_stat(
+    tmp_path,
+    monkeypatch,
+):
+    import os
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-cleanup-child-swap",
+        "E2",
+        "other",
+        b'{"fixture":"child-swap"}',
+    )
+    replacement = tmp_path / "external-requests-replacement"
+    replacement.mkdir()
+    sentinel = replacement / "keep.txt"
+    sentinel.write_text("external request directory must survive", encoding="utf-8")
+    detached: list[Path] = []
+    observed_swap: list[bool] = []
+    original_stat = os.stat
+
+    def swap_requests_after_its_initial_stat(
+        temporary_root,
+        temporary_descriptor,
+        _requests_descriptor,
+        _payloads_descriptor,
+        _request,
+        _payload,
+    ):
+        detached_requests = tmp_path / "detached-original-requests"
+        swapped = False
+
+        def racing_stat(path, *args, **kwargs):
+            nonlocal swapped
+            result = original_stat(path, *args, **kwargs)
+            if (
+                not swapped
+                and path == "requests"
+                and kwargs.get("dir_fd") == temporary_descriptor
+                and kwargs.get("follow_symlinks") is False
+            ):
+                (temporary_root / "requests").rename(detached_requests)
+                replacement.rename(temporary_root / "requests")
+                swapped = True
+            return result
+
+        monkeypatch.setattr(capture_pipeline.os, "stat", racing_stat)
+        detached.append(detached_requests)
+        observed_swap.append(swapped)
+        raise CaptureError("injected requests directory swap")
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_append_computation_artifact_to_pinned_inbox",
+        swap_requests_after_its_initial_stat,
+    )
+    output = tmp_path / "child-swap-bundle"
+
+    with pytest.raises(CaptureError, match="injected requests directory swap"):
+        stage_capture_bundle(output, [artifact])
+
+    assert not output.exists()
+    assert detached and detached[0].is_dir()
+    assert list(detached[0].iterdir()) == []
+    # The replacement is now under the temporary root's requests name. Cleanup
+    # must leave it untouched because its inode differs from the pre-open stat.
+    replacement_at_temp_path = next(tmp_path.glob(".sfra-capture-bundle-*/requests"))
+    assert (replacement_at_temp_path / "keep.txt").read_text(encoding="utf-8") == (
+        "external request directory must survive"
+    )
+
+
 def test_stage_cleanup_never_removes_directory_replaced_at_temporary_path(
     tmp_path,
     monkeypatch,
