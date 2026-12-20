@@ -2727,11 +2727,14 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert len(port.budgeted_branch_head_reads) == 1
     assert len(port.budgeted_reads) == len(port.read_paths)
     assert len(port.budgeted_tree_entry_scans) == 8
+    assert len(port.budgeted_tree_gets) > len(port.budgeted_tree_entry_scans)
 
     tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
     api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
-    tree_budgets.update({id(item[2]): item[2] for item in port.budgeted_tree_entry_scans})
+    scan_budgets = {id(item[2]): item[2] for item in port.budgeted_tree_entry_scans}
+    get_budgets = {id(item[2]): item[2] for item in port.budgeted_tree_gets}
     api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_entry_scans})
+    api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_gets})
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     tree_budget = next(iter(tree_budgets.values()))
@@ -2743,13 +2746,20 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
         for _commit, _path, tree, api in port.budgeted_reads
     )
     assert all(
-        tree is tree_budget and api is api_budget
+        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
         for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
     )
-    assert api_budget.used == 1 + len(port.budgeted_reads) + len(port.budgeted_tree_entry_scans)
+    assert all(
+        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        for _commit, _directory, tree, api in port.budgeted_tree_gets
+    )
+    assert tree_budget.used == len(port.budgeted_tree_gets)
+    assert api_budget.used == 1 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
     assert api_budget.used <= api_budget.limit
-    assert tree_budget.used == len(port.budgeted_tree_entry_scans)
     assert tree_budget.used <= tree_budget.limit
+    child_budgets = [budget for budget in scan_budgets.values() if budget is not tree_budget]
+    assert len(child_budgets) == 3
+    assert all(budget.parent is tree_budget and budget.used <= budget.limit for budget in child_budgets)
 
     budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
     assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
