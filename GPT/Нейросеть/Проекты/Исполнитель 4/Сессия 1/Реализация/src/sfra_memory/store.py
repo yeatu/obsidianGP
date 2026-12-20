@@ -1376,6 +1376,7 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        expected_attestation_predicate: Mapping[str, Any] | None = None,
     ) -> FacetAssignmentLineageIndex | None:
         """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
         raw_head = self._read_exact_candidate_file(
@@ -1383,6 +1384,21 @@ class MemoryStore:
             FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         )
         if raw_head is None:
+            if expected_attestation_predicate is not None and (
+                expected_attestation_predicate.get(
+                    "facet_assignment_lineage_head_sha256"
+                ) is not None
+                or any(
+                    digest is not None
+                    for digest in expected_attestation_predicate.get(
+                        "facet_assignment_lineage_root_sha256",
+                        {},
+                    ).values()
+                )
+            ):
+                raise MemoryStoreError(
+                    "candidate Lineage HEAD is missing from the exact-root audit attestation"
+                )
             if incoming_record_kind != "facet_assignment":
                 return None
             if self._candidate_event_history_has_facet_assignments(head, event_pair):
@@ -1399,6 +1415,15 @@ class MemoryStore:
         if event_pair.root_sha is None:
             raise MemoryStoreError(
                 "facet-assignment lineage sidecar exists without a persisted EventLedger v2 root"
+            )
+        if expected_attestation_predicate is not None and (
+            content_digest(raw_head)
+            != expected_attestation_predicate.get(
+                "facet_assignment_lineage_head_sha256"
+            )
+        ):
+            raise MemoryStoreError(
+                "candidate Lineage HEAD does not match the exact-root audit attestation"
             )
         try:
             sidecar_head = validate_facet_assignment_lineage_head(
@@ -1417,6 +1442,32 @@ class MemoryStore:
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            if expected_attestation_predicate is not None:
+                root_descriptor = self._json_object(
+                    root_bytes,
+                    "facet-assignment lineage root",
+                )
+                expected_roots = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_root_sha256"
+                )
+                observed_roots = {
+                    "assignment_event_sequence": root_descriptor.get(
+                        "assignment_event_sequence_root", {}
+                    ).get("sha256"),
+                    "assignment_id": root_descriptor.get(
+                        "assignment_id_root", {}
+                    ).get("sha256"),
+                    "reviewed_successor": root_descriptor.get(
+                        "reviewed_successor_root", {}
+                    ).get("sha256"),
+                    "cardinality_group": root_descriptor.get(
+                        "cardinality_group_root", {}
+                    ).get("sha256"),
+                }
+                if observed_roots != expected_roots:
+                    raise MemoryStoreError(
+                        "candidate Lineage roots do not match the exact-root audit attestation"
+                    )
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
@@ -2956,6 +3007,7 @@ class MemoryStore:
                 tuple[Mapping[str, Any], bytes, PersistentCatalogueIndexReader],
             ] = {}
             height_modes: set[bool] = set()
+            catalogue_attestation_predicate: Mapping[str, Any] | None = None
             budgeted_root_reader = getattr(
                 self.port,
                 "read_file_streaming_with_budget",
@@ -3098,8 +3150,20 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "V3 catalogue append requires a verified attestation for the exact parent commit and family roots"
                     )
+                catalogue_attestation_predicate = catalogue_attestation.predicate
 
             event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
+            if catalogue_attestation_predicate is not None:
+                expected_event_head_digest = catalogue_attestation_predicate.get(
+                    "event_head_sha256"
+                )
+                if (
+                    not isinstance(event_ledger_head_raw, bytes)
+                    or content_digest(event_ledger_head_raw) != expected_event_head_digest
+                ):
+                    raise MemoryStoreError(
+                        "candidate EventLedger HEAD does not match the exact-root audit attestation"
+                    )
             if event_ledger_head_raw is None:
                 # The first candidate v2 append may bootstrap an empty four-root
                 # ledger in this same commit. A non-empty v1 ledger must never
@@ -3154,6 +3218,14 @@ class MemoryStore:
                 event_sha = event_ledger_head.get("event_sha256")
                 root_sha = event_ledger_head.get("root_sha256")
                 previous_event_sha = event_ledger_head.get("previous_event_sha256")
+                if (
+                    catalogue_attestation_predicate is not None
+                    and root_sha
+                    != catalogue_attestation_predicate.get("event_root_sha256")
+                ):
+                    raise MemoryStoreError(
+                        "candidate EventLedger root does not match the exact-root audit attestation"
+                    )
                 empty_event_ledger = event_count == 0
                 if (
                     set(event_ledger_head) != required_head_fields
@@ -3245,6 +3317,7 @@ class MemoryStore:
                 head,
                 event_pair,
                 incoming_record_kind=record_kind,
+                expected_attestation_predicate=catalogue_attestation_predicate,
             )
 
             pointer, root_bytes, selected_root_reader = root_metadata[catalogue_key]
