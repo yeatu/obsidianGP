@@ -136,9 +136,13 @@ def _validate_tree_group_snapshot_binding(
 
     tree_get_budget = first._read_tree_get_budget
     request_budget = getattr(first, "_read_api_request_budget", None)
-    network_backed = isinstance(first._read_port, GitHubGitDataPort) or any(
-        getattr(first._read_port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
+    network_backed = (
+        isinstance(first._read_port, GitHubGitDataPort)
+        or any(
+            getattr(first._read_port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
+        or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
     )
     if (tree_get_budget is None) != (request_budget is None):
         raise CatalogueIndexError(
