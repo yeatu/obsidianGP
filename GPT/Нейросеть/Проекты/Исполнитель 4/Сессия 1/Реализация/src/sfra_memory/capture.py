@@ -1130,8 +1130,24 @@ def build_e1_index_snapshot_request(
         verifier_root = Path(verifier_root_name)
         verifier_state = verifier_root / "state"
         verifier_state.mkdir()
-        (verifier_state / "manifest.json").write_bytes(manifest_bytes)
-        (verifier_state / "structure.sqlite3").write_bytes(database_bytes)
+        verifier_manifest = verifier_state / "manifest.json"
+        verifier_database = verifier_state / "structure.sqlite3"
+        verifier_manifest.write_bytes(manifest_bytes)
+        verifier_database.write_bytes(database_bytes)
+        try:
+            verifier_state_signature = _stat_signature(
+                os.stat(verifier_state, follow_symlinks=False)
+            )
+            verifier_manifest_signature = _stat_signature(
+                os.stat(verifier_manifest, follow_symlinks=False)
+            )
+            verifier_database_signature = _stat_signature(
+                os.stat(verifier_database, follow_symlinks=False)
+            )
+        except OSError:
+            raise CaptureError(
+                "detached E1 verifier snapshot could not be pinned safely"
+            ) from None
         try:
             verified = verify_state(verifier_root)
             verified_snapshot, _verified_bytes = _bounded_json_snapshot(
@@ -1143,6 +1159,28 @@ def build_e1_index_snapshot_request(
             raise CaptureError(
                 "trusted E1 state verifier rejected the pinned snapshot"
             ) from None
+        try:
+            state_after = os.stat(verifier_state, follow_symlinks=False)
+            manifest_after = os.stat(verifier_manifest, follow_symlinks=False)
+            database_after = os.stat(verifier_database, follow_symlinks=False)
+        except OSError:
+            raise CaptureError(
+                "E1 verifier changed or removed its detached snapshot"
+            ) from None
+        if (
+            stat.S_ISLNK(state_after.st_mode)
+            or not stat.S_ISDIR(state_after.st_mode)
+            or _stat_signature(state_after) != verifier_state_signature
+            or stat.S_ISLNK(manifest_after.st_mode)
+            or not stat.S_ISREG(manifest_after.st_mode)
+            or _stat_signature(manifest_after) != verifier_manifest_signature
+            or stat.S_ISLNK(database_after.st_mode)
+            or not stat.S_ISREG(database_after.st_mode)
+            or _stat_signature(database_after) != verifier_database_signature
+        ):
+            raise CaptureError(
+                "E1 verifier changed the detached pinned manifest/database snapshot"
+            )
 
     if type(verified_snapshot) is not dict or verified_snapshot != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
