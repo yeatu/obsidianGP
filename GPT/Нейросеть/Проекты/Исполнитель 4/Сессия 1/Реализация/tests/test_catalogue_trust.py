@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import subprocess
+import sfra_memory.catalogue_trust as trust_module
 from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
@@ -705,6 +706,40 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
             audit_report=partial,
             historical_index_result=historical,
         )
+
+
+
+def test_signed_bootstrap_attestation_rejects_duplicate_or_unsupported_phases(
+    phase_mutation: str,
+) -> None:
+    subject = make_subject("4" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(subject, verifier)
+    forged_predicate = dict(predicate)
+    phases = list(forged_predicate["required_phases"])
+    if phase_mutation == "duplicate":
+        phases.append(phases[0])
+    else:
+        phases.append("unrecognized-audit-phase")
+    forged_predicate["required_phases"] = phases
+    forged_predicate["completed_phases"] = list(phases)
+    forged_bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        forged_predicate,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="complete phase coverage",
+    ):
+        verify_catalogue_root_attestation(
+            forged_bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
 
 
 def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
@@ -2583,3 +2618,83 @@ def test_gitdata_catalogue_attestation_requires_shared_budget_before_online_veri
         port.verify_catalogue_root_attestation(subject)
 
     assert verifier.calls == 0
+
+def test_verified_attestation_validates_and_retains_one_detached_predicate_snapshot(
+    monkeypatch,
+) -> None:
+    subject = make_subject("9" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    signer = FakeAttestationVerifier()
+    bundle = signer.sign(subject.current_bytes, policy, predicate)
+
+    class AliasingVerifier:
+        counts_alias = None
+        phases_alias = None
+        roots_alias = None
+
+        def verify(self, received_bundle, *, subject_bytes, policy):
+            result = signer.verify(
+                received_bundle,
+                subject_bytes=subject_bytes,
+                policy=policy,
+            )
+            self.counts_alias = result.predicate["historical_index_counts"]
+            self.phases_alias = result.predicate["completed_phases"]
+            self.roots_alias = result.predicate["catalogue_family_root_sha256"]
+            return result
+
+    verifier = AliasingVerifier()
+    original_validate = trust_module._validate_predicate
+    observed_predicate = []
+
+    def mutate_verifier_aliases_after_validation(
+        candidate_predicate,
+        candidate_subject,
+        candidate_policy,
+    ):
+        observed_predicate.append(candidate_predicate)
+        kind = original_validate(
+            candidate_predicate,
+            candidate_subject,
+            candidate_policy,
+        )
+        verifier.counts_alias["node_file_count"] = 999_999
+        verifier.phases_alias.append("unverified-late-phase")
+        verifier.roots_alias["knowledge_records"] = content_digest(b"forged root")
+        return kind
+
+    monkeypatch.setattr(
+        trust_module,
+        "_validate_predicate",
+        mutate_verifier_aliases_after_validation,
+    )
+    verified = trust_module.verify_catalogue_root_attestation(
+        bundle,
+        subject,
+        policy=policy,
+        verifier=verifier,
+    )
+
+    assert observed_predicate
+    assert observed_predicate[0]["historical_index_counts"] is not verifier.counts_alias
+    assert verified.predicate["historical_index_counts"]["node_file_count"] == (
+        predicate["historical_index_counts"]["node_file_count"]
+    )
+    assert verified.predicate["completed_phases"] == tuple(predicate["completed_phases"])
+    assert verified.predicate["catalogue_family_root_sha256"]["knowledge_records"] == (
+        predicate["catalogue_family_root_sha256"]["knowledge_records"]
+    )
+    assert trust_module.validate_verified_catalogue_root_attestation(verified, subject) is True
+
+    with pytest.raises(TypeError):
+        verified.predicate["historical_index_counts"]["node_file_count"] = 1
+    with pytest.raises(AttributeError):
+        verified.predicate["completed_phases"].append("mutable")
