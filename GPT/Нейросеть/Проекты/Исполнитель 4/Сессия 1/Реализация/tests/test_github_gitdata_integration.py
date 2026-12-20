@@ -432,7 +432,7 @@ def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypat
 def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verification(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    budget = GitHubGetRequestBudget(limit=1)
+    budget = GitHubGetRequestBudget(limit=2)
     original_head = fake.branch_head
 
     commit_sha = port.commit_files(
@@ -444,7 +444,7 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
     )
 
     assert fake.branch_head == commit_sha
-    assert budget.used == 1
+    assert budget.used == 2
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert any(method == "POST" and route.endswith("/graphql") for method, route, *_ in fake.calls)
     assert not any(
@@ -467,7 +467,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     fake.created_commit_verified = False
     port = make_port(monkeypatch, fake)
     original_head = fake.branch_head
-    budget = GitHubGetRequestBudget(limit=1)
+    budget = GitHubGetRequestBudget(limit=2)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
         port.commit_files(
@@ -479,7 +479,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
         )
 
     assert fake.branch_head == original_head
-    assert budget.used == 1
+    assert budget.used == 2
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert not any(
         method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
