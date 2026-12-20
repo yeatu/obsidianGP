@@ -1051,3 +1051,36 @@ def test_b1_validator_cannot_mutate_the_snapshot_used_for_references_and_payload
         "role": "included",
     }]
     assert request["payload_ref"]["sha256"] == content_digest(expected_payload)
+
+
+
+def test_b1_validator_cannot_mutate_source_binding_or_interaction_refs() -> None:
+    binding = _source_binding()
+    original_digest = "sha256:" + "1" * 64
+    injected_digest = "sha256:" + "2" * 64
+    interaction_refs = [original_digest]
+    context_pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+        "Version Changes": [],
+    }
+
+    def mutating_validator(_value):
+        binding["repository"] = "attacker/changed"
+        interaction_refs.append(injected_digest)
+
+    request = build_b1_context_pack_request(
+        request_id="capture-b1-detached-side-inputs",
+        context_pack=context_pack,
+        source_binding=binding,
+        producer_version="1.0.0",
+        validate_context_pack=mutating_validator,
+        interaction_refs=interaction_refs,
+    )
+
+    assert binding["repository"] == "attacker/changed"
+    assert interaction_refs == [original_digest, injected_digest]
+    assert request["record"]["source_binding"]["repository"] == "yeatu/obsidianGP"
+    assert request["record"]["interaction_refs"] == [original_digest]
