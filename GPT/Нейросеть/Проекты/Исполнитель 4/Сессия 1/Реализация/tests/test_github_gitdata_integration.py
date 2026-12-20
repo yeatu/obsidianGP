@@ -493,6 +493,82 @@ def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bou
     assert len(tree_reads) == prior_reads
 
 
+def test_gitdata_compare_commit_tree_paths_can_prove_the_whole_repository_delta(
+    monkeypatch,
+):
+    import sfra_memory.github_gitdata as module
+
+    parent_commit = "1" * 40
+    child_commit = "2" * 40
+    parent_root = "3" * 40
+    child_root = "4" * 40
+    parent_memory = "5" * 40
+    child_memory = "6" * 40
+    unchanged_github = "7" * 40
+    parent_v1 = "8" * 40
+    child_v1 = "9" * 40
+    parent_catalogue = "a" * 40
+    child_catalogue = "b" * 40
+    parent_indexes = "c" * 40
+    child_indexes = "d" * 40
+    parent_shards = "e" * 40
+    child_shards = "f" * 40
+    old_shard = "0" * 40
+    new_shard = "1" * 40
+
+    def tree_entry(name, sha):
+        return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
+
+    def blob_entry(name, sha):
+        return {"path": name, "mode": "100644", "type": "blob", "sha": sha}
+
+    trees = {
+        parent_root: [
+            tree_entry("memory", parent_memory),
+            tree_entry(".github", unchanged_github),
+        ],
+        child_root: [
+            tree_entry("memory", child_memory),
+            tree_entry(".github", unchanged_github),
+        ],
+        unchanged_github: [blob_entry("workflow.yml", "2" * 40)],
+        parent_memory: [tree_entry("v1", parent_v1)],
+        child_memory: [tree_entry("v1", child_v1)],
+        parent_v1: [tree_entry("catalogue", parent_catalogue)],
+        child_v1: [tree_entry("catalogue", child_catalogue)],
+        parent_catalogue: [tree_entry("index", parent_indexes)],
+        child_catalogue: [tree_entry("index", child_indexes)],
+        parent_indexes: [tree_entry("sha256", parent_shards)],
+        child_indexes: [tree_entry("sha256", child_shards)],
+        parent_shards: [tree_entry("aa", old_shard)],
+        child_shards: [tree_entry("aa", new_shard)],
+        old_shard: [blob_entry("old.json", "3" * 40)],
+        new_shard: [blob_entry("new.json", "4" * 40)],
+    }
+    reads = []
+
+    class WholeRepositoryDiffPort:
+        def _commit_tree_sha(self, commit_sha, *, request_budget=None):
+            return parent_root if commit_sha == parent_commit else child_root
+
+        def _tree_entries(self, tree_sha, *, tree_get_budget=None):
+            reads.append(tree_sha)
+            return list(trees[tree_sha])
+
+    changes = WholeRepositoryDiffPort().compare_commit_tree_paths(
+        parent_commit,
+        child_commit,
+        ".",
+    )
+
+    assert changes == {
+        "memory/v1/catalogue/index/sha256/aa/new.json": "added",
+        "memory/v1/catalogue/index/sha256/aa/old.json": "removed",
+    }
+    assert all(not path.startswith("/") for path in changes)
+    assert unchanged_github not in reads
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
