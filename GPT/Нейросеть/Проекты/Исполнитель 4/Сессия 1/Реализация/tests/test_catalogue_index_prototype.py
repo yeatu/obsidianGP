@@ -84,9 +84,9 @@ def test_mapping_point_lookup_materializes_only_selected_child_refs(
     original_node_ref = catalogue_index.NodeRef
     constructed_refs: list[str] = []
 
-    def track_node_ref(sha256, minimum, maximum, count):
+    def track_node_ref(sha256, minimum, maximum, count, height=None):
         constructed_refs.append(sha256)
-        return original_node_ref(sha256, minimum, maximum, count)
+        return original_node_ref(sha256, minimum, maximum, count, height)
 
     monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
 
@@ -132,9 +132,9 @@ def test_persisted_point_lookup_does_not_allocate_aggregate_node_refs(
     original_node_ref = catalogue_index.NodeRef
     constructed_refs: list[str] = []
 
-    def track_node_ref(sha256, minimum, maximum, count):
+    def track_node_ref(sha256, minimum, maximum, count, height=None):
         constructed_refs.append(sha256)
-        return original_node_ref(sha256, minimum, maximum, count)
+        return original_node_ref(sha256, minimum, maximum, count, height)
 
     monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
 
@@ -734,9 +734,9 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
     original_node_ref = catalogue_index.NodeRef
     constructed_refs: list[str] = []
 
-    def track_node_ref(sha256, minimum, maximum, count):
+    def track_node_ref(sha256, minimum, maximum, count, height=None):
         constructed_refs.append(sha256)
-        return original_node_ref(sha256, minimum, maximum, count)
+        return original_node_ref(sha256, minimum, maximum, count, height)
 
     monkeypatch.setattr(catalogue_index, "NodeRef", track_node_ref)
 
@@ -1969,6 +1969,7 @@ def test_pinned_reader_rejects_underfull_nonroot_internal_node_at_larger_fanout(
         "ordered",
         leaf_capacity=2,
         fanout=5,
+        height_metadata_enabled=True,
     )
     leaves = [
         ordered._store_leaf([(sequence, digest)])
