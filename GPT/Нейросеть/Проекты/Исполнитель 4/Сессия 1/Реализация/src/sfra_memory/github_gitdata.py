@@ -345,6 +345,25 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
 
+    def verify_catalogue_root_attestation(
+        self,
+        subject: Any,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> Any | None:
+        """Fail closed until the reusable Auditor signer is pinned and configured.
+
+        Store supplies an immutable ExactCatalogueSubject for the exact parent
+        commit/current.json bytes. The production integration must locate the
+        matching in-toto bundle and call the shared catalogue_trust verifier
+        with a fixed TrustedSignerPolicy. A writer-authored receipt or a
+        post-publication workflow result is not sufficient. No trusted signer
+        policy/bundle source is configured in this candidate, so no result is
+        returned and V3 lazy path-copy remains unavailable for GitHub writes.
+        """
+        del subject, request_budget
+        return None
+
     def verify_trusted_memory_commit(
         self,
         commit_sha: str,
