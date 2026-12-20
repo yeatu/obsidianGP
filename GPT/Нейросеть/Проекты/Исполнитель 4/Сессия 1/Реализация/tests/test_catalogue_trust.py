@@ -2370,9 +2370,15 @@ def make_event_ledger_append_delta_fixture(
     }
 
 
-def test_event_ledger_index_delta_proves_bounded_append_across_all_three_event_roots():
+@pytest.mark.parametrize("prior_event_count", [6, 128])
+def test_event_ledger_index_delta_proves_bounded_append_across_all_three_event_roots(
+    prior_event_count: int,
+):
     port = FakeGitDataPort()
-    fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=128)
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=prior_event_count,
+    )
 
     proof = trust_module._verify_event_ledger_index_append_delta(
         port,
@@ -2389,6 +2395,11 @@ def test_event_ledger_index_delta_proves_bounded_append_across_all_three_event_r
     assert proof["sha256"].startswith("sha256:")
     assert proof["node_reads"] < 100
     assert proof["unchanged_sibling_refs"] > 0
+    if prior_event_count == 6:
+        assert any(
+            item["new_height"] == item["old_height"] + 1
+            for item in proof["tree_proofs"].values()
+        )
 
 
 def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
