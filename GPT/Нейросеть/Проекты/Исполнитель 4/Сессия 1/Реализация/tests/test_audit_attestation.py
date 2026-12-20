@@ -65,7 +65,7 @@ def _verification_result(
         ),
         "statement": {
             "subject": [{
-                "name": "audit-subject.json",
+                "name": "catalogue-current.json",
                 "digest": {
                     "sha256": subject_sha256
                     or hashlib.sha256(SUBJECT_BYTES).hexdigest()
@@ -184,6 +184,21 @@ def test_verified_predicate_is_returned_as_a_detached_copy() -> None:
         (
             _verification_result(subject_sha256="0" * 64),
             "subject does not match",
+        ),
+        (
+            {
+                **_verification_result(),
+                "statement": {
+                    **_verification_result()["statement"],
+                    "subject": [{
+                        "name": "unrelated.json",
+                        "digest": {
+                            "sha256": hashlib.sha256(SUBJECT_BYTES).hexdigest()
+                        },
+                    }],
+                },
+            },
+            "different Catalogue subject",
         ),
         (
             _verification_result(predicate={"memory_commit_sha": "0" * 40}),
