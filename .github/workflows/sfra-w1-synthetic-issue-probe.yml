@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/sfra-w1-synthetic-issue-probe.yml"
+      - ".github/constraints/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source/**"
       - "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1/**"
@@ -34,6 +35,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            .github/constraints
             .github/workflows
             GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
@@ -56,9 +58,12 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
           cache: pip
       - name: Install the isolated SFRA runtime and test dependencies
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
         shell: bash
         run: |
           set -euo pipefail
@@ -68,14 +73,14 @@ jobs:
           E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
           V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pip install --upgrade pip
-          python -m pip install "pytest==8.4.2"
-          python -m pip install -e "$E1_DIR"
+          python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"
+          python -m pip install --disable-pip-version-check -e "$E1_DIR"
           python -m pip install -e "$E2_DIR[dev]"
           python -m pip install -e "$B1_DIR[test]"
           python -m pip install -e "$E3_DIR[test]"
           python -m pip install -e "$V2_2_DIR[test]"
-          python -m pip install -e "$W1_DIR[test]"
+          python -m pip install --disable-pip-version-check -e "$W1_DIR[test]"
+          python -m pip check
       - name: Run E1 E2 B1 E3 and W1 synthetic regression suites
         shell: bash
         run: |
@@ -130,6 +135,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            .github/constraints
             .github/workflows
             GPT/Нейросеть/Проекты/Аналитик 1/Сессия 4/Issue 41
             GPT/Нейросеть/Проекты/Исполнитель 1/Сессия 1/Реализация
@@ -152,9 +158,12 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
           cache: pip
       - name: Install the isolated SFRA runtime
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-runtime.constraints.txt
+          PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/constraints/w1-build.constraints.txt
         shell: bash
         run: |
           set -euo pipefail
@@ -164,13 +173,14 @@ jobs:
           E3_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1"
           V2_2_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2"
           W1_DIR="GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"
-          python -m pip install --upgrade pip
-          python -m pip install -e "$E1_DIR"
-          python -m pip install -e "$E2_DIR"
-          python -m pip install -e "$B1_DIR"
-          python -m pip install -e "$E3_DIR"
-          python -m pip install -e "$V2_2_DIR"
-          python -m pip install -e "$W1_DIR"
+          python -m pip install --disable-pip-version-check --upgrade "pip==26.3.1"
+          python -m pip install --disable-pip-version-check -e "$E1_DIR"
+          python -m pip install --disable-pip-version-check -e "$E2_DIR"
+          python -m pip install --disable-pip-version-check -e "$B1_DIR"
+          python -m pip install --disable-pip-version-check -e "$E3_DIR"
+          python -m pip install --disable-pip-version-check -e "$V2_2_DIR"
+          python -m pip install --disable-pip-version-check -e "$W1_DIR"
+          python -m pip check
       - name: Execute strict W1 handler over a disposable synthetic source
         env:
           GITHUB_TOKEN: ${{ github.token }}
