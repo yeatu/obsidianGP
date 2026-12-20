@@ -785,3 +785,58 @@ def test_lineage_iterator_revalidates_binding_when_iteration_starts() -> None:
         match="one exact shared memory snapshot",
     ):
         next(items)
+
+
+def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, root_sha = persist(index, port)
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+
+    def read_budgeted(
+        commit_sha: str,
+        exact_path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        assert tree_get_budget is tree_budget
+        assert request_budget is api_budget
+        return port.read_file(commit_sha, exact_path)
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", read_budgeted, raising=False)
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    other_api_budget = GitHubGetRequestBudget(100)
+    other_tree_budget = GitTreeRequestBudget(50, parent=other_api_budget)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="object budgets do not match its exact persisted tree bindings",
+    ):
+        FacetAssignmentLineageIndex(
+            opened.assignment_sequences,
+            opened.assignment_ids,
+            opened.reviewed_successors,
+            opened.cardinality_groups,
+            commit_sha=COMMIT,
+            root_sha=root_sha,
+            tree_get_budget=other_tree_budget,
+            request_budget=other_api_budget,
+        )
+
+    opened._request_budget = other_api_budget
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="object budgets do not match its exact persisted tree bindings",
+    ):
+        opened.root_descriptor()
