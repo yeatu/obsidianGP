@@ -210,20 +210,26 @@ def validate_verified_catalogue_audit_attestation(
     attestation: object,
 ) -> bool:
     """Check that a cryptographically verified statement is for this exact subject."""
-    if not isinstance(subject, CatalogueAuditSubject):
+    # Only the exact immutable result types produced by the trusted adapter
+    # are accepted. Subclasses/custom Mappings could execute caller-controlled
+    # access, iteration, hashing or equality during this security decision.
+    if type(subject) is not CatalogueAuditSubject:
         return False
-    if not isinstance(attestation, VerifiedCatalogueAuditAttestation):
+    if type(attestation) is not VerifiedCatalogueAuditAttestation:
         return False
     if (
         type(attestation.subject_sha256) is not str
         or attestation.subject_sha256 != subject.sha256
         or type(attestation.predicate_type) is not str
         or attestation.predicate_type != CATALOGUE_AUDIT_PREDICATE_TYPE
-        or not isinstance(attestation.predicate, Mapping)
+        or type(attestation.predicate) is not dict
     ):
         return False
 
     predicate = attestation.predicate
+    predicate_keys = tuple(dict.keys(predicate))
+    if any(type(key) is not str for key in predicate_keys):
+        return False
     expected_families = {
         family: digest for family, digest in subject.catalogue_family_root_sha256
     }
@@ -238,7 +244,15 @@ def validate_verified_catalogue_audit_attestation(
         "audit_profile_sha256",
         "audit_result_sha256",
     }
-    if set(predicate) != required_fields:
+    if set(predicate_keys) != required_fields:
+        return False
+    family_roots = predicate.get("catalogue_family_root_sha256")
+    if type(family_roots) is not dict:
+        return False
+    family_keys = tuple(dict.keys(family_roots))
+    if any(type(key) is not str for key in family_keys):
+        return False
+    if any(type(value) is not str for value in dict.values(family_roots)):
         return False
     return (
         type(predicate.get("format")) is str
@@ -252,8 +266,7 @@ def validate_verified_catalogue_audit_attestation(
         and predicate.get("memory_commit_sha") == subject.memory_commit_sha
         and type(predicate.get("catalogue_sha256")) is str
         and predicate.get("catalogue_sha256") == subject.catalogue_sha256
-        and type(predicate.get("catalogue_family_root_sha256")) is dict
-        and predicate.get("catalogue_family_root_sha256") == expected_families
+        and family_roots == expected_families
         and type(predicate.get("audit_profile_sha256")) is str
         and predicate.get("audit_profile_sha256") == subject.audit_profile_sha256
         and type(predicate.get("audit_result_sha256")) is str
