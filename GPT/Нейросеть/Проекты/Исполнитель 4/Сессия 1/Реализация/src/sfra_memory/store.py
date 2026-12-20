@@ -2978,15 +2978,20 @@ class MemoryStore:
                     "read_file_streaming_with_budget",
                     None,
                 )
-                if callable(budgeted_root_reader) and index_tree_get_budget is not None:
-                    family_root_bytes = budgeted_root_reader(
-                        head,
-                        family_path,
-                        tree_get_budget=index_tree_get_budget,
-                        request_budget=index_api_get_budget,
-                    )
-                else:
-                    family_root_bytes = read_exact(head, family_path)
+                try:
+                    if callable(budgeted_root_reader) and index_tree_get_budget is not None:
+                        family_root_bytes = budgeted_root_reader(
+                            head,
+                            family_path,
+                            tree_get_budget=index_tree_get_budget,
+                            request_budget=index_api_get_budget,
+                        )
+                    else:
+                        family_root_bytes = read_exact(head, family_path)
+                except Exception:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root descriptor for {family} exceeded the shared index GET budget or could not be read"
+                    ) from None
                 if (
                     not isinstance(family_root_bytes, bytes)
                     or content_digest(family_root_bytes) != family_digest
