@@ -52,6 +52,8 @@ def make_current_bytes(
     *,
     counts: dict[str, int] | None = None,
     generation: int = 0,
+    event_head: dict | None = None,
+    updated_at: str | None = None,
 ) -> bytes:
     pointers = {}
     counts = counts or {}
@@ -81,8 +83,8 @@ def make_current_bytes(
         },
         "source_snapshots": [],
         "catalogue_indexes": pointers,
-        "event_head": None,
-        "updated_at": None,
+        "event_head": event_head,
+        "updated_at": updated_at,
     })
 
 
@@ -92,15 +94,35 @@ def make_subject(
     selected_family: str = "knowledge_records",
     selected_root: bytes | None = None,
     selected_count: int = 0,
+    generation: int = 0,
+    event_head: dict | None = None,
+    updated_at: str | None = None,
+    root_overrides: dict[str, bytes] | None = None,
+    taxonomy_override: dict | None = None,
 ) -> ExactCatalogueSubject:
     roots = {family: empty_index_root() for family in CATALOGUE_FAMILIES}
     counts = {family: 0 for family in CATALOGUE_FAMILIES}
+    if root_overrides is not None:
+        for family, root_bytes in root_overrides.items():
+            roots[family] = root_bytes
+            counts[family] = json.loads(root_bytes)["record_count"]
     if selected_root is not None:
         roots[selected_family] = selected_root
         counts[selected_family] = selected_count
+    current = json.loads(
+        make_current_bytes(
+            roots,
+            counts=counts,
+            generation=generation,
+            event_head=event_head,
+            updated_at=updated_at,
+        )
+    )
+    if taxonomy_override is not None:
+        current["taxonomy"] = taxonomy_override
     return ExactCatalogueSubject.capture(
         commit_sha,
-        make_current_bytes(roots, counts=counts),
+        canonical_json_bytes(current),
     )
 
 
@@ -747,6 +769,13 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         child_sha,
         selected_root=child_root,
         selected_count=33,
+        generation=1,
+        event_head={
+            "event_id": "synthetic-event-33",
+            "event_sha256": digest_number(33033),
+            "sequence": 1,
+        },
+        updated_at="2026-12-20T12:00:00Z",
     )
     successor_predicate = build_successor_predicate(
         parent_attestation,
