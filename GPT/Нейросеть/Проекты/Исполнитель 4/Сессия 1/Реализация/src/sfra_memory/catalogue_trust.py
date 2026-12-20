@@ -998,16 +998,119 @@ def build_successor_predicate(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
+    if (
+        type(parent_attestation) is not VerifiedCatalogueRootAttestation
+        or type(parent_attestation.subject) is not ExactCatalogueSubject
+        or type(subject) is not ExactCatalogueSubject
+    ):
+        raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
     parent_predicate = dict(parent_attestation.predicate)
+    parent_roots = dict(parent_attestation.subject.family_root_sha256)
+    child_roots = dict(subject.family_root_sha256)
     if (
         proof.parent_commit_sha != parent_attestation.subject.memory_commit_sha
         or proof.child_commit_sha != subject.memory_commit_sha
-        or parent_predicate.get("catalogue_family_root_sha256", {}).get(proof.family)
-        != proof.old_root_sha256
-        or subject.family_root_sha256.get(proof.family) != proof.new_root_sha256
+        or parent_predicate.get("catalogue_family_root_sha256") != parent_roots
+        or parent_roots.get(proof.family) != proof.old_root_sha256
+        or child_roots.get(proof.family) != proof.new_root_sha256
         or proof.new_record_count != proof.old_record_count + 1
     ):
         raise CatalogueTrustError("successor proof is not linked to the exact attested parent/root")
+
+    # A path-copy proof covers exactly one family's ordered and membership
+    # trees. It cannot authorize changing any of the other three family roots.
+    # Their exact digests must remain inherited from the previously audited
+    # parent subject; otherwise a successor could smuggle an unaudited graph
+    # into the new current.json while presenting a valid proof for one family.
+    for other_family in CATALOGUE_FAMILIES:
+        if other_family != proof.family and child_roots.get(other_family) != parent_roots.get(other_family):
+            raise CatalogueTrustError(
+                "successor path-copy changed a non-selected catalogue family root"
+            )
+
+    # The complete Catalogue descriptor is also part of the signed subject.
+    # Permit only the one-family root/count update plus the Store's monotonic
+    # generation, event head and timestamp fields. Taxonomy, source snapshots,
+    # namespace, format and all other descriptor metadata remain inherited.
+    parent_current = _strict_json_object(
+        parent_attestation.subject.current_bytes,
+        "parent catalogue/current.json",
+    )
+    child_current = _strict_json_object(
+        subject.current_bytes,
+        "child catalogue/current.json",
+    )
+    if set(parent_current) != set(child_current):
+        raise CatalogueTrustError("successor Catalogue descriptor field set changed")
+    mutable_catalogue_fields = {
+        "catalogue_indexes",
+        "event_head",
+        "generation",
+        "updated_at",
+    }
+    for field in set(parent_current) - mutable_catalogue_fields:
+        if child_current[field] != parent_current[field]:
+            raise CatalogueTrustError(
+                "successor changed Catalogue metadata outside the append transition"
+            )
+    parent_generation = parent_current.get("generation")
+    child_generation = child_current.get("generation")
+    if (
+        type(parent_generation) is not int
+        or parent_generation < 0
+        or type(child_generation) is not int
+        or child_generation != parent_generation + 1
+    ):
+        raise CatalogueTrustError("successor Catalogue generation is not one monotonic append")
+    parent_indexes = parent_current.get("catalogue_indexes")
+    child_indexes = child_current.get("catalogue_indexes")
+    if (
+        type(parent_indexes) is not dict
+        or type(child_indexes) is not dict
+        or set(parent_indexes) != set(CATALOGUE_FAMILIES)
+        or set(child_indexes) != set(CATALOGUE_FAMILIES)
+    ):
+        raise CatalogueTrustError("successor Catalogue family root set is incomplete")
+    for other_family in CATALOGUE_FAMILIES:
+        old_pointer = parent_indexes.get(other_family)
+        new_pointer = child_indexes.get(other_family)
+        if type(old_pointer) is not dict or type(new_pointer) is not dict:
+            raise CatalogueTrustError("successor Catalogue family pointer is malformed")
+        if other_family != proof.family:
+            if new_pointer != old_pointer:
+                raise CatalogueTrustError(
+                    "successor changed a non-selected Catalogue family pointer"
+                )
+            continue
+        if (
+            new_pointer.get("sha256") != proof.new_root_sha256
+            or old_pointer.get("sha256") != proof.old_root_sha256
+            or type(old_pointer.get("count")) is not int
+            or type(new_pointer.get("count")) is not int
+            or old_pointer["count"] != proof.old_record_count
+            or new_pointer["count"] != proof.new_record_count
+        ):
+            raise CatalogueTrustError(
+                "successor selected-family pointer does not match the exact path-copy proof"
+            )
+
+    child_event_head = child_current.get("event_head")
+    if (
+        type(child_event_head) is not dict
+        or set(child_event_head) != {"event_id", "event_sha256", "sequence"}
+        or type(child_event_head.get("event_id")) is not str
+        or not child_event_head["event_id"]
+        or type(child_event_head.get("event_sha256")) is not str
+        or _SHA256_RE.fullmatch(child_event_head["event_sha256"]) is None
+        or type(child_event_head.get("sequence")) is not int
+        or child_event_head["sequence"] != child_generation
+    ):
+        raise CatalogueTrustError("successor Catalogue event head is not bound to its generation")
+    if (
+        type(child_current.get("updated_at")) is not str
+        or not child_current["updated_at"]
+    ):
+        raise CatalogueTrustError("successor Catalogue timestamp is malformed")
     return {
         "format": PREDICATE_FORMAT,
         "schema_version": 1,
