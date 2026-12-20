@@ -40,6 +40,18 @@ _MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:;[A
 _MAX_CAPTURE_REFERENCE_ITEMS = 4096
 _MAX_NODE_ID_CHARS = 2048
 _MAX_REFERENCE_ROLE_CHARS = 128
+_WRITE_REQUEST_FIELDS = {
+    "format", "schema_version", "request_id", "record_kind", "actor_type",
+    "actor_id", "created_at", "target_type", "record", "payload_ref", "taxonomy_action",
+}
+_WRITE_REQUEST_REQUIRED_FIELDS = {
+    "format", "schema_version", "request_id", "record_kind", "actor_type",
+    "actor_id", "created_at", "target_type", "record",
+}
+_BATCH_PREVIEW_FIELDS = {
+    "format", "artifact_count", "total_payload_bytes", "artifact_kind_counts",
+    "batch_sha256", "artifacts", "write_performed", "inbox_modified", "network_accessed",
+}
 _ARTIFACT_KINDS = {
     "e1_index_snapshot", "e2_search_index", "entity_registry",
     "intermediate_result", "retrieval_result", "b1_context_pack",
@@ -90,6 +102,15 @@ def _snapshot_mapping_fields(
     if not required_fields.issubset(result):
         raise CaptureError(f"{label} fields do not match the v1 contract")
     return result
+
+
+def _snapshot_write_request(value: Mapping[str, Any]) -> dict[str, Any]:
+    return _snapshot_mapping_fields(
+        value,
+        allowed_fields=_WRITE_REQUEST_FIELDS,
+        required_fields=_WRITE_REQUEST_REQUIRED_FIELDS,
+        label="request",
+    )
 
 
 def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -298,14 +319,12 @@ def preview_computation_artifact(
     It includes exact content digests and the source binding so the operator can
     verify what would be submitted before choosing a separate append operation.
     """
-    if not isinstance(request, Mapping):
-        raise CaptureError("request must be a mapping")
     if not isinstance(payload_bytes, bytes) or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
     try:
-        normalized = dict(request)
+        normalized = _snapshot_write_request(request)
         Draft202012Validator(
             _schema(),
             format_checker=FormatChecker(),
@@ -479,10 +498,11 @@ def write_computation_artifact_to_inbox(
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
     """Append a request and payload locally; never overwrite an existing request."""
-    report = preview_computation_artifact(request, payload_bytes)
+    request_snapshot = _snapshot_write_request(request)
+    report = preview_computation_artifact(request_snapshot, payload_bytes)
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
-    payload_ref = request["payload_ref"]
+    payload_ref = request_snapshot["payload_ref"]
     root = Path(inbox_root).expanduser()
     _check_no_symlink_components(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -515,7 +535,7 @@ def write_computation_artifact_to_inbox(
             raise CaptureError("existing content-addressed payload does not match")
     else:
         _write_new_file(payload_path, payload_bytes)
-    request_bytes = canonical_json_bytes(dict(request)) + b"\n"
+    request_bytes = canonical_json_bytes(request_snapshot) + b"\n"
     if len(request_bytes) > MAX_REQUEST_BYTES:
         raise CaptureError("write request exceeds the configured size limit")
     _write_new_file(request_path, request_bytes)
