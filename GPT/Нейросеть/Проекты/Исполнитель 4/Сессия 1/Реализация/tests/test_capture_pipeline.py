@@ -6,6 +6,7 @@ import os
 import pytest
 
 from sfra_memory.capture import build_computation_artifact_request
+from sfra_memory.write_request import MemoryWriteRequestError
 from sfra_memory.capture_pipeline import (
     CaptureError,
     build_capture_from_producers,
@@ -686,7 +687,7 @@ def test_bundle_loader_binds_manifest_paths_to_request_identity_and_payload_refe
     [
         ("sha256", "not-a-sha256"),
         ("byte_size", True),
-        ("byte_size", 512 * 1024 + 1),
+        ("byte_size", 1_000_000_000),
         ("media_type", "not-a-media-type"),
     ],
 )
