@@ -55,6 +55,7 @@ from .event_ledger import (
     _validated_event_record,
     event_id_key,
     event_sequence_key,
+    event_ledger_node_path,
     event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
