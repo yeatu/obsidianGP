@@ -1841,4 +1841,66 @@ def test_payload_manifest_builder_preflights_scalar_metadata_before_sequence_cal
     assert parts.length_calls == 0
     assert parts.iteration_calls == 0
 
+def test_custom_outer_manifest_part_callback_cannot_mutate_unsnapshotted_builtin_sibling() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    raw["byte_size"] = 7
+    first_digest = digest("aa")
+    second_digest = digest("bb")
+    replacement_digest = digest("cc")
+    first = {
+        "path": payload_chunk_path("interactions", first_digest, FLAT_SHA256_V1),
+        "sha256": first_digest,
+        "byte_size": 3,
+    }
+    sibling = {
+        "path": payload_chunk_path("interactions", second_digest, FLAT_SHA256_V1),
+        "sha256": second_digest,
+        "byte_size": 4,
+    }
+    mutation_performed = False
+
+    class MutatingPart(Mapping):
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            nonlocal mutation_performed
+            if not mutation_performed:
+                mutation_performed = True
+                sibling["sha256"] = replacement_digest
+                sibling["path"] = payload_chunk_path(
+                    "interactions",
+                    replacement_digest,
+                    FLAT_SHA256_V1,
+                )
+            return first[key]
+
+    parts = [MutatingPart(), sibling]
+
+    class OuterManifest(Mapping):
+        def __iter__(self):
+            return iter(("media_type", "parts", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "parts":
+                return parts
+            return raw[key]
+
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part 1 changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(OuterManifest(), namespace="interactions")
+
+    assert mutation_performed is True
+    assert sibling["sha256"] == replacement_digest
+
 

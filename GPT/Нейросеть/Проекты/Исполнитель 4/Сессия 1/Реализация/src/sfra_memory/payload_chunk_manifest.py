@@ -106,18 +106,46 @@ def _snapshot_manifest_parts_before_outer_callbacks(
     ]
     list_guards.append((value, original_items))
 
-    snapshots: list[dict[str, Any]] = []
+    # Capture every builtin part dictionary before invoking any custom
+    # Mapping callback. A custom part encountered first may mutate a later
+    # builtin sibling; sequential mixed snapshots would otherwise bless the
+    # mutated value as the original.
+    snapshots: list[dict[str, Any] | None] = [None] * size
     for index, part in enumerate(original_items):
-        snapshots.append(
-            _snapshot_manifest_mapping(
+        if not isinstance(part, Mapping):
+            raise PayloadChunkManifestError(
+                "payload chunk part contains missing or unknown fields"
+            )
+        if isinstance(part, dict):
+            snapshots[index] = _snapshot_manifest_mapping(
                 part,
                 allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
                 label=f"payload chunk part {index}",
                 invalid_message="payload chunk part contains missing or unknown fields",
                 mapping_guards=mapping_guards,
             )
-        )
-    return snapshots
+
+    # Only after builtin siblings and the parts-list identity are guarded do
+    # custom Mapping callbacks run. Reuse an identical custom Mapping object
+    # rather than asking it to enumerate/read its keys multiple times.
+    custom_cache: dict[int, dict[str, Any]] = {}
+    for index, part in enumerate(original_items):
+        if snapshots[index] is not None:
+            continue
+        identity = id(part)
+        cached = custom_cache.get(identity)
+        if cached is None:
+            cached = _snapshot_manifest_mapping(
+                part,
+                allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
+                label=f"payload chunk part {index}",
+                invalid_message="payload chunk part contains missing or unknown fields",
+                mapping_guards=mapping_guards,
+            )
+            custom_cache[identity] = cached
+        snapshots[index] = cached
+
+    return [snapshot for snapshot in snapshots if snapshot is not None]
 
 
 def _snapshot_manifest_mapping(
