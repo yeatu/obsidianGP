@@ -2374,3 +2374,22 @@ def test_node_id_collision_scan_rejects_file_outside_pinned_root_before_read(
         scan(source_root, [outside_file])
 
     assert reader_calls == []
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    ["x" * 4096, "é" * 2048],
+)
+def test_canonical_source_path_validator_accepts_exact_4096_utf8_byte_limit(
+    relative_path: str,
+) -> None:
+    validate = _RUNNER_NAMESPACE["validate_canonical_source_path"]
+    encoded = validate(relative_path)
+    assert len(relative_path.encode("utf-8")) == 4096
+    assert encoded == relative_path.encode("utf-8")
+
+
+def test_canonical_source_path_validator_rejects_4097_utf8_bytes() -> None:
+    validate = _RUNNER_NAMESPACE["validate_canonical_source_path"]
+    with pytest.raises(PilotFailure, match="configured byte limit"):
+        validate("é" * 2049)
