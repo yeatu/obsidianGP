@@ -976,15 +976,6 @@ def test_online_root_attestation_binds_current_bytes_signer_and_predicate():
     assert verified.bootstrap_bundle_sha256 == verified.bundle_sha256
 
 
-@pytest.mark.parametrize(
-    ("certificate_field", "certificate_value"),
-    [
-        ("sourceRepositoryIdentifier", "999999999"),
-        ("sourceRepositoryOwnerIdentifier", "999999998"),
-        ("sourceRepositoryIdentifier", None),
-        ("sourceRepositoryOwnerIdentifier", None),
-    ],
-)
 def test_gitdata_catalogue_attestation_is_fail_closed_without_policy():
     port = GitHubGitDataPort("yeatu/obsidianGP", "synthetic-token")
     subject = make_subject("9" * 40)
@@ -1116,6 +1107,15 @@ def test_gitdata_catalogue_attestation_budget_exhaustion_fails_before_verifier()
     assert budget.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1
 
 
+@pytest.mark.parametrize(
+    ("certificate_field", "certificate_value"),
+    [
+        ("sourceRepositoryIdentifier", "999999999"),
+        ("sourceRepositoryOwnerIdentifier", "999999998"),
+        ("sourceRepositoryIdentifier", None),
+        ("sourceRepositoryOwnerIdentifier", None),
+    ],
+)
 def test_gh_attestation_verifier_rejects_same_name_repository_with_different_stable_id(
     certificate_field,
     certificate_value,
