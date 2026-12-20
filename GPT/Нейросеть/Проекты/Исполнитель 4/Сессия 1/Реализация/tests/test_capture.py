@@ -20,6 +20,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
     _digest_refs,
     _node_refs,
+    _snapshot_write_request,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 
@@ -877,3 +878,63 @@ def test_artifact_batch_rejects_list_subclass_before_custom_iteration() -> None:
 
     with pytest.raises(CaptureError, match="built-in tuple or list"):
         capture_module.preview_computation_artifact_batch([HostilePair()])
+
+
+
+def test_write_request_snapshot_detaches_nested_record_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    original_record = {
+        "format": "sfra.computation-artifact.v1",
+        "nested": {"state": ["before"]},
+    }
+    original_payload_ref = {
+        "path": "payloads/" + "a" * 64 + ".bin",
+        "sha256": "sha256:" + "a" * 64,
+        "byte_size": 1,
+    }
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter((
+                "format",
+                "schema_version",
+                "request_id",
+                "record_kind",
+                "actor_type",
+                "actor_id",
+                "created_at",
+                "target_type",
+                "record",
+                "payload_ref",
+            ))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "record":
+                return original_record
+            if key == "payload_ref":
+                # A later outer Mapping callback mutates the earlier nested
+                # value after the request snapshot has already observed it.
+                original_record["nested"]["state"].append("after")
+                return original_payload_ref
+            scalar_values = {
+                "format": "sfra.memory.write-request.v1",
+                "schema_version": 1,
+                "request_id": "capture-snapshot-callback",
+                "record_kind": "computation_artifact",
+                "actor_type": "assistant",
+                "actor_id": "assistant",
+                "created_at": "2026-12-20T12:00:00Z",
+                "target_type": "artifact",
+            }
+            return scalar_values[key]
+
+    snapshot = _snapshot_write_request(MutatingRequest())
+
+    assert original_record["nested"]["state"] == ["before", "after"]
+    assert snapshot["record"]["nested"]["state"] == ["before"]
+    assert snapshot["record"] is not original_record
+    assert snapshot["payload_ref"] is not original_payload_ref
