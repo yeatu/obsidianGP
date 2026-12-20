@@ -394,3 +394,43 @@ def test_bundle_loader_rejects_payload_path_not_bound_by_request_before_payload_
         capture_pipeline._load_capture_bundle(bundle)
 
     assert payload_reads == []
+
+
+
+def test_bundle_loader_rejects_request_directory_mutation_after_manifest_inventory(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifacts = [
+        _artifact("pinned-bundle-first", "E1", "snapshot_manifest", b'{"fixture":"first"}'),
+        _artifact("pinned-bundle-second", "E2", "retrieval_result", b'{"fixture":"second"}'),
+    ]
+    capture_pipeline.stage_capture_bundle(bundle, artifacts)
+    requests_directory = bundle / "requests"
+    original_reader = capture_pipeline._read_regular_file
+    mutated = False
+
+    def mutate_requests_directory_after_manifest(path, root, **kwargs):
+        nonlocal mutated
+        result = original_reader(path, root, **kwargs)
+        if path.name == "capture-manifest.json" and not mutated:
+            (requests_directory / "unexpected-after-manifest.json").write_text(
+                '{"format":"synthetic"}',
+                encoding="utf-8",
+            )
+            mutated = True
+        return result
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_read_regular_file",
+        mutate_requests_directory_after_manifest,
+    )
+
+    with pytest.raises(MemoryWriteRequestError, match="pinned inbox input directory changed"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert mutated is True
