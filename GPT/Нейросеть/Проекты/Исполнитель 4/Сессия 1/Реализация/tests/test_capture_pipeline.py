@@ -436,3 +436,50 @@ def test_bundle_loader_binds_manifest_paths_to_request_identity_and_payload_refe
     )
     with pytest.raises(CaptureError, match="do not match request identity"):
         capture_pipeline._load_capture_bundle(bundle)
+
+def test_bundle_loader_rejects_mismatched_payload_path_before_opening_payload(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "manifest-early-payload-binding",
+        "E1",
+        "snapshot_manifest",
+        b'{"fixture":"early-binding"}',
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [artifact])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    request = json.loads(
+        (bundle / entry["request_file"]).read_text(encoding="utf-8")
+    )
+    original_payload = (bundle / entry["payload_file"]).read_bytes()
+    wrong_payload_path = "payloads/" + "f" * 64 + ".bin"
+    (bundle / wrong_payload_path).write_bytes(original_payload)
+    entry["payload_file"] = wrong_payload_path
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_reads: list[str] = []
+
+    def track_payload_reads(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", track_payload_reads)
+    with pytest.raises(CaptureError, match="do not match request identity"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert request["payload_ref"]["path"] != wrong_payload_path
+    assert payload_reads == []
+
+
