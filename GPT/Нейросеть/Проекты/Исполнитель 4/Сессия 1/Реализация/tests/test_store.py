@@ -1,11 +1,18 @@
 import json
 import sqlite3
+from types import MappingProxyType
 
 import pytest
 
 import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+)
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -153,6 +160,8 @@ class FakeGitDataPort:
         self.budgeted_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
+        self.catalogue_root_attestation_mode = "valid"
+        self.catalogue_root_attestation_reads = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -170,6 +179,46 @@ class FakeGitDataPort:
         if request_budget is not None:
             request_budget.consume()
         return self.trusted_memory_commit
+
+    def verify_catalogue_root_attestation(
+        self,
+        subject,
+        *,
+        request_budget=None,
+    ):
+        self.catalogue_root_attestation_reads.append((subject, request_budget))
+        if request_budget is not None:
+            request_budget.consume()
+        if self.catalogue_root_attestation_mode == "missing":
+            return None
+        if self.catalogue_root_attestation_mode == "raw_result":
+            return {"subject": subject, "signature_verified": True}
+
+        attested_subject = subject
+        if self.catalogue_root_attestation_mode == "wrong_commit":
+            attested_subject = ExactCatalogueSubject.capture(
+                "f" * 40,
+                subject.current_bytes,
+            )
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "attestation_kind": "bootstrap",
+            "memory_commit_sha": attested_subject.memory_commit_sha,
+            "catalogue_current_sha256": attested_subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(attested_subject.family_root_sha256),
+            "audit_profile_sha256": content_digest(b"synthetic audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic audit snapshot"),
+            "historical_index_audit_sha256": content_digest(b"synthetic historical audit"),
+        })
+        return VerifiedCatalogueRootAttestation(
+            subject=attested_subject,
+            predicate=predicate,
+            bundle_sha256=content_digest(b"synthetic verified bundle"),
+            bootstrap_bundle_sha256=content_digest(b"synthetic bootstrap bundle"),
+        )
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
@@ -1184,6 +1233,10 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
                 assert node["schema_version"] == 2
                 assert "height" not in node
 
+    # Legacy V2 roots keep their bounded compatibility path and do not call
+    # the V3 exact-root audit attestation verifier.
+    assert port.catalogue_root_attestation_reads == []
+
 
 def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     port = make_v2_fake_port()
@@ -1208,6 +1261,39 @@ def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     assert port.commits == 0
     assert len(port.provenance_reads) == 1
     assert port.provenance_reads[0][0] == original_head
+    assert port.catalogue_root_attestation_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+@pytest.mark.parametrize("attestation_mode", ["missing", "wrong_commit", "raw_result"])
+def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
+    attestation_mode: str,
+) -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = attestation_mode
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="verified attestation for the exact parent commit and family roots",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id=f"session-v3-attestation-{attestation_mode}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.provenance_reads) == 1
+    assert len(port.catalogue_root_attestation_reads) == 1
+    subject, _budget = port.catalogue_root_attestation_reads[0]
+    assert subject.memory_commit_sha == original_head
+    assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
     assert port.trusted_commit_publications == 0
 
 
@@ -1244,8 +1330,16 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == (
+        len(port.budgeted_reads)
+        + len(port.provenance_reads)
+        + len(port.catalogue_root_attestation_reads)
+    )
     assert len(port.provenance_reads) == 2
+    assert len(port.catalogue_root_attestation_reads) == 1
+    attested_subject, _attestation_budget = port.catalogue_root_attestation_reads[0]
+    assert attested_subject.memory_commit_sha == HEAD_1
+    assert attested_subject.current_bytes == port.snapshots[HEAD_1][CATALOGUE]
     assert port.trusted_commit_publications == 1
 
 
@@ -1479,7 +1573,11 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     api_budget = next(iter(api_budgets.values()))
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == (
+        len(port.budgeted_reads)
+        + len(port.provenance_reads)
+        + len(port.catalogue_root_attestation_reads)
+    )
     assert port.trusted_commit_publications == 1
 
 
