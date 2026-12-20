@@ -165,6 +165,9 @@ class FakeGitDataPort:
         self.catalogue_root_attestation_reads = []
         self.catalogue_root_node_reads_before_attestation = []
         self.all_index_node_reads_before_attestation = []
+        self.catalogue_root_descriptor_reads = []
+        self.catalogue_root_descriptors_before_attestation = []
+        self.index_node_reads = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -191,21 +194,13 @@ class FakeGitDataPort:
     ):
         self.catalogue_root_attestation_reads.append((subject, request_budget))
         self.catalogue_root_node_reads_before_attestation.append(
-            sum(
-                path.startswith(INDEX_NODE_PATH_PREFIX)
-                for _commit_sha, path, *_rest in self.budgeted_reads
-            )
-        )
-        indexed_node_prefixes = (
-            INDEX_NODE_PATH_PREFIX,
-            EVENT_LEDGER_NODE_PATH_PREFIX,
-            FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+            len(self.index_node_reads)
         )
         self.all_index_node_reads_before_attestation.append(
-            sum(
-                path.startswith(indexed_node_prefixes)
-                for _commit_sha, path, *_rest in self.budgeted_reads
-            )
+            len(self.index_node_reads)
+        )
+        self.catalogue_root_descriptors_before_attestation.append(
+            len(self.catalogue_root_descriptor_reads)
         )
         if request_budget is not None:
             request_budget.consume()
@@ -241,6 +236,15 @@ class FakeGitDataPort:
         )
 
     def read_file(self, commit_sha, path):
+        indexed_node_prefixes = (
+            INDEX_NODE_PATH_PREFIX,
+            EVENT_LEDGER_NODE_PATH_PREFIX,
+            FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+        )
+        if path.startswith(indexed_node_prefixes):
+            self.index_node_reads.append((commit_sha, path))
+        if path.startswith("memory/v1/catalogue/index-roots/"):
+            self.catalogue_root_descriptor_reads.append((commit_sha, path))
         return self.snapshots[commit_sha].get(path)
 
     def read_file_streaming(self, commit_sha, path):
@@ -1313,10 +1317,59 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     assert len(port.catalogue_root_attestation_reads) == 1
     assert port.catalogue_root_node_reads_before_attestation == [0]
     assert port.all_index_node_reads_before_attestation == [0]
+    assert port.catalogue_root_descriptors_before_attestation == [4]
+    assert port.index_node_reads == []
     subject, _budget = port.catalogue_root_attestation_reads[0]
     assert subject.memory_commit_sha == original_head
     assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
     assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    snapshot = port.snapshots[port.head]
+    family = "knowledge_records"
+    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+    v3_root_digest = content_digest(v3_root_bytes)
+    v3_root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{v3_root_digest.split(':', 1)[1]}.json"
+    )
+    snapshot[v3_root_path] = v3_root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    catalogue["catalogue_indexes"][family] = {
+        "path": v3_root_path,
+        "sha256": v3_root_digest,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    original_head = port.head
+
+    # The incoming interaction selects the still-legacy V2 family. A gate
+    # based only on the selected family would skip trust and continue.
+    with pytest.raises(
+        MemoryStoreError,
+        match="mix legacy V2 and height-aware V3",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-mixed-family-root-formats",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
+    assert port.catalogue_root_descriptor_reads
+    assert len(port.catalogue_root_descriptor_reads) == 4
 
 
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
@@ -1359,6 +1412,10 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     )
     assert len(port.provenance_reads) == 2
     assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.catalogue_root_node_reads_before_attestation == [0]
+    assert port.all_index_node_reads_before_attestation == [0]
+    assert port.catalogue_root_descriptors_before_attestation == [4]
+    assert port.index_node_reads
     attested_subject, _attestation_budget = port.catalogue_root_attestation_reads[0]
     assert attested_subject.memory_commit_sha == HEAD_1
     assert attested_subject.current_bytes == port.snapshots[HEAD_1][CATALOGUE]
