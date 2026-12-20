@@ -1361,6 +1361,67 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     assert port.trusted_commit_publications == 0
 
 
+def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -> None:
+    port = make_v2_fake_port()
+    original_verify = port.verify_catalogue_root_attestation
+    observed_subjects = []
+
+    def parent_only_verifier(subject, *, request_budget=None):
+        observed_subjects.append(subject.memory_commit_sha)
+        if subject.memory_commit_sha != HEAD_1:
+            port.catalogue_root_attestation_mode = "missing"
+        return original_verify(subject, request_budget=request_budget)
+
+    port.verify_catalogue_root_attestation = parent_only_verifier
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction("first append with an attested parent"),
+        record_kind="interaction_record",
+        event_id="session-v3-attested-parent-first-child",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    # The first append is allowed because HEAD_1 has the exact-root bootstrap
+    # attestation. Its new child commit is signed, but it does not silently
+    # inherit the parent's exact-root audit statement.
+    assert first.commit_sha == port.head
+    assert first.commit_sha != HEAD_1
+    assert port.commits == 1
+    assert observed_subjects == [HEAD_1]
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="verified attestation for the exact parent commit and family roots",
+    ):
+        store.append_record_v2(
+            sample_interaction("second append cannot inherit parent trust"),
+            record_kind="interaction_record",
+            event_id="session-v3-unattested-child-second-append",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:01:00Z",
+            target_type="interaction",
+        )
+
+    # The next attempt must present an independently verified attestation
+    # bound to the exact child commit. Parent signature/provenance alone is not
+    # a substitute, and no index-node namespace is read before that decision.
+    assert observed_subjects == [HEAD_1, first.commit_sha]
+    assert port.catalogue_root_attestation_reads[-1][0].memory_commit_sha == first.commit_sha
+    assert port.head == first.commit_sha
+    assert port.commits == 1
+    assert port.trusted_commit_publications == 1
+    assert port.catalogue_root_node_reads_before_attestation == [0, 0]
+    assert port.all_index_node_reads_before_attestation == [0, 0]
+    assert port.catalogue_root_descriptors_before_attestation == [4, 4]
+    second_paths = port.read_paths_before_attestation[1]
+    assert EVENT_LEDGER_HEAD_PATH not in second_paths
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in second_paths
+
+
 def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
     port = make_v2_fake_port(height_metadata_enabled=False)
     snapshot = port.snapshots[port.head]
