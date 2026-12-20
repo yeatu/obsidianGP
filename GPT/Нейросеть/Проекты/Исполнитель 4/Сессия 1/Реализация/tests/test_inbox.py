@@ -132,17 +132,22 @@ def test_rejection_deep_json_is_normalized_to_inbox_plan_error(tmp_path):
 
 
 def test_plan_rejects_inbox_tree_entry_overflow(tmp_path, monkeypatch):
+    import sfra_memory.inbox as inbox_module
+
     root = _make_root(tmp_path, ["one"])
     payload = root / "payloads" / f"{'a' * 64}.bin"
     payload.touch()
-    original_rglob = type(root).rglob
+    metadata = payload.stat()
 
-    def repeated_payload_entries(self, pattern):
-        if self == root and pattern == "*":
-            return (payload for _ in range(10_001))
-        return original_rglob(self, pattern)
+    def repeated_payload_entries(_root_descriptor):
+        for _ in range(10_001):
+            yield f"payloads/{payload.name}", metadata
 
-    monkeypatch.setattr(type(root), "rglob", repeated_payload_entries)
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        repeated_payload_entries,
+    )
     with pytest.raises(
         InboxPlanError,
         match="tree entry count exceeds",
@@ -161,19 +166,23 @@ def test_rejection_reason_code_rejects_non_string_json_values(tmp_path, reason_c
 
 
 def test_plan_validates_bounded_tree_in_deterministic_path_order(tmp_path, monkeypatch):
+    import sfra_memory.inbox as inbox_module
+
     root = _make_root(tmp_path, ["one"])
     unexpected_directory = root / "a-unexpected"
     unexpected_directory.mkdir()
     unexpected_file = root / "z-unexpected.txt"
     unexpected_file.touch()
-    original_rglob = type(root).rglob
 
-    def reverse_tree_entries(self, pattern):
-        if self == root and pattern == "*":
-            return iter([unexpected_file, unexpected_directory])
-        return original_rglob(self, pattern)
+    def reverse_tree_entries(_root_descriptor):
+        yield "z-unexpected.txt", unexpected_file.stat()
+        yield "a-unexpected", unexpected_directory.stat()
 
-    monkeypatch.setattr(type(root), "rglob", reverse_tree_entries)
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        reverse_tree_entries,
+    )
     with pytest.raises(InboxPlanError, match="unexpected directory"):
         build_inbox_plan(root)
 
@@ -259,17 +268,20 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
 
 
 def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
+    import sfra_memory.inbox as inbox_module
+
     root = _make_root(tmp_path, ["one"])
     expected_entry = root / "requests" / "one.json"
-    original_rglob = type(root).rglob
 
-    def failing_tree_scan(self, pattern):
-        if self == root and pattern == "*":
-            yield expected_entry
-            raise PermissionError("private filesystem path")
-        yield from original_rglob(self, pattern)
+    def failing_tree_scan(_root_descriptor):
+        yield "requests/one.json", expected_entry.stat()
+        raise PermissionError("private filesystem path")
 
-    monkeypatch.setattr(type(root), "rglob", failing_tree_scan)
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        failing_tree_scan,
+    )
     with pytest.raises(
         InboxPlanError,
         match="inbox tree could not be enumerated safely",
@@ -344,21 +356,31 @@ def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
     import sfra_memory.inbox as inbox_module
 
     root = tmp_path / "inbox"
-    root.mkdir()
-    yielded = [
-        root / "requests",
-        root / "requests" / "nested",
-        root / "requests" / "nested" / "deeper",
-    ]
-    enumerated: list[Path] = []
+    (root / "requests" / "nested").mkdir(parents=True)
+    (root / "requests" / "nested" / "deeper").touch()
+    enumerated: list[str] = []
+    original_scandir = inbox_module.os.scandir
 
-    def synthetic_rglob(_self, _pattern):
-        for path in yielded:
-            enumerated.append(path)
-            yield path
-        raise AssertionError("directory walker must stop at the depth boundary")
+    class ObservedScandir:
+        def __init__(self, descriptor):
+            self._iterator = original_scandir(descriptor)
 
-    monkeypatch.setattr(Path, "rglob", synthetic_rglob)
+        def __enter__(self):
+            self._iterator.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._iterator.__exit__(*args)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            item = next(self._iterator)
+            enumerated.append(item.name)
+            return item
+
+    monkeypatch.setattr(inbox_module.os, "scandir", ObservedScandir)
 
     with pytest.raises(
         InboxPlanError,
@@ -366,7 +388,8 @@ def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
     ):
         inbox_module.build_inbox_plan(root)
 
-    assert enumerated == yielded[:3]
+    assert "nested" in enumerated
+    assert "deeper" not in enumerated
 
 def test_rejection_parent_directory_symlink_swap_is_rejected_before_file_open(
     tmp_path,
