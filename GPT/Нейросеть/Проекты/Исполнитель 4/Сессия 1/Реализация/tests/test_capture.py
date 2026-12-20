@@ -817,3 +817,63 @@ def test_preview_rejects_unbounded_top_level_request_mapping() -> None:
 
     with pytest.raises(CaptureError, match="bounded contract"):
         capture_module.preview_computation_artifact(UnboundedRequestMapping(), b"payload")
+
+
+
+def test_mapping_snapshot_rejects_str_subclass_keys_before_hash_or_lookup() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hash must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+    class HostileMapping(Mapping):
+        def __iter__(self):
+            yield HostileString("repository")
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise AssertionError("Mapping lookup must not run for string subclasses")
+
+    with pytest.raises(CaptureError, match="fields do not match"):
+        capture_module._source_binding(HostileMapping())
+
+
+def test_artifact_batch_rejects_tuple_subclass_before_custom_iteration() -> None:
+    import sfra_memory.capture as capture_module
+
+    class HostilePair(tuple):
+        def __new__(cls):
+            return tuple.__new__(cls, ("request", b"payload"))
+
+        def __iter__(self):
+            raise AssertionError("caller-controlled pair iterator must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled pair length must not run")
+
+    with pytest.raises(CaptureError, match="built-in tuple or list"):
+        capture_module.preview_computation_artifact_batch([HostilePair()])
+
+
+def test_artifact_batch_rejects_list_subclass_before_custom_iteration() -> None:
+    import sfra_memory.capture as capture_module
+
+    class HostilePair(list):
+        def __init__(self):
+            list.__init__(self, ["request", b"payload"])
+
+        def __iter__(self):
+            raise AssertionError("caller-controlled pair iterator must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled pair length must not run")
+
+    with pytest.raises(CaptureError, match="built-in tuple or list"):
+        capture_module.preview_computation_artifact_batch([HostilePair()])
