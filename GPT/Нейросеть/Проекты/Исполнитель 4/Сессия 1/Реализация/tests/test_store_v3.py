@@ -104,6 +104,40 @@ def _candidate_port(port=None):
     return candidate
 
 
+
+def _shared_get_budgets():
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
+
+
+def _load_v3_writer_with_budget(store, head, catalogue):
+    tree_budget, api_budget = _shared_get_budgets()
+    return _load_v3_writer(
+        store,
+        head,
+        catalogue,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def _empty_v3_writer_with_budget(port, commit_sha):
+    tree_budget, api_budget = _shared_get_budgets()
+    return EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        commit_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
 def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
     record = (
         sample_interaction()
@@ -156,7 +190,7 @@ def test_v3_writer_tail_digest_accessor_remains_a_property():
 def test_v3_store_rejects_tail_predecessor_that_disagrees_with_ordered_index(event_count):
     port = _candidate_port()
     store = MemoryStore(port)
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    writer = _empty_v3_writer_with_budget(port, HEAD_1)
     event_records = []
     wrong_predecessor = content_digest(b"wrong synthetic predecessor")
 
@@ -222,7 +256,7 @@ def test_v3_store_rejects_tail_predecessor_that_disagrees_with_ordered_index(eve
         MemoryStoreError,
         match="tail predecessor does not match the penultimate indexed event",
     ):
-        _load_v3_writer(store, corrupted_head, catalogue)
+        _load_v3_writer_with_budget(store, corrupted_head, catalogue)
 
     assert port.commits == commits_before_attempt
 
@@ -236,7 +270,7 @@ def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two(
     )
     first_snapshot = port.snapshots[first.commit_sha]
     first_catalogue = json.loads(first_snapshot["memory/v1/catalogue/current.json"])
-    first_writer = _load_v3_writer(store, first.commit_sha, first_catalogue)
+    first_writer = _load_v3_writer_with_budget(store, first.commit_sha, first_catalogue)
     assert first_writer.penultimate_event_sha256 is None
 
     second = store.append_record_v3(
@@ -244,7 +278,7 @@ def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two(
     )
     second_snapshot = port.snapshots[second.commit_sha]
     second_catalogue = json.loads(second_snapshot["memory/v1/catalogue/current.json"])
-    second_writer = _load_v3_writer(store, second.commit_sha, second_catalogue)
+    second_writer = _load_v3_writer_with_budget(store, second.commit_sha, second_catalogue)
     assert second_writer.penultimate_event_sha256 == first.event_sha256
 
 
@@ -293,7 +327,7 @@ def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
 def test_v3_store_public_append_rejects_mutually_consistent_wrong_tail_predecessor():
     port = _candidate_port()
     base_head = port.head
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, base_head)
+    writer = _empty_v3_writer_with_budget(port, base_head)
     first_event = {
         "format": "sfra.memory.event.v1",
         "schema_version": 1,
@@ -1050,7 +1084,7 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
 
 def test_v3_writer_normalizes_catalogue_index_preflight_read_errors(monkeypatch):
     port = _candidate_port()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    writer = _empty_v3_writer_with_budget(port, HEAD_1)
 
     def fail_lookup(_key):
         raise CatalogueIndexError("synthetic payload map read failure")
@@ -2441,7 +2475,7 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
         port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
     )
 
-    writer = _load_v3_writer(store, HEAD_1, catalogue)
+    writer = _load_v3_writer_with_budget(store, HEAD_1, catalogue)
 
     assert writer.commit_sha == HEAD_1
     assert writer.event_count == 0
@@ -2509,7 +2543,7 @@ def test_v3_writer_rejects_orphan_files_behind_an_empty_v2_ledger(
         MemoryStoreError,
         match="empty candidate EventLedger bootstrap namespace",
     ):
-        _load_v3_writer(store, HEAD_1, catalogue)
+        _load_v3_writer_with_budget(store, HEAD_1, catalogue)
 
     assert port.head == HEAD_1
     assert port.commits == 0
@@ -2520,7 +2554,7 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
     store = MemoryStore(port)
     snapshot = port.snapshots[HEAD_1]
     catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    writer = _empty_v3_writer_with_budget(port, HEAD_1)
     event_sha = content_digest(b"synthetic event indexed behind an empty HEAD")
     assert writer.append_event("hidden-event", event_sha) is True
 
@@ -2547,7 +2581,7 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
         MemoryStoreError,
         match="candidate EventLedger v2 indexes are not completely empty",
     ):
-        _load_v3_writer(store, HEAD_1, catalogue)
+        _load_v3_writer_with_budget(store, HEAD_1, catalogue)
 
 
 def test_v3_writer_empty_ledger_namespace_inventory_fails_closed_on_shared_budget_exhaustion():
@@ -2562,7 +2596,7 @@ def test_v3_writer_empty_ledger_namespace_inventory_fails_closed_on_shared_budge
         MemoryStoreError,
         match="namespace inventory is invalid or exceeded its shared GET budget",
     ):
-        _load_v3_writer(store, HEAD_1, catalogue)
+        _load_v3_writer_with_budget(store, HEAD_1, catalogue)
 
     assert port.head == HEAD_1
     assert port.commits == 0
