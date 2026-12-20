@@ -2373,3 +2373,5 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
         node_path_sharded=False,
     )
     assert lazy.get(17) == values[17]
+    assert lazy.nodes
+    assert all(type(raw) is bytes for raw in lazy.nodes.values())
