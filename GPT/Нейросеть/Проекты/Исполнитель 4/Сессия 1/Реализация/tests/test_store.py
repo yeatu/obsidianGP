@@ -1,10 +1,19 @@
 import json
+from types import MappingProxyType
 import sqlite3
 
 import pytest
 
 import sfra_memory.store as store_module
 
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
+)
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
@@ -20,10 +29,20 @@ from sfra_memory.event_ledger import (
     EVENT_LEDGER_NODE_PATH_PREFIX,
     EVENT_RECORD_PATH_PREFIX,
     EventLedgerIndexPair,
+    build_event_ledger_indexes,
     audit_event_ledger_stream,
+    event_ledger_root_path,
     event_ledger_node_path,
     event_payload_object_path,
     event_record_path,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_root_path,
 )
 from sfra_memory.capture import (
     build_b1_context_pack_request,
@@ -153,6 +172,16 @@ class FakeGitDataPort:
         self.budgeted_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
+        self.catalogue_root_attestation_mode = "valid"
+        self.after_catalogue_attestation = None
+        self.catalogue_root_attestation_reads = []
+        self.catalogue_root_node_reads_before_attestation = []
+        self.all_index_node_reads_before_attestation = []
+        self.catalogue_root_descriptor_reads = []
+        self.catalogue_root_descriptors_before_attestation = []
+        self.index_node_reads = []
+        self.read_paths = []
+        self.read_paths_before_attestation = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -171,7 +200,130 @@ class FakeGitDataPort:
             request_budget.consume()
         return self.trusted_memory_commit
 
+    def verify_catalogue_root_attestation(
+        self,
+        subject,
+        *,
+        request_budget=None,
+    ):
+        self.catalogue_root_attestation_reads.append((subject, request_budget))
+        self.catalogue_root_node_reads_before_attestation.append(
+            len(self.index_node_reads)
+        )
+        self.all_index_node_reads_before_attestation.append(
+            len(self.index_node_reads)
+        )
+        self.catalogue_root_descriptors_before_attestation.append(
+            len(self.catalogue_root_descriptor_reads)
+        )
+        self.read_paths_before_attestation.append(tuple(self.read_paths))
+        if request_budget is not None:
+            request_budget.consume()
+        if self.catalogue_root_attestation_mode == "missing":
+            return None
+        if self.catalogue_root_attestation_mode == "raw_result":
+            return {"subject": subject, "signature_verified": True}
+
+        attested_subject = subject
+        if self.catalogue_root_attestation_mode == "wrong_commit":
+            attested_subject = ExactCatalogueSubject.capture(
+                "f" * 40,
+                subject.current_bytes,
+            )
+        files = self.snapshots[attested_subject.memory_commit_sha]
+        event_head_raw = files[EVENT_LEDGER_HEAD_PATH]
+        event_head = json.loads(event_head_raw.decode("utf-8"))
+        event_head_sha256 = content_digest(event_head_raw)
+        event_root_sha256 = event_head["root_sha256"]
+        if self.catalogue_root_attestation_mode == "wrong_event_root":
+            event_root_sha256 = "sha256:" + "f" * 64
+        lineage_head_raw = files.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        if lineage_head_raw is None:
+            lineage_head_sha256 = None
+            lineage_root_sha256 = {
+                "assignment_event_sequence": None,
+                "assignment_id": None,
+                "reviewed_successor": None,
+                "cardinality_group": None,
+            }
+        else:
+            lineage_head = json.loads(lineage_head_raw.decode("utf-8"))
+            lineage_root_raw = files[lineage_head["lineage_root_path"]]
+            lineage_root = json.loads(lineage_root_raw.decode("utf-8"))
+            lineage_head_sha256 = content_digest(lineage_head_raw)
+            lineage_root_sha256 = {
+                "assignment_event_sequence": lineage_root["assignment_event_sequence_root"]["sha256"],
+                "assignment_id": lineage_root["assignment_id_root"]["sha256"],
+                "reviewed_successor": lineage_root["reviewed_successor_root"]["sha256"],
+                "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
+            }
+            if self.catalogue_root_attestation_mode == "wrong_lineage_roots":
+                lineage_root_sha256 = dict(lineage_root_sha256)
+                lineage_root_sha256["assignment_id"] = "sha256:" + "e" * 64
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "attestation_kind": "bootstrap",
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "repository": "yeatu/obsidianGP",
+            "memory_commit_sha": attested_subject.memory_commit_sha,
+            "catalogue_current_sha256": attested_subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(attested_subject.family_root_sha256),
+            "event_head_sha256": event_head_sha256,
+            "event_root_sha256": event_root_sha256,
+            "facet_assignment_lineage_head_sha256": lineage_head_sha256,
+            "facet_assignment_lineage_root_sha256": lineage_root_sha256,
+            "audit_profile_sha256": content_digest(b"synthetic audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic audit snapshot"),
+            "completed_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "required_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "historical_index_audit_sha256": content_digest(b"synthetic historical audit"),
+            "historical_index_counts": {
+                "root_descriptor_count": 4,
+                "catalogue_root_descriptor_count": 4,
+                "event_ledger_root_descriptor_count": 0,
+                "facet_lineage_root_descriptor_count": 0,
+                "node_file_count": 0,
+                "reachable_node_count": 0,
+                "orphan_node_count": 0,
+                "node_total_bytes": 0,
+                "tree_get_attempts": 0,
+                "api_get_attempts": 0,
+            },
+        })
+        bundle_sha256 = content_digest(b"synthetic verified bundle")
+        bootstrap_bundle_sha256 = (
+            content_digest(b"wrong bootstrap bundle")
+            if self.catalogue_root_attestation_mode == "bootstrap_digest_mismatch"
+            else bundle_sha256
+        )
+        result = VerifiedCatalogueRootAttestation(
+            subject=attested_subject,
+            predicate=predicate,
+            bundle_sha256=bundle_sha256,
+            bootstrap_bundle_sha256=bootstrap_bundle_sha256,
+            _verification_seal=(
+                None
+                if self.catalogue_root_attestation_mode == "unsealed_result"
+                else _VERIFIED_ROOT_ATTESTATION_SEAL
+            ),
+        )
+        if callable(self.after_catalogue_attestation):
+            self.after_catalogue_attestation(files)
+        return result
+
     def read_file(self, commit_sha, path):
+        self.read_paths.append(path)
+        indexed_node_prefixes = (
+            INDEX_NODE_PATH_PREFIX,
+            EVENT_LEDGER_NODE_PATH_PREFIX,
+            FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+        )
+        if path.startswith(indexed_node_prefixes):
+            self.index_node_reads.append((commit_sha, path))
+        if path.startswith("memory/v1/catalogue/index-roots/"):
+            self.catalogue_root_descriptor_reads.append((commit_sha, path))
         return self.snapshots[commit_sha].get(path)
 
     def read_file_streaming(self, commit_sha, path):
@@ -1133,6 +1285,34 @@ def make_v2_fake_port(
         "event_head": None,
         "updated_at": None,
     })
+    if height_metadata_enabled:
+        event_pair, event_root_bytes = build_event_ledger_indexes(
+            [],
+            leaf_capacity=2,
+            fanout=3,
+        )
+        for tree in (
+            event_pair.ordered,
+            event_pair.event_ids,
+            event_pair.event_digests,
+            event_pair.payload_chunks,
+        ):
+            for node_digest, node_bytes in tree.nodes.items():
+                snapshot[event_ledger_node_path(node_digest)] = node_bytes
+        event_root_sha = content_digest(event_root_bytes)
+        event_root_path = event_ledger_root_path(event_root_sha)
+        snapshot[event_root_path] = event_root_bytes
+        snapshot[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+            "event_count": 0,
+            "event_id_key": None,
+            "event_sha256": None,
+            "format": "sfra.memory.event-ledger-head.v2",
+            "previous_event_sha256": None,
+            "root_path": event_root_path,
+            "root_sha256": event_root_sha,
+            "schema_version": 2,
+            "sequence": 0,
+        })
     return port
 
 
