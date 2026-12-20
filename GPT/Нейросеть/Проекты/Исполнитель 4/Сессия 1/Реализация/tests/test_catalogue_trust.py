@@ -2739,6 +2739,35 @@ def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
     )
 
 
+
+def test_lineage_append_delta_rejects_unreferenced_added_node_blob():
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(port)
+    orphan_raw = canonical_json_bytes({"format": "synthetic-unreferenced-lineage-node"})
+    orphan_path = facet_assignment_lineage_node_path(content_digest(orphan_raw))
+    port.snapshots[fixture["child_sha"]][orphan_path] = orphan_raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="Lineage namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_facet_assignment_lineage_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_lineage_root_bytes"],
+            fixture["child_lineage_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            fixture["child_payload_record"],
+            fixture["parent_current"],
+            parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+            child_lineage_head_raw=fixture["child_lineage_head_raw"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
 def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
