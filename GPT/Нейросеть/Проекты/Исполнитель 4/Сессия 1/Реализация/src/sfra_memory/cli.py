@@ -36,7 +36,7 @@ from .capture import (
     preview_computation_artifact,
     preview_computation_artifact_batch,
 )
-from .canonical import logical_record_id
+from .canonical import content_digest, logical_record_id
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -161,6 +161,34 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
         help="maximum GitHub REST GET attempts for this audit (default: 800; hard maximum: 4096)",
+    )
+
+    bootstrap_audit = commands.add_parser(
+        "audit-catalogue-bootstrap",
+        help="build complete read-only Catalogue bootstrap evidence for one exact commit",
+    )
+    bootstrap_audit.add_argument("--repository", required=True)
+    bootstrap_audit.add_argument(
+        "--commit-sha",
+        required=True,
+        help="full exact sfra-memory commit SHA; branch-head lookup is never used",
+    )
+    bootstrap_audit.add_argument(
+        "--evidence-dir",
+        required=True,
+        help="new local directory for current.json, audit-report.json and predicate.json",
+    )
+    bootstrap_audit.add_argument(
+        "--max-event-api-gets",
+        type=int,
+        default=DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+        help="bounded GitHub GET ceiling for EventLedger and terminal inventory phases",
+    )
+    bootstrap_audit.add_argument(
+        "--max-historical-api-gets",
+        type=int,
+        default=DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+        help="bounded GitHub GET ceiling for Historical Index reachability",
     )
 
     preview = commands.add_parser(
@@ -1484,6 +1512,76 @@ def main(argv: list[str] | None = None) -> int:
     if args.repository != "yeatu/obsidianGP":
         print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
         return 2
+
+    if args.command == "audit-catalogue-bootstrap":
+        if args.repository != "yeatu/obsidianGP":
+            print("SFRA_MEMORY_REPOSITORY_REJECTED", file=sys.stderr)
+            return 2
+        try:
+            from .catalogue_trust_audit import (
+                build_exact_catalogue_bootstrap_audit_evidence,
+            )
+            from .capture import _check_no_symlink_components
+
+            output_dir = Path(args.evidence_dir).expanduser().absolute()
+            _check_no_symlink_components(output_dir)
+            if (
+                not output_dir.parent.exists()
+                or not output_dir.parent.is_dir()
+                or output_dir.parent.is_symlink()
+                or output_dir.exists()
+                or output_dir.is_symlink()
+            ):
+                raise ValueError("evidence output directory or parent is unsafe or already exists")
+            port = GitHubGitDataPort(args.repository, token)
+            evidence = build_exact_catalogue_bootstrap_audit_evidence(
+                port,
+                args.commit_sha,
+                repository=args.repository,
+                max_event_api_gets=args.max_event_api_gets,
+                max_historical_api_gets=args.max_historical_api_gets,
+            )
+            output_dir.mkdir(parents=False, exist_ok=False, mode=0o700)
+            _check_no_symlink_components(output_dir)
+            files = {
+                "current.json": evidence.subject.current_bytes,
+                "audit-report.json": evidence.audit_report_bytes,
+                "predicate.json": evidence.predicate_bytes,
+            }
+            for name, payload in files.items():
+                target = output_dir / name
+                descriptor = os.open(
+                    target,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    with os.fdopen(descriptor, "wb") as handle:
+                        descriptor = -1
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                finally:
+                    if descriptor >= 0:
+                        os.close(descriptor)
+        except Exception:
+            print("SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "status": "VERIFIED",
+            "repository": args.repository,
+            "memory_commit_sha": evidence.subject.memory_commit_sha,
+            "catalogue_current_sha256": evidence.subject.catalogue_current_sha256,
+            "subject_sha256": evidence.subject.subject_sha256,
+            "audit_profile_sha256": evidence.audit_profile.sha256,
+            "audit_report_sha256": evidence.audit_report_sha256,
+            "historical_index_audit_sha256": evidence.historical_index_audit_sha256,
+            "predicate_sha256": content_digest(evidence.predicate_bytes),
+            "evidence_directory": str(output_dir),
+            "files": sorted(files),
+            "signing_performed": False,
+        }, sort_keys=True))
+        return 0
 
     if args.command == "audit-historical-index":
         try:

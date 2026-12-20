@@ -344,6 +344,34 @@ def test_unexpected_historical_auditor_errors_are_sanitized(monkeypatch):
     assert "Historical Index reachability audit failed" in str(raised.value)
 
 
+def test_historical_audit_must_bind_the_same_exact_commit(monkeypatch):
+    current_bytes = _current_bytes()
+    port = BudgetedCurrentReader(current_bytes)
+    other_sha = "b" * 40
+    monkeypatch.setattr(
+        trust_audit,
+        "audit_event_ledger_stream",
+        lambda _port, commit_sha, **_kwargs: _event_result(
+            commit_sha,
+            current_bytes,
+        ),
+    )
+    monkeypatch.setattr(
+        trust_audit,
+        "audit_historical_index_nodes",
+        lambda _port, _commit_sha, **_kwargs: _historical_result(other_sha),
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="Historical Index result is incomplete, inconsistent or contains orphan",
+    ):
+        trust_audit.build_exact_catalogue_bootstrap_audit_evidence(
+            port,
+            COMMIT_SHA,
+        )
+
+
 def test_audit_subject_and_both_auditors_must_share_one_exact_commit(monkeypatch):
     current_bytes = _current_bytes()
     port = BudgetedCurrentReader(current_bytes)
