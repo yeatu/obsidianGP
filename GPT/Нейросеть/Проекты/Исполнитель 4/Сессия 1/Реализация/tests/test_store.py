@@ -1,12 +1,19 @@
 import json
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 
 import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_audit_attestation import (
+    CATALOGUE_AUDIT_PREDICATE_FORMAT,
+    CATALOGUE_AUDIT_PREDICATE_TYPE,
+    CatalogueAuditAttestationError,
+    VerifiedCatalogueAuditAttestation,
+    build_catalogue_audit_subject,
+    validate_verified_catalogue_audit_attestation,
+)
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -50,6 +57,7 @@ HEAD_1 = "0" * 40
 
 class FakeGitDataPort:
     def __init__(self):
+        self.repository = "yeatu/obsidianGP"
         self.head = HEAD_1
         self.snapshots = {
             HEAD_1: {
@@ -153,8 +161,9 @@ class FakeGitDataPort:
         self.force_used = False
         self.budgeted_reads = []
         self.provenance_reads = []
-        self.path_scans = []
         self.trusted_memory_commit = True
+        self.trusted_catalogue_audit_attestation = True
+        self.catalogue_audit_attestation_checks = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -172,6 +181,37 @@ class FakeGitDataPort:
         if request_budget is not None:
             request_budget.consume()
         return self.trusted_memory_commit
+
+    def verify_catalogue_root_audit_attestation(
+        self,
+        subject_bytes,
+        *,
+        request_budget=None,
+    ):
+        self.catalogue_audit_attestation_checks.append(
+            (bytes(subject_bytes), request_budget)
+        )
+        if request_budget is not None:
+            request_budget.consume()
+        if self.trusted_catalogue_audit_attestation is not True:
+            return None
+        subject = json.loads(subject_bytes.decode("utf-8"))
+        predicate = {
+            "format": CATALOGUE_AUDIT_PREDICATE_FORMAT,
+            "schema_version": 1,
+            "audit_complete": True,
+            "auditor_contract": subject["auditor_contract"],
+            "memory_commit_sha": subject["memory_commit_sha"],
+            "catalogue_sha256": subject["catalogue_sha256"],
+            "catalogue_family_root_sha256": subject["catalogue_family_root_sha256"],
+            "audit_profile_sha256": subject["audit_profile_sha256"],
+            "audit_result_sha256": content_digest(b"complete synthetic historical-index audit"),
+        }
+        return VerifiedCatalogueAuditAttestation(
+            subject_sha256=content_digest(subject_bytes),
+            predicate_type=CATALOGUE_AUDIT_PREDICATE_TYPE,
+            predicate=predicate,
+        )
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
@@ -197,7 +237,6 @@ class FakeGitDataPort:
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
-        self.path_scans.append((commit_sha, prefix))
         for path in sorted(self.snapshots[commit_sha]):
             if path.startswith(prefix):
                 yield path
@@ -1136,142 +1175,10 @@ def make_v2_fake_port(
         "event_head": None,
         "updated_at": None,
     })
-    if height_metadata_enabled:
-        # Seed existing Store unit tests with a synthetic root that has already
-        # passed a full exact-commit Historical Index Audit. The dedicated
-        # missing-attestation regression below exercises the mandatory bootstrap.
-        catalogue_raw = snapshot["memory/v1/catalogue/current.json"]
-        catalogue = json.loads(catalogue_raw)
-        root_pointers = store_module._catalogue_root_pointer_snapshot(catalogue)
-        node_bytes = [
-            value
-            for path, value in snapshot.items()
-            if path.startswith(INDEX_NODE_PATH_PREFIX)
-        ]
-        audit_result = SimpleNamespace(
-            api_get_attempts=0,
-            catalogue_root_descriptor_count=4,
-            commit_sha="1" * 40,
-            event_ledger_root_descriptor_count=0,
-            facet_lineage_root_descriptor_count=0,
-            namespace_node_counts=(("catalogue", len(node_bytes)), ("event_ledger", 0), ("facet_lineage", 0)),
-            node_file_count=len(node_bytes),
-            node_total_bytes=sum(len(value) for value in node_bytes),
-            orphan_node_count=0,
-            reachable_node_count=len(node_bytes),
-            root_descriptor_count=4,
-            tree_get_attempts=0,
-        )
-        audit_anchor = store_module._catalogue_v3_audit_anchor_from_result(
-            audit_result,
-            catalogue_sha256=content_digest(catalogue_raw),
-            root_pointers=root_pointers,
-        )
-        snapshot[store_module.CATALOGUE_V3_AUDIT_ATTESTATION_PATH] = (
-            store_module._build_catalogue_v3_writer_attestation(
-                parent_commit_sha="1" * 40,
-                parent_catalogue_raw=catalogue_raw,
-                parent_root_pointers=root_pointers,
-                result_catalogue_raw=catalogue_raw,
-                result_root_pointers=root_pointers,
-                audit_anchor=audit_anchor,
-            )
-        )
     return port
 
 
 
-
-
-def test_v3_store_rejects_an_unattested_corrupt_untouched_sibling_before_commit() -> None:
-    port = make_v2_fake_port(sharded_catalogue_nodes=True)
-    snapshot = port.snapshots[port.head]
-    digests = [f"sha256:{index:064x}" for index in (1, 2, 3)]
-    ordered, membership, root_bytes = build_catalogue_indexes(
-        digests,
-        leaf_capacity=2,
-        fanout=3,
-    )
-    for tree in (ordered, membership):
-        for node_digest, node_bytes in tree.nodes.items():
-            snapshot[catalogue_index_node_path(node_digest, sharded=True)] = node_bytes
-
-    root_sha = content_digest(root_bytes)
-    root_path = (
-        "memory/v1/catalogue/index-roots/interaction_records/sha256/"
-        f"{root_sha.split(':', 1)[1]}.json"
-    )
-    snapshot[root_path] = root_bytes
-    catalogue = json.loads(snapshot[CATALOGUE])
-    catalogue["catalogue_indexes"]["interaction_records"] = {
-        "path": root_path,
-        "sha256": root_sha,
-        "count": 3,
-    }
-    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
-    snapshot.pop(store_module.CATALOGUE_V3_AUDIT_ATTESTATION_PATH, None)
-
-    ordered_root = json.loads(ordered.nodes[ordered.root.sha256])
-    assert len(ordered_root["children"]) == 2
-    # Appending sequence 3 selects the rightmost child. Corrupt only the left
-    # sibling, which the ordinary O(height) path-copy would otherwise retain.
-    untouched_sibling_sha = ordered_root["children"][0]["sha256"]
-    untouched_sibling_path = catalogue_index_node_path(
-        untouched_sibling_sha,
-        sharded=True,
-    )
-    snapshot[untouched_sibling_path] = b"corrupt sibling bytes at the original content path"
-    original_head = port.head
-
-    with pytest.raises(
-        MemoryStoreError,
-        match="successful full exact-parent Historical Index Audit",
-    ):
-        MemoryStore(port).append_record_v2(
-            sample_interaction(),
-            record_kind="interaction_record",
-            event_id="session-v3-unattested-corrupt-sibling",
-            actor_type="user",
-            actor_id="owner",
-            created_at="2026-12-20T12:00:00Z",
-            target_type="interaction",
-        )
-
-    assert port.head == original_head
-    assert port.commits == 0
-    assert port.trusted_commit_publications == 0
-    assert any(
-        scanned_prefix.startswith(INDEX_NODE_PATH_PREFIX)
-        for _commit, scanned_prefix in port.path_scans
-    )
-
-
-def test_v3_store_reuses_a_valid_exact_root_attestation_without_full_inventory_scan() -> None:
-    port = make_v2_fake_port()
-    result = MemoryStore(port).append_record_v2(
-        sample_interaction(),
-        record_kind="interaction_record",
-        event_id="session-v3-attested-path-copy",
-        actor_type="user",
-        actor_id="owner",
-        created_at="2026-12-20T12:00:00Z",
-        target_type="interaction",
-    )
-
-    assert result.sequence == 1
-    assert port.path_scans == []
-    attestation_raw = port.snapshots[result.commit_sha][
-        store_module.CATALOGUE_V3_AUDIT_ATTESTATION_PATH
-    ]
-    catalogue_raw = port.snapshots[result.commit_sha][CATALOGUE]
-    attestation = store_module._validate_catalogue_v3_writer_attestation(
-        attestation_raw,
-        catalogue_raw=catalogue_raw,
-        catalogue=json.loads(catalogue_raw),
-    )
-    assert attestation is not None
-    assert attestation["parent_commit_sha"] == port.provenance_reads[0][1]
-    assert attestation["audit_anchor"]["commit_sha"] == "1" * 40
 
 
 def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
@@ -1319,6 +1226,8 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
                 assert node["schema_version"] == 2
                 assert "height" not in node
 
+    assert port.catalogue_audit_attestation_checks == []
+
 
 def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     port = make_v2_fake_port()
@@ -1344,6 +1253,242 @@ def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     assert len(port.provenance_reads) == 1
     assert port.provenance_reads[0][0] == original_head
     assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_refuses_a_missing_exact_root_audit_attestation_before_commit():
+    port = make_v2_fake_port()
+    port.trusted_catalogue_audit_attestation = False
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="complete Historical Index Auditor attestation for the exact parent root",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-unattested-parent-root",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.provenance_reads) == 1
+    assert len(port.catalogue_audit_attestation_checks) == 1
+    subject_bytes, _budget = port.catalogue_audit_attestation_checks[0]
+    subject = json.loads(subject_bytes.decode("utf-8"))
+    assert subject["memory_commit_sha"] == original_head
+    assert subject["catalogue_sha256"] == content_digest(
+        port.snapshots[original_head][CATALOGUE]
+    )
+    assert port.trusted_commit_publications == 0
+
+
+@pytest.mark.parametrize(
+    ("repository", "commit_sha"),
+    [
+        ("", "a" * 40),
+        ("owner/name/extra", "a" * 40),
+        ("owner name/repo", "a" * 40),
+        ("yeatu/obsidianGP", "a" * 39),
+        ("yeatu/obsidianGP", "A" * 40),
+        (None, "a" * 40),
+    ],
+)
+def test_catalogue_audit_profile_binds_all_historical_auditor_default_limits():
+    import inspect
+
+    from sfra_memory.catalogue_audit_attestation import CATALOGUE_AUDIT_PROFILE
+    from sfra_memory.historical_index_audit import audit_historical_index_nodes
+
+    parameters = inspect.signature(audit_historical_index_nodes).parameters
+    assert CATALOGUE_AUDIT_PROFILE["resource_limits"] == {
+        "root_descriptors": parameters["max_root_descriptors"].default,
+        "node_files": parameters["max_node_files"].default,
+        "node_total_bytes": parameters["max_node_total_bytes"].default,
+        "pending_nodes": parameters["max_pending_nodes"].default,
+        "reachable_nodes": parameters["max_reachable_nodes"].default,
+        "tree_gets": parameters["max_tree_gets"].default,
+        "api_gets": parameters["max_api_gets"].default,
+        "blob_bytes": 512 * 1024,
+    }
+
+
+def test_catalogue_audit_subject_rejects_malformed_repository_and_commit_identity(
+    repository,
+    commit_sha: str,
+):
+    port = make_v2_fake_port()
+    with pytest.raises(CatalogueAuditAttestationError):
+        build_catalogue_audit_subject(
+            repository,
+            commit_sha,
+            port.snapshots[port.head][CATALOGUE],
+        )
+
+
+def test_catalogue_audit_subject_rejects_noncanonical_current_catalogue_bytes():
+    port = make_v2_fake_port()
+    catalogue_bytes = port.snapshots[port.head][CATALOGUE]
+
+    with pytest.raises(
+        CatalogueAuditAttestationError,
+        match="not canonical UTF-8 JSON",
+    ):
+        build_catalogue_audit_subject(
+            port.repository,
+            port.head,
+            catalogue_bytes + b" ",
+        )
+
+
+def test_catalogue_audit_subject_and_predicate_bind_every_family_root_and_profile():
+    port = make_v2_fake_port()
+    catalogue_bytes = port.snapshots[port.head][CATALOGUE]
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        catalogue_bytes,
+    )
+    attestation = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+
+    assert subject.sha256 == content_digest(subject.canonical_bytes)
+    assert subject.memory_commit_sha == port.head
+    assert subject.catalogue_sha256 == content_digest(catalogue_bytes)
+    assert dict(subject.catalogue_family_root_sha256).keys() == {
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    }
+    assert validate_verified_catalogue_audit_attestation(subject, attestation)
+
+    tampered_predicate = dict(attestation.predicate)
+    tampered_predicate["catalogue_sha256"] = content_digest(b"another catalogue")
+    tampered = VerifiedCatalogueAuditAttestation(
+        subject_sha256=attestation.subject_sha256,
+        predicate_type=attestation.predicate_type,
+        predicate=tampered_predicate,
+    )
+    assert not validate_verified_catalogue_audit_attestation(subject, tampered)
+
+    wrong_subject = VerifiedCatalogueAuditAttestation(
+        subject_sha256=content_digest(b"another subject"),
+        predicate_type=attestation.predicate_type,
+        predicate=attestation.predicate,
+    )
+    assert not validate_verified_catalogue_audit_attestation(subject, wrong_subject)
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("audit_complete", False),
+        ("auditor_contract", "sfra.memory.untrusted-auditor.v1"),
+        ("memory_commit_sha", "f" * 40),
+        ("catalogue_sha256", content_digest(b"another catalogue")),
+        ("audit_profile_sha256", content_digest(b"another audit profile")),
+        ("audit_result_sha256", "not-a-sha256"),
+    ],
+)
+def test_catalogue_audit_attestation_rejects_mismatched_predicate_fields(
+    field: str,
+    replacement,
+):
+    port = make_v2_fake_port()
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        port.snapshots[port.head][CATALOGUE],
+    )
+    good = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+    predicate = dict(good.predicate)
+    predicate[field] = replacement
+    tampered = VerifiedCatalogueAuditAttestation(
+        subject_sha256=good.subject_sha256,
+        predicate_type=good.predicate_type,
+        predicate=predicate,
+    )
+
+    assert not validate_verified_catalogue_audit_attestation(subject, tampered)
+
+
+def test_catalogue_audit_attestation_rejects_changed_family_root_set_and_predicate_type():
+    port = make_v2_fake_port()
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        port.snapshots[port.head][CATALOGUE],
+    )
+    good = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+
+    changed_families = dict(good.predicate)
+    changed_families["catalogue_family_root_sha256"] = dict(
+        changed_families["catalogue_family_root_sha256"]
+    )
+    changed_families["catalogue_family_root_sha256"]["interaction_records"] = (
+        content_digest(b"another family root")
+    )
+    assert not validate_verified_catalogue_audit_attestation(
+        subject,
+        VerifiedCatalogueAuditAttestation(
+            subject_sha256=good.subject_sha256,
+            predicate_type=good.predicate_type,
+            predicate=changed_families,
+        ),
+    )
+    assert not validate_verified_catalogue_audit_attestation(
+        subject,
+        VerifiedCatalogueAuditAttestation(
+            subject_sha256=good.subject_sha256,
+            predicate_type="https://example.invalid/untrusted-predicate",
+            predicate=good.predicate,
+        ),
+    )
+
+
+def test_catalogue_audit_attestation_rejects_custom_mapping_callbacks():
+    from collections.abc import Mapping
+
+    port = make_v2_fake_port()
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        port.snapshots[port.head][CATALOGUE],
+    )
+    good = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+
+    class HostilePredicate(Mapping):
+        def __iter__(self):
+            raise AssertionError("caller-controlled predicate iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled predicate length must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("caller-controlled predicate lookup must not run")
+
+    hostile = VerifiedCatalogueAuditAttestation(
+        subject_sha256=good.subject_sha256,
+        predicate_type=good.predicate_type,
+        predicate=HostilePredicate(),
+    )
+    assert not validate_verified_catalogue_audit_attestation(subject, hostile)
+
+
+def test_catalogue_audit_subject_rejects_noncanonical_or_incomplete_family_roots():
+    port = make_v2_fake_port()
+    raw = json.loads(port.snapshots[port.head][CATALOGUE])
+    raw["catalogue_indexes"].pop("interaction_records")
+    with pytest.raises(ValueError, match="every required family root"):
+        build_catalogue_audit_subject(
+            port.repository,
+            port.head,
+            canonical_json_bytes(raw),
+        )
 
 
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
@@ -1379,7 +1524,11 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == (
+        len(port.budgeted_reads)
+        + len(port.provenance_reads)
+        + len(port.catalogue_audit_attestation_checks)
+    )
     assert len(port.provenance_reads) == 2
     assert port.trusted_commit_publications == 1
 
@@ -1614,7 +1763,11 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     api_budget = next(iter(api_budgets.values()))
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == (
+        len(port.budgeted_reads)
+        + len(port.provenance_reads)
+        + len(port.catalogue_audit_attestation_checks)
+    )
     assert port.trusted_commit_publications == 1
 
 
