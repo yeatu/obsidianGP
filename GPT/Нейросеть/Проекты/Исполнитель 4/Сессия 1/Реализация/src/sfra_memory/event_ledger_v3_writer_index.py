@@ -86,7 +86,9 @@ class EventLedgerV3IndexWriter:
                 "v3 writer pair root anchor is malformed"
             )
         try:
-            pair._validate_snapshot_binding()
+            # Call the built-in validator directly so an instance-level
+            # shadow attribute cannot replace the pair's snapshot guard.
+            EventLedgerIndexPair._validate_snapshot_binding(pair)
         except EventLedgerIndexError as exc:
             raise EventLedgerV3WriterError(
                 "v3 writer pair is not bound to one exact built-in EventLedger snapshot"
@@ -307,6 +309,9 @@ class EventLedgerV3IndexWriter:
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerV3WriterError("event digest must be a full SHA-256 reference")
         locations = self._normalize_location_refs(chunk_locations)
+        # Caller-controlled Sequence/record objects can run callbacks while
+        # locations are normalized. Revalidate the writer boundary afterward.
+        self._validate_pair()
 
         # Preflight every existing map value before mutating any B+ root.
         try:
