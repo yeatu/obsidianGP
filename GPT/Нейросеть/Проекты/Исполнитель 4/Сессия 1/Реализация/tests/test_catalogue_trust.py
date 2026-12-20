@@ -4143,3 +4143,65 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
             predicate_type=PREDICATE_TYPE,
             audit_profile_sha256=profile.sha256,
         )
+
+
+def test_catalogue_path_copy_rejects_budget_pair_without_budgeted_reader_before_reads() -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="path-copy adapter capability regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="path-copy adapter capability regression",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="3" * 40,
+            child_commit_sha="4" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(5),
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.read_order == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+
+
+def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before_reads() -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="exact commit adapter capability regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="exact commit adapter capability regression",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget",
+    ):
+        trust_module._read_exact_commit_file(
+            port,
+            "5" * 40,
+            "memory/v1/events/example.json",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.read_order == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
