@@ -433,6 +433,15 @@ def _copy_bounded_json_value(
         pending = [(item, depth)]
         while pending:
             current, current_depth = pending.pop()
+            # Reject an invalid boundary container before enumerating its
+            # children. The bounded copy runs after this graph snapshot.
+            if (
+                current_depth >= _MAX_WRITE_JSON_DEPTH
+                and isinstance(current, (dict, list, tuple))
+            ):
+                raise ValueError(
+                    f"{label} exceeds the configured JSON nesting limit"
+                )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
             if not isinstance(current, (dict, list, tuple)):
