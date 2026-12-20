@@ -3898,3 +3898,33 @@ def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before
     assert port.read_order == []
     assert api_budget.used == 0
     assert tree_budget.used == 0
+
+
+def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -> None:
+    class BudgetCapableFixturePort(FakeGitDataPort):
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            raise AssertionError("budget-capable adapter must not be called without budgets")
+
+    port = BudgetCapableFixturePort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="6" * 40,
+            child_commit_sha="7" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(8),
+        )
+
+    assert port.read_order == []
