@@ -40,7 +40,10 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.github_gitdata import BranchConflict
-from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+)
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -165,6 +168,9 @@ class FakeGitDataPort:
         self.catalogue_root_attestation_reads = []
         self.catalogue_root_node_reads_before_attestation = []
         self.all_index_node_reads_before_attestation = []
+        self.catalogue_root_descriptors_before_attestation = []
+        self.read_paths = []
+        self.read_paths_before_attestation = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -207,6 +213,13 @@ class FakeGitDataPort:
                 for _commit_sha, path, *_rest in self.budgeted_reads
             )
         )
+        self.catalogue_root_descriptors_before_attestation.append(
+            sum(
+                path.startswith("memory/v1/catalogue/index-roots/")
+                for _commit_sha, path, *_rest in self.budgeted_reads
+            )
+        )
+        self.read_paths_before_attestation.append(tuple(self.read_paths))
         if request_budget is not None:
             request_budget.consume()
         if self.catalogue_root_attestation_mode == "missing":
@@ -241,6 +254,7 @@ class FakeGitDataPort:
         )
 
     def read_file(self, commit_sha, path):
+        self.read_paths.append(path)
         return self.snapshots[commit_sha].get(path)
 
     def read_file_streaming(self, commit_sha, path):
@@ -1313,6 +1327,11 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     assert len(port.catalogue_root_attestation_reads) == 1
     assert port.catalogue_root_node_reads_before_attestation == [0]
     assert port.all_index_node_reads_before_attestation == [0]
+    assert port.catalogue_root_descriptors_before_attestation == [4]
+    paths_before_attestation = port.read_paths_before_attestation[0]
+    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
+    assert sum(path.startswith("memory/v1/catalogue/index-roots/") for path in paths_before_attestation) == 4
     subject, _budget = port.catalogue_root_attestation_reads[0]
     assert subject.memory_commit_sha == original_head
     assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
@@ -1374,7 +1393,7 @@ def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
 
     with pytest.raises(
         MemoryStoreError,
-        match="lazy path-copy validation",
+        match="shared index GET budget",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -3668,3 +3687,66 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_read() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    snapshot = port.snapshots[port.head]
+    family = "knowledge_records"
+    ordered, membership, v3_root_bytes = build_catalogue_indexes([])
+    for tree in (ordered, membership):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[catalogue_index_node_path(node_digest)] = node_bytes
+
+    root_digest = content_digest(v3_root_bytes)
+    root_path = (
+        f"memory/v1/catalogue/index-roots/{family}/sha256/"
+        f"{root_digest.split(':', 1)[1]}.json"
+    )
+    snapshot[root_path] = v3_root_bytes
+    catalogue = json.loads(snapshot[CATALOGUE].decode("utf-8"))
+    catalogue["catalogue_indexes"][family] = {
+        "path": root_path,
+        "sha256": root_digest,
+        "count": 0,
+    }
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+    original_head = port.head
+
+    # The append selects interaction_records (still V2), but the global
+    # Catalogue already contains a V3 knowledge_records family root.
+    with pytest.raises(
+        MemoryStoreError,
+        match="mix legacy V2 and height-aware V3",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-mixed-family-downgrade",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert len(port.budgeted_reads) == 4
+    assert all(
+        path.startswith("memory/v1/catalogue/index-roots/")
+        for _commit_sha, path, *_rest in port.budgeted_reads
+    )
+    indexed_node_prefixes = (
+        INDEX_NODE_PATH_PREFIX,
+        EVENT_LEDGER_NODE_PATH_PREFIX,
+        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    )
+    assert not any(
+        path.startswith(indexed_node_prefixes)
+        for path in port.read_paths
+    )
+    assert EVENT_LEDGER_HEAD_PATH not in port.read_paths
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in port.read_paths
+
+
