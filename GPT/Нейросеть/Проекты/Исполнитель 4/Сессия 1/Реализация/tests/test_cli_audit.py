@@ -71,3 +71,60 @@ def test_audit_cli_reports_read_or_integrity_failures_separately(monkeypatch, ca
     monkeypatch.setattr(cli, "MemoryAuditor", BrokenAuditor)
     assert cli.main(["audit", "--repository", "yeatu/obsidianGP"]) == 1
     assert "SFRA_MEMORY_AUDIT_FAILED" in capsys.readouterr().err
+
+def test_catalogue_trust_environment_is_disabled_when_no_fields_are_set(monkeypatch):
+    for variable in cli._CATALOGUE_TRUST_ENV_FIELDS.values():
+        monkeypatch.delenv(variable, raising=False)
+
+    assert cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP") is None
+
+
+def test_catalogue_trust_environment_requires_all_pinned_fields(monkeypatch):
+    monkeypatch.setenv(
+        "SFRA_CATALOGUE_TRUST_REPOSITORY_ID",
+        "1366399016",
+    )
+
+    with pytest.raises(ValueError, match="every pinned signer field"):
+        cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
+
+
+def test_catalogue_trust_environment_builds_exact_repository_policy(monkeypatch):
+    expected = {
+        "SFRA_CATALOGUE_TRUST_REPOSITORY_ID": "1366399016",
+        "SFRA_CATALOGUE_TRUST_REPOSITORY_OWNER_ID": "80479754",
+        "SFRA_CATALOGUE_TRUST_SIGNER_WORKFLOW": (
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+        "SFRA_CATALOGUE_TRUST_SIGNER_DIGEST": "a" * 40,
+        "SFRA_CATALOGUE_TRUST_AUDIT_PROFILE_SHA256": "sha256:" + "b" * 64,
+    }
+    for variable, value in expected.items():
+        monkeypatch.setenv(variable, value)
+
+    policy = cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
+
+    assert policy.repository == "yeatu/obsidianGP"
+    assert policy.repository_id == expected["SFRA_CATALOGUE_TRUST_REPOSITORY_ID"]
+    assert policy.repository_owner_id == expected["SFRA_CATALOGUE_TRUST_REPOSITORY_OWNER_ID"]
+    assert policy.signer_workflow == expected["SFRA_CATALOGUE_TRUST_SIGNER_WORKFLOW"]
+    assert policy.signer_digest == expected["SFRA_CATALOGUE_TRUST_SIGNER_DIGEST"]
+    assert policy.audit_profile_sha256 == expected["SFRA_CATALOGUE_TRUST_AUDIT_PROFILE_SHA256"]
+
+
+def test_catalogue_trust_environment_rejects_an_invalid_signer_pin(monkeypatch):
+    expected = {
+        "SFRA_CATALOGUE_TRUST_REPOSITORY_ID": "1366399016",
+        "SFRA_CATALOGUE_TRUST_REPOSITORY_OWNER_ID": "80479754",
+        "SFRA_CATALOGUE_TRUST_SIGNER_WORKFLOW": (
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+        "SFRA_CATALOGUE_TRUST_SIGNER_DIGEST": "not-a-full-commit",
+        "SFRA_CATALOGUE_TRUST_AUDIT_PROFILE_SHA256": "sha256:" + "b" * 64,
+    }
+    for variable, value in expected.items():
+        monkeypatch.setenv(variable, value)
+
+    with pytest.raises(ValueError, match="workflow digest"):
+        cli._catalogue_trust_policy_from_environment("yeatu/obsidianGP")
+
