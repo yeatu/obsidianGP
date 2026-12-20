@@ -103,7 +103,20 @@ def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
     )[0]
     worker_job = jobs.split("  w1-worker:", maxsplit=1)[1]
 
-    exclusion = "!startsWith(github.event.issue.title, '[SFRA] [SYNTHETIC-TEST]')"
+    synthetic_workflow = (
+        _repo_root()
+        / ".github"
+        / "workflows"
+        / "sfra-w1-synthetic-issue-probe.yml"
+    ).read_text(encoding="utf-8")
+    synthetic_job = synthetic_workflow.split(
+        "  synthetic-issue:", maxsplit=1
+    )[1]
+    synthetic_prefix = (
+        "startsWith(github.event.issue.title, '[SFRA] [SYNTHETIC-TEST]')"
+    )
+    exclusion = "!" + synthetic_prefix
+    assert synthetic_prefix in synthetic_job
     assert header.count("  issues:\n    types: [opened]") == 1
     assert exclusion in admission_job
     assert exclusion in worker_job
