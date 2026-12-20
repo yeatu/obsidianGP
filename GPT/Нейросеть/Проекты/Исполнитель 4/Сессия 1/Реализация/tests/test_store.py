@@ -223,6 +223,31 @@ class FakeGitDataPort:
                 "f" * 40,
                 subject.current_bytes,
             )
+        files = self.snapshots[attested_subject.memory_commit_sha]
+        event_head_raw = files[EVENT_LEDGER_HEAD_PATH]
+        event_head = json.loads(event_head_raw.decode("utf-8"))
+        event_head_sha256 = content_digest(event_head_raw)
+        event_root_sha256 = event_head["root_sha256"]
+        lineage_head_raw = files.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        if lineage_head_raw is None:
+            lineage_head_sha256 = None
+            lineage_root_sha256 = {
+                "assignment_event_sequence": None,
+                "assignment_id": None,
+                "reviewed_successor": None,
+                "cardinality_group": None,
+            }
+        else:
+            lineage_head = json.loads(lineage_head_raw.decode("utf-8"))
+            lineage_root_raw = files[lineage_head["lineage_root_path"]]
+            lineage_root = json.loads(lineage_root_raw.decode("utf-8"))
+            lineage_head_sha256 = content_digest(lineage_head_raw)
+            lineage_root_sha256 = {
+                "assignment_event_sequence": lineage_root["assignment_event_sequence_root"]["sha256"],
+                "assignment_id": lineage_root["assignment_id_root"]["sha256"],
+                "reviewed_successor": lineage_root["reviewed_successor_root"]["sha256"],
+                "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
+            }
         predicate = MappingProxyType({
             "format": PREDICATE_FORMAT,
             "schema_version": 1,
@@ -232,6 +257,10 @@ class FakeGitDataPort:
             "memory_commit_sha": attested_subject.memory_commit_sha,
             "catalogue_current_sha256": attested_subject.catalogue_current_sha256,
             "catalogue_family_root_sha256": dict(attested_subject.family_root_sha256),
+            "event_head_sha256": event_head_sha256,
+            "event_root_sha256": event_root_sha256,
+            "facet_assignment_lineage_head_sha256": lineage_head_sha256,
+            "facet_assignment_lineage_root_sha256": lineage_root_sha256,
             "audit_profile_sha256": content_digest(b"synthetic audit profile"),
             "audit_report_sha256": content_digest(b"synthetic audit report"),
             "audit_snapshot_sha256": content_digest(b"synthetic audit snapshot"),
