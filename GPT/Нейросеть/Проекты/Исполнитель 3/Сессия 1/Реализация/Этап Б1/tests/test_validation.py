@@ -92,7 +92,18 @@ def test_search_request_accepts_explicit_hard_source_filters():
 
 @pytest.mark.parametrize(
     "path",
-    ["/absolute.md", "../outside.md", "a/../outside.md", "a//b.md", "a" + chr(92) + "b.md", "./relative.md", "folder/" + chr(127) + "note.md"],
+    [
+        "/absolute.md",
+        "../outside.md",
+        "a/../outside.md",
+        "a//b.md",
+        "a" + chr(92) + "b.md",
+        "./relative.md",
+        "folder/" + chr(127) + "note.md",
+        "C:/outside.md",
+        " leading.md",
+        "trailing.md ",
+    ],
 )
 def test_search_request_rejects_noncanonical_excluded_paths(path):
     with pytest.raises(ContractValidationError, match="canonical relative POSIX"):
