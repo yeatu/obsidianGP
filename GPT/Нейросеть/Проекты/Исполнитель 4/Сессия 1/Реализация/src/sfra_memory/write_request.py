@@ -531,7 +531,7 @@ def _load_payload(
     parent_signatures: Mapping[str, tuple[int, int, int, int, int, int]] | None = None,
 ) -> bytes:
     relative_path = payload_ref.get("path")
-    if not isinstance(relative_path, str) or not _PAYLOAD_PATH_RE.fullmatch(relative_path):
+    if type(relative_path) is not str or not _PAYLOAD_PATH_RE.fullmatch(relative_path):
         raise MemoryWriteRequestError("payload path is not content-addressed")
     relative = Path(relative_path)
     if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
@@ -719,7 +719,7 @@ def _process_write_request_pinned(
             if set(record) != expected_fields:
                 raise MemoryWriteRequestError("taxonomy activation record must contain only the review command fields")
             if (
-                not isinstance(record.get("taxonomy_id"), str)
+                type(record.get("taxonomy_id")) is not str
                 or type(record.get("version")) is not int
                 or record["version"] < 1
                 or record.get("reviewer") != authenticated_actor
@@ -784,7 +784,7 @@ def _process_write_request_pinned(
             or source_binding.get("repository") != expected_repository
             or source_binding.get("branch") != "main"
             or source_binding.get("scope") != "ГП/"
-            or not isinstance(source_binding.get("commit_sha"), str)
+            or type(source_binding.get("commit_sha")) is not str
             or not re.fullmatch(r"[0-9a-f]{40}", source_binding["commit_sha"])
         ):
             raise MemoryWriteRequestError("computation artifact must pin the approved main:ГП source revision")
