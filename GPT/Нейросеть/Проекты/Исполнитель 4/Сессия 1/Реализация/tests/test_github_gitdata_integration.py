@@ -29,6 +29,7 @@ from sfra_memory.facet_assignment_lineage import (
 )
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitBlobEntry,
     GitDataError,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
@@ -2608,6 +2609,23 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
         method == "GET" and "/commits/" in route
         for method, route, *_ in fake.calls
     )
+
+
+def test_gitdata_blob_reader_rejects_hostile_entry_subclasses_before_http(monkeypatch):
+    class HostileEntry(GitBlobEntry):
+        __slots__ = ()
+
+        def __getattribute__(self, _name):
+            raise AssertionError("caller-controlled blob-entry attribute access must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    entry = object.__new__(HostileEntry)
+
+    with pytest.raises(TypeError, match="exact GitBlobEntry"):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
 
 
 def test_gitdata_public_string_inputs_are_snapshotted_before_string_methods(monkeypatch):
