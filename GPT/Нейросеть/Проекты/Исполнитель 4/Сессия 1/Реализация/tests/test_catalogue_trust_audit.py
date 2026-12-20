@@ -556,6 +556,7 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
         policy=_successor_policy(),
         verifier=verifier,
         parent_bundle=None,
+        max_proof_api_gets=12,
     )
 
     assert evidence.parent_subject.memory_commit_sha == PARENT_COMMIT_SHA
@@ -590,6 +591,8 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
     assert len(port.reads) == 3
     assert all(budget is observed["request_budget"] for budget in port.read_budgets)
     assert port.provenance_budgets == [observed["request_budget"]]
+    assert observed["request_budget"].limit == 12
+    assert observed["request_budget"].used == 12
     assert observed["request_budget"].used == (
         MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
         + len(port.reads)
