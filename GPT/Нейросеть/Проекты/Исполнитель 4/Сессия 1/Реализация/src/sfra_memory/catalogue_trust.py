@@ -1066,6 +1066,9 @@ def build_successor_predicate(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
+    audit_profile: Any,
+    audit_report: Mapping[str, Any],
+    historical_index_result: Any,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
@@ -1081,6 +1084,14 @@ def build_successor_predicate(
     """
     parent_subject = _validated_catalogue_subject(parent_subject)
     subject = _validated_catalogue_subject(subject)
+    # A parent audit is not evidence about the child commit. Require the complete
+    # exact-child Auditor result before constructing any successor predicate.
+    child_audit_predicate = build_bootstrap_predicate(
+        subject,
+        audit_profile=audit_profile,
+        audit_report=audit_report,
+        historical_index_result=historical_index_result,
+    )
     parent_attestation = verify_catalogue_root_attestation(
         parent_bundle,
         parent_subject,
@@ -1285,13 +1296,13 @@ def build_successor_predicate(
         "memory_commit_sha": subject.memory_commit_sha,
         "catalogue_current_sha256": subject.catalogue_current_sha256,
         "catalogue_family_root_sha256": dict(subject.family_root_sha256),
-        "audit_profile_sha256": parent_predicate["audit_profile_sha256"],
-        "audit_report_sha256": parent_predicate["audit_report_sha256"],
-        "audit_snapshot_sha256": parent_predicate["audit_snapshot_sha256"],
-        "completed_phases": parent_predicate["completed_phases"],
-        "required_phases": parent_predicate["required_phases"],
-        "historical_index_audit_sha256": parent_predicate["historical_index_audit_sha256"],
-        "historical_index_counts": parent_predicate["historical_index_counts"],
+        "audit_profile_sha256": child_audit_predicate["audit_profile_sha256"],
+        "audit_report_sha256": child_audit_predicate["audit_report_sha256"],
+        "audit_snapshot_sha256": child_audit_predicate["audit_snapshot_sha256"],
+        "completed_phases": child_audit_predicate["completed_phases"],
+        "required_phases": child_audit_predicate["required_phases"],
+        "historical_index_audit_sha256": child_audit_predicate["historical_index_audit_sha256"],
+        "historical_index_counts": child_audit_predicate["historical_index_counts"],
         "parent_memory_commit_sha": proof.parent_commit_sha,
         "parent_attestation_bundle_sha256": parent_attestation.bundle_sha256,
         "bootstrap_attestation_bundle_sha256": parent_attestation.bootstrap_bundle_sha256,
@@ -1314,6 +1325,9 @@ def verify_successor_attestation(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
+    audit_profile: Any,
+    audit_report: Mapping[str, Any],
+    historical_index_result: Any,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
@@ -1337,6 +1351,9 @@ def verify_successor_attestation(
         parent_root_bytes=parent_root_bytes,
         child_root_bytes=child_root_bytes,
         inserted_digest=inserted_digest,
+        audit_profile=audit_profile,
+        audit_report=audit_report,
+        historical_index_result=historical_index_result,
         policy=policy,
         verifier=verifier,
         tree_get_budget=tree_get_budget,
