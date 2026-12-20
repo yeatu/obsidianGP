@@ -1200,6 +1200,7 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
         target_type="interaction",
     )
 
+    assert port.catalogue_audit_attestation_checks == []
     snapshot = port.snapshots[result.commit_sha]
     catalogue = json.loads(snapshot[CATALOGUE])
     for family, pointer in catalogue["catalogue_indexes"].items():
