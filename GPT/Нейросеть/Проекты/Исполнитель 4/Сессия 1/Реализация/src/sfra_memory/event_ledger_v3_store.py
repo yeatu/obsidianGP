@@ -47,7 +47,9 @@ from .payload_chunk_manifest import (
 )
 from .github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -95,7 +97,38 @@ class _PreparedPayload:
     has_decisions: bool = False
 
 
-def _read_exact(store: Any, commit_sha: str, path: str) -> bytes | None:
+def _read_exact(
+    store: Any,
+    commit_sha: str,
+    path: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
+) -> bytes | None:
+    from .store import MemoryStoreError
+
+    if tree_get_budget is not None or request_budget is not None:
+        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+            or not callable(budgeted_reader)
+        ):
+            raise MemoryStoreError(
+                "candidate v3 exact-path read requires an exact linked Tree/API budget pair and budget-aware reader"
+            )
+        try:
+            return budgeted_reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
+            ) from None
     streaming_reader = getattr(store.port, "read_file_streaming", None)
     if callable(streaming_reader):
         return streaming_reader(commit_sha, path)
@@ -119,10 +152,23 @@ def _validate_catalogue(catalogue: dict[str, Any]) -> None:
         ) from None
 
 
-def _empty_legacy_head(store: Any, head: str, catalogue: Mapping[str, Any]) -> None:
+def _empty_legacy_head(
+    store: Any,
+    head: str,
+    catalogue: Mapping[str, Any],
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
+) -> None:
     from .store import MemoryStoreError
 
-    raw = _read_exact(store, head, _LEGACY_HEAD_PATH)
+    raw = _read_exact(
+        store,
+        head,
+        _LEGACY_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     legacy = _parse_object(store, raw, "legacy event head") if raw is not None else None
     if (
         catalogue.get("generation") != 0
@@ -155,6 +201,9 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
     head: str,
     catalogue: Mapping[str, Any],
     ledger_head: Mapping[str, Any],
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> EventLedgerV3IndexWriter:
     """Accept only a fully empty, exact-commit v2 ledger as a V3 bootstrap source.
 
@@ -197,7 +246,13 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
             "candidate EventLedger v2 HEAD is not an exact empty bootstrap state"
         )
 
-    root_bytes = _read_exact(store, head, ledger_head["root_path"])
+    root_bytes = _read_exact(
+        store,
+        head,
+        ledger_head["root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     if (
         type(root_bytes) is not bytes
         or not root_bytes
@@ -211,6 +266,8 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
             store.port,
             head,
             root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
     except (EventLedgerIndexError, CatalogueIndexError):
         raise MemoryStoreError(
@@ -240,23 +297,58 @@ def _load_empty_v2_ledger_for_v3_bootstrap(
 
     # Do not let an empty V2 index descriptor hide a populated legacy ledger
     # or a Catalogue that has already advanced beyond generation zero.
-    _empty_legacy_head(store, head, catalogue)
+    _empty_legacy_head(
+        store,
+        head,
+        catalogue,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     try:
-        return EventLedgerV3IndexWriter.empty_for_commit(store.port, head)
+        return EventLedgerV3IndexWriter.empty_for_commit(
+            store.port,
+            head,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
     except EventLedgerV3WriterError as exc:
         raise MemoryStoreError(
             f"empty candidate v3 EventLedger bootstrap failed: {exc}"
         ) from None
 
 
-def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> EventLedgerV3IndexWriter:
+def _load_v3_writer(
+    store: Any,
+    head: str,
+    catalogue: Mapping[str, Any],
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
+) -> EventLedgerV3IndexWriter:
     from .store import MemoryStoreError
 
-    raw_head = _read_exact(store, head, EVENT_LEDGER_HEAD_PATH)
+    raw_head = _read_exact(
+        store,
+        head,
+        EVENT_LEDGER_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     if raw_head is None:
-        _empty_legacy_head(store, head, catalogue)
+        _empty_legacy_head(
+            store,
+            head,
+            catalogue,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         try:
-            return EventLedgerV3IndexWriter.empty_for_commit(store.port, head)
+            return EventLedgerV3IndexWriter.empty_for_commit(
+                store.port,
+                head,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         except EventLedgerV3WriterError as exc:
             raise MemoryStoreError(f"empty candidate v3 EventLedger bootstrap failed: {exc}") from None
 
@@ -267,6 +359,8 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
             head,
             catalogue,
             ledger_head,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
     required = {
         "event_count",
@@ -307,11 +401,23 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
     ):
         raise MemoryStoreError("candidate EventLedger HEAD is malformed or inconsistent")
 
-    root_bytes = _read_exact(store, head, ledger_head["root_path"])
+    root_bytes = _read_exact(
+        store,
+        head,
+        ledger_head["root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
         raise MemoryStoreError("candidate v3 EventLedger root is missing or corrupt")
     try:
-        writer = EventLedgerV3IndexWriter.from_root_descriptor(store.port, head, root_bytes)
+        writer = EventLedgerV3IndexWriter.from_root_descriptor(
+            store.port,
+            head,
+            root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
     except EventLedgerV3WriterError as exc:
         raise MemoryStoreError(
             f"candidate Store v3 writer refuses this root (v2 migration is not implicit): {exc}"
@@ -319,7 +425,13 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
     if writer.event_count != event_count:
         raise MemoryStoreError("candidate v3 EventLedger root count disagrees with HEAD")
 
-    tail_bytes = _read_exact(store, head, event_record_path(event_sha))
+    tail_bytes = _read_exact(
+        store,
+        head,
+        event_record_path(event_sha),
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     if not isinstance(tail_bytes, bytes) or content_digest(tail_bytes) != event_sha:
         raise MemoryStoreError("candidate v3 EventLedger tail event is missing or corrupt")
     tail = _parse_object(store, tail_bytes, "candidate v3 EventLedger tail event")
@@ -369,6 +481,9 @@ def _catalogue_index(
     head: str,
     catalogue: dict[str, Any],
     catalogue_key: str,
+    *,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> tuple[CatalogueIndexPair, dict[str, Any], str, bytes]:
     from .store import MemoryStoreError
 
@@ -392,7 +507,13 @@ def _catalogue_index(
         )
     ):
         raise MemoryStoreError(f"candidate catalogue root pointer for {catalogue_key} is invalid")
-    root_bytes = _read_exact(store, head, root_path)
+    root_bytes = _read_exact(
+        store,
+        head,
+        root_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
         raise MemoryStoreError("candidate catalogue index root is missing or corrupt")
     try:
@@ -400,7 +521,9 @@ def _catalogue_index(
             store.port,
             head,
             root_bytes,
-            read_path_streaming=callable(getattr(store.port, "read_file_streaming", None)),
+            read_path_streaming=(tree_get_budget is not None),
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
     except CatalogueIndexError:
         raise MemoryStoreError("candidate catalogue index failed exact-head validation") from None
