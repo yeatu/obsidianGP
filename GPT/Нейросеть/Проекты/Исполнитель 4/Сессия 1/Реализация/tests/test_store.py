@@ -1228,6 +1228,38 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
                 assert "height" not in node
 
 
+def test_v3_store_accepts_a_verified_exact_root_attestation_before_path_copy():
+    port = make_v2_fake_port()
+    original_head = port.head
+    original_catalogue = port.snapshots[original_head][CATALOGUE]
+
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v3-attested-parent-root",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    assert result.commit_sha == port.head
+    assert result.commit_sha != original_head
+    assert port.commits == 1
+    assert len(port.provenance_reads) == 1
+    assert len(port.catalogue_audit_attestation_checks) == 1
+    subject_bytes, api_budget = port.catalogue_audit_attestation_checks[0]
+    subject = json.loads(subject_bytes.decode("utf-8"))
+    assert subject["memory_commit_sha"] == original_head
+    assert subject["catalogue_sha256"] == content_digest(original_catalogue)
+    assert subject["catalogue_family_root_sha256"] == {
+        family: pointer["sha256"]
+        for family, pointer in json.loads(original_catalogue)["catalogue_indexes"].items()
+    }
+    assert api_budget is not None
+    assert port.trusted_commit_publications == 1
+
+
 def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     port = make_v2_fake_port()
     port.trusted_memory_commit = False
