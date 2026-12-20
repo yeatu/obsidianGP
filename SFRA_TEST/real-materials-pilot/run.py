@@ -104,6 +104,14 @@ def sha256_text(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _has_windows_drive_prefix(path: str) -> bool:
+    return (
+        len(path) >= 2
+        and path[1] == ":"
+        and (("A" <= path[0] <= "Z") or ("a" <= path[0] <= "z"))
+    )
+
+
 def validate_canonical_source_path(relative_path: str) -> bytes:
     """Validate a source-relative POSIX path before any source file read."""
     if type(relative_path) is not str:
@@ -137,7 +145,7 @@ def validate_canonical_source_path(relative_path: str) -> bytes:
         relative_path != relative_path.strip()
         or relative_path.startswith("/")
         or chr(92) in relative_path
-        or relative_path[:2].endswith(":")
+        or _has_windows_drive_prefix(relative_path)
         or any(part in {"", ".", ".."} for part in path_parts)
         or any(
             0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F
@@ -1100,24 +1108,10 @@ def verify_structured_search_filter_projection(
         raw_text = _projection_item_value(item, "raw_text")
         if type(source_path) is not str or not source_path:
             raise PilotFailure(case_label + ": filtered result has no canonical source path")
-        if len(source_path) > 4096:
-            raise PilotFailure(case_label + ": filtered result has no canonical source path")
         try:
-            source_path_bytes = source_path.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
+            validate_canonical_source_path(source_path)
+        except PilotFailure:
             raise PilotFailure(case_label + ": filtered result has no canonical source path") from None
-        if len(source_path_bytes) > 4096:
-            raise PilotFailure(case_label + ": filtered result has no canonical source path")
-        path_parts = source_path.split("/")
-        if (
-            source_path != source_path.strip()
-            or source_path.startswith("/")
-            or chr(92) in source_path
-            or source_path[:2].endswith(":")
-            or any(part in {"", ".", ".."} for part in path_parts)
-            or any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in source_path)
-        ):
-            raise PilotFailure(case_label + ": filtered result has no canonical source path")
         if source_path in excluded:
             raise PilotFailure(
                 case_label + ": SearchVault returned explicitly excluded path " + source_path
