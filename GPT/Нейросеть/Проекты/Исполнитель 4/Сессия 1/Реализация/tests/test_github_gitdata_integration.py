@@ -414,7 +414,7 @@ def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypat
 def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verification(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    budget = GitHubGetRequestBudget(limit=2)
+    budget = GitHubGetRequestBudget(limit=20)
     original_head = fake.branch_head
 
     commit_sha = port.commit_files(
@@ -426,7 +426,12 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
     )
 
     assert fake.branch_head == commit_sha
-    assert budget.used == 2
+    get_calls = [
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "GET"
+    ]
+    assert budget.used == len(get_calls)
+    assert budget.used > 2
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert any(method == "POST" and route.endswith("/graphql") for method, route, *_ in fake.calls)
     assert not any(
@@ -437,11 +442,20 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
         i for i, call in enumerate(fake.calls)
         if call[0] == "GET" and call[1].endswith("/commits/" + commit_sha)
     )
+    readback_blob = next(
+        i for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and "/git/blobs/" in call[1]
+    )
     ref_update = next(
         i for i, call in enumerate(fake.calls)
         if call[0] == "PATCH" and call[1].endswith("/git/refs/heads/sfra-memory")
     )
-    assert commit_read < ref_update
+    assert commit_read < readback_blob < ref_update
+    assert all(
+        i < ref_update
+        for i, call in enumerate(fake.calls)
+        if call[0] == "GET" and "/git/trees/" in call[1]
+    )
 
 
 def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
@@ -449,7 +463,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     fake.created_commit_verified = False
     port = make_port(monkeypatch, fake)
     original_head = fake.branch_head
-    budget = GitHubGetRequestBudget(limit=2)
+    budget = GitHubGetRequestBudget(limit=3)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
         port.commit_files(
@@ -461,7 +475,34 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
         )
 
     assert fake.branch_head == original_head
-    assert budget.used == 2
+    assert budget.used == 3
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+
+
+def test_gitdata_trusted_commit_readback_budget_exhaustion_prevents_publication(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    budget = GitHubGetRequestBudget(limit=3)
+
+    with pytest.raises(
+        GitDataError,
+        match=r"exceeded its 3-request GitHub GET budget",
+    ):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="budget exhaustion must not publish",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert fake.branch_head == original_head
+    assert budget.used == 3
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert not any(
         method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
