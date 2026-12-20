@@ -833,7 +833,7 @@ def test_e1_snapshot_normalizes_excessive_manifest_json_nesting(tmp_path):
     )
     (state / "structure.sqlite3").write_bytes(b"synthetic-database")
 
-    with pytest.raises(CaptureError, match="bounded UTF-8 JSON"):
+    with pytest.raises(CaptureError, match="unique-key UTF-8 JSON"):
         build_e1_index_snapshot_request(
             request_id="capture-e1-deep-manifest",
             state_dir=tmp_path,
@@ -1675,7 +1675,7 @@ def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization
         raise AssertionError("oversized nested payload must fail before canonical materialization")
 
     monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
-    with pytest.raises(CaptureError, match="configured JSON UTF-8 byte limit"):
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
         capture_module._snapshot_json_mapping(
             {"nested": {"content": "x" * 128}},
             label="bounded nested payload",
