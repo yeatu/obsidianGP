@@ -13,6 +13,7 @@ from sfra_memory.catalogue_trust import (
     TRUST_REQUIRED_AUDIT_PHASES,
     ExactCatalogueSubject,
     VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
 )
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
@@ -261,6 +262,11 @@ class FakeGitDataPort:
             predicate=predicate,
             bundle_sha256=bundle_sha256,
             bootstrap_bundle_sha256=bootstrap_bundle_sha256,
+            _verification_seal=(
+                None
+                if self.catalogue_root_attestation_mode == "unsealed_result"
+                else _VERIFIED_ROOT_ATTESTATION_SEAL
+            ),
         )
 
     def read_file(self, commit_sha, path):
@@ -1318,7 +1324,7 @@ def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     assert port.trusted_commit_publications == 0
 
 
-@pytest.mark.parametrize("attestation_mode", ["missing", "wrong_commit", "raw_result", "bootstrap_digest_mismatch"])
+@pytest.mark.parametrize("attestation_mode", ["missing", "wrong_commit", "raw_result", "bootstrap_digest_mismatch", "unsealed_result"])
 def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     attestation_mode: str,
 ) -> None:
