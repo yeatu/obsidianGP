@@ -432,21 +432,12 @@ def submit_capture_bundle(
 ) -> dict[str, Any]:
     """Append a staged bundle to a local inbox; this function never pushes or networks."""
     artifacts, preview = _load_capture_bundle(bundle_root)
+    # Do not create the destination root or child folders through Path.mkdir().
+    # The pinned writer creates every missing path component relative to a
+    # no-follow directory descriptor once the full batch preflight has passed.
     root = Path(inbox_root).expanduser()
-    _check_no_symlink_components(root)
-    if root.exists() and (root.is_symlink() or not root.is_dir()):
-        raise CaptureError("local inbox root is unsafe")
-    root.mkdir(parents=True, exist_ok=True)
-    if root.is_symlink() or not root.is_dir():
-        raise CaptureError("local inbox root is unsafe")
-
     requests_dir = root / "requests"
     payloads_dir = root / "payloads"
-    for directory in (requests_dir, payloads_dir):
-        if directory.exists() and (directory.is_symlink() or not directory.is_dir()):
-            raise CaptureError("local inbox subdirectory is unsafe")
-    requests_dir.mkdir(exist_ok=True)
-    payloads_dir.mkdir(exist_ok=True)
 
     pending: list[tuple[dict[str, Any], bytes]] = []
     replays = 0
