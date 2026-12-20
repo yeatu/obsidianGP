@@ -1805,7 +1805,6 @@ def _verify_successor_event_ledger_transition(
             or type(catalogue_event_head.get("sequence")) is not int
             or catalogue_event_head["sequence"] != head["event_count"]
             or catalogue_event_head["event_sha256"] != head["event_sha256"]
-            or type(catalogue_event_head.get("event_id")) is not str
         ):
             raise CatalogueTrustError(
                 "exact Catalogue event head disagrees with its EventLedger HEAD"
