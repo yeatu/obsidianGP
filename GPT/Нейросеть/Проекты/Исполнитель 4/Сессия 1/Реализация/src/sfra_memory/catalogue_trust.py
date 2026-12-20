@@ -2994,6 +2994,44 @@ def _verify_facet_assignment_lineage_index_append_delta(
                 raise CatalogueTrustError(
                     "Lineage mapping root changed without its expected logical insertion"
                 )
+            # When the parent has no Lineage sidecar, all four empty roots are
+            # virtual in-memory values. The first sidecar commit must still
+            # materialize the canonical empty leaf for an unchanged index.
+            # Count that one child-root read and include its path in the exact
+            # node-namespace delta; otherwise the first assignment would look
+            # like an unreferenced orphan even though the root descriptor names it.
+            if old_virtual_empty:
+                if max_node_reads < 1:
+                    raise CatalogueTrustError(
+                        "Lineage append proof exceeded its B+ node-read ceiling"
+                    )
+                try:
+                    node = new_tree._load(new_tree.root, is_root=True)
+                except Exception:
+                    raise CatalogueTrustError(
+                        "first Lineage sidecar empty root is missing or malformed"
+                    ) from None
+                if (
+                    node.get("leaf") is not True
+                    or node.get("entries") != []
+                    or new_tree.root.count != 0
+                ):
+                    raise CatalogueTrustError(
+                        "first Lineage sidecar unchanged index is not its canonical empty leaf"
+                    )
+                return {
+                    "added_node_candidates": [
+                        facet_assignment_lineage_node_path(new_tree.root.sha256)
+                    ],
+                    "node_reads": 1,
+                    "unchanged_sibling_refs": 0,
+                    "old_root_sha256": old_tree.root.sha256,
+                    "new_root_sha256": new_tree.root.sha256,
+                    "old_count": old_tree.root.count,
+                    "new_count": new_tree.root.count,
+                    "old_height": 0,
+                    "new_height": 0,
+                }
             return {
                 "added_node_candidates": [],
                 "node_reads": 0,
