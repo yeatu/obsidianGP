@@ -3969,11 +3969,12 @@ def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions
     assert v1_source["facets"][0]["definition"] == "tampered after snapshot"
 
 
-def test_query_taxonomy_rejects_custom_mapping_mutation_during_projection() -> None:
+def test_query_taxonomy_uses_detached_values_after_custom_mapping_callbacks() -> None:
     from collections.abc import Mapping
 
     backing = taxonomy()
     changed = False
+    reads: dict[str, int] = {}
 
     class MutatingTaxonomy(Mapping):
         def __iter__(self):
@@ -3984,11 +3985,12 @@ def test_query_taxonomy_rejects_custom_mapping_mutation_during_projection() -> N
 
         def __getitem__(self, key):
             nonlocal changed
+            reads[key] = reads.get(key, 0) + 1
             value = backing[key]
             if key == "facets" and not changed:
-                # The query has already snapshotted taxonomy_id and version.
-                # A later facet lookup must not silently change that earlier
-                # part of the same caller-owned Mapping snapshot.
+                # Mutate a field already copied by the query. The query must
+                # continue with its detached value and must not call __getitem__
+                # again merely to compare the original Mapping with itself.
                 backing["taxonomy_id"] = "mutated-after-identity-read"
                 changed = True
             return value
@@ -4007,21 +4009,24 @@ def test_query_taxonomy_rejects_custom_mapping_mutation_during_projection() -> N
         ],
     }
 
-    with pytest.raises(
-        ValueError,
-        match="taxonomy Mapping changed during query snapshot",
-    ):
-        filter_candidates_by_facets(
-            [candidate],
-            [{"facet_id": "subject", "value": "wizard"}],
-            taxonomy=MutatingTaxonomy(),
-            include_descendants=True,
-        )
+    result = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "wizard"}],
+        taxonomy=MutatingTaxonomy(),
+        include_descendants=True,
+    )
 
+    assert result == [candidate]
     assert changed is True
+    assert reads == {
+        "taxonomy_id": 1,
+        "version": 1,
+        "status": 1,
+        "facets": 1,
+    }
 
 
-def test_query_taxonomy_identity_rejects_custom_mapping_mutation_between_field_reads() -> None:
+def test_query_taxonomy_identity_keeps_the_first_value_snapshot_across_callbacks() -> None:
     from collections.abc import Mapping
 
     backing = {
@@ -4029,6 +4034,7 @@ def test_query_taxonomy_identity_rejects_custom_mapping_mutation_between_field_r
         "version": 1,
     }
     changed = False
+    reads: dict[str, int] = {}
 
     class MutatingIdentityTaxonomy(Mapping):
         def __iter__(self):
@@ -4039,10 +4045,12 @@ def test_query_taxonomy_identity_rejects_custom_mapping_mutation_between_field_r
 
         def __getitem__(self, key):
             nonlocal changed
+            reads[key] = reads.get(key, 0) + 1
             value = backing[key]
             if key == "version" and not changed:
-                # The identity path reads taxonomy_id first. The later version
-                # callback must not be allowed to replace that earlier value.
+                # Mutate the caller's backing mapping after taxonomy_id has
+                # already been detached. The query must not call __getitem__
+                # a second time to compare the source with the snapshot.
                 backing["taxonomy_id"] = "mutated-after-identity-read"
                 changed = True
             return value
@@ -4061,14 +4069,12 @@ def test_query_taxonomy_identity_rejects_custom_mapping_mutation_between_field_r
         ],
     }
 
-    with pytest.raises(
-        ValueError,
-        match="taxonomy Mapping changed during identity snapshot",
-    ):
-        filter_candidates_by_facets(
-            [candidate],
-            [{"facet_id": "subject", "value": "person"}],
-            taxonomy=MutatingIdentityTaxonomy(),
-        )
+    result = filter_candidates_by_facets(
+        [candidate],
+        [{"facet_id": "subject", "value": "person"}],
+        taxonomy=MutatingIdentityTaxonomy(),
+    )
 
+    assert result == [candidate]
     assert changed is True
+    assert reads == {"taxonomy_id": 1, "version": 1}
