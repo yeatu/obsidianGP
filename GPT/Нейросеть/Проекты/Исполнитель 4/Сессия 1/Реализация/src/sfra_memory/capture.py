@@ -513,17 +513,27 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 state snapshot is incomplete")
     if not callable(verify_state):
         raise CaptureError("trusted E1 verify_state callback is required")
+    # Read a bounded, symlink-checked snapshot before invoking the verifier.
+    # This prevents an oversized local SQLite file or manifest from being
+    # allocated in full merely to discover the capture-size limit afterwards.
+    try:
+        manifest_bytes = _read_regular_file(
+            manifest_path, root, max_bytes=MAX_REQUEST_BYTES
+        )
+        database_bytes = _read_regular_file(
+            database_path, root, max_bytes=MAX_PAYLOAD_BYTES
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError("E1 state manifest or database is unreadable or oversized") from None
     verified = verify_state(root)
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
-    manifest_bytes = manifest_path.read_bytes()
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise CaptureError("E1 manifest is not valid UTF-8 JSON") from None
     if not isinstance(manifest, dict) or dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
-    database_bytes = database_path.read_bytes()
     database_digest = content_digest(database_bytes)
     if manifest.get("database_sha256") != database_digest:
         raise CaptureError("E1 database bytes do not match the verified manifest")
