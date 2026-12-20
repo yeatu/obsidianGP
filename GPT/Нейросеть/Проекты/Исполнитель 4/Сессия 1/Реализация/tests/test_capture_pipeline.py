@@ -788,6 +788,7 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
         build(created_at=HostileString("2026-12-20T12:00:00Z"))
 
 
+@pytest.mark.parametrize("field", ["node_id", "content_hash"])
 def test_build_capture_from_producers_rejects_hostile_e2_identity_scalars_before_lookup(
     tmp_path,
     monkeypatch,
