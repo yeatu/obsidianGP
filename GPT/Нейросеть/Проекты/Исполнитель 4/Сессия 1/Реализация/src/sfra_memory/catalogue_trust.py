@@ -718,19 +718,19 @@ def verify_catalogue_pair_path_copy(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
-    changed_node_paths: Mapping[str, str],
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
     max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
 ) -> CataloguePathCopyProof:
     """Prove one append changed one B+ path while retaining every other ref.
 
-    The caller must pass the complete exact Git tree delta for the Catalogue
-    index-node namespace. Added node blobs must be reachable from the new root;
-    modifications, deletions and unreferenced additions fail closed. Nodes on
-    unchanged sibling paths are not read: their full NodeRefs must be identical
-    in the parent and child immutable parents, and the parent must already carry
-    a verified exact-root attestation.
+    The exact Git tree delta for the Catalogue index-node namespace is derived
+    by the pinned GitData adapter from the two immutable commit trees; a caller
+    cannot supply or omit paths. Added node blobs must be reachable from the new
+    root. Modifications, deletions and unreferenced additions fail closed.
+    Nodes on unchanged sibling paths are not read: their full NodeRefs must be
+    identical in the parent and child immutable parents, and the parent must
+    already carry a verified exact-root attestation.
     """
     if type(family) is not str or family not in CATALOGUE_FAMILIES:
         raise CatalogueTrustError("path-copy family is invalid")
@@ -739,6 +739,35 @@ def verify_catalogue_pair_path_copy(
     digest = _require_sha256(inserted_digest, "inserted object digest")
     if type(max_node_reads) is not int or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
         raise CatalogueTrustError("path-copy node-read ceiling is invalid")
+    verify_commit = getattr(port, "verify_trusted_memory_commit", None)
+    if not callable(verify_commit):
+        raise CatalogueTrustError("path-copy verifier requires an exact signed commit-parent verifier")
+    try:
+        if verify_commit(
+            child_sha,
+            expected_parent_sha=parent_sha,
+            request_budget=request_budget,
+        ) is not True:
+            raise CatalogueTrustError("child commit is not the exact verified single-parent successor")
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError("child commit parent/signature verification failed") from None
+
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError("path-copy verifier requires exact Git tree-delta enumeration")
+    try:
+        changed_node_paths = compare_trees(
+            parent_sha,
+            child_sha,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=MAX_CHANGED_NODE_PATHS,
+        )
+    except Exception:
+        raise CatalogueTrustError("exact Catalogue node Git tree delta could not be enumerated") from None
     if type(changed_node_paths) is not dict or len(changed_node_paths) > MAX_CHANGED_NODE_PATHS:
         raise CatalogueTrustError("path-copy Git tree delta is missing or over its path limit")
     for path, status in changed_node_paths.items():
@@ -994,6 +1023,37 @@ def verify_catalogue_pair_path_copy(
     )
 
 
+def _read_exact_commit_file(
+    port: Any,
+    commit_sha: str,
+    path: str,
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> bytes | None:
+    if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
+        raise CatalogueTrustError("exact commit file path is outside memory/v1")
+    budgeted = getattr(port, "read_file_streaming_with_budget", None)
+    if (
+        callable(budgeted)
+        and tree_get_budget is not None
+        and request_budget is not None
+    ):
+        return budgeted(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    streaming = getattr(port, "read_file_streaming", None)
+    if callable(streaming):
+        return streaming(commit_sha, path)
+    reader = getattr(port, "read_file", None)
+    if not callable(reader):
+        raise CatalogueTrustError("exact commit read port is unavailable")
+    return reader(commit_sha, path)
+
+
 def build_successor_predicate(
     parent_bundle: bytes,
     parent_subject: ExactCatalogueSubject,
@@ -1006,7 +1066,6 @@ def build_successor_predicate(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
-    changed_node_paths: Mapping[str, str],
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
@@ -1028,6 +1087,71 @@ def build_successor_predicate(
         policy=policy,
         verifier=verifier,
     )
+    # Reconstruct the exact catalogue descriptors and root blobs from their
+    # immutable commits. The subject bytes alone do not prove that the caller
+    # read those bytes from the claimed commit.
+    parent_subject_roots = dict(parent_subject.family_root_sha256)
+    child_subject_roots = dict(subject.family_root_sha256)
+    parent_current_raw = _read_exact_commit_file(
+        port,
+        parent_subject.memory_commit_sha,
+        MEMORY_CATALOGUE_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_current_raw = _read_exact_commit_file(
+        port,
+        subject.memory_commit_sha,
+        MEMORY_CATALOGUE_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        parent_current_raw != parent_subject.current_bytes
+        or child_current_raw != subject.current_bytes
+    ):
+        raise CatalogueTrustError("Catalogue subject bytes are not present at their exact commits")
+
+    parent_current = _strict_json_object(parent_current_raw, "parent catalogue/current.json")
+    child_current = _strict_json_object(child_current_raw, "child catalogue/current.json")
+    parent_indexes = parent_current.get("catalogue_indexes")
+    child_indexes = child_current.get("catalogue_indexes")
+    if type(parent_indexes) is not dict or type(child_indexes) is not dict:
+        raise CatalogueTrustError("parent or child Catalogue family root pointers are malformed")
+    for catalogue_family in CATALOGUE_FAMILIES:
+        old_pointer = parent_indexes.get(catalogue_family)
+        new_pointer = child_indexes.get(catalogue_family)
+        if type(old_pointer) is not dict or type(new_pointer) is not dict:
+            raise CatalogueTrustError("Catalogue family root pointer is malformed")
+        for exact_commit_sha, pointer in (
+            (parent_subject.memory_commit_sha, old_pointer),
+            (subject.memory_commit_sha, new_pointer),
+        ):
+            root_path = pointer.get("path")
+            root_digest = pointer.get("sha256")
+            root_raw = _read_exact_commit_file(
+                port,
+                exact_commit_sha,
+                root_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            if (
+                type(root_raw) is not bytes
+                or content_digest(root_raw) != root_digest
+            ):
+                raise CatalogueTrustError("Catalogue family root descriptor is missing or corrupt")
+            if catalogue_family == family:
+                expected_raw = (
+                    parent_root_bytes
+                    if exact_commit_sha == parent_subject.memory_commit_sha
+                    else child_root_bytes
+                )
+                if root_raw != expected_raw:
+                    raise CatalogueTrustError("path-copy root bytes do not match the exact commit subject")
+            elif old_pointer != new_pointer and exact_commit_sha == subject.memory_commit_sha:
+                raise CatalogueTrustError("non-selected Catalogue family pointer changed")
+
     proof = verify_catalogue_pair_path_copy(
         port,
         family=family,
@@ -1036,7 +1160,6 @@ def build_successor_predicate(
         parent_root_bytes=parent_root_bytes,
         child_root_bytes=child_root_bytes,
         inserted_digest=inserted_digest,
-        changed_node_paths=changed_node_paths,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         max_node_reads=max_node_reads,
@@ -1191,7 +1314,6 @@ def verify_successor_attestation(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
-    changed_node_paths: Mapping[str, str],
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
@@ -1215,7 +1337,6 @@ def verify_successor_attestation(
         parent_root_bytes=parent_root_bytes,
         child_root_bytes=child_root_bytes,
         inserted_digest=inserted_digest,
-        changed_node_paths=changed_node_paths,
         policy=policy,
         verifier=verifier,
         tree_get_budget=tree_get_budget,
