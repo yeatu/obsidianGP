@@ -7687,3 +7687,14 @@ def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -
         )
 
     assert port.calls == []
+
+
+def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.event_ids = object()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact built-in B\+ tree instances",
+    ):
+        pair.page(0, 1)
