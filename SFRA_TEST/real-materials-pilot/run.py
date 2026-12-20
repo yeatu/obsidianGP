@@ -680,6 +680,33 @@ def _items_for_node(items, node_id):
     ]
 
 
+def _source_paths_from_items(items):
+    return tuple(
+        path for path in (
+            _projection_item_value(item, "source_path") for item in items
+        )
+        if isinstance(path, str)
+    )
+
+
+def require_prior_unfiltered_hit(case_label, query, excluded_paths, prior_case, observations):
+    """Prove the exact excluded path was visible through Search, B1 and W1 first."""
+    prior = observations.get(prior_case)
+    if prior is None:
+        raise PilotFailure(case_label + ": prior unfiltered case was not executed")
+    if prior.get("query") != query:
+        raise PilotFailure(case_label + ": prior unfiltered query does not match the filtered query")
+    common = set(prior.get("candidate_paths", ()))
+    common.intersection_update(prior.get("b1_paths", ()))
+    common.intersection_update(prior.get("w1_paths", ()))
+    matched = sorted(common.intersection(excluded_paths))
+    if not matched or prior.get("w1_content_status") != "included":
+        raise PilotFailure(
+            case_label + ": excluded path was not previously visible in Search, B1 and W1"
+        )
+    return matched[0]
+
+
 def _retrieval_candidate_projection_items(items):
     """Exclude required dependency/parent context from retrieval-only filters."""
     return [
@@ -1105,6 +1132,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         return projection, final_comment
 
     results = []
+    unfiltered_observations = {}
     for index, spec in enumerate(specs):
         search_issue_number = 990100 + index * 2
         read_issue_number = search_issue_number + 1
@@ -1119,7 +1147,10 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
 
         candidate_items = search_result.search.batch.candidates
         included_items = search_result.context_pack.get("Included", [])
+        deferred_items = search_result.context_pack.get("Deferred", [])
         projected_items = search_projection.get("items", [])
+        if not isinstance(included_items, list) or not isinstance(deferred_items, list):
+            raise PilotFailure(spec["label"] + ": B1 Included/Deferred must be arrays")
         excluded_paths = tuple(spec.get("excluded_paths", ()))
         literal_line_markers = tuple(spec.get("literal_line_markers", ()))
         if excluded_paths or literal_line_markers:
@@ -1143,6 +1174,12 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             b1_filter_count = verify_structured_search_filter_projection(
                 spec["label"] + " B1 Included",
                 included_items,
+                excluded_paths=excluded_paths,
+                check_markers=False,
+            )
+            b1_deferred_filter_count = verify_structured_search_filter_projection(
+                spec["label"] + " B1 Deferred",
+                deferred_items,
                 excluded_paths=excluded_paths,
                 check_markers=False,
             )
@@ -1200,6 +1237,16 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                     raise PilotFailure(
                         spec["label"] + ": E2 did not demonstrate filtering of any retrieved non-task source"
                     )
+            prior_visible_path = None
+            prior_unfiltered_case = spec.get("prior_unfiltered_case")
+            if prior_unfiltered_case is not None:
+                prior_visible_path = require_prior_unfiltered_hit(
+                    spec["label"],
+                    spec["query"],
+                    excluded_paths,
+                    prior_unfiltered_case,
+                    unfiltered_observations,
+                )
             if spec["label"] == "structured-exact-source-exclusion":
                 filtered_hits = excluded_filter_details.get("filtered_hit_count", 0)
                 if isinstance(filtered_hits, bool) or not isinstance(filtered_hits, int) or filtered_hits < 1:
@@ -1222,6 +1269,11 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                     "excluded_paths_absent_from_candidates": True,
                     "excluded_paths_absent_from_b1": True,
                     "excluded_paths_absent_from_w1": True,
+                    "excluded_paths_absent_from_b1_deferred": True,
+                    "excluded_source_filter_prior_visible_on_all_surfaces": (
+                        prior_visible_path is not None
+                    ),
+                    "excluded_source_filter_prior_visible_path": prior_visible_path,
                     "excluded_source_filter_raw_hits_removed": (
                         excluded_filter_details.get("filtered_hit_count")
                         if excluded_filter_details is not None else None
@@ -1242,6 +1294,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                     "b1_included_count": len(included_items),
                     "w1_projected_item_count": len(projected_items),
                     "b1_filter_checked_count": b1_filter_count,
+                    "b1_deferred_filter_checked_count": b1_deferred_filter_count,
                     "w1_filter_checked_count": w1_filter_count,
                     "b1_retrieval_marker_checked_count": b1_marker_count,
                     "w1_retrieval_marker_checked_count": w1_marker_count,
@@ -1344,6 +1397,13 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             raise PilotFailure(spec["label"] + ": W1 read_source projection provenance mismatch")
 
         snapshot.verify_current()
+        unfiltered_observations[spec["label"]] = {
+            "query": spec["query"],
+            "candidate_paths": _source_paths_from_items(candidate_items),
+            "b1_paths": _source_paths_from_items(included_items),
+            "w1_paths": _source_paths_from_items(search_projection.get("items", [])),
+            "w1_content_status": search_projection.get("content_status"),
+        }
         results.append({
             "case": spec["label"],
             "target_path": spec["expected_path"],
@@ -1614,6 +1674,7 @@ def main():
             "label": "structured-exact-source-exclusion",
             "query": "магический профиль ученика факультетская система распределяющая шляпа",
             "excluded_paths": ["Хоггвартс/Устройство Хогвартса.md"],
+            "prior_unfiltered_case": "hogwarts-profile-and-faculties",
             "filter_only": True,
             "search_budget_tokens": 4000,
         },
