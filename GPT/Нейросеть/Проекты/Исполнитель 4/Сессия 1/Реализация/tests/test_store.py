@@ -4252,3 +4252,30 @@ def test_store_does_not_fall_back_to_unbudgeted_catalogue_root_reads() -> None:
     assert len(port.budgeted_reads) == 1
     assert port.budgeted_reads[0][1] == CATALOGUE
     assert port.catalogue_root_descriptor_reads == []
+
+
+def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_reads() -> None:
+    port = make_v2_fake_port()
+    port.network_backed = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-network-budgeted-reader-required",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.branch_head_budget_reads == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
