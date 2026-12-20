@@ -688,3 +688,22 @@ def test_e1_snapshot_rejects_oversized_database_before_verifier_or_full_read(tmp
         )
 
     assert verifier_calls == []
+
+
+
+def test_e1_snapshot_normalizes_excessive_manifest_json_nesting(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_text(
+        '{"nested":' * 2000 + "null" + "}" * 2000,
+        encoding="utf-8",
+    )
+    (state / "structure.sqlite3").write_bytes(b"synthetic-database")
+
+    with pytest.raises(CaptureError, match="bounded UTF-8 JSON"):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-deep-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: {},
+        )
