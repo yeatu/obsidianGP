@@ -310,6 +310,7 @@ class FacetAssignmentLineageIndex:
                 trees,
                 commit_sha,
                 label="facet-assignment lineage index group",
+                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, True),
             )
         except CatalogueIndexError:
             raise FacetAssignmentLineageError(
@@ -504,6 +505,7 @@ class FacetAssignmentLineageIndex:
                 ),
                 self.commit_sha,
                 label="facet-assignment lineage index group",
+                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, True),
             )
         except CatalogueIndexError:
             raise FacetAssignmentLineageError(
