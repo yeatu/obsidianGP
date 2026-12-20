@@ -98,7 +98,7 @@ CATALOGUE_FAMILIES = (
 CATALOGUE_ROOT_PATH_PREFIX = "memory/v1/catalogue/index-roots/"
 PREDICATE_TYPE = "https://yeatu.github.io/sfra/attestations/catalogue-root/v1"
 PREDICATE_FORMAT = "sfra.catalogue-root-trust.v1"
-AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v3"
+AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v4"
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
@@ -1047,6 +1047,10 @@ def build_bootstrap_predicate(
             "node_total_bytes": historical["node_total_bytes"],
             "tree_get_attempts": historical["tree_get_attempts"],
             "api_get_attempts": historical["api_get_attempts"],
+            "namespace_node_counts": {
+                namespace: count
+                for namespace, count in historical["namespace_node_counts"]
+            },
         },
     }
 
@@ -1171,16 +1175,31 @@ def _validate_predicate(
         "node_total_bytes",
         "tree_get_attempts",
         "api_get_attempts",
+        "namespace_node_counts",
     }:
         raise CatalogueTrustError("attestation predicate historical-index counters are malformed")
+    integer_count_fields = set(counts) - {"namespace_node_counts"}
     if (
-        any(type(value) is not int or value < 0 for value in counts.values())
+        any(
+            type(counts[field]) is not int or counts[field] < 0
+            for field in integer_count_fields
+        )
         or counts["root_descriptor_count"] < len(CATALOGUE_FAMILIES)
         or counts["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
         or counts["node_file_count"] != counts["reachable_node_count"]
         or counts["orphan_node_count"] != 0
     ):
         raise CatalogueTrustError("attestation predicate is incomplete or reports orphan nodes")
+    namespace_counts = counts.get("namespace_node_counts")
+    if (
+        type(namespace_counts) is not dict
+        or set(namespace_counts) != {"catalogue", "event_ledger", "facet_lineage"}
+        or any(type(value) is not int or value < 0 for value in namespace_counts.values())
+        or sum(namespace_counts.values()) != counts["node_file_count"]
+    ):
+        raise CatalogueTrustError(
+            "attestation predicate namespace node counts are malformed or do not reconcile"
+        )
 
     if kind == "path_copy":
         _require_git_sha(predicate.get("parent_memory_commit_sha"), "parent memory commit")
