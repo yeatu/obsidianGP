@@ -2653,3 +2653,82 @@ def test_persisted_bplus_rejects_streaming_read_without_shared_budgets_before_ro
         )
 
     assert port.calls == []
+
+
+
+@pytest.mark.parametrize("mutation", ["drop_api", "drop_both", "unlink_tree"])
+def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    api_budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+    budgeted_reads = []
+
+    def read_budgeted(
+        exact_commit: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        budgeted_reads.append((exact_commit, exact_path, tree_get_budget, request_budget))
+        tree_get_budget.consume()
+        if request_budget is not None:
+            request_budget.consume()
+        return port.read_file(exact_commit, exact_path)
+
+    monkeypatch.setattr(
+        port,
+        "read_file_streaming_with_budget",
+        read_budgeted,
+        raising=False,
+    )
+    tree = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    # Remove the root node from the lazy cache so a subsequent point lookup
+    # would need a persisted read. Direct B+ usage must enforce the same pair
+    # invariant as EventLedger/Lineage composition wrappers.
+    tree.nodes.clear()
+    tree.refs.clear()
+    port.calls.clear()
+    budgeted_reads.clear()
+    api_used_before = api_budget.used
+    tree_used_before = tree_budget.used
+    if mutation == "drop_api":
+        tree._read_api_request_budget = None
+    elif mutation == "drop_both":
+        tree._read_tree_get_budget = None
+        tree._read_api_request_budget = None
+    else:
+        tree._read_tree_get_budget = GitTreeRequestBudget(limit=64)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        tree.get(17)
+
+    assert port.calls == []
+    assert budgeted_reads == []
+    assert api_budget.used == api_used_before
+    assert tree_budget.used == tree_used_before
+
