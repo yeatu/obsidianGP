@@ -6,6 +6,20 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 MAX_COMMENT_BODY_BYTES = 60 * 1024
+MAX_ISSUE_NUMBER_BITS = 63
+
+
+def _validate_issue_number(value: object) -> int:
+    """Reject bool/subclasses and unbounded integers before URL formatting."""
+    if (
+        type(value) is not int
+        or value < 1
+        or int.bit_length(value) > MAX_ISSUE_NUMBER_BITS
+    ):
+        raise ValueError(
+            "issue_number must be a positive built-in integer within the signed 64-bit range"
+        )
+    return value
 
 class GitHubAPIError(RuntimeError):
     """Sanitized GitHub API failure; response bodies are deliberately omitted."""
@@ -43,16 +57,14 @@ class GitHubREST:
             raise GitHubAPIError("GitHub API request failed") from exc
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
-        if type(issue_number) is not int or issue_number < 1:
-            raise ValueError("issue_number must be a positive built-in integer")
+        issue_number = _validate_issue_number(issue_number)
         result = self._request("GET", f"/repos/{self._repository}/issues/{issue_number}")
         if not isinstance(result, dict):
             raise GitHubAPIError("GitHub Issue response has an invalid shape")
         return result
 
     def list_comments(self, issue_number: int) -> list[dict[str, object]]:
-        if type(issue_number) is not int or issue_number < 1:
-            raise ValueError("issue_number must be a positive built-in integer")
+        issue_number = _validate_issue_number(issue_number)
         collected: list[dict[str, object]] = []
         for page in range(1, self.MAX_COMMENT_PAGES + 1):
             result = self._request(
@@ -68,8 +80,7 @@ class GitHubREST:
         raise GitHubAPIError("Issue comment history exceeds the bounded pagination limit")
 
     def create_comment(self, issue_number: int, body: str) -> None:
-        if type(issue_number) is not int or issue_number < 1:
-            raise ValueError("issue_number must be a positive built-in integer")
+        issue_number = _validate_issue_number(issue_number)
         if not isinstance(body, str):
             raise ValueError("comment body must be text")
         # Reject oversized input before UTF-8 conversion. This builtin length
