@@ -47,7 +47,14 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    BranchConflict,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
@@ -68,6 +75,15 @@ from .entity_registry import (
 )
 
 _MAX_RETRIES = 4
+
+# Candidate-v2 catalogue path-copy reads share one invocation budget across
+# ordered/membership indexes and optimistic retries. Root-split admission may
+# scan the full immutable tree, so this must not degrade into unbounded REST GETs.
+# Match the repository's existing historical-index policy: leave headroom
+# below GitHub's 900 secondary-limit points/minute rather than spending the
+# full provider allowance on one catalogue append.
+MAX_CATALOGUE_INDEX_API_GETS = 800
+MAX_CATALOGUE_INDEX_TREE_GETS = 800
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
@@ -1219,6 +1235,13 @@ class GitDataPort(Protocol):
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]: ...
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha: str,
+        *,
+        expected_parent_sha: str | None = None,
+        request_budget: Any | None = None,
+    ) -> bool: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -1226,6 +1249,8 @@ class GitDataPort(Protocol):
         expected_head: str,
         message: str,
         branch: str = MEMORY_BRANCH,
+        require_trusted_memory_commit: bool = False,
+        request_budget: Any | None = None,
     ) -> str: ...
 
 
@@ -2848,6 +2873,23 @@ class MemoryStore:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
+        # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
+        # reads. Reuse one pair across both index trees and all fast-forward
+        # retries so one append cannot reset its read ceiling by retrying.
+        if callable(getattr(self.port, "read_file_streaming_with_budget", None)):
+            index_api_get_budget = GitHubGetRequestBudget(
+                limit=MAX_CATALOGUE_INDEX_API_GETS,
+                purpose="candidate v2 catalogue index mutation",
+            )
+            index_tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_CATALOGUE_INDEX_TREE_GETS,
+                purpose="candidate v2 catalogue index mutation",
+                parent=index_api_get_budget,
+            )
+        else:
+            index_api_get_budget = None
+            index_tree_get_budget = None
+
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(
@@ -3066,9 +3108,34 @@ class MemoryStore:
                     head,
                     root_bytes,
                     read_path_streaming=callable(getattr(self.port, "read_file_streaming", None)),
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+                if index_pair.ordered._height_metadata_enabled:
+                    verify_commit = getattr(
+                        self.port,
+                        "verify_trusted_memory_commit",
+                        None,
+                    )
+                    if not callable(verify_commit):
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires verified memory-writer commit provenance"
+                        )
+                    try:
+                        trusted_parent = verify_commit(
+                            head,
+                            request_budget=index_api_get_budget,
+                        )
+                    except Exception:
+                        raise MemoryStoreError(
+                            "V3 catalogue append could not verify the exact parent commit provenance"
+                        ) from None
+                    if trusted_parent is not True:
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                        )
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
@@ -3279,15 +3346,32 @@ class MemoryStore:
                         continue
                     updates[node_path] = node_bytes
 
+            require_trusted_memory_commit = index_pair.ordered._height_metadata_enabled
             try:
-                commit_sha = self.port.commit_files(
-                    updates,
-                    expected_head=head,
-                    message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
-                    branch=MEMORY_BRANCH,
-                )
+                if require_trusted_memory_commit:
+                    commit_sha = self.port.commit_files(
+                        updates,
+                        expected_head=head,
+                        message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
+                        branch=MEMORY_BRANCH,
+                        require_trusted_memory_commit=True,
+                        request_budget=index_api_get_budget,
+                    )
+                else:
+                    commit_sha = self.port.commit_files(
+                        updates,
+                        expected_head=head,
+                        message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
+                        branch=MEMORY_BRANCH,
+                    )
             except BranchConflict:
                 continue
+            except Exception:
+                if require_trusted_memory_commit:
+                    raise MemoryStoreError(
+                        "V3 catalogue append refused an unverified writer commit before ref publication"
+                    ) from None
+                raise
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=commit_sha,
