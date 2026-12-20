@@ -2461,11 +2461,7 @@ def _verify_bounded_store_successor_write_set(
     }
     expected_catalogue["updated_at"] = child_event["created_at"]
     expected_catalogue_bytes = canonical_json_bytes(expected_catalogue)
-    if expected_catalogue_bytes != subject_bytes if False else False:
-        # Keep the byte equality in the explicit check below so this branch is
-        # deliberately free of any caller-derived subject alias.
-        raise CatalogueTrustError("bounded Store Catalogue serialization changed unexpectedly")
-    if expected_catalogue_bytes != _validated_catalogue_subject_bytes(child_current):
+    if expected_catalogue_bytes != canonical_json_bytes(child_current):
         raise CatalogueTrustError("bounded Store plan does not reproduce exact child catalogue/current.json")
     expected_updates[MEMORY_CATALOGUE_PATH] = expected_catalogue_bytes
 
@@ -2498,16 +2494,6 @@ def _verify_bounded_store_successor_write_set(
 
     expected_diff: dict[str, str] = {}
     update_commitments: list[list[str]] = []
-    immutable_prefixes = (
-        "memory/v1/catalogue/index-roots/",
-        "memory/v1/catalogue/index-nodes/",
-        "memory/v1/events/",
-        "memory/v1/event-ledger/",
-        "memory/v1/facet-assignment-lineage/",
-        "memory/v1/objects/",
-        "memory/v1/interactions/chunks/",
-        "memory/v1/artifacts/chunks/",
-    )
     mutable_paths = {
         MEMORY_CATALOGUE_PATH,
         EVENT_LEDGER_HEAD_PATH,
