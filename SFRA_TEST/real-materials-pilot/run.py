@@ -1494,7 +1494,7 @@ def main():
         {
             "label": "postwar-portal-network",
             "query": "портальная сеть Священные маги Великобритания 1944",
-            "expected_path": "История/великобритании после 1944.md",
+            "expected_path": "История/великобритании/Великобритании после 1944.md",
         },
         {
             "label": "harry-potter-character-profile",
@@ -1534,7 +1534,7 @@ def main():
             "search_budget_tokens": 1200,
             "read_budget_tokens": 1200,
         },
-    ))
+    )
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
