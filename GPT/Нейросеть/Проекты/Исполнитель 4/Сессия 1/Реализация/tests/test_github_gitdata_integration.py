@@ -14,6 +14,7 @@ from sfra_memory.catalogue_trust import (
     PREDICATE_FORMAT,
     TRUST_REQUIRED_AUDIT_PHASES,
     VerifiedCatalogueRootAttestation,
+    _VERIFIED_ROOT_ATTESTATION_SEAL,
 )
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
@@ -304,6 +305,7 @@ def install_synthetic_catalogue_root_attestation(monkeypatch, port):
             predicate=predicate,
             bundle_sha256=bundle_sha256,
             bootstrap_bundle_sha256=bundle_sha256,
+            _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
         )
 
     monkeypatch.setattr(port, "verify_catalogue_root_attestation", verify)
