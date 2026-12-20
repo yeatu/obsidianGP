@@ -1003,3 +1003,100 @@ def test_failure_report_never_serializes_exception_or_cause_details(
         "status": "failed",
         "error_code": expected_code,
     }
+
+
+
+@pytest.mark.parametrize(
+    ("stored_path", "stored_node_id", "stored_hash", "matches"),
+    [
+        (
+            "note.md",
+            "node_" + "a" * 64,
+            "sha256:" + __import__("hashlib").sha256(b"# note\\n").hexdigest(),
+            True,
+        ),
+        (
+            "note.md",
+            "node_" + "b" * 64,
+            "sha256:" + __import__("hashlib").sha256(b"# note\\n").hexdigest(),
+            False,
+        ),
+        (
+            "note.md",
+            "node_" + "a" * 64,
+            "sha256:" + "c" * 64,
+            False,
+        ),
+        (
+            "other.md",
+            "node_" + "a" * 64,
+            "sha256:" + __import__("hashlib").sha256(b"# note\\n").hexdigest(),
+            False,
+        ),
+    ],
+)
+def test_source_identity_inventory_must_match_persisted_node_id_path_and_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_path: str,
+    stored_node_id: str,
+    stored_hash: str,
+    matches: bool,
+) -> None:
+    import sqlite3
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "note.md"
+    source_file.write_text("# note\\n", encoding="utf-8")
+    database = tmp_path / "identity.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE documents (
+                document_pk INTEGER PRIMARY KEY,
+                source_path TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE structural_nodes (
+                node_pk INTEGER PRIMARY KEY,
+                document_pk INTEGER NOT NULL,
+                node_id TEXT,
+                content_hash TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX idx_nodes_node_id
+                ON structural_nodes(node_id) WHERE node_id IS NOT NULL;
+            INSERT INTO documents(document_pk, source_path) VALUES (1, 'PLACEHOLDER');
+            """.replace("PLACEHOLDER", stored_path)
+        )
+        connection.execute(
+            "INSERT INTO structural_nodes(document_pk, node_id, content_hash) VALUES (1, ?, ?)",
+            (stored_node_id, stored_hash),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    node = SimpleNamespace(local_key="note#root", raw_text="# note\\n")
+
+    class ParsedDocument:
+        def iter_nodes(self):
+            return iter((node,))
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, _relative: "# note\\n"
+    indexer.parse_markdown = lambda _text, _path: ParsedDocument()
+    indexer.source_address_node_ids = lambda _namespace, _parsed: {
+        "note#root": "node_" + "a" * 64
+    }
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+
+    verify = _RUNNER_NAMESPACE["verify_source_node_identity_inventory"]
+    if matches:
+        assert verify(database, source_root, [source_file]) == 1
+    else:
+        with pytest.raises(PilotFailure, match="persisted E1 identity does not match"):
+            verify(database, source_root, [source_file])
