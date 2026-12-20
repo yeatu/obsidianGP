@@ -135,6 +135,28 @@ def _snapshot_write_request(value: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
+def _snapshot_json_mapping(
+    value: Mapping[str, Any],
+    *,
+    label: str,
+) -> tuple[dict[str, Any], bytes]:
+    """Capture a bounded JSON Mapping before any later caller callbacks."""
+    if not isinstance(value, Mapping):
+        raise CaptureError(f"{label} must be a mapping")
+    try:
+        encoded = canonical_json_bytes(value)
+        if len(encoded) > MAX_PAYLOAD_BYTES:
+            raise CaptureError(f"{label} exceeds the configured payload byte limit")
+        snapshot = json.loads(encoded.decode("utf-8", errors="strict"))
+    except CaptureError:
+        raise
+    except Exception:
+        raise CaptureError(f"{label} cannot be snapshotted as bounded JSON") from None
+    if type(snapshot) is not dict:
+        raise CaptureError(f"{label} must be a JSON object")
+    return snapshot, encoded
+
+
 def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     allowed = {"repository", "branch", "commit_sha", "scope", "source_inventory_sha256", "snapshot_id"}
     result = _snapshot_mapping_fields(
@@ -756,7 +778,11 @@ def build_e2_retrieval_result_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an artifact request for a validated one-shot E2 retrieval report."""
-    if not isinstance(search_report, Mapping) or search_report.get("runtime") != "one-shot-memory":
+    search_report, payload = _snapshot_json_mapping(
+        search_report,
+        label="E2 retrieval report",
+    )
+    if search_report.get("runtime") != "one-shot-memory":
         raise CaptureError("E2 report does not match the one-shot runtime contract")
     integrity = search_report.get("integrity")
     search = search_report.get("search")
@@ -776,7 +802,6 @@ def build_e2_retrieval_result_request(
             "content_hash": hit.get("content_hash"),
             "role": "retrieved",
         })
-    payload = canonical_json_bytes(dict(search_report))
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="retrieval_result",
@@ -800,10 +825,12 @@ def build_b1_context_pack_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build a B1 artifact only after the producer's own validator succeeds."""
-    if not isinstance(context_pack, Mapping):
-        raise CaptureError("B1 Context Pack must be a mapping")
     if not callable(validate_context_pack):
         raise CaptureError("B1 producer validator is required")
+    context_pack, payload = _snapshot_json_mapping(
+        context_pack,
+        label="B1 Context Pack",
+    )
     if context_pack.get("schema_version") != "sfra.context_pack.v1":
         raise CaptureError("B1 Context Pack schema version is unsupported")
 
@@ -827,8 +854,10 @@ def build_b1_context_pack_request(
     if len(version_changes) > (_MAX_CAPTURE_REFERENCE_ITEMS - reference_count) // 2:
         raise CaptureError("B1 references exceed the configured reference item limit")
 
+    # The producer validator is caller-controlled. Give it a second detached
+    # copy so it cannot mutate the snapshot later used for node refs and payload.
     try:
-        validate_context_pack(context_pack)
+        validate_context_pack(json.loads(payload.decode("utf-8", errors="strict")))
     except Exception as exc:
         raise CaptureError("B1 Context Pack failed producer validation") from exc
 
@@ -848,7 +877,6 @@ def build_b1_context_pack_request(
         for field, role in (("known_hash", "version_known"), ("current_hash", "version_current")):
             refs.append({"node_id": item.get("node_id"), "content_hash": item.get(field), "role": role})
 
-    payload = canonical_json_bytes(dict(context_pack))
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="b1_context_pack",
