@@ -10,6 +10,11 @@ import json
 import re
 import unicodedata
 from typing import Any, Iterator, Mapping, Protocol, Sequence
+from .catalogue_trust import (
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+    validate_verified_catalogue_root_attestation,
+)
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 
@@ -1242,6 +1247,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_attestation(
+        self,
+        subject: ExactCatalogueSubject,
+        *,
+        request_budget: Any | None = None,
+    ) -> VerifiedCatalogueRootAttestation | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -3135,6 +3146,47 @@ class MemoryStore:
                     if trusted_parent is not True:
                         raise MemoryStoreError(
                             "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                        )
+
+                    # The V3 lazy path-copy optimization reuses untouched child
+                    # refs without reading their blobs. Commit provenance alone
+                    # does not prove that this exact parent graph passed the
+                    # full Historical Index Auditor. Require the single trust
+                    # protocol used by the Auditor/verifier layer, bound to the
+                    # exact commit and catalogue bytes loaded above.
+                    try:
+                        catalogue_subject = ExactCatalogueSubject.capture(
+                            head,
+                            catalogue_raw,
+                        )
+                    except Exception:
+                        raise MemoryStoreError(
+                            "V3 catalogue append could not capture an exact catalogue trust subject"
+                        ) from None
+                    verify_catalogue_attestation = getattr(
+                        self.port,
+                        "verify_catalogue_root_attestation",
+                        None,
+                    )
+                    if not callable(verify_catalogue_attestation):
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a verified exact-root Catalogue trust attestation"
+                        )
+                    try:
+                        catalogue_attestation = verify_catalogue_attestation(
+                            catalogue_subject,
+                            request_budget=index_api_get_budget,
+                        )
+                    except Exception:
+                        raise MemoryStoreError(
+                            "V3 catalogue append could not verify the exact-root Catalogue trust attestation"
+                        ) from None
+                    if not validate_verified_catalogue_root_attestation(
+                        catalogue_attestation,
+                        catalogue_subject,
+                    ):
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a verified attestation for the exact parent commit and family roots"
                         )
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
