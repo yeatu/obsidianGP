@@ -3018,7 +3018,21 @@ class MemoryStore:
             index_tree_get_budget = None
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            budgeted_branch_head = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            if (
+                index_api_get_budget is not None
+                and callable(budgeted_branch_head)
+            ):
+                head = budgeted_branch_head(
+                    MEMORY_BRANCH,
+                    request_budget=index_api_get_budget,
+                )
+            else:
+                head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(
                 head,
                 schema_name,
@@ -3031,7 +3045,7 @@ class MemoryStore:
                     raise MemoryStoreError("content-addressed artifact chunk collision")
             validate_payload_chunks(head)
 
-            catalogue_raw = read_exact(head, catalogue_path)
+            catalogue_raw = read_index_exact(head, catalogue_path)
             if catalogue_raw is None:
                 raise MemoryStoreError("memory catalogue is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -3229,7 +3243,7 @@ class MemoryStore:
                 # The first candidate v2 append may bootstrap an empty four-root
                 # ledger in this same commit. A non-empty v1 ledger must never
                 # be silently adopted or migrated by this writer.
-                legacy_head_raw = read_exact(head, ledger_path)
+                legacy_head_raw = read_index_exact(head, ledger_path)
                 legacy_head = (
                     self._json_object(legacy_head_raw, "legacy event head")
                     if legacy_head_raw is not None
