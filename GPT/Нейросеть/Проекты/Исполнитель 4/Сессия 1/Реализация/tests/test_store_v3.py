@@ -59,6 +59,7 @@ def _candidate_port(port=None):
     candidate.budgeted_tree_entry_scans = []
     candidate.budgeted_tree_gets = []
     candidate._budgeted_tree_directory_cache = set()
+    candidate._budgeted_commit_tree_cache = set()
     original_budgeted_reader = candidate.read_file_streaming_with_budget
 
     def charge_tree_directory(commit_sha, directory, tree_budget, request_budget):
@@ -78,8 +79,11 @@ def _candidate_port(port=None):
         tree_get_budget,
         request_budget=None,
     ):
-        # Model each uncached parent directory response as an actual Tree GET.
-        # Blob/API consumption remains in the underlying FakeGitDataPort reader.
+        # Model the first immutable commit-to-tree resolution, every uncached
+        # parent-directory Tree response, and the final blob GET.
+        if request_budget is not None and commit_sha not in candidate._budgeted_commit_tree_cache:
+            request_budget.consume()
+            candidate._budgeted_commit_tree_cache.add(commit_sha)
         parts = exact_path.split("/")
         for index in range(len(parts)):
             directory = "/".join(parts[:index])
@@ -631,7 +635,15 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
             self.advance_once = True
             self.commit_expected_heads = []
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            request_budget=None,
+        ):
             self.commit_expected_heads.append(expected_head)
             if self.advance_once:
                 self.advance_once = False
@@ -647,6 +659,7 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                request_budget=request_budget,
             )
 
     port = _candidate_port(AdvanceHeadOncePort())
@@ -2754,7 +2767,7 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
         for _commit, _directory, tree, api in port.budgeted_tree_gets
     )
     assert tree_budget.used == len(port.budgeted_tree_gets)
-    assert api_budget.used == 1 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
+    assert api_budget.used == 2 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
     assert api_budget.used <= api_budget.limit
     assert tree_budget.used <= tree_budget.limit
     child_budgets = [budget for budget in scan_budgets.values() if budget is not tree_budget]
