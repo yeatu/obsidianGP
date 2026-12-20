@@ -28,6 +28,7 @@ from sfra_memory.catalogue_index import (
 from sfra_memory.catalogue_trust import (
     ATTESTATION_VERIFY_TIMEOUT_SECONDS,
     MAX_ATTESTATION_BYTES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
     MAX_VERIFICATION_OUTPUT_BYTES,
     MAX_VERIFICATION_RESULTS,
     CATALOGUE_FAMILIES,
@@ -833,7 +834,8 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
     process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
 
     verified = GhAttestationVerifier(
-        popen_factory=_fake_verifier_factory(process, calls)
+        popen_factory=_fake_verifier_factory(process, calls),
+        token="synthetic-github-token",
     ).verify(
         None,
         subject_bytes=subject.current_bytes,
@@ -846,7 +848,8 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
     assert command[command.index("--signer-digest") + 1] == policy.signer_digest
     assert command[command.index("--predicate-type") + 1] == policy.predicate_type
-    assert command[command.index("--limit") + 1] == str(MAX_VERIFICATION_RESULTS)
+    assert command[command.index("--limit") + 1] == str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)
+    assert kwargs["env"]["GH_TOKEN"] == "synthetic-github-token"
     assert "--deny-self-hosted-runners" in command
     assert "--bundle" not in command
     assert verified.bundle_sha256 == content_digest(
@@ -892,7 +895,8 @@ def test_online_root_attestation_binds_current_bytes_signer_and_predicate():
         subject,
         policy=policy,
         verifier=GhAttestationVerifier(
-            popen_factory=_fake_verifier_factory(process)
+            popen_factory=_fake_verifier_factory(process),
+            token="synthetic-github-token",
         ),
     )
 
