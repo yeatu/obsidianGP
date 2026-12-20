@@ -40,6 +40,7 @@ from sfra_memory.capture import (
     write_computation_artifact_to_inbox,
 )
 from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.facet_assignment_lineage import FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -163,6 +164,7 @@ class FakeGitDataPort:
         self.catalogue_root_attestation_mode = "valid"
         self.catalogue_root_attestation_reads = []
         self.catalogue_root_node_reads_before_attestation = []
+        self.all_index_node_reads_before_attestation = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -191,6 +193,17 @@ class FakeGitDataPort:
         self.catalogue_root_node_reads_before_attestation.append(
             sum(
                 path.startswith(INDEX_NODE_PATH_PREFIX)
+                for _commit_sha, path, *_rest in self.budgeted_reads
+            )
+        )
+        indexed_node_prefixes = (
+            INDEX_NODE_PATH_PREFIX,
+            EVENT_LEDGER_NODE_PATH_PREFIX,
+            FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+        )
+        self.all_index_node_reads_before_attestation.append(
+            sum(
+                path.startswith(indexed_node_prefixes)
                 for _commit_sha, path, *_rest in self.budgeted_reads
             )
         )
@@ -1299,6 +1312,7 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     assert len(port.provenance_reads) == 1
     assert len(port.catalogue_root_attestation_reads) == 1
     assert port.catalogue_root_node_reads_before_attestation == [0]
+    assert port.all_index_node_reads_before_attestation == [0]
     subject, _budget = port.catalogue_root_attestation_reads[0]
     assert subject.memory_commit_sha == original_head
     assert subject.current_bytes == port.snapshots[original_head][CATALOGUE]
