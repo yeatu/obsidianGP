@@ -32,6 +32,7 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
@@ -2555,10 +2556,7 @@ def test_gitdata_public_string_inputs_are_snapshotted_before_string_methods(monk
         limit=2,
         purpose=HostileString("catalogue page"),
     )
-    tree_budget = module_budget = __import__(
-        "sfra_memory.github_gitdata",
-        fromlist=["GitTreeRequestBudget"],
-    ).GitTreeRequestBudget(
+    tree_budget = GitTreeRequestBudget(
         limit=2,
         purpose=HostileString("catalogue tree"),
         parent=budget,
