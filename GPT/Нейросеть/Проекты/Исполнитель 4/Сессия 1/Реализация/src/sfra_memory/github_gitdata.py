@@ -1147,7 +1147,7 @@ class GitHubGitDataPort:
                         "input": {
                             "branch": {
                                 "repositoryNameWithOwner": self.repository,
-                                "branchName": staging_branch,
+                                "refName": staging_branch,
                             },
                             "expectedHeadOid": expected_head,
                             "message": commit_message,

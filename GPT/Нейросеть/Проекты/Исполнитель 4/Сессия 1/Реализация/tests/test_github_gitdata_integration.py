@@ -132,7 +132,7 @@ class FakeGitHubApi:
                 }}})
             if "mutation CreateTrustedMemoryCommit" in query:
                 input_value = payload["variables"]["input"]
-                branch_name = input_value["branch"]["branchName"]
+                branch_name = input_value["branch"]["refName"]
                 expected_head = input_value["expectedHeadOid"]
                 if self.refs.get(branch_name) != expected_head:
                     return FakeResponse({"errors": [{"message": "expected head oid mismatch"}]})
