@@ -39,9 +39,10 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MAX_CATALOGUE_BYTES = 512 * 1024
 
-# This profile is intentionally fixed. A change to the complete-audit
-# requirements or the resource envelope must create a new profile digest.
-CATALOGUE_AUDIT_PROFILE = {
+# This profile is intentionally fixed. The canonical bytes are the sole
+# authority: callers receive fresh decoded copies rather than a shared mutable
+# dictionary whose contents could diverge from the digest in a long-lived run.
+CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES = canonical_json_bytes({
     "format": CATALOGUE_AUDIT_PROFILE_FORMAT,
     "schema_version": 1,
     "auditor_contract": CATALOGUE_AUDIT_CONTRACT,
@@ -68,10 +69,27 @@ CATALOGUE_AUDIT_PROFILE = {
         "api_gets": 800,
         "blob_bytes": _MAX_CATALOGUE_BYTES,
     },
-}
+})
 CATALOGUE_AUDIT_PROFILE_SHA256 = content_digest(
-    canonical_json_bytes(CATALOGUE_AUDIT_PROFILE)
+    CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES
 )
+
+
+def load_catalogue_audit_profile() -> dict[str, Any]:
+    """Return a fresh executable profile decoded from immutable canonical bytes."""
+    try:
+        value = json.loads(
+            CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES.decode("utf-8", errors="strict")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise CatalogueAuditAttestationError(
+            "fixed Catalogue audit profile bytes are invalid"
+        ) from None
+    if type(value) is not dict:
+        raise CatalogueAuditAttestationError(
+            "fixed Catalogue audit profile must decode to an object"
+        )
+    return value
 
 
 class CatalogueAuditAttestationError(ValueError):
