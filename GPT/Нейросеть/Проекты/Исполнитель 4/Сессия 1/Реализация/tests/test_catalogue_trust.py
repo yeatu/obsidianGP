@@ -20,7 +20,7 @@ from sfra_memory.audit_contract import (
     SUPPORTED_AUDIT_PHASES,
     build_audit_report,
 )
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexPair,
@@ -500,6 +500,7 @@ def make_synthetic_event(
     record_kind: str = "interaction_record",
     sequence: int = 1,
     previous_event_sha256: str | None = None,
+    payload_object_bytes: bytes | None = None,
 ):
     event_type = {
         "knowledge_record": "knowledge_record_added",
@@ -507,6 +508,10 @@ def make_synthetic_event(
         "computation_artifact": "computation_artifact_added",
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
+    if payload_object_bytes is None:
+        payload_object_bytes = (
+            b"synthetic event payload " + str(sequence).encode("ascii")
+        )
     event = {
         "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
         "created_at": "2026-12-20T12:00:00Z",
@@ -514,7 +519,7 @@ def make_synthetic_event(
         "event_type": event_type,
         "format": "sfra.memory.event.v1",
         "metadata": {"record_kind": record_kind},
-        "payload_sha256": content_digest(b"synthetic event payload " + str(sequence).encode("ascii")),
+        "payload_sha256": content_digest(payload_object_bytes),
         "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
         "sequence": sequence,
@@ -534,6 +539,7 @@ def store_catalogue_subject(
     root_bytes_by_family: dict[str, bytes],
     *,
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
+    event_payload_objects: bytes | tuple[bytes, ...] | None = None,
 ) -> None:
     """Materialize exact Catalogue and EventLedger roots in a fake commit."""
     files = port.snapshots[subject.memory_commit_sha]
@@ -550,7 +556,9 @@ def store_catalogue_subject(
     if generation == 0:
         assert current.get("event_head") is None
         assert event_record_bytes is None
+        assert event_payload_objects is None
         event_records: tuple[bytes, ...] = ()
+        payload_objects: tuple[bytes | None, ...] = ()
         events = []
     else:
         if type(event_record_bytes) is bytes:
@@ -558,20 +566,33 @@ def store_catalogue_subject(
         else:
             assert type(event_record_bytes) is tuple
             event_records = event_record_bytes
+        if event_payload_objects is None:
+            payload_objects = tuple(None for _ in range(generation))
+        elif type(event_payload_objects) is bytes:
+            payload_objects = (event_payload_objects,)
+        else:
+            assert type(event_payload_objects) is tuple
+            payload_objects = event_payload_objects
         assert len(event_records) == generation
+        assert len(payload_objects) == generation
         events = []
         previous_event_sha = None
-        for expected_sequence, raw in enumerate(event_records, start=1):
+        for expected_sequence, (raw, supplied_payload) in enumerate(
+            zip(event_records, payload_objects),
+            start=1,
+        ):
             event = json.loads(raw.decode("utf-8"))
             assert event["sequence"] == expected_sequence
             assert event["previous_event_sha256"] == previous_event_sha
             event_sha = content_digest(raw)
             events.append((event["event_id"], event_sha))
             files[event_record_path(event_sha)] = raw
-            payload_raw = (
-                b"synthetic event payload "
-                + str(expected_sequence).encode("ascii")
-            )
+            payload_raw = supplied_payload
+            if payload_raw is None:
+                payload_raw = (
+                    b"synthetic event payload "
+                    + str(expected_sequence).encode("ascii")
+                )
             assert content_digest(payload_raw) == event["payload_sha256"]
             files[event_payload_object_path(event["payload_sha256"])] = payload_raw
             previous_event_sha = event_sha
