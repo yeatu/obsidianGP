@@ -973,6 +973,19 @@ def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
         _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
 
 
+@pytest.mark.parametrize(
+    ("exception_type", "expected_code"),
+    [
+        (PilotFailure, "PILOT_VALIDATION_FAILED"),
+        (sqlite3.IntegrityError, "DATABASE_ERROR"),
+        (OSError, "FILESYSTEM_ERROR"),
+        (AttributeError, "INVALID_RUNTIME_INPUT"),
+        (KeyError, "INVALID_RUNTIME_INPUT"),
+        (TypeError, "INVALID_RUNTIME_INPUT"),
+        (ValueError, "INVALID_RUNTIME_INPUT"),
+        (RuntimeError, "UNEXPECTED_RUNTIME_ERROR"),
+    ],
+)
 def test_failure_report_never_serializes_exception_or_cause_details(
     exception_type, expected_code
 ) -> None:
