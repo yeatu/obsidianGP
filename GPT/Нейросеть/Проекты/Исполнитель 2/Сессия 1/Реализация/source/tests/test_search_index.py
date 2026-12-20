@@ -343,6 +343,30 @@ def test_source_path_rejects_str_subclasses_before_calling_overrides(index):
     assert index.check()["active_nodes"] == 0
 
 
+def test_source_path_enforces_exact_utf8_byte_limit(index):
+    ascii_boundary = "a" * 4096
+    multibyte_boundary = "я" * 2048  # two UTF-8 bytes per code point
+    index.import_nodes([
+        node("ascii-boundary", ascii_boundary, "x"),
+        node("multibyte-boundary", multibyte_boundary, "x"),
+    ])
+    assert index.get_node("ascii-boundary")["source_path"] == ascii_boundary
+    assert index.get_node("multibyte-boundary")["source_path"] == multibyte_boundary
+
+    with pytest.raises(ImportValidationError, match="4096 UTF-8 bytes"):
+        index.import_nodes([node("ascii-overflow", "a" * 4097, "x")])
+    with pytest.raises(ImportValidationError, match="4096 UTF-8 bytes"):
+        index.import_nodes([node("multibyte-overflow", "я" * 2049, "x")])
+    assert index.get_node("ascii-overflow") is None
+    assert index.get_node("multibyte-overflow") is None
+
+
+def test_source_path_rejects_unpaired_surrogates_before_import(index):
+    with pytest.raises(ImportValidationError, match="valid UTF-8"):
+        index.import_nodes([node("invalid-utf8", "folder/\ud800.md", "x")])
+    assert index.check()["active_nodes"] == 0
+
+
 def test_mixed_text_and_number_query_requires_both_parts(index):
     index.import_nodes([
         node("n1", "docs/one.md", "Население составляет 18 518 магов."),
