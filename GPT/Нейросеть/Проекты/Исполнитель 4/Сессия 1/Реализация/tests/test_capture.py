@@ -552,3 +552,58 @@ def test_b1_context_pack_counts_version_change_pairs_toward_reference_limit(
             producer_version="1.0.0",
             validate_context_pack=lambda value: None,
         )
+
+
+
+def test_artifact_batch_preview_rejects_sequence_that_underreports_its_length():
+    import sfra_memory.capture as capture_module
+    from collections.abc import Sequence
+
+    payload = b'{"fixture":"bounded"}'
+    request = build_computation_artifact_request(
+        request_id="batch-underreported",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+
+    class UnderreportedSequence(Sequence):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            if index < 101:
+                return request, payload
+            raise IndexError
+
+    with pytest.raises(CaptureError, match="configured item limit"):
+        capture_module.preview_computation_artifact_batch(UnderreportedSequence())
+
+
+def test_artifact_batch_preview_rejects_sequence_length_change():
+    import sfra_memory.capture as capture_module
+    from collections.abc import Sequence
+
+    payload = b'{"fixture":"bounded"}'
+    request = build_computation_artifact_request(
+        request_id="batch-changing-length",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+
+    class ChangingSequence(Sequence):
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            if index == 0:
+                return request, payload
+            raise IndexError
+
+    with pytest.raises(CaptureError, match="changed while it was being read"):
+        capture_module.preview_computation_artifact_batch(ChangingSequence())
