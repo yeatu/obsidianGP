@@ -371,8 +371,33 @@ class MemoryReader:
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
 
-    def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
+    def _read_exact_file(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        """Read one exact-commit blob, optionally charging a shared page budget."""
+        if tree_get_budget is not None or request_budget is not None:
+            if tree_get_budget is None or request_budget is None:
+                raise MemoryReadError("bounded exact-path reads require both page budgets")
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if not callable(budgeted_reader):
+                raise MemoryReadError(
+                    "bounded exact-path reads require read_file_streaming_with_budget()"
+                )
+            return budgeted_reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(commit_sha, path)
@@ -589,15 +614,30 @@ class MemoryReader:
         commit_sha: str | None = None,
         *,
         allow_v2: bool = False,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> tuple[str, dict[str, Any]]:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
-        head = (
-            self.port.branch_head(MEMORY_BRANCH)
-            if commit_sha is None
-            else commit_sha
-        )
+        if commit_sha is None and request_budget is not None:
+            budgeted_branch_head = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            if not callable(budgeted_branch_head):
+                raise MemoryReadError(
+                    "bounded page reads require branch_head_with_budget()"
+                )
+            head = budgeted_branch_head(
+                MEMORY_BRANCH,
+                request_budget=request_budget,
+            )
+        elif commit_sha is None:
+            head = self.port.branch_head(MEMORY_BRANCH)
+        else:
+            head = commit_sha
         if not isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
@@ -610,7 +650,12 @@ class MemoryReader:
         head = str.__str__(head)
         if not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
-        raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+        raw = self._read_exact_file(
+            head,
+            f"{MEMORY_ROOT}catalogue/current.json",
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
         catalogue = self._json_object(raw, "memory catalogue")
@@ -676,7 +721,35 @@ class MemoryReader:
         if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        budgeted_reader = getattr(
+            self.port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        tree_get_budget = None
+        request_budget = None
+        if callable(budgeted_reader):
+            request_budget = GitHubGetRequestBudget(
+                limit=MAX_CATALOGUE_PAGE_API_GETS,
+                purpose="Catalogue page GitHub GETs",
+            )
+            tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_CATALOGUE_PAGE_TREE_GETS,
+                purpose="Catalogue page exact-path Tree GETs",
+                parent=request_budget,
+            )
+
+        try:
+            head, catalogue = self._snapshot(
+                commit_sha,
+                allow_v2=True,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except GitDataError:
+            raise MemoryReadError(
+                "catalogue page failed snapshot or bounded GET budget checks"
+            ) from None
         catalogue_format = catalogue["format"]
         if catalogue_format == "sfra.memory.catalogue.v1":
             references = catalogue.get(family)
@@ -726,24 +799,6 @@ class MemoryReader:
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
-            tree_get_budget = None
-            request_budget = None
-            if callable(budgeted_reader):
-                request_budget = GitHubGetRequestBudget(
-                    limit=MAX_CATALOGUE_PAGE_API_GETS,
-                    purpose="Catalogue page GitHub GETs",
-                )
-                tree_get_budget = GitTreeRequestBudget(
-                    limit=MAX_CATALOGUE_PAGE_TREE_GETS,
-                    purpose="Catalogue page exact-path Tree GETs",
-                    parent=request_budget,
-                )
-
             def read_index_file(path: str) -> bytes | None:
                 if callable(budgeted_reader):
                     return budgeted_reader(
