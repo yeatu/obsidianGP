@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
-from .catalogue_index import CatalogueIndexError
+from .catalogue_index import CatalogueIndexError, PersistentBPlusTree
 from .event_ledger import (
     GIT_SHA_RE,
     MAX_BLOB_BYTES,
@@ -67,12 +67,55 @@ class EventLedgerV3IndexWriter:
         self._pair = pair
         self._validate_pair()
 
+    @staticmethod
+    def _reject_instance_method_shadowing(instance: Any, owner_type: type, label: str) -> None:
+        """Reject per-instance replacements for methods on an exact built-in object."""
+        try:
+            attributes = object.__getattribute__(instance, "__dict__")
+        except Exception:
+            raise EventLedgerV3WriterError(
+                f"v3 {label} does not expose its built-in instance state"
+            ) from None
+        if type(attributes) is not dict:
+            raise EventLedgerV3WriterError(
+                f"v3 {label} has an invalid built-in instance state"
+            )
+        for name, descriptor in owner_type.__dict__.items():
+            if (
+                callable(descriptor)
+                or isinstance(descriptor, (classmethod, staticmethod, property))
+            ) and name in attributes:
+                raise EventLedgerV3WriterError(
+                    f"v3 {label} shadows a built-in method or property"
+                )
+
     def _validate_pair(self) -> None:
-        """Revalidate the exact EventLedger pair before every public operation."""
+        """Revalidate exact pair/tree types, methods and snapshot binding."""
         pair = getattr(self, "_pair", None)
         if type(pair) is not EventLedgerIndexPair:
             raise EventLedgerV3WriterError(
                 "v3 writer requires an exact built-in EventLedger index pair"
+            )
+        self._reject_instance_method_shadowing(
+            pair,
+            EventLedgerIndexPair,
+            "EventLedger pair",
+        )
+        trees = (
+            pair.ordered,
+            pair.event_ids,
+            pair.event_digests,
+            pair.payload_chunks,
+        )
+        for tree in trees:
+            if type(tree) is not PersistentBPlusTree:
+                raise EventLedgerV3WriterError(
+                    "v3 writer pair requires exact built-in B+ trees"
+                )
+            self._reject_instance_method_shadowing(
+                tree,
+                PersistentBPlusTree,
+                "EventLedger B+ tree",
             )
         commit_sha = pair.commit_sha
         if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
@@ -86,8 +129,6 @@ class EventLedgerV3IndexWriter:
                 "v3 writer pair root anchor is malformed"
             )
         try:
-            # Call the built-in validator directly so an instance-level
-            # shadow attribute cannot replace the pair's snapshot guard.
             EventLedgerIndexPair._validate_snapshot_binding(pair)
         except EventLedgerIndexError as exc:
             raise EventLedgerV3WriterError(
