@@ -509,6 +509,14 @@ def validate_assignment_taxonomy_lineage(
     load_taxonomy_snapshot: Callable[[str, int, str], Mapping[str, Any]],
 ) -> bool:
     """Validate all exact taxonomy parent edges from stable bounded snapshots."""
+    # The current content address is a scalar precondition. Reject it before
+    # invoking any caller-owned predecessor/successor/taxonomy Mapping methods.
+    if (
+        type(current_taxonomy_sha256) is not str
+        or str.__len__(current_taxonomy_sha256) != 71
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", current_taxonomy_sha256) is None
+    ):
+        raise FacetValidationError("current taxonomy snapshot digest is invalid")
     try:
         predecessor, successor = _snapshot_effective_facet_assignments(
             (predecessor_assignment, assignment),

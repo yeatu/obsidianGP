@@ -4311,3 +4311,58 @@ def test_query_taxonomy_rejects_late_custom_mapping_key_without_rereading_values
         "facets": 1,
     }
 
+def test_assignment_taxonomy_lineage_preflights_current_digest_before_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    callback_count = 0
+
+    class CallbackMapping(Mapping):
+        def __init__(self, value):
+            self.value = value
+
+        def __iter__(self):
+            nonlocal callback_count
+            callback_count += 1
+            return iter(self.value)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            nonlocal callback_count
+            callback_count += 1
+            return self.value[key]
+
+    predecessor = CallbackMapping(
+        {"taxonomy": CallbackMapping({
+            "taxonomy_id": "demo",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_digest(taxonomy()),
+        })}
+    )
+    successor = CallbackMapping(
+        {"taxonomy": CallbackMapping({
+            "taxonomy_id": "demo",
+            "version": 2,
+            "taxonomy_sha256": taxonomy_digest(taxonomy()),
+        })}
+    )
+    current = CallbackMapping(taxonomy())
+
+    with pytest.raises(
+        FacetValidationError,
+        match="current taxonomy snapshot digest is invalid",
+    ):
+        validate_assignment_taxonomy_lineage(
+            predecessor,
+            successor,
+            current,
+            current_taxonomy_sha256="not-a-content-address",
+            load_taxonomy_snapshot=lambda *_args: (_ for _ in ()).throw(
+                AssertionError("taxonomy loader must not run")
+            ),
+        )
+
+    assert callback_count == 0
+
+
