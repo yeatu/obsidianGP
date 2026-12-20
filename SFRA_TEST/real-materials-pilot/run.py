@@ -425,19 +425,271 @@ def make_runtime(snapshot):
     return reader, adapter, SearchVaultService(pipeline), SourceReadRequest
 
 
-def find_candidate(search_result, expected_path):
+def find_candidate(
+    search_result,
+    expected_path,
+    expected_heading=None,
+    expected_content_terms=None,
+):
     candidates = search_result.batch.candidates
+    required_terms = tuple(expected_content_terms or ())
+    path_matches = [
+        item for item in candidates if item.source_path == expected_path
+    ]
+
+    def matches_expected_content(item):
+        raw_text = getattr(item, "raw_text", "")
+        if not isinstance(raw_text, str):
+            return False
+        folded = raw_text.casefold()
+        return all(term.casefold() in folded for term in required_terms)
+
     match = next(
-        (item for item in candidates if item.source_path == expected_path),
+        (
+            item for item in path_matches
+            if (
+                expected_heading is None
+                or expected_heading in item.heading_path
+            )
+            and matches_expected_content(item)
+        ),
         None,
     )
     if match is None:
-        observed = [item.source_path for item in candidates[:10]]
+        observed = [
+            {
+                "source_path": item.source_path,
+                "heading_path": list(item.heading_path),
+                "content_terms_found": [
+                    term
+                    for term in required_terms
+                    if term.casefold() in getattr(item, "raw_text", "").casefold()
+                ],
+            }
+            for item in candidates[:10]
+        ]
+        requirement = "path"
+        if expected_heading is not None:
+            requirement += " and heading"
+        if required_terms:
+            requirement += " and expected content"
         raise PilotFailure(
-            "expected path not retrieved: " + expected_path + "; candidates: " + str(observed)
+            "expected " + requirement + " not retrieved: "
+            + expected_path
+            + ("; heading: " + expected_heading if expected_heading is not None else "")
+            + ("; content terms: " + str(list(required_terms)) if required_terms else "")
+            + "; candidates: "
+            + str(observed)
         )
     return match, len(candidates)
 
+
+def require_target_in_search_pack(
+    case_label,
+    target_node_id,
+    included_items,
+    projected_items,
+    projection_content_status,
+):
+    """Require the selected identity, not merely a sibling from the same path."""
+    target_in_context_pack = any(
+        item.get("node_id") == target_node_id for item in included_items
+    )
+    target_in_w1_projection = any(
+        item.get("node_id") == target_node_id for item in projected_items
+    )
+    if not target_in_context_pack:
+        raise PilotFailure(
+            case_label + ": selected target node is not included in the B1 Context Pack"
+        )
+    if not target_in_w1_projection:
+        raise PilotFailure(
+            case_label + ": selected target node is not included in the W1 search projection"
+        )
+    if projection_content_status != "included":
+        raise PilotFailure(
+            case_label + ": W1 search projection does not expose included content"
+        )
+    return {
+        "target_in_b1": target_in_context_pack,
+        "target_in_w1": target_in_w1_projection,
+    }
+
+
+def require_expected_search_content(
+    case_label,
+    candidate,
+    projected_items,
+    *,
+    expected_heading=None,
+    expected_bullet_count=None,
+    expected_subheadings=(),
+    expected_content_terms=(),
+):
+    """Verify semantic content on the selected node at each projection boundary."""
+    required_subheadings = tuple(expected_subheadings or ())
+    required_content_terms = tuple(expected_content_terms or ())
+    raw_text = getattr(candidate, "raw_text", "")
+    if not isinstance(raw_text, str):
+        raise PilotFailure(case_label + ": selected candidate has no source text")
+
+    selected_projection = [
+        item for item in projected_items
+        if item.get("node_id") == candidate.node_id
+    ]
+    if (
+        expected_heading is None
+        and expected_bullet_count is None
+        and not required_subheadings
+        and not required_content_terms
+    ):
+        return {
+            "heading_path": list(candidate.heading_path),
+            "task_bullet_count": None,
+            "subheadings": [],
+            "content_terms": [],
+        }
+
+    if expected_heading is not None:
+        if expected_heading not in candidate.heading_path:
+            raise PilotFailure(
+                case_label + ": retrieved node is not under expected heading "
+                + expected_heading
+            )
+        if not selected_projection:
+            raise PilotFailure(
+                case_label + ": projection omitted the selected content node"
+            )
+        if any(
+            expected_heading not in item.get("heading_path", [])
+            for item in selected_projection
+        ):
+            raise PilotFailure(
+                case_label + ": projection omitted expected heading " + expected_heading
+            )
+
+    def bullet_count(text):
+        return sum(1 for line in text.splitlines() if line.startswith("- "))
+
+    if expected_bullet_count is not None:
+        actual = bullet_count(raw_text)
+        if actual != expected_bullet_count:
+            raise PilotFailure(
+                case_label + ": expected "
+                + str(expected_bullet_count) + " task bullets, got " + str(actual)
+            )
+        if not selected_projection:
+            raise PilotFailure(
+                case_label + ": projection omitted the selected task-register node"
+            )
+        for item in selected_projection:
+            if bullet_count(item.get("raw_text", "")) != expected_bullet_count:
+                raise PilotFailure(
+                    case_label + ": projection did not expose the complete task list"
+                )
+
+    for subheading in required_subheadings:
+        if subheading not in raw_text:
+            raise PilotFailure(
+                case_label + ": retrieved node omitted expected subheading " + subheading
+            )
+        for item in selected_projection:
+            if subheading not in item.get("raw_text", ""):
+                raise PilotFailure(
+                    case_label + ": projection omitted expected subheading " + subheading
+                )
+
+    if required_content_terms:
+        missing = [
+            term for term in required_content_terms
+            if term.casefold() not in raw_text.casefold()
+        ]
+        if missing:
+            raise PilotFailure(
+                case_label + ": retrieved node omitted expected content terms "
+                + str(missing)
+            )
+        if not selected_projection:
+            raise PilotFailure(
+                case_label + ": projection omitted the selected content node"
+            )
+        for item in selected_projection:
+            projected_text = item.get("raw_text", "")
+            missing_projected = [
+                term for term in required_content_terms
+                if term.casefold() not in projected_text.casefold()
+            ]
+            if missing_projected:
+                raise PilotFailure(
+                    case_label + ": projection omitted expected content terms "
+                    + str(missing_projected)
+                )
+
+    return {
+        "heading_path": list(candidate.heading_path),
+        "task_bullet_count": (
+            bullet_count(raw_text) if expected_bullet_count is not None else None
+        ),
+        "subheadings": list(required_subheadings),
+        "content_terms": list(required_content_terms),
+    }
+
+
+def build_search_vault_payload(spec):
+    """Keep exclusions and exact task markers as typed request fields."""
+    payload = {
+        "query": spec["query"],
+        "task": "Read-only W1 quality pilot " + spec["label"],
+        "budget_tokens": spec.get("search_budget_tokens", 6000),
+    }
+    for field in ("excluded_paths", "literal_line_markers"):
+        if field in spec:
+            payload[field] = list(spec[field])
+    return payload
+
+
+def verify_structured_search_filter_projection(
+    case_label,
+    items,
+    *,
+    excluded_paths=(),
+    literal_line_markers=(),
+):
+    """Reject any excluded source or result without an exact line-prefix marker."""
+    excluded = frozenset(excluded_paths)
+    markers = tuple(literal_line_markers)
+    checked = 0
+    for item in items:
+        if isinstance(item, dict):
+            source_path = item.get("source_path")
+            raw_text = item.get("raw_text", item.get("text", item.get("content", "")))
+        else:
+            source_path = getattr(item, "source_path", None)
+            raw_text = getattr(item, "raw_text", "")
+        if not isinstance(source_path, str) or not source_path:
+            raise PilotFailure(
+                case_label + ": filtered result has no canonical source path"
+            )
+        if source_path in excluded:
+            raise PilotFailure(
+                case_label + ": SearchVault returned explicitly excluded path "
+                + source_path
+            )
+        if markers:
+            if not isinstance(raw_text, str):
+                raise PilotFailure(
+                    case_label + ": task-marker result has no source text"
+                )
+            if not any(
+                line.startswith(marker)
+                for line in raw_text.splitlines()
+                for marker in markers
+            ):
+                raise PilotFailure(
+                    case_label + ": result does not contain any requested literal task marker"
+                )
+        checked += 1
+    return checked
 
 def run_case(spec, snapshot, runtime, second_runtime):
     from sfra_context_builder import parse_search_request
@@ -752,23 +1004,97 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         return projection, final_comment
 
     results = []
+    baseline_candidate_paths = {}
     for index, spec in enumerate(specs):
         search_issue_number = 990100 + index * 2
         read_issue_number = search_issue_number + 1
         search_projection, search_comment = invoke(
             search_issue_number,
             "search_vault",
-            {
-                "query": spec["query"],
-                "task": "Read-only W1 quality pilot " + spec["label"],
-                "budget_tokens": 6000,
-            },
+            build_search_vault_payload(spec),
         )
         search_result = search_capture.last_result
         if search_result is None:
             raise PilotFailure(spec["label"] + ": W1 search application returned no result")
+        candidate_items = search_result.search.batch.candidates
+        included_items = search_result.context_pack.get("Included", [])
+        projected_items = search_projection.get("items", [])
+        excluded_paths = tuple(spec.get("excluded_paths", ()))
+        literal_line_markers = tuple(spec.get("literal_line_markers", ()))
+        filter_summary = None
+        if excluded_paths or literal_line_markers:
+            candidate_filter_count = verify_structured_search_filter_projection(
+                spec["label"] + " candidates",
+                candidate_items,
+                excluded_paths=excluded_paths,
+                literal_line_markers=literal_line_markers,
+            )
+            b1_filter_count = verify_structured_search_filter_projection(
+                spec["label"] + " B1 Included",
+                included_items,
+                excluded_paths=excluded_paths,
+            )
+            w1_filter_count = verify_structured_search_filter_projection(
+                spec["label"] + " W1 projection",
+                projected_items,
+                excluded_paths=excluded_paths,
+                literal_line_markers=literal_line_markers,
+            )
+            expected_excluded = tuple(spec.get("expected_excluded_paths", ()))
+            if expected_excluded:
+                baseline_paths = baseline_candidate_paths.get(spec["query"], set())
+                missing_from_baseline = [
+                    item for item in expected_excluded if item not in baseline_paths
+                ]
+                if missing_from_baseline:
+                    raise PilotFailure(
+                        spec["label"] + ": exclusion baseline did not retrieve expected path(s): "
+                        + str(missing_from_baseline)
+                    )
+            if literal_line_markers and spec.get("require_non_empty_filtered_results", False):
+                if candidate_filter_count == 0 or not included_items or not projected_items:
+                    raise PilotFailure(
+                        spec["label"] + ": task-marker filter returned no visible matching material"
+                    )
+            filter_summary = {
+                "excluded_paths": list(excluded_paths),
+                "excluded_paths_absent_from_candidates": True,
+                "excluded_paths_absent_from_b1": True,
+                "excluded_paths_absent_from_w1": True,
+                "expected_excluded_paths_present_in_unfiltered_baseline": bool(expected_excluded),
+                "literal_line_markers": list(literal_line_markers),
+                "literal_marker_constraint_verified": bool(literal_line_markers),
+                "marker_match_candidates": candidate_filter_count if literal_line_markers else None,
+                "candidate_items_checked": candidate_filter_count,
+                "b1_items_checked": b1_filter_count,
+                "w1_items_checked": w1_filter_count,
+            }
+            if spec.get("filter_only") is True:
+                snapshot.verify_current()
+                results.append({
+                    "case": spec["label"],
+                    "matched_path": None,
+                    "search_outcome": "COMPLETED",
+                    "search_candidate_count": len(candidate_items),
+                    **filter_summary,
+                    "b1_included_count": len(included_items),
+                    "w1_projected_item_count": len(projected_items),
+                    "search_projection_content_status": search_projection.get("content_status"),
+                    "read_outcome": "NOT_RUN_FILTER_ONLY",
+                    "comments_written_to_github": False,
+                    "search_comment_bytes": len(search_comment.encode("utf-8")),
+                })
+                continue
+        else:
+            baseline_candidate_paths[spec["query"]] = {
+                item.source_path for item in candidate_items
+            }
+
         candidate, candidate_count = find_candidate(
-            search_result.search, spec["expected_path"]
+            search_result.search,
+            spec["expected_path"],
+            expected_heading=spec.get("expected_heading"),
+            expected_content_terms=spec.get("expected_content_terms"),
         )
         address = reader.resolve_current_node(candidate.node_id, snapshot.ref)
         if (
@@ -802,12 +1128,37 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
         included = search_result.context_pack.get("Included", [])
         target_included = [
             item for item in included
-            if item.get("source_path") == spec["expected_path"]
+            if item.get("node_id") == candidate.node_id
         ]
         projected_target = [
             item for item in search_projection.get("items", [])
-            if item.get("source_path") == spec["expected_path"]
+            if item.get("node_id") == candidate.node_id
         ]
+        require_target_in_search_pack(
+            spec["label"],
+            candidate.node_id,
+            included,
+            search_projection.get("items", []),
+            search_projection.get("content_status"),
+        )
+        expected_content = require_expected_search_content(
+            spec["label"],
+            candidate,
+            target_included,
+            expected_heading=spec.get("expected_heading"),
+            expected_bullet_count=spec.get("expected_bullet_count"),
+            expected_subheadings=spec.get("expected_subheadings", ()),
+            expected_content_terms=spec.get("expected_content_terms", ()),
+        )
+        require_expected_search_content(
+            spec["label"],
+            candidate,
+            projected_target,
+            expected_heading=spec.get("expected_heading"),
+            expected_bullet_count=spec.get("expected_bullet_count"),
+            expected_subheadings=spec.get("expected_subheadings", ()),
+            expected_content_terms=spec.get("expected_content_terms", ()),
+        )
         for item in search_projection.get("items", []):
             if sha256_text(item["raw_text"]) != item["content_hash"]:
                 raise PilotFailure(spec["label"] + ": W1 search projection failed its content hash")
@@ -819,7 +1170,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 "node_id": candidate.node_id,
                 "expected_hash": candidate.content_hash,
                 "scope": "node",
-                "budget_tokens": 6000,
+                "budget_tokens": spec.get("read_budget_tokens", 6000),
             },
         )
         read_result = read_capture.last_result
@@ -866,6 +1217,13 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
             "deferred": len(search_result.context_pack.get("Deferred", [])),
             "stable_node_id_on_fresh_build": stable,
             "relevance_tier": candidate.relevance_tier,
+            "matched_heading_path": expected_content["heading_path"],
+            "expected_content_terms": expected_content["content_terms"],
+            "expected_task_bullet_count": expected_content["task_bullet_count"],
+            "expected_subheadings": expected_content["subheadings"],
+            "search_budget_tokens": spec.get("search_budget_tokens", 6000),
+            "read_budget_tokens": spec.get("read_budget_tokens", 6000),
+            "filter_summary": filter_summary,
             "search_comment_bytes": len(search_comment.encode("utf-8")),
             "read_comment_bytes": len(read_comment.encode("utf-8")),
             "comments_written_to_github": False,
@@ -1101,19 +1459,82 @@ def main():
         {
             "label": "hogwarts-profile-and-faculties",
             "query": "магический профиль ученика факультетская система распределяющая шляпа",
-            "expected_path": "Хоггвартс/Устройство Хогвартса.md",
+            "expected_path": "Хогвартс/Устройство Хогвартса.md",
+        },
+        {
+            "label": "structured-exact-source-exclusion",
+            "query": "магический профиль ученика факультетская система распределяющая шляпа",
+            "excluded_paths": ["Хогвартс/Устройство Хогвартса.md"],
+            "expected_excluded_paths": ["Хогвартс/Устройство Хогвартса.md"],
+            "filter_only": True,
+            "search_budget_tokens": 4000,
+        },
+        {
+            "label": "structured-explicit-task-marker-search",
+            "query": "Найди явные записи управления работой с чекбоксами Markdown и маркерами TODO/FIXME.",
+            "excluded_paths": [
+                "Хогвартс/Устройство Хогвартса.md",
+                "разобрать/Не использовать.md",
+            ],
+            "literal_line_markers": [
+                "- [ ] ",
+                "- [x] ",
+                "- [X] ",
+                "* [ ] ",
+                "* [x] ",
+                "TODO:",
+                "FIXME:",
+                "TODO —",
+                "FIXME —",
+            ],
+            "filter_only": True,
+            "require_non_empty_filtered_results": True,
+            "search_budget_tokens": 4500,
         },
         {
             "label": "postwar-portal-network",
             "query": "портальная сеть Священные маги Великобритания 1944",
-            "expected_path": "История/великобритания/Великобритании после 1944.md",
+            "expected_path": "История/великобритании после 1944.md",
         },
         {
             "label": "harry-potter-character-profile",
             "query": "Гарри Поттер лидерские качества импульсивность страх неудачи",
             "expected_path": "персонажи/ученики/Аристократия/Гарри и Адель Поттер/Гарри Поттер.md",
         },
-    )
+        {
+            "label": "student-memory-intervention-open-questions",
+            "query": (
+                "Сохраняются ли приобретённые привычки, автоматические реакции и "
+                "практические навыки; какой объём учебных знаний остаётся доступен; "
+                "нормально ли запоминаются события после пробуждения?"
+            ),
+            "expected_path": "Хогвартс/Испытание 1 курс 1 семестр/Состояние учеников.md",
+            "expected_heading": "7. Что установлено и что ещё требует решения",
+            "expected_content_terms": [
+                "приобретённые привычки",
+                "практические навыки",
+                "учебных знаний",
+                "после пробуждения",
+            ],
+            "search_budget_tokens": 2000,
+            "read_budget_tokens": 1200,
+        },
+        {
+            "label": "hogwarts-open-work-register",
+            "query": "Открытые вопросы и направления дальнейшей работы: магическая система и факультеты, Кубок Хогвартса, ученическая экономика, награды и школьные пространства.",
+            "expected_path": "Хогвартс/Устройство Хогвартса.md",
+            "expected_heading": "7. Открытые вопросы и направления дальнейшей работы",
+            "expected_bullet_count": 21,
+            "expected_subheadings": [
+                "7.1. Магическая система и факультеты",
+                "7.2. Кубок",
+                "7.3. Ученическая экономика",
+                "7.4. Награды и школьные пространства",
+            ],
+            "search_budget_tokens": 1200,
+            "read_budget_tokens": 1200,
+        },
+    ))
 
     # Inspect every Markdown file before E1 persistence, then confirm that
     # collision-aware source-address IDs uniquely represent the full tree.
@@ -1245,7 +1666,13 @@ def main():
             "w1_offline": {
                 "network_requests": 0,
                 "github_issue_comments_written": 0,
-                "completed_search_and_read_pairs": len(w1_results),
+                "completed_search_operations": len(w1_results),
+                "completed_search_and_read_pairs": sum(
+                    item.get("read_outcome") == "COMPLETED" for item in w1_results
+                ),
+                "filter_only_search_cases": sum(
+                    item.get("read_outcome") == "NOT_RUN_FILTER_ONLY" for item in w1_results
+                ),
                 "cases": w1_results,
             },
             "read_only": {
@@ -1279,12 +1706,18 @@ def main():
             "|---|---|---:|---:|---|---:|",
         ]
         for item in results:
-            rows.append(
-                "| " + item["case"] + " | " + item["matched_path"] + " | "
-                + item["node_read_status"] + " | " + item["document_read_status"] + " | "
-                + item["context_pack_status"] + " (" + str(item["included"]) + " / "
-                + str(item["deferred"]) + ") | " + str(item["stable_node_id_on_fresh_build"]) + " |"
-            )
+            if item.get("matched_path") is None:
+                rows.append(
+                    "| " + item["case"] + " | filtered search only | — | — | "
+                    + item.get("search_projection_content_status", "—") + " | — |"
+                )
+            else:
+                rows.append(
+                    "| " + item["case"] + " | " + item["matched_path"] + " | "
+                    + item["node_read_status"] + " | " + item["document_read_status"] + " | "
+                    + item["context_pack_status"] + " (" + str(item["included"]) + " / "
+                    + str(item["deferred"]) + ") | " + str(item["stable_node_id_on_fresh_build"]) + " |"
+                )
         rows.extend([
             "",
             "## W1 in-memory Issue flow",
@@ -1295,7 +1728,7 @@ def main():
         for item in w1_results:
             rows.append(
                 "| " + item["case"] + " | " + item["search_outcome"] + " | "
-                + item["read_outcome"] + " | " + str(item["read_source_bytes"]) + " | "
+                + item["read_outcome"] + " | " + str(item.get("read_source_bytes", "—")) + " | "
                 + item["search_projection_content_status"] + " |"
             )
         rows.extend([

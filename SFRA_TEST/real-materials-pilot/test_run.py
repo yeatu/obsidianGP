@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import runpy
@@ -1228,3 +1229,273 @@ def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
     with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
         _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
 
+
+
+def test_find_candidate_selects_the_expected_heading_and_content_on_the_expected_path() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    heading = "7. Что установлено и что ещё требует решения"
+    unrelated = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        raw_text="Соседняя тема без ожидаемого смысла.",
+        node_id="sibling",
+    )
+    expected = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=(heading,),
+        raw_text="Сохраняются ли приобретённые привычки и практические навыки после пробуждения.",
+        node_id="expected",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[unrelated, expected]))
+
+    selected, count = find(
+        result,
+        expected.source_path,
+        expected_heading=heading,
+        expected_content_terms=("приобретённые привычки", "практические навыки"),
+    )
+
+    assert selected is expected
+    assert count == 2
+
+
+def test_find_candidate_rejects_a_sibling_node_with_the_same_path_but_wrong_heading() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    item = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        raw_text="Текст не по теме.",
+        node_id="wrong",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[item]))
+
+    with pytest.raises(PilotFailure, match="expected path and heading not retrieved"):
+        find(
+            result,
+            item.source_path,
+            expected_heading="7. Что установлено и что ещё требует решения",
+        )
+
+
+def test_find_candidate_rejects_missing_semantic_terms_even_on_matching_path_and_heading() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    item = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("7. Что установлено и что ещё требует решения",),
+        raw_text="Параграф об иной теме.",
+        node_id="wrong-content",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[item]))
+
+    with pytest.raises(PilotFailure, match="expected path and heading and expected content not retrieved"):
+        find(
+            result,
+            item.source_path,
+            expected_heading="7. Что установлено и что ещё требует решения",
+            expected_content_terms=("приобретённые привычки", "практические навыки"),
+        )
+
+
+def test_require_target_in_search_pack_requires_same_node_in_b1_and_w1() -> None:
+    validate = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    included = [{"node_id": "selected", "source_path": "notes.md"}]
+    projected = [{"node_id": "selected", "source_path": "notes.md"}]
+
+    result = validate(
+        "synthetic",
+        "selected",
+        included,
+        projected,
+        "included",
+    )
+
+    assert result == {"target_in_b1": True, "target_in_w1": True}
+
+
+@pytest.mark.parametrize(
+    ("included", "projected", "content_status", "expected"),
+    [
+        ([], [{"node_id": "selected"}], "included", "B1 Context Pack"),
+        ([{"node_id": "selected"}], [], "included", "W1 search projection"),
+        ([{"node_id": "selected"}], [{"node_id": "selected"}], "no_content", "does not expose included content"),
+    ],
+)
+def test_require_target_in_search_pack_rejects_hidden_selected_nodes(
+    included, projected, content_status, expected
+) -> None:
+    validate = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    with pytest.raises(PilotFailure, match=expected):
+        validate("synthetic", "selected", included, projected, content_status)
+
+
+def test_require_expected_search_content_checks_heading_terms_and_full_task_projection() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = (
+        "#### 7.1. Магическая система и факультеты\n- task one\n"
+        "#### 7.2. Кубок\n- task two\n"
+    )
+    candidate = SimpleNamespace(
+        node_id="register",
+        heading_path=(heading,),
+        raw_text=raw_text,
+    )
+    projection = [{"node_id": "register", "heading_path": [heading], "raw_text": raw_text}]
+
+    result = validate(
+        "register",
+        candidate,
+        projection,
+        expected_heading=heading,
+        expected_bullet_count=2,
+        expected_subheadings=("7.1. Магическая система и факультеты", "7.2. Кубок"),
+    )
+
+    assert result["task_bullet_count"] == 2
+    assert result["subheadings"] == [
+        "7.1. Магическая система и факультеты",
+        "7.2. Кубок",
+    ]
+
+
+def test_require_expected_search_content_rejects_a_truncated_task_projection() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    candidate = SimpleNamespace(
+        node_id="register",
+        heading_path=(heading,),
+        raw_text="- task one\n- task two\n",
+    )
+    projection = [{
+        "node_id": "register",
+        "heading_path": [heading],
+        "raw_text": "- task one\n",
+    }]
+
+    with pytest.raises(PilotFailure, match="complete task list"):
+        validate(
+            "register",
+            candidate,
+            projection,
+            expected_heading=heading,
+            expected_bullet_count=2,
+        )
+
+
+def test_require_expected_search_content_rejects_semantic_content_missing_from_projection() -> None:
+    validate = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    candidate = SimpleNamespace(
+        node_id="student-memory",
+        heading_path=(heading,),
+        raw_text="Сохраняются ли приобретённые привычки и практические навыки после пробуждения.",
+    )
+    projection = [{
+        "node_id": "student-memory",
+        "heading_path": [heading],
+        "raw_text": "В проекцию попал соседний смысл без необходимых сведений.",
+    }]
+
+    with pytest.raises(PilotFailure, match="projection omitted expected content terms"):
+        validate(
+            "student-memory",
+            candidate,
+            projection,
+            expected_heading=heading,
+            expected_content_terms=("приобретённые привычки", "практические навыки"),
+        )
+
+
+def test_build_search_vault_payload_keeps_filters_as_typed_fields() -> None:
+    build_payload = _RUNNER_NAMESPACE["build_search_vault_payload"]
+    excluded_paths = ["Хогвартс/Устройство Хогвартса.md", "разобрать/Не использовать.md"]
+    markers = ["- [ ] ", "- [x] ", "TODO:", "FIXME:"]
+    spec = {
+        "label": "typed-filter",
+        "query": "find literal task markers",
+        "search_budget_tokens": 4500,
+        "excluded_paths": excluded_paths,
+        "literal_line_markers": markers,
+    }
+
+    payload = build_payload(spec)
+
+    assert payload["query"] == spec["query"]
+    assert payload["excluded_paths"] == excluded_paths
+    assert payload["literal_line_markers"] == markers
+    assert payload["budget_tokens"] == 4500
+
+
+def test_issue_request_parser_accepts_structured_paths_and_exact_task_markers() -> None:
+    from sfra_issue_core.parser import IssueRequestParser
+
+    payload = {
+        "query": "find literal task markers",
+        "excluded_paths": ["Хогвартс/Устройство Хогвартса.md"],
+        "literal_line_markers": ["- [ ] ", "TODO:"],
+    }
+
+    parsed = IssueRequestParser._validate_payload("search_vault", payload)
+
+    assert parsed["excluded_paths"] == payload["excluded_paths"]
+    assert parsed["literal_line_markers"] == payload["literal_line_markers"]
+
+
+def test_structured_search_filter_projection_accepts_exact_line_prefixes() -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    excluded = ("Хогвартс/Устройство Хогвартса.md",)
+    markers = ("- [ ] ", "- [x] ", "TODO:")
+    items = [
+        SimpleNamespace(
+            source_path="Проекты/Задачи.md",
+            raw_text="## План\n- [ ] Первая задача\n",
+        ),
+        {
+            "source_path": "Работа/Очередь.md",
+            "raw_text": "TODO: проверить интеграцию\n",
+        },
+    ]
+
+    assert verify(
+        "synthetic",
+        items,
+        excluded_paths=excluded,
+        literal_line_markers=markers,
+    ) == 2
+    assert verify("empty", [], excluded_paths=excluded, literal_line_markers=markers) == 0
+
+
+@pytest.mark.parametrize(
+    ("items", "excluded_paths", "markers", "expected"),
+    [
+        (
+            [{"source_path": "Хогвартс/Устройство Хогвартса.md", "raw_text": "- [ ] task"}],
+            ("Хогвартс/Устройство Хогвартса.md",),
+            ("- [ ] ",),
+            "explicitly excluded path",
+        ),
+        (
+            [{"source_path": "Проекты/Задачи.md", "raw_text": "plain TODO: mention, not a marker"}],
+            (),
+            ("TODO:",),
+            "does not contain any requested literal task marker",
+        ),
+        (
+            [{"source_path": "", "raw_text": "- [ ] task"}],
+            (),
+            ("- [ ] ",),
+            "no canonical source path",
+        ),
+    ],
+)
+def test_structured_search_filter_projection_rejects_exclusions_and_semantic_false_positives(
+    items, excluded_paths, markers, expected
+) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match=expected):
+        verify(
+            "synthetic",
+            items,
+            excluded_paths=excluded_paths,
+            literal_line_markers=markers,
+        )
