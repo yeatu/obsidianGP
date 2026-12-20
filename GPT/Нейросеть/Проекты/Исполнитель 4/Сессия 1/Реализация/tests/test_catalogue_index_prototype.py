@@ -21,7 +21,9 @@ from sfra_memory.catalogue_index import (
     MAX_PAGE_ENTRIES,
     NodeRef,
     PersistentBPlusTree,
+    _normalize_commit_sha,
     build_catalogue_indexes,
+    catalogue_index_node_path,
     decode_cursor,
     encode_cursor,
 )
