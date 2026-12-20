@@ -1222,3 +1222,104 @@ def test_capture_inbox_write_uses_pinned_child_descriptor_during_symlink_swap(
             swapped_path.unlink()
         if parked.exists() and not swapped_path.exists():
             parked.rename(swapped_path)
+
+
+
+def test_capture_scalar_string_subclasses_are_rejected_before_caller_hooks() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hash must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def strip(self):
+            raise AssertionError("caller-controlled strip must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    def hostile(value: str) -> str:
+        return HostileString(value)
+
+    source_fields = {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+        "source_inventory_sha256": "sha256:" + "1" * 64,
+        "snapshot_id": "sha256:" + "2" * 64,
+    }
+    for field, value in source_fields.items():
+        candidate = dict(source_fields)
+        candidate[field] = hostile(value)
+        with pytest.raises(CaptureError):
+            capture_module._source_binding(candidate)
+
+    producer_fields = {
+        "component": "fixture",
+        "version": "1.0.0",
+        "schema_version": "1",
+        "configuration_sha256": "sha256:" + "3" * 64,
+    }
+    for field, value in producer_fields.items():
+        candidate = dict(producer_fields)
+        candidate[field] = hostile(value)
+        with pytest.raises(CaptureError):
+            capture_module._producer(candidate)
+
+    digest = "sha256:" + "a" * 64
+    for field, value in (
+        ("node_id", "node-1"),
+        ("content_hash", digest),
+        ("role", "retrieved"),
+    ):
+        reference = {"node_id": "node-1", "content_hash": digest, "role": "retrieved"}
+        reference[field] = hostile(value)
+        with pytest.raises(CaptureError):
+            capture_module._node_refs([reference])
+
+    with pytest.raises(CaptureError):
+        capture_module._digest_refs([hostile(digest)], "interaction_refs")
+    with pytest.raises(CaptureError):
+        capture_module._timestamp(hostile("2026-12-20T12:00:00Z"))
+
+
+
+
+def test_computation_artifact_builder_rejects_hostile_scalar_subclasses() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hash must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled bytes length must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled bytes truthiness must not run")
+
+    payload = b'{"fixture":"safe"}'
+    base = {
+        "request_id": "capture-exact-builtins",
+        "artifact_kind": "other",
+        "source_binding": _source_binding(),
+        "producer": {"component": "fixture", "version": "1.0.0"},
+        "payload_bytes": payload,
+        "media_type": "application/json",
+    }
+    candidates = [
+        {**base, "request_id": HostileString("capture-exact-builtins")},
+        {**base, "artifact_kind": HostileString("other")},
+        {**base, "media_type": HostileString("application/json")},
+        {**base, "payload_bytes": HostileBytes(payload)},
+    ]
+    for candidate in candidates:
+        with pytest.raises(CaptureError):
+            build_computation_artifact_request(**candidate)
