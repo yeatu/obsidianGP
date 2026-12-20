@@ -2861,12 +2861,6 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
-
-        def read_index_exact(head: str, path: str) -> bytes | None:
             budgeted_reader = getattr(
                 self.port,
                 "read_file_streaming_with_budget",
@@ -2888,6 +2882,14 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate exact-path read exceeded the shared index GET budget or could not be read"
                     ) from None
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+            if callable(streaming_reader):
+                return streaming_reader(head, path)
+            return self.port.read_file(head, path)
+
+        def read_index_exact(head: str, path: str) -> bytes | None:
+            # Keep one exact-path read boundary: payload/object collision checks
+            # and index/trust reads all consume the same append-level GET budget.
             return read_exact(head, path)
 
         def validate_payload_chunks(head: str) -> None:
