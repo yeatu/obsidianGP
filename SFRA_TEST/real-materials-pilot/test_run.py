@@ -2455,3 +2455,29 @@ def test_markdown_scanners_accept_visible_markdown_before_inline_html_comment() 
     assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
         "- actual task ",
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["1:notes.md", "_:notes.md", "é:notes.md"],
+)
+def test_canonical_source_path_validator_accepts_non_drive_colon_prefixes(path: str) -> None:
+    validate = _RUNNER_NAMESPACE["validate_canonical_source_path"]
+    encoded = validate(path)
+    assert encoded == path.encode("utf-8")
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    assert verify(
+        "non-drive-colon-path",
+        [{"source_path": path, "raw_text": "- [ ] task"}],
+        literal_line_markers=("- [ ] ",),
+    ) == 1
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["C:notes.md", "c:notes.md"],
+)
+def test_canonical_source_path_validator_rejects_windows_drive_relative_paths(path: str) -> None:
+    validate = _RUNNER_NAMESPACE["validate_canonical_source_path"]
+    with pytest.raises(PilotFailure, match="canonical relative POSIX"):
+        validate(path)
