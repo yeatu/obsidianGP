@@ -1,0 +1,2265 @@
+"""Exact-root attestation verification and bounded Catalogue V3 path-copy proof.
+
+The GitData adapter and CLI can perform online verification when a complete,
+repository-specific signer policy is explicitly supplied. With no policy, the
+adapter returns no attestation and Store remains fail-closed. The current
+writer workflow deliberately supplies no policy and has no OIDC or attestation
+write permission; this module does not enable signing or production trust by
+itself. A caller-supplied JSON predicate is never accepted as proof.
+
+The trust model is:
+1. A bootstrap Auditor attestation binds a complete exact-commit audit to
+   catalogue/current.json and all four immutable family roots.
+2. A successor attestation links to the verified parent bundle and a bounded
+   path-copy proof. The proof reads only changed paths and confirms every
+   untouched sibling reference is byte-for-byte identical.
+3. Store admission verifies the attestation for the exact current root.
+   Missing, stale, wrong-root or unverifiable attestations fail closed.
+
+A dedicated trusted signer workflow and orchestration of the complete
+exact-child audit remain separate, not-yet-enabled integration work.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import MappingProxyType
+from typing import Any, Mapping, Protocol
+
+from .canonical import canonical_json_bytes, content_digest
+from .catalogue_index import (
+    CatalogueIndexError,
+    NodeRef,
+    PersistentCatalogueIndexReader,
+    INDEX_NODE_PATH_PREFIX,
+    MAX_INDEX_TREE_HEIGHT,
+    catalogue_index_node_path,
+)
+from .event_ledger import (
+    EVENT_LEDGER_FORMAT,
+    EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexError,
+    _validated_event_record,
+    event_id_key,
+    event_ledger_root_path,
+    event_record_path,
+)
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_FORMAT,
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    validate_facet_assignment_lineage_head,
+)
+
+MEMORY_CATALOGUE_PATH = "memory/v1/catalogue/current.json"
+CATALOGUE_FAMILIES = (
+    "computation_artifacts",
+    "facet_assignments",
+    "interaction_records",
+    "knowledge_records",
+)
+CATALOGUE_ROOT_PATH_PREFIX = "memory/v1/catalogue/index-roots/"
+PREDICATE_TYPE = "https://yeatu.github.io/sfra/attestations/catalogue-root/v1"
+PREDICATE_FORMAT = "sfra.catalogue-root-trust.v1"
+AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v3"
+_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
+MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
+MAX_VERIFICATION_RESULTS = 30
+MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS = 8
+ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
+_MAPPING_PROXY_TYPE = type(MappingProxyType({}))
+MAX_CHANGED_NODE_PATHS = 1024
+MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
+
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+# The successor transition helpers use the historical name for the same
+# canonical sha256:<hex> digest format.
+_SHA256_RE = _SHA256_REF_RE
+TRUST_REQUIRED_AUDIT_PHASES = (
+    "events",
+    "index_reconciliation",
+    "catalogue_taxonomy_reconciliation",
+    "orphan_event_records",
+    "orphan_payload_chunks",
+    "orphan_taxonomy_snapshots",
+    "orphan_assignment_references",
+    "catalogue_objects",
+    "historical_node_reachability",
+)
+
+
+class CatalogueTrustError(RuntimeError):
+    """An exact-root attestation or bounded transition proof is invalid."""
+
+
+def _require_sha256(value: object, label: str) -> str:
+    if type(value) is not str or not _SHA256_REF_RE.fullmatch(value):
+        raise CatalogueTrustError(f"{label} must be a canonical sha256:<hex> digest")
+    return value
+
+
+def _require_git_sha(value: object, label: str) -> str:
+    if type(value) is not str or not _GIT_SHA_RE.fullmatch(value):
+        raise CatalogueTrustError(f"{label} must be a full lowercase Git SHA")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _strict_json_value(raw: str, label: str) -> Any:
+    if type(raw) is not str:
+        raise CatalogueTrustError(f"{label} is not textual JSON")
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        raise CatalogueTrustError(
+            f"{label} is malformed or contains duplicate keys/non-finite values"
+        ) from None
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_ATTESTATION_BYTES:
+        raise CatalogueTrustError(f"{label} is empty or outside its byte limit")
+    try:
+        decoded = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError(
+            f"{label} is not canonical, unique-key UTF-8 JSON"
+        ) from None
+    value = _strict_json_value(decoded, label)
+    try:
+        if type(value) is not dict or canonical_json_bytes(value) != raw:
+            raise ValueError("non-canonical object")
+    except (TypeError, ValueError, RecursionError):
+        raise CatalogueTrustError(
+            f"{label} is not canonical, unique-key UTF-8 JSON"
+        ) from None
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ExactCatalogueSubject:
+    """Identity of the exact current catalogue descriptor at one commit."""
+
+    memory_commit_sha: str
+    catalogue_current_sha256: str
+    family_root_sha256: Mapping[str, str]
+    current_bytes: bytes
+
+    @classmethod
+    def capture(cls, memory_commit_sha: str, current_bytes: bytes) -> "ExactCatalogueSubject":
+        commit_sha = _require_git_sha(memory_commit_sha, "memory_commit_sha")
+        current = _strict_json_object(current_bytes, "catalogue/current.json")
+        indexes = current.get("catalogue_indexes")
+        if type(indexes) is not dict or set(indexes) != set(CATALOGUE_FAMILIES):
+            raise CatalogueTrustError("catalogue/current.json has an incomplete family-root set")
+
+        roots: dict[str, str] = {}
+        for family in CATALOGUE_FAMILIES:
+            pointer = indexes.get(family)
+            if type(pointer) is not dict or set(pointer) != {"count", "path", "sha256"}:
+                raise CatalogueTrustError(f"catalogue pointer for {family} is malformed")
+            digest = _require_sha256(pointer.get("sha256"), f"{family} root")
+            count = pointer.get("count")
+            if type(count) is not int or count < 0:
+                raise CatalogueTrustError(f"catalogue pointer count for {family} is invalid")
+            expected_path = (
+                f"{CATALOGUE_ROOT_PATH_PREFIX}{family}/sha256/"
+                f"{digest.split(':', 1)[1]}.json"
+            )
+            if pointer.get("path") != expected_path:
+                raise CatalogueTrustError(f"catalogue pointer path for {family} is not canonical")
+            roots[family] = digest
+
+        return cls(
+            memory_commit_sha=commit_sha,
+            catalogue_current_sha256=content_digest(current_bytes),
+            family_root_sha256=MappingProxyType(roots),
+            current_bytes=bytes(current_bytes),
+        )
+
+    @property
+    def subject_name(self) -> str:
+        # The attestation workflow writes the exact bytes to this stable name.
+        return "current.json"
+
+    @property
+    def subject_sha256(self) -> str:
+        return self.catalogue_current_sha256.split(":", 1)[1]
+
+
+def _validated_catalogue_subject(value: object) -> ExactCatalogueSubject:
+    """Re-derive subject identity; frozen dataclasses are still caller-constructible."""
+    if type(value) is not ExactCatalogueSubject:
+        raise CatalogueTrustError("catalogue subject must be an exact captured subject")
+    if type(value.current_bytes) is not bytes:
+        raise CatalogueTrustError("catalogue subject bytes are not an immutable byte snapshot")
+    if type(value.family_root_sha256) is not _MAPPING_PROXY_TYPE:
+        raise CatalogueTrustError("catalogue subject roots are not an immutable captured mapping")
+    try:
+        supplied_roots: dict[str, str] = {}
+        for key, digest in value.family_root_sha256.items():
+            if type(key) is not str or type(digest) is not str:
+                raise TypeError("catalogue subject root mapping contains non-plain values")
+            supplied_roots[key] = digest
+        captured = ExactCatalogueSubject.capture(
+            value.memory_commit_sha,
+            value.current_bytes,
+        )
+    except Exception:
+        raise CatalogueTrustError("catalogue subject identity could not be re-derived") from None
+    if (
+        type(value.catalogue_current_sha256) is not str
+        or value.catalogue_current_sha256 != captured.catalogue_current_sha256
+        or supplied_roots != dict(captured.family_root_sha256)
+    ):
+        raise CatalogueTrustError("catalogue subject fields are not derived from its exact bytes")
+    return captured
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedSignerPolicy:
+    """Pinned identity of the reusable workflow allowed to sign trust receipts."""
+
+    repository: str
+    repository_id: str
+    repository_owner_id: str
+    signer_workflow: str
+    signer_digest: str
+    predicate_type: str
+    audit_profile_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.repository) is not str or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository
+        ):
+            raise CatalogueTrustError("trusted signer repository is invalid")
+        if (
+            type(self.repository_id) is not str
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_id)
+        ):
+            raise CatalogueTrustError("trusted signer repository ID must be a positive decimal identifier")
+        if (
+            type(self.repository_owner_id) is not str
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_owner_id)
+        ):
+            raise CatalogueTrustError("trusted signer repository-owner ID must be a positive decimal identifier")
+        if type(self.signer_workflow) is not str or not self.signer_workflow.startswith(
+            self.repository + "/"
+        ):
+            raise CatalogueTrustError("trusted signer workflow must be pinned to the repository")
+        if type(self.signer_digest) is not str or not _GIT_SHA_RE.fullmatch(
+            self.signer_digest
+        ):
+            raise CatalogueTrustError("trusted signer workflow digest must be a full Git SHA")
+        if type(self.predicate_type) is not str or not self.predicate_type.startswith("https://"):
+            raise CatalogueTrustError("trusted predicate type must use HTTPS")
+        _require_sha256(self.audit_profile_sha256, "trusted audit profile digest")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedArtifactAttestation:
+    """Normalized output from a cryptographic artifact-attestation verifier.
+
+    Instances must be produced by an AttestationVerifier implementation.
+    The Python fields are not themselves a signature; production verification
+    must use GitHub's attestation verifier and pin the reusable signer.
+    """
+
+    bundle_sha256: str
+    subject_name: str
+    subject_sha256: str
+    predicate_type: str
+    predicate: Mapping[str, Any]
+    signer_repository: str
+    signer_repository_id: str
+    signer_repository_owner_id: str
+    signer_workflow: str
+    signer_digest: str
+    signature_verified: bool
+    transparency_verified: bool
+
+
+class ArtifactAttestationVerifier(Protocol):
+    def verify(
+        self,
+        bundle: bytes | None,
+        *,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+    ) -> VerifiedArtifactAttestation:
+        """Verify signature, transparency, subject and signer identity."""
+        ...
+
+
+def _run_bounded_attestation_verifier(
+    command: list[str],
+    *,
+    popen_factory: Any,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[int, str]:
+    """Run gh while retaining at most the configured stdout bytes in memory."""
+    try:
+        process_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "bufsize": 0,
+        }
+        if environment is not None:
+            process_kwargs["env"] = dict(environment)
+        process = popen_factory(command, **process_kwargs)
+    except OSError:
+        raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
+
+    stream = getattr(process, "stdout", None)
+    if stream is None:
+        try:
+            process.kill()
+            process.wait()
+        except Exception:
+            pass
+        raise CatalogueTrustError("GitHub attestation verifier stdout pipe is unavailable")
+
+    output = bytearray()
+    output_exceeded = threading.Event()
+    read_errors: list[BaseException] = []
+
+    def drain_stdout() -> None:
+        try:
+            while True:
+                remaining_with_probe = MAX_VERIFICATION_OUTPUT_BYTES + 1 - len(output)
+                if remaining_with_probe <= 0:
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                chunk = stream.read(min(64 * 1024, remaining_with_probe))
+                if not chunk:
+                    return
+                if type(chunk) is not bytes:
+                    raise TypeError("verifier stdout pipe did not return bytes")
+                if len(chunk) > MAX_VERIFICATION_OUTPUT_BYTES - len(output):
+                    output_exceeded.set()
+                    process.kill()
+                    return
+                output.extend(chunk)
+        except Exception as exc:
+            read_errors.append(exc)
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    reader = threading.Thread(
+        target=drain_stdout,
+        name="sfra-attestation-stdout",
+        daemon=True,
+    )
+    reader.start()
+
+    def finish_reader() -> bool:
+        reader.join(timeout=5)
+        if reader.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
+            reader.join(timeout=1)
+        return reader.is_alive()
+
+    try:
+        returncode = process.wait(timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier timed out") from None
+    except OSError:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.wait()
+        except Exception:
+            pass
+        finish_reader()
+        raise CatalogueTrustError("GitHub attestation verifier execution failed") from None
+
+    if finish_reader():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier stdout pipe did not close after process exit"
+        )
+    try:
+        stream.close()
+    except Exception:
+        pass
+    if output_exceeded.is_set():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier output exceeds its streaming byte limit"
+        )
+    if read_errors:
+        raise CatalogueTrustError("GitHub attestation verifier stdout could not be read safely")
+    try:
+        stdout = bytes(output).decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise CatalogueTrustError("GitHub attestation verifier output is not valid UTF-8") from None
+    return returncode, stdout
+
+
+class GhAttestationVerifier:
+    """Verify an exact subject using either an offline bundle or GitHub's API.
+
+    Online mode omits the bundle flag so GitHub CLI resolves the attestation
+    against the repository's current identity. Offline verification remains
+    available for reproducible review, but cannot detect repository renames.
+    Both paths pin repository, predicate type, signer workflow and digest;
+    this module additionally checks numeric repository IDs and the predicate.
+    """
+
+    def __init__(
+        self,
+        *,
+        popen_factory=subprocess.Popen,
+        token: str | None = None,
+    ) -> None:
+        if token is not None and (type(token) is not str or not token.strip()):
+            raise ValueError("attestation verifier token must be a non-empty string")
+        self._popen_factory = popen_factory
+        self._token = token
+
+    def verify(
+        self,
+        bundle: bytes | None,
+        *,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+    ) -> VerifiedArtifactAttestation:
+        if bundle is None and self._token is None:
+            raise CatalogueTrustError(
+                "online attestation verification requires an explicit GitHub token"
+            )
+        if bundle is not None and (
+            type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
+        if (
+            type(subject_bytes) is not bytes
+            or not subject_bytes
+            or len(subject_bytes) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError(
+                "attestation subject is empty or exceeds its byte limit"
+            )
+        _strict_json_object(subject_bytes, "attestation subject")
+
+        with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
+            subject_path = Path(directory) / "current.json"
+            subject_path.write_bytes(subject_bytes)
+            command = [
+                "gh",
+                "attestation",
+                "verify",
+                str(subject_path),
+                "--repo",
+                policy.repository,
+                "--predicate-type",
+                policy.predicate_type,
+                "--signer-workflow",
+                policy.signer_workflow,
+                "--signer-digest",
+                policy.signer_digest,
+                "--deny-self-hosted-runners",
+            ]
+            if bundle is None:
+                # Online lookup binds the attestation to the repository's
+                # current numeric identity, not only the name in an offline
+                # certificate. Keep API and bundle fetch work tightly bounded.
+                command.extend(["--limit", str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)])
+            else:
+                bundle_path = Path(directory) / "attestation.jsonl"
+                bundle_path.write_bytes(bundle)
+                command.extend(["--bundle", str(bundle_path)])
+            command.extend(["--format", "json"])
+            environment = None
+            if bundle is None:
+                environment = os.environ.copy()
+                environment["GH_TOKEN"] = self._token
+            returncode, stdout = _run_bounded_attestation_verifier(
+                command,
+                popen_factory=self._popen_factory,
+                environment=environment,
+            )
+            if returncode != 0:
+                raise CatalogueTrustError(
+                    "GitHub attestation signature or signer verification failed"
+                )
+            results = _strict_json_value(
+                stdout,
+                "GitHub attestation verifier output",
+            )
+            if type(results) is not list or len(results) > MAX_VERIFICATION_RESULTS:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier returned an unexpected or oversized result list"
+                )
+
+            matches: list[VerifiedArtifactAttestation] = []
+            for item in results:
+                if type(item) is not dict:
+                    continue
+                verification = item.get("verificationResult")
+                if type(verification) is not dict:
+                    continue
+                statement = verification.get("statement")
+                signature = verification.get("signature")
+                if type(statement) is not dict or type(signature) is not dict:
+                    continue
+                subjects = statement.get("subject")
+                if type(subjects) is not list or len(subjects) != 1:
+                    continue
+                subject = subjects[0]
+                if type(subject) is not dict:
+                    continue
+                digest = subject.get("digest")
+                if type(digest) is not dict or type(digest.get("sha256")) is not str:
+                    continue
+                certificate = signature.get("certificate")
+                timestamps = verification.get("verifiedTimestamps")
+                if type(certificate) is not dict or type(timestamps) is not list or not timestamps:
+                    continue
+                if any(type(timestamp) is not dict for timestamp in timestamps):
+                    continue
+                repository_id = certificate.get("sourceRepositoryIdentifier")
+                repository_owner_id = certificate.get("sourceRepositoryOwnerIdentifier")
+                if (
+                    type(repository_id) is not str
+                    or repository_id != policy.repository_id
+                    or type(repository_owner_id) is not str
+                    or repository_owner_id != policy.repository_owner_id
+                ):
+                    continue
+                predicate = statement.get("predicate")
+                if type(predicate) is not dict:
+                    continue
+                if bundle is None:
+                    attestation_bundle = item.get("attestation")
+                    if type(attestation_bundle) is not dict:
+                        continue
+                    try:
+                        verified_bundle_sha256 = content_digest(
+                            canonical_json_bytes(attestation_bundle)
+                        )
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                else:
+                    verified_bundle_sha256 = content_digest(bundle)
+                matches.append(
+                    VerifiedArtifactAttestation(
+                        bundle_sha256=verified_bundle_sha256,
+                        subject_name=subject.get("name"),
+                        subject_sha256=digest["sha256"],
+                        predicate_type=statement.get("predicateType"),
+                        predicate=predicate,
+                        signer_repository=policy.repository,
+                        signer_repository_id=repository_id,
+                        signer_repository_owner_id=repository_owner_id,
+                        signer_workflow=policy.signer_workflow,
+                        signer_digest=policy.signer_digest,
+                        signature_verified=True,
+                        transparency_verified=True,
+                    )
+                )
+
+            if len(matches) != 1:
+                raise CatalogueTrustError(
+                    "GitHub attestation verifier did not return one unambiguous exact subject"
+                )
+            return matches[0]
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedCatalogueRootAttestation:
+    subject: ExactCatalogueSubject
+    predicate: Mapping[str, Any]
+    bundle_sha256: str
+    bootstrap_bundle_sha256: str
+
+
+def _historical_audit_payload(result: Any) -> dict[str, Any]:
+    """Accept only the immutable result type emitted by the Historical Auditor."""
+    from .historical_index_audit import (
+        HistoricalIndexAuditResult,
+        MAX_HISTORICAL_INDEX_AUDIT_API_GETS,
+        MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
+    )
+
+    if type(result) is not HistoricalIndexAuditResult:
+        raise CatalogueTrustError(
+            "historical index audit result must be the exact Auditor result type"
+        )
+
+    integer_fields = (
+        "root_descriptor_count",
+        "catalogue_root_descriptor_count",
+        "event_ledger_root_descriptor_count",
+        "facet_lineage_root_descriptor_count",
+        "node_file_count",
+        "reachable_node_count",
+        "orphan_node_count",
+        "node_total_bytes",
+        "tree_get_attempts",
+        "api_get_attempts",
+    )
+    values: dict[str, Any] = {"commit_sha": result.commit_sha}
+    for field in integer_fields:
+        value = getattr(result, field)
+        if type(value) is not int or value < 0:
+            raise CatalogueTrustError(f"historical index audit result has an invalid {field}")
+        values[field] = value
+
+    if type(result.commit_sha) is not str or _GIT_SHA_RE.fullmatch(result.commit_sha) is None:
+        raise CatalogueTrustError("historical index audit result commit SHA is invalid")
+    if (
+        values["root_descriptor_count"]
+        != values["catalogue_root_descriptor_count"]
+        + values["event_ledger_root_descriptor_count"]
+        + values["facet_lineage_root_descriptor_count"]
+        or values["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or values["root_descriptor_count"] > 1_000_000
+        or values["node_total_bytes"] > 16 * 1024 * 1024 * 1024
+        or values["node_file_count"] > 5_000_000
+        or values["reachable_node_count"] > 10_000_000
+        or values["tree_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
+        or values["api_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_API_GETS
+        or values["api_get_attempts"] < values["tree_get_attempts"]
+        or values["node_file_count"] != values["reachable_node_count"]
+        or values["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError(
+            "historical index audit result counters exceed their consistency or resource bounds"
+        )
+
+    namespace_counts = result.namespace_node_counts
+    expected_namespaces = ("catalogue", "event_ledger", "facet_lineage")
+    if type(namespace_counts) is not tuple or len(namespace_counts) != len(expected_namespaces):
+        raise CatalogueTrustError("historical index audit namespace counts are malformed")
+    normalized_namespace_counts: list[list[Any]] = []
+    observed_names: list[str] = []
+    for entry in namespace_counts:
+        if (
+            type(entry) is not tuple
+            or len(entry) != 2
+            or type(entry[0]) is not str
+            or type(entry[1]) is not int
+            or entry[1] < 0
+        ):
+            raise CatalogueTrustError("historical index audit namespace counts are malformed")
+        observed_names.append(entry[0])
+        normalized_namespace_counts.append([entry[0], entry[1]])
+    if tuple(observed_names) != expected_namespaces or sum(entry[1] for entry in namespace_counts) != values["node_file_count"]:
+        raise CatalogueTrustError(
+            "historical index audit namespace totals do not reconcile with the node inventory"
+        )
+    values["namespace_node_counts"] = normalized_namespace_counts
+    return values
+
+
+def build_bootstrap_predicate(
+    subject: ExactCatalogueSubject,
+    *,
+    expected_repository: str,
+    audit_profile: Any,
+    audit_report: Mapping[str, Any],
+    historical_index_result: Any,
+) -> dict[str, Any]:
+    """Build a bootstrap predicate only after complete exact-commit audits.
+
+    This builder accepts the report and Historical Index Auditor result, not a
+    caller-provided success flag. A partial report, wrong commit/root binding,
+    audit exception, missing phase or orphan node prevents predicate creation.
+    """
+    from .audit_contract import (
+        AuditProfile,
+        serialize_audit_report,
+    )
+
+    subject = _validated_catalogue_subject(subject)
+    if type(expected_repository) is not str or _REPOSITORY_RE.fullmatch(expected_repository) is None:
+        raise CatalogueTrustError("bootstrap expected repository must be an owner/name pair")
+    if type(audit_profile) is not AuditProfile:
+        raise CatalogueTrustError(
+            "bootstrap audit profile must be the exact AuditProfile type"
+        )
+    try:
+        # Serialize once through Audit Contract's bounded detached snapshot,
+        # then make every authorization decision from that exact byte string.
+        # Reading the original caller Mapping again (especially its .get())
+        # could return a different phase envelope than the report digest below.
+        report_bytes = serialize_audit_report(audit_report)
+        report_snapshot = json.loads(report_bytes.decode("utf-8", errors="strict"))
+        if type(report_snapshot) is not dict:
+            raise ValueError("audit report snapshot is not an object")
+    except Exception:
+        raise CatalogueTrustError("bootstrap audit report is invalid or incomplete") from None
+
+    if audit_profile.sha256 != report_snapshot.get("audit_profile_sha256"):
+        raise CatalogueTrustError("bootstrap audit profile digest does not match the report")
+    if type(audit_profile.required_phases) is not tuple:
+        raise CatalogueTrustError("bootstrap audit profile has an invalid phase list")
+    required_phases = list(audit_profile.required_phases)
+    if any(phase not in required_phases for phase in TRUST_REQUIRED_AUDIT_PHASES):
+        raise CatalogueTrustError("bootstrap audit profile omits a trust-required full-scan phase")
+    coverage = report_snapshot.get("phase_coverage")
+    if (
+        type(coverage) is not dict
+        or coverage.get("required") != required_phases
+        or coverage.get("completed") != required_phases
+        or coverage.get("incomplete") != []
+        or report_snapshot.get("completion_status") != "complete"
+    ):
+        raise CatalogueTrustError("bootstrap audit did not complete every required phase")
+
+    snapshot = report_snapshot.get("snapshot")
+    if type(snapshot) is not dict or (
+        snapshot.get("repository") != expected_repository
+        or snapshot.get("memory_commit_sha") != subject.memory_commit_sha
+        or snapshot.get("catalogue_descriptor_sha256") != subject.catalogue_current_sha256
+        or snapshot.get("catalogue_family_root_sha256") != dict(subject.family_root_sha256)
+    ):
+        raise CatalogueTrustError("bootstrap audit report is not bound to the exact catalogue subject")
+
+    event_head_sha256 = snapshot.get("event_head_sha256")
+    event_root_sha256 = snapshot.get("event_root_sha256")
+    if (
+        type(event_head_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(event_head_sha256) is None
+        or type(event_root_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(event_root_sha256) is None
+    ):
+        raise CatalogueTrustError(
+            "bootstrap audit report does not bind exact EventLedger HEAD and root digests"
+        )
+    lineage_head_sha256 = snapshot.get("facet_assignment_lineage_head_sha256")
+    if lineage_head_sha256 is not None and (
+        type(lineage_head_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(lineage_head_sha256) is None
+    ):
+        raise CatalogueTrustError("bootstrap audit report lineage HEAD digest is malformed")
+    lineage_root_sha256 = snapshot.get("facet_assignment_lineage_root_sha256")
+    required_lineage_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    if (
+        type(lineage_root_sha256) is not dict
+        or set(lineage_root_sha256) != required_lineage_roots
+        or any(
+            value is not None
+            and (type(value) is not str or _SHA256_REF_RE.fullmatch(value) is None)
+            for value in lineage_root_sha256.values()
+        )
+        or ((lineage_head_sha256 is None) != all(
+            value is None for value in lineage_root_sha256.values()
+        ))
+    ):
+        raise CatalogueTrustError(
+            "bootstrap audit report lineage HEAD and root digests are not consistently bound"
+        )
+
+    historical = _historical_audit_payload(historical_index_result)
+    if (
+        historical["commit_sha"] != subject.memory_commit_sha
+        or type(historical["root_descriptor_count"]) is not int
+        or historical["root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or type(historical["catalogue_root_descriptor_count"]) is not int
+        or historical["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or type(historical["node_file_count"]) is not int
+        or type(historical["reachable_node_count"]) is not int
+        or historical["node_file_count"] != historical["reachable_node_count"]
+        or type(historical["orphan_node_count"]) is not int
+        or historical["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError("historical index audit is incomplete or found orphan nodes")
+
+    return {
+        "format": PREDICATE_FORMAT,
+        "schema_version": 1,
+        "attestation_kind": "bootstrap",
+        "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+        "repository": expected_repository,
+        "memory_commit_sha": subject.memory_commit_sha,
+        "catalogue_current_sha256": subject.catalogue_current_sha256,
+        "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+        "event_head_sha256": event_head_sha256,
+        "event_root_sha256": event_root_sha256,
+        "facet_assignment_lineage_head_sha256": lineage_head_sha256,
+        "facet_assignment_lineage_root_sha256": dict(lineage_root_sha256),
+        "audit_profile_sha256": audit_profile.sha256,
+        "audit_report_sha256": content_digest(report_bytes),
+        "audit_snapshot_sha256": content_digest(canonical_json_bytes(snapshot)),
+        "completed_phases": required_phases,
+        "required_phases": required_phases,
+        "historical_index_audit_sha256": content_digest(canonical_json_bytes(historical)),
+        "historical_index_counts": {
+            "root_descriptor_count": historical["root_descriptor_count"],
+            "catalogue_root_descriptor_count": historical["catalogue_root_descriptor_count"],
+            "event_ledger_root_descriptor_count": historical["event_ledger_root_descriptor_count"],
+            "facet_lineage_root_descriptor_count": historical["facet_lineage_root_descriptor_count"],
+            "node_file_count": historical["node_file_count"],
+            "reachable_node_count": historical["reachable_node_count"],
+            "orphan_node_count": historical["orphan_node_count"],
+            "node_total_bytes": historical["node_total_bytes"],
+            "tree_get_attempts": historical["tree_get_attempts"],
+            "api_get_attempts": historical["api_get_attempts"],
+        },
+    }
+
+
+_BOOTSTRAP_KEYS = frozenset({
+    "format",
+    "schema_version",
+    "attestation_kind",
+    "auditor_protocol_version",
+    "repository",
+    "memory_commit_sha",
+    "catalogue_current_sha256",
+    "catalogue_family_root_sha256",
+    "event_head_sha256",
+    "event_root_sha256",
+    "facet_assignment_lineage_head_sha256",
+    "facet_assignment_lineage_root_sha256",
+    "audit_profile_sha256",
+    "audit_report_sha256",
+    "audit_snapshot_sha256",
+    "completed_phases",
+    "required_phases",
+    "historical_index_audit_sha256",
+    "historical_index_counts",
+})
+_SUCCESSOR_KEYS = _BOOTSTRAP_KEYS | frozenset({
+    "parent_memory_commit_sha",
+    "parent_attestation_bundle_sha256",
+    "bootstrap_attestation_bundle_sha256",
+    "path_copy_proof_sha256",
+    "path_copy_family",
+    "path_copy_inserted_digest",
+    "event_ledger_transition_sha256",
+})
+
+
+def _validate_predicate(
+    predicate: Mapping[str, Any],
+    subject: ExactCatalogueSubject,
+    policy: TrustedSignerPolicy,
+) -> str:
+    if type(predicate) is not dict:
+        raise CatalogueTrustError("attestation predicate must be a canonical JSON object")
+    kind = predicate.get("attestation_kind")
+    expected_keys = _BOOTSTRAP_KEYS if kind == "bootstrap" else (
+        _SUCCESSOR_KEYS if kind == "path_copy" else frozenset()
+    )
+    if not expected_keys or set(predicate) != expected_keys:
+        raise CatalogueTrustError("attestation predicate format or field set is unsupported")
+    if (
+        predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(predicate.get("repository")) is not str
+        or predicate.get("repository") != policy.repository
+        or predicate.get("memory_commit_sha") != subject.memory_commit_sha
+        or predicate.get("catalogue_current_sha256") != subject.catalogue_current_sha256
+        or predicate.get("catalogue_family_root_sha256") != dict(subject.family_root_sha256)
+        or predicate.get("audit_profile_sha256") != policy.audit_profile_sha256
+    ):
+        raise CatalogueTrustError("attestation predicate does not bind the exact commit/root/profile")
+
+    _require_sha256(predicate.get("audit_report_sha256"), "audit report digest")
+    _require_sha256(predicate.get("audit_snapshot_sha256"), "audit snapshot digest")
+    _require_sha256(predicate.get("event_head_sha256"), "audit EventLedger HEAD digest")
+    _require_sha256(predicate.get("event_root_sha256"), "audit EventLedger root digest")
+    lineage_head_sha256 = predicate.get("facet_assignment_lineage_head_sha256")
+    if lineage_head_sha256 is not None:
+        _require_sha256(lineage_head_sha256, "audit facet-assignment lineage HEAD digest")
+    lineage_root_sha256 = predicate.get("facet_assignment_lineage_root_sha256")
+    expected_lineage_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    if (
+        type(lineage_root_sha256) is not dict
+        or set(lineage_root_sha256) != expected_lineage_roots
+    ):
+        raise CatalogueTrustError("attestation predicate lineage root map is malformed")
+    for root_name, root_digest in lineage_root_sha256.items():
+        if root_digest is not None:
+            _require_sha256(
+                root_digest,
+                f"attestation predicate lineage {root_name} root digest",
+            )
+    if (lineage_head_sha256 is None) != all(
+        root_digest is None for root_digest in lineage_root_sha256.values()
+    ):
+        raise CatalogueTrustError(
+            "attestation predicate lineage HEAD and roots are not consistently pinned"
+        )
+    _require_sha256(
+        predicate.get("historical_index_audit_sha256"),
+        "historical index audit digest",
+    )
+    required = predicate.get("required_phases")
+    completed = predicate.get("completed_phases")
+    if (
+        type(required) is not list
+        or not required
+        or any(type(item) is not str for item in required)
+        or completed != required
+        or any(phase not in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
+    ):
+        raise CatalogueTrustError("attestation predicate does not prove complete phase coverage")
+    counts = predicate.get("historical_index_counts")
+    if type(counts) is not dict or set(counts) != {
+        "root_descriptor_count",
+        "catalogue_root_descriptor_count",
+        "event_ledger_root_descriptor_count",
+        "facet_lineage_root_descriptor_count",
+        "node_file_count",
+        "reachable_node_count",
+        "orphan_node_count",
+        "node_total_bytes",
+        "tree_get_attempts",
+        "api_get_attempts",
+    }:
+        raise CatalogueTrustError("attestation predicate historical-index counters are malformed")
+    if (
+        any(type(value) is not int or value < 0 for value in counts.values())
+        or counts["root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or counts["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or counts["node_file_count"] != counts["reachable_node_count"]
+        or counts["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError("attestation predicate is incomplete or reports orphan nodes")
+
+    if kind == "path_copy":
+        _require_git_sha(predicate.get("parent_memory_commit_sha"), "parent memory commit")
+        _require_sha256(
+            predicate.get("parent_attestation_bundle_sha256"),
+            "parent attestation bundle digest",
+        )
+        _require_sha256(
+            predicate.get("bootstrap_attestation_bundle_sha256"),
+            "bootstrap attestation bundle digest",
+        )
+        _require_sha256(predicate.get("path_copy_proof_sha256"), "path-copy proof digest")
+        family = predicate.get("path_copy_family")
+        if type(family) is not str or family not in CATALOGUE_FAMILIES:
+            raise CatalogueTrustError("path-copy predicate family is invalid")
+        _require_sha256(predicate.get("path_copy_inserted_digest"), "path-copy inserted digest")
+        _require_sha256(
+            predicate.get("event_ledger_transition_sha256"),
+            "successor EventLedger/Lineage transition digest",
+        )
+    return kind
+
+
+def verify_catalogue_root_attestation(
+    bundle: bytes | None,
+    subject: ExactCatalogueSubject,
+    *,
+    policy: TrustedSignerPolicy,
+    verifier: ArtifactAttestationVerifier,
+) -> VerifiedCatalogueRootAttestation:
+    """Verify cryptographic signer identity and all user-controlled predicate fields."""
+    if bundle is not None and (
+        type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+    ):
+        raise CatalogueTrustError("attestation bundle is missing or exceeds its byte limit")
+    subject = _validated_catalogue_subject(subject)
+    try:
+        verified = verifier.verify(
+            bundle,
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError("exact-root attestation cryptographic verification failed") from None
+    if not isinstance(verified, VerifiedArtifactAttestation):
+        raise CatalogueTrustError("attestation verifier returned an untrusted result type")
+    if (
+        verified.signature_verified is not True
+        or verified.transparency_verified is not True
+        or verified.signer_repository != policy.repository
+        or verified.signer_repository_id != policy.repository_id
+        or verified.signer_repository_owner_id != policy.repository_owner_id
+        or verified.signer_workflow != policy.signer_workflow
+        or verified.signer_digest != policy.signer_digest
+        or verified.predicate_type != policy.predicate_type
+        or verified.subject_name != subject.subject_name
+        or verified.subject_sha256 != subject.subject_sha256
+        or (
+            bundle is not None
+            and verified.bundle_sha256 != content_digest(bundle)
+        )
+        or type(verified.bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(verified.bundle_sha256) is None
+    ):
+        raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
+
+    kind = _validate_predicate(verified.predicate, subject, policy)
+    bootstrap_digest = (
+        verified.bundle_sha256
+        if kind == "bootstrap"
+        else verified.predicate["bootstrap_attestation_bundle_sha256"]
+    )
+    return VerifiedCatalogueRootAttestation(
+        subject=subject,
+        predicate=MappingProxyType(dict(verified.predicate)),
+        bundle_sha256=verified.bundle_sha256,
+        bootstrap_bundle_sha256=bootstrap_digest,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CataloguePathCopyProof:
+    family: str
+    parent_commit_sha: str
+    child_commit_sha: str
+    inserted_digest: str
+    old_root_sha256: str
+    new_root_sha256: str
+    old_ordered_node_sha256: str
+    new_ordered_node_sha256: str
+    old_membership_node_sha256: str
+    new_membership_node_sha256: str
+    old_record_count: int
+    new_record_count: int
+    node_reads: int
+    unchanged_sibling_refs: int
+    added_node_paths: tuple[str, ...]
+    proof_sha256: str
+
+
+class _CountingReadPort:
+    def __init__(
+        self,
+        port: Any,
+        *,
+        tree_get_budget: Any | None,
+        request_budget: Any | None,
+    ) -> None:
+        self.port = port
+        self.tree_get_budget = tree_get_budget
+        self.request_budget = request_budget
+        self.cache: dict[tuple[str, str], bytes | None] = {}
+        self.read_order: list[tuple[str, str]] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        key = (commit_sha, path)
+        if key in self.cache:
+            return self.cache[key]
+        budgeted = getattr(self.port, "read_file_streaming_with_budget", None)
+        if callable(budgeted) and self.tree_get_budget is not None and self.request_budget is not None:
+            value = budgeted(
+                commit_sha,
+                path,
+                tree_get_budget=self.tree_get_budget,
+                request_budget=self.request_budget,
+            )
+        else:
+            streaming = getattr(self.port, "read_file_streaming", None)
+            value = streaming(commit_sha, path) if callable(streaming) else self.port.read_file(
+                commit_sha,
+                path,
+            )
+        self.cache[key] = value
+        self.read_order.append(key)
+        return value
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+
+def verify_catalogue_pair_path_copy(
+    port: Any,
+    *,
+    family: str,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    inserted_digest: str,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+    max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+) -> CataloguePathCopyProof:
+    """Prove one append changed one B+ path while retaining every other ref.
+
+    The exact Git tree delta for the Catalogue index-node namespace is derived
+    by the pinned GitData adapter from the two immutable commit trees; a caller
+    cannot supply or omit paths. Added node blobs must be reachable from the new
+    root. Modifications, deletions and unreferenced additions fail closed.
+    Nodes on unchanged sibling paths are not read: their full NodeRefs must be
+    identical in the parent and child immutable parents, and the parent must
+    already carry a verified exact-root attestation.
+    """
+    if type(family) is not str or family not in CATALOGUE_FAMILIES:
+        raise CatalogueTrustError("path-copy family is invalid")
+    parent_sha = _require_git_sha(parent_commit_sha, "parent commit")
+    child_sha = _require_git_sha(child_commit_sha, "child commit")
+    digest = _require_sha256(inserted_digest, "inserted object digest")
+    if type(max_node_reads) is not int or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
+        raise CatalogueTrustError("path-copy node-read ceiling is invalid")
+    verify_commit = getattr(port, "verify_trusted_memory_commit", None)
+    if not callable(verify_commit):
+        raise CatalogueTrustError("path-copy verifier requires an exact signed commit-parent verifier")
+    try:
+        if verify_commit(
+            child_sha,
+            expected_parent_sha=parent_sha,
+            request_budget=request_budget,
+        ) is not True:
+            raise CatalogueTrustError("child commit is not the exact verified single-parent successor")
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError("child commit parent/signature verification failed") from None
+
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError("path-copy verifier requires exact Git tree-delta enumeration")
+    try:
+        changed_node_paths = compare_trees(
+            parent_sha,
+            child_sha,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=MAX_CHANGED_NODE_PATHS,
+        )
+    except Exception:
+        raise CatalogueTrustError("exact Catalogue node Git tree delta could not be enumerated") from None
+    if type(changed_node_paths) is not dict or len(changed_node_paths) > MAX_CHANGED_NODE_PATHS:
+        raise CatalogueTrustError("path-copy Git tree delta is missing or over its path limit")
+    for path, status in changed_node_paths.items():
+        if (
+            type(path) is not str
+            or not path.startswith(INDEX_NODE_PATH_PREFIX)
+            or type(status) is not str
+            or status != "added"
+        ):
+            raise CatalogueTrustError("Catalogue index node delta contains a modification or deletion")
+
+    counter = _CountingReadPort(
+        port,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    try:
+        old_reader = PersistentCatalogueIndexReader(counter, parent_sha, parent_root_bytes)
+        new_reader = PersistentCatalogueIndexReader(counter, child_sha, child_root_bytes)
+        if not old_reader.height_metadata_enabled or not new_reader.height_metadata_enabled:
+            raise CatalogueTrustError("bounded path-copy proof requires V3 authenticated-height roots")
+        if (
+            old_reader.fanout != new_reader.fanout
+            or old_reader.leaf_capacity != new_reader.leaf_capacity
+            or new_reader.record_count != old_reader.record_count + 1
+        ):
+            raise CatalogueTrustError("path-copy root geometry or record count changed unexpectedly")
+
+        sibling_refs = 0
+        new_node_paths: set[str] = set()
+        visited: set[tuple[str, str, str]] = set()
+        old_ordered_node_sha = old_reader.ordered_root.sha256
+        new_ordered_node_sha = new_reader.ordered_root.sha256
+        old_membership_node_sha = old_reader.membership_root.sha256
+        new_membership_node_sha = new_reader.membership_root.sha256
+
+        def read_node(
+            reader: PersistentCatalogueIndexReader,
+            ref: NodeRef,
+            kind: str,
+            *,
+            is_root: bool,
+        ) -> dict[str, Any]:
+            nonlocal new_node_paths
+            if reader.commit_sha == child_sha:
+                new_node_paths.add(catalogue_index_node_path(ref.sha256, sharded=True))
+            if ref.height is None or not 0 <= ref.height <= MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueTrustError("path-copy node has no valid authenticated height")
+            identity = (reader.commit_sha, kind, ref.sha256)
+            node = reader._read_node(ref, kind, is_root=is_root)
+            path = catalogue_index_node_path(ref.sha256, sharded=True)
+            if counter.cache.get((reader.commit_sha, path)) is None:
+                raise CatalogueTrustError("V3 path-copy node was not read from its canonical shard")
+            visited.add(identity)
+            if len(counter.cache) > max_node_reads:
+                raise CatalogueTrustError("path-copy proof exceeded its node-read ceiling")
+            return node
+
+        def parse_child(value: Any) -> NodeRef:
+            try:
+                return PersistentCatalogueIndexReader._parse_ref(value, "path-copy child")
+            except CatalogueIndexError:
+                raise CatalogueTrustError("path-copy child reference is malformed") from None
+
+        def prove_node(
+            old_ref: NodeRef,
+            new_refs: list[NodeRef],
+            kind: str,
+            *,
+            old_is_root: bool,
+            new_refs_are_root: bool,
+            depth: int,
+        ) -> None:
+            nonlocal sibling_refs
+            if depth > MAX_INDEX_TREE_HEIGHT:
+                raise CatalogueTrustError("path-copy proof exceeded the configured tree-height limit")
+            if not 1 <= len(new_refs) <= 2:
+                raise CatalogueTrustError("one old B+ node must map to one or two new path-copy nodes")
+            if any(ref.height != old_ref.height for ref in new_refs):
+                raise CatalogueTrustError("path-copy replacement node height differs from its parent")
+            old_node = read_node(old_reader, old_ref, kind, is_root=old_is_root)
+            new_nodes = [
+                read_node(
+                    new_reader,
+                    ref,
+                    kind,
+                    is_root=new_refs_are_root and len(new_refs) == 1,
+                )
+                for ref in new_refs
+            ]
+            if type(old_node.get("leaf")) is not bool or any(
+                type(node.get("leaf")) is not bool for node in new_nodes
+            ):
+                raise CatalogueTrustError("path-copy node leaf marker is invalid")
+
+            if old_node["leaf"]:
+                if any(node["leaf"] is not True for node in new_nodes):
+                    raise CatalogueTrustError("path-copy leaf was replaced by an internal node")
+                old_entries = old_node.get("entries")
+                if type(old_entries) is not list:
+                    raise CatalogueTrustError("parent path-copy leaf entries are malformed")
+                new_entries = [
+                    entry
+                    for node in new_nodes
+                    for entry in node.get("entries", [])
+                ]
+                if kind == "ordered":
+                    expected_entries = list(old_entries) + [[old_reader.record_count, digest]]
+                    if new_entries != expected_entries:
+                        raise CatalogueTrustError("ordered path-copy leaf is not exactly one append")
+                elif kind == "membership":
+                    old_keys = list(old_entries)
+                    if digest in old_keys or new_entries != sorted(old_keys + [digest]):
+                        raise CatalogueTrustError("membership path-copy leaf is not exactly one unique insertion")
+                else:
+                    raise CatalogueTrustError("path-copy index kind is unsupported")
+                return
+
+            if any(node["leaf"] is not False for node in new_nodes):
+                raise CatalogueTrustError("path-copy internal node was replaced by a leaf")
+            old_child_values = old_node.get("children")
+            if type(old_child_values) is not list:
+                raise CatalogueTrustError("parent internal node child list is malformed")
+            new_child_values: list[dict[str, Any]] = []
+            for node in new_nodes:
+                children = node.get("children")
+                if type(children) is not list:
+                    raise CatalogueTrustError("new internal node child list is malformed")
+                new_child_values.extend(children)
+
+            replacement: tuple[int, int] | None = None
+            for index in range(len(old_child_values)):
+                for replacement_length in (1, 2):
+                    if len(new_child_values) != len(old_child_values) - 1 + replacement_length:
+                        continue
+                    if (
+                        new_child_values[:index] == old_child_values[:index]
+                        and new_child_values[index + replacement_length:]
+                        == old_child_values[index + 1:]
+                    ):
+                        candidate = (index, replacement_length)
+                        if replacement is not None:
+                            raise CatalogueTrustError("path-copy child replacement is ambiguous")
+                        replacement = candidate
+            if replacement is None:
+                raise CatalogueTrustError(
+                    "path-copy internal node changed an untouched sibling reference"
+                )
+            index, replacement_length = replacement
+            sibling_refs += len(old_child_values) - 1
+            old_changed = parse_child(old_child_values[index])
+            new_changed = [
+                parse_child(value)
+                for value in new_child_values[index:index + replacement_length]
+            ]
+            prove_node(
+                old_changed,
+                new_changed,
+                kind,
+                old_is_root=False,
+                new_refs_are_root=False,
+                depth=depth + 1,
+            )
+
+        def prove_tree(kind: str) -> None:
+            old_root = old_reader.ordered_root if kind == "ordered" else old_reader.membership_root
+            new_root = new_reader.ordered_root if kind == "ordered" else new_reader.membership_root
+            if new_root.height == old_root.height:
+                prove_node(
+                    old_root,
+                    [new_root],
+                    kind,
+                    old_is_root=True,
+                    new_refs_are_root=True,
+                    depth=0,
+                )
+                return
+            if new_root.height != old_root.height + 1:
+                raise CatalogueTrustError("path-copy root height did not stay constant or increase by one")
+            new_root_node = read_node(new_reader, new_root, kind, is_root=True)
+            if new_root_node.get("leaf") is not False:
+                raise CatalogueTrustError("split path-copy root must be an internal node")
+            children = new_root_node.get("children")
+            if type(children) is not list or len(children) != 2:
+                raise CatalogueTrustError("split path-copy root must contain exactly two children")
+            prove_node(
+                old_root,
+                [parse_child(value) for value in children],
+                kind,
+                old_is_root=True,
+                new_refs_are_root=False,
+                depth=0,
+            )
+
+        prove_tree("ordered")
+        prove_tree("membership")
+
+        expected_added_paths: set[str] = set()
+        for path in new_node_paths:
+            child_raw = counter.cache.get((child_sha, path))
+            if child_raw is None:
+                raise CatalogueTrustError("new path-copy node blob is missing")
+            parent_raw = counter.read_file(parent_sha, path)
+            if parent_raw is None:
+                expected_added_paths.add(path)
+            elif parent_raw != child_raw:
+                raise CatalogueTrustError("content-addressed path-copy node changed its immutable bytes")
+        observed_added_paths = set(changed_node_paths)
+        if observed_added_paths != expected_added_paths:
+            raise CatalogueTrustError("Git tree node delta contains an unreferenced or missing path-copy node")
+
+    except CatalogueTrustError:
+        raise
+    except (CatalogueIndexError, ValueError, TypeError, KeyError):
+        raise CatalogueTrustError("path-copy transition failed strict node validation") from None
+
+    old_root_digest = content_digest(parent_root_bytes)
+    new_root_digest = content_digest(child_root_bytes)
+    payload = {
+        "family": family,
+        "parent_commit_sha": parent_sha,
+        "child_commit_sha": child_sha,
+        "inserted_digest": digest,
+        "old_root_sha256": old_root_digest,
+        "new_root_sha256": new_root_digest,
+        "old_ordered_node_sha256": old_ordered_node_sha,
+        "new_ordered_node_sha256": new_ordered_node_sha,
+        "old_membership_node_sha256": old_membership_node_sha,
+        "new_membership_node_sha256": new_membership_node_sha,
+        "old_record_count": old_reader.record_count,
+        "new_record_count": new_reader.record_count,
+        "node_reads": len(visited),
+        "unchanged_sibling_refs": sibling_refs,
+        "added_node_paths": sorted(expected_added_paths),
+    }
+    return CataloguePathCopyProof(
+        family=family,
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        inserted_digest=digest,
+        old_root_sha256=old_root_digest,
+        new_root_sha256=new_root_digest,
+        old_ordered_node_sha256=old_ordered_node_sha,
+        new_ordered_node_sha256=new_ordered_node_sha,
+        old_membership_node_sha256=old_membership_node_sha,
+        new_membership_node_sha256=new_membership_node_sha,
+        old_record_count=old_reader.record_count,
+        new_record_count=new_reader.record_count,
+        node_reads=len(visited),
+        unchanged_sibling_refs=sibling_refs,
+        added_node_paths=tuple(sorted(expected_added_paths)),
+        proof_sha256=content_digest(canonical_json_bytes(payload)),
+    )
+
+
+def _read_exact_commit_file(
+    port: Any,
+    commit_sha: str,
+    path: str,
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> bytes | None:
+    if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
+        raise CatalogueTrustError("exact commit file path is outside memory/v1")
+    budgeted = getattr(port, "read_file_streaming_with_budget", None)
+    if (
+        callable(budgeted)
+        and tree_get_budget is not None
+        and request_budget is not None
+    ):
+        return budgeted(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    streaming = getattr(port, "read_file_streaming", None)
+    if callable(streaming):
+        return streaming(commit_sha, path)
+    reader = getattr(port, "read_file", None)
+    if not callable(reader):
+        raise CatalogueTrustError("exact commit read port is unavailable")
+    return reader(commit_sha, path)
+
+
+def _load_exact_event_ledger_head(
+    port: Any,
+    commit_sha: str,
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> tuple[dict[str, Any], bytes]:
+    raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        EVENT_LEDGER_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if raw is None:
+        raise CatalogueTrustError("successor EventLedger HEAD is missing from an exact commit")
+    head = _strict_json_object(raw, "exact EventLedger HEAD")
+    required = {
+        "event_count",
+        "event_id_key",
+        "event_sha256",
+        "format",
+        "previous_event_sha256",
+        "root_path",
+        "root_sha256",
+        "schema_version",
+        "sequence",
+    }
+    count = head.get("event_count")
+    root_sha = head.get("root_sha256")
+    if (
+        set(head) != required
+        or head.get("format") != "sfra.memory.event-ledger-head.v2"
+        or type(head.get("schema_version")) is not int
+        or head["schema_version"] != 2
+        or type(count) is not int
+        or count < 0
+        or type(head.get("sequence")) is not int
+        or head["sequence"] != count
+        or type(root_sha) is not str
+        or _SHA256_RE.fullmatch(root_sha) is None
+        or head.get("root_path") != event_ledger_root_path(root_sha)
+    ):
+        raise CatalogueTrustError("exact EventLedger HEAD descriptor is malformed")
+    if count == 0:
+        if any(
+            head.get(field) is not None
+            for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+        ):
+            raise CatalogueTrustError("empty exact EventLedger HEAD has a non-empty tail")
+    elif (
+        type(head.get("event_id_key")) is not str
+        or _SHA256_RE.fullmatch(head["event_id_key"]) is None
+        or type(head.get("event_sha256")) is not str
+        or _SHA256_RE.fullmatch(head["event_sha256"]) is None
+        or (
+            head.get("previous_event_sha256") is not None
+            and (
+                type(head.get("previous_event_sha256")) is not str
+                or _SHA256_RE.fullmatch(head["previous_event_sha256"]) is None
+            )
+        )
+        or (count == 1 and head.get("previous_event_sha256") is not None)
+        or (count > 1 and head.get("previous_event_sha256") is None)
+    ):
+        raise CatalogueTrustError("non-empty exact EventLedger HEAD has an invalid tail")
+
+    root_raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        head["root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if type(root_raw) is not bytes or content_digest(root_raw) != root_sha:
+        raise CatalogueTrustError("exact EventLedger root descriptor is missing or corrupt")
+    root = _strict_json_object(root_raw, "exact EventLedger root descriptor")
+    if (
+        root.get("format") != EVENT_LEDGER_FORMAT
+        or type(root.get("schema_version")) is not int
+        or root["schema_version"] != 2
+        or type(root.get("event_count")) is not int
+        or root["event_count"] != count
+    ):
+        raise CatalogueTrustError("exact EventLedger root descriptor does not match its HEAD")
+    return head, raw
+
+
+def _load_exact_lineage_head(
+    port: Any,
+    commit_sha: str,
+    event_head: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> tuple[
+    dict[str, Any] | None,
+    bytes | None,
+    str | None,
+    dict[str, str | None],
+]:
+    raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if raw is None:
+        return None, None, None, {
+            "assignment_event_sequence": None,
+            "assignment_id": None,
+            "reviewed_successor": None,
+            "cardinality_group": None,
+        }
+    try:
+        head = validate_facet_assignment_lineage_head(
+            raw,
+            expected_event_count=event_head["event_count"],
+            expected_event_ledger_root_sha256=event_head["root_sha256"],
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "exact facet-assignment lineage HEAD is not anchored to its EventLedger root"
+        ) from None
+    root_raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        head["lineage_root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(root_raw) is not bytes
+        or content_digest(root_raw) != head["lineage_root_sha256"]
+    ):
+        raise CatalogueTrustError("exact facet-assignment lineage root is missing or corrupt")
+    root = _strict_json_object(root_raw, "exact facet-assignment lineage root descriptor")
+    required = {
+        "assignment_event_count",
+        "last_assignment_event_sequence",
+        "assignment_event_sequence_key",
+        "assignment_event_sequence_root",
+        "assignment_id_count",
+        "assignment_id_key",
+        "assignment_id_root",
+        "cardinality_group_count",
+        "cardinality_group_key",
+        "cardinality_group_root",
+        "fanout",
+        "format",
+        "leaf_capacity",
+        "reference_path",
+        "reviewed_successor_count",
+        "reviewed_successor_key",
+        "reviewed_successor_root",
+        "schema_version",
+    }
+    if (
+        set(root) != required
+        or root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
+        or type(root.get("schema_version")) is not int
+        or root["schema_version"] != 1
+        or root.get("assignment_event_sequence_key")
+        != "sha256(domain-separated-assignment-event-sequence-v1)"
+        or root.get("assignment_id_key")
+        != "sha256(domain-separated-assignment-id-v1)"
+        or root.get("reviewed_successor_key")
+        != "sha256(domain-separated-assignment-predecessor-id-v1)"
+        or root.get("cardinality_group_key")
+        != "sha256(domain-separated-target-type-target-id-facet-id-v1)"
+        or root.get("reference_path")
+        != "sha256-content-addressed-lineage-reference-v1"
+        or type(root.get("assignment_event_count")) is not int
+        or root["assignment_event_count"] != head["assignment_event_count"]
+        or type(root.get("last_assignment_event_sequence")) not in (int, type(None))
+        or type(root.get("leaf_capacity")) is not int
+        or root["leaf_capacity"] < 2
+        or type(root.get("fanout")) is not int
+        or root["fanout"] < 2
+    ):
+        raise CatalogueTrustError("exact facet-assignment lineage root does not match its HEAD")
+    count_fields = (
+        "assignment_id_count",
+        "reviewed_successor_count",
+        "cardinality_group_count",
+    )
+    if any(type(root.get(field)) is not int or root[field] < 0 for field in count_fields):
+        raise CatalogueTrustError("exact facet-assignment lineage root counts are malformed")
+    if max(root[field] for field in count_fields) > root["assignment_event_count"]:
+        raise CatalogueTrustError("exact facet-assignment lineage root counts exceed its event count")
+    assignment_count = root["assignment_event_count"]
+    last_sequence = root["last_assignment_event_sequence"]
+    if (
+        (assignment_count == 0 and last_sequence is not None)
+        or (
+            assignment_count > 0
+            and (
+                type(last_sequence) is not int
+                or last_sequence < assignment_count
+                or last_sequence > head["event_count"]
+            )
+        )
+    ):
+        raise CatalogueTrustError("exact facet-assignment lineage root sequence tail is malformed")
+    reference_fields = (
+        ("assignment_event_sequence_root", assignment_count),
+        ("assignment_id_root", root["assignment_id_count"]),
+        ("reviewed_successor_root", root["reviewed_successor_count"]),
+        ("cardinality_group_root", root["cardinality_group_count"]),
+    )
+    for field, expected_count in reference_fields:
+        node_ref = root.get(field)
+        if (
+            type(node_ref) is not dict
+            or set(node_ref) != {"count", "max", "min", "sha256"}
+            or type(node_ref.get("sha256")) is not str
+            or _SHA256_RE.fullmatch(node_ref["sha256"]) is None
+            or type(node_ref.get("count")) is not int
+            or node_ref["count"] != expected_count
+        ):
+            raise CatalogueTrustError("exact facet-assignment lineage root references are malformed")
+        minimum = node_ref.get("min")
+        maximum = node_ref.get("max")
+        if expected_count == 0:
+            if (minimum, maximum) != ("", ""):
+                raise CatalogueTrustError("empty facet-assignment lineage root range is malformed")
+        elif (
+            type(minimum) is not str
+            or type(maximum) is not str
+            or _SHA256_RE.fullmatch(minimum) is None
+            or _SHA256_RE.fullmatch(maximum) is None
+            or minimum > maximum
+        ):
+            raise CatalogueTrustError("facet-assignment lineage root key range is malformed")
+    root_digests = {
+        "assignment_event_sequence": root["assignment_event_sequence_root"]["sha256"],
+        "assignment_id": root["assignment_id_root"]["sha256"],
+        "reviewed_successor": root["reviewed_successor_root"]["sha256"],
+        "cardinality_group": root["cardinality_group_root"]["sha256"],
+    }
+    return head, raw, head["lineage_root_sha256"], root_digests
+
+
+def _verify_successor_event_ledger_transition(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_current: Mapping[str, Any],
+    child_current: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> dict[str, Any]:
+    """Bind the child Store commit and both Auditor snapshots to exact index roots."""
+    parent_head, parent_head_raw = _load_exact_event_ledger_head(
+        port,
+        parent_commit_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_head, child_head_raw = _load_exact_event_ledger_head(
+        port,
+        child_commit_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    parent_generation = parent_current.get("generation")
+    child_generation = child_current.get("generation")
+    if (
+        type(parent_generation) is not int
+        or type(child_generation) is not int
+        or parent_generation != parent_head["event_count"]
+        or child_generation != child_head["event_count"]
+        or child_head["event_count"] != parent_head["event_count"] + 1
+        or child_head.get("previous_event_sha256") != parent_head.get("event_sha256")
+    ):
+        raise CatalogueTrustError(
+            "successor EventLedger HEAD does not extend the exact parent event hash-chain tail"
+        )
+
+    def verify_catalogue_head(current: Mapping[str, Any], head: Mapping[str, Any]) -> None:
+        catalogue_event_head = current.get("event_head")
+        if head["event_count"] == 0:
+            if catalogue_event_head is not None:
+                raise CatalogueTrustError(
+                    "empty EventLedger HEAD disagrees with the exact Catalogue event head"
+                )
+            return
+        if (
+            type(catalogue_event_head) is not dict
+            or set(catalogue_event_head) != {"event_id", "event_sha256", "sequence"}
+            or type(catalogue_event_head.get("event_id")) is not str
+            or type(catalogue_event_head.get("event_sha256")) is not str
+            or type(catalogue_event_head.get("sequence")) is not int
+            or catalogue_event_head["sequence"] != head["event_count"]
+            or catalogue_event_head["event_sha256"] != head["event_sha256"]
+        ):
+            raise CatalogueTrustError(
+                "exact Catalogue event head disagrees with its EventLedger HEAD"
+            )
+        try:
+            observed_event_id_key = event_id_key(catalogue_event_head["event_id"])
+        except Exception:
+            raise CatalogueTrustError(
+                "exact Catalogue event head contains a malformed event ID"
+            ) from None
+        if observed_event_id_key != head["event_id_key"]:
+            raise CatalogueTrustError(
+                "exact Catalogue event head disagrees with its EventLedger HEAD"
+            )
+
+    verify_catalogue_head(parent_current, parent_head)
+    verify_catalogue_head(child_current, child_head)
+
+    child_event_raw = _read_exact_commit_file(
+        port,
+        child_commit_sha,
+        event_record_path(child_head["event_sha256"]),
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(child_event_raw) is not bytes
+        or content_digest(child_event_raw) != child_head["event_sha256"]
+    ):
+        raise CatalogueTrustError("successor EventLedger tail event is missing or corrupt")
+    try:
+        child_event = _validated_event_record(child_event_raw)
+    except EventLedgerIndexError:
+        raise CatalogueTrustError("successor EventLedger tail event envelope is malformed") from None
+    metadata = child_event.get("metadata")
+    record_kind = metadata.get("record_kind") if type(metadata) is dict else None
+    event_types_by_record_kind = {
+        "knowledge_record": {"knowledge_record_added"},
+        "interaction_record": {"interaction_record_added", "decision_recorded"},
+        "computation_artifact": {"computation_artifact_added"},
+        "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
+    }
+    try:
+        observed_event_id_key = event_id_key(child_event["event_id"])
+    except Exception:
+        raise CatalogueTrustError("successor EventLedger tail event ID is malformed") from None
+    if (
+        observed_event_id_key != child_head["event_id_key"]
+        or type(child_event.get("sequence")) is not int
+        or child_event["sequence"] != child_head["event_count"]
+        or child_event.get("previous_event_sha256")
+        != child_head.get("previous_event_sha256")
+        or type(record_kind) is not str
+        or record_kind not in event_types_by_record_kind
+        or child_event.get("event_type") not in event_types_by_record_kind.get(record_kind, set())
+        or type(child_current.get("event_head")) is not dict
+        or child_current["event_head"].get("event_id") != child_event["event_id"]
+    ):
+        raise CatalogueTrustError("successor tail event does not match its exact EventLedger and Catalogue heads")
+
+    (
+        parent_lineage,
+        parent_lineage_raw,
+        parent_lineage_root_sha,
+        parent_lineage_root_digests,
+    ) = _load_exact_lineage_head(
+        port,
+        parent_commit_sha,
+        parent_head,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    (
+        child_lineage,
+        child_lineage_raw,
+        child_lineage_root_sha,
+        child_lineage_root_digests,
+    ) = _load_exact_lineage_head(
+        port,
+        child_commit_sha,
+        child_head,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if record_kind != "facet_assignment" and (
+        (parent_lineage is None) != (child_lineage is None)
+    ):
+        raise CatalogueTrustError(
+            "successor changed facet-assignment lineage sidecar presence without an assignment event"
+        )
+    parent_assignment_count = (
+        0 if parent_lineage is None else parent_lineage["assignment_event_count"]
+    )
+    if child_lineage is None:
+        if record_kind == "facet_assignment" or parent_lineage is not None:
+            raise CatalogueTrustError("successor facet-assignment lineage HEAD is missing")
+        child_assignment_count = 0
+    else:
+        child_assignment_count = child_lineage["assignment_event_count"]
+    expected_assignment_count = parent_assignment_count + (
+        1 if record_kind == "facet_assignment" else 0
+    )
+    if child_assignment_count != expected_assignment_count:
+        raise CatalogueTrustError(
+            "successor facet-assignment lineage count does not match its appended event"
+        )
+    if (
+        record_kind != "facet_assignment"
+        and parent_lineage_root_sha is not None
+        and child_lineage_root_sha != parent_lineage_root_sha
+    ):
+        raise CatalogueTrustError(
+            "successor changed facet-assignment lineage roots without an assignment event"
+        )
+    if record_kind == "facet_assignment" and child_lineage_root_sha == parent_lineage_root_sha:
+        raise CatalogueTrustError(
+            "successor assignment event did not append to the facet-assignment lineage roots"
+        )
+
+    transition = {
+        "child_event_head_sha256": content_digest(child_head_raw),
+        "child_event_root_sha256": child_head["root_sha256"],
+        "child_lineage_head_sha256": (
+            None if child_lineage_raw is None else content_digest(child_lineage_raw)
+        ),
+        "child_lineage_root_sha256": child_lineage_root_sha,
+        "parent_event_head_sha256": content_digest(parent_head_raw),
+        "parent_event_root_sha256": parent_head["root_sha256"],
+        "parent_lineage_head_sha256": (
+            None if parent_lineage_raw is None else content_digest(parent_lineage_raw)
+        ),
+        "parent_lineage_root_sha256": parent_lineage_root_sha,
+        "tail_event_sha256": child_head["event_sha256"],
+    }
+    parent_audit_snapshot = {
+        "event_head_sha256": content_digest(parent_head_raw),
+        "event_root_sha256": parent_head["root_sha256"],
+        "facet_assignment_lineage_head_sha256": (
+            None if parent_lineage_raw is None else content_digest(parent_lineage_raw)
+        ),
+        "facet_assignment_lineage_root_sha256": parent_lineage_root_digests,
+    }
+    child_audit_snapshot = {
+        "event_head_sha256": content_digest(child_head_raw),
+        "event_root_sha256": child_head["root_sha256"],
+        "facet_assignment_lineage_head_sha256": (
+            None if child_lineage_raw is None else content_digest(child_lineage_raw)
+        ),
+        "facet_assignment_lineage_root_sha256": child_lineage_root_digests,
+    }
+    return {
+        "sha256": content_digest(canonical_json_bytes(transition)),
+        "parent_audit_snapshot": parent_audit_snapshot,
+        "child_audit_snapshot": child_audit_snapshot,
+    }
+
+
+def build_successor_predicate(
+    parent_bundle: bytes | None,
+    parent_subject: ExactCatalogueSubject,
+    subject: ExactCatalogueSubject,
+    *,
+    port: Any,
+    family: str,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    inserted_digest: str,
+    audit_profile: Any,
+    audit_report: Mapping[str, Any],
+    historical_index_result: Any,
+    policy: TrustedSignerPolicy,
+    verifier: ArtifactAttestationVerifier,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+    max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+) -> dict[str, Any]:
+    """Build a successor predicate from independently verified parent bytes.
+
+    Both Catalogue subjects are reconstructed from their exact canonical bytes.
+    The parent attestation is verified here; a caller-created
+    `VerifiedCatalogueRootAttestation` object is never accepted as a capability.
+    The path-copy proof is also recomputed from the supplied exact graph inputs.
+    """
+    parent_subject = _validated_catalogue_subject(parent_subject)
+    subject = _validated_catalogue_subject(subject)
+    # A parent audit is not evidence about the child commit. Require the complete
+    # exact-child Auditor result before constructing any successor predicate.
+    child_audit_predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=audit_profile,
+        audit_report=audit_report,
+        historical_index_result=historical_index_result,
+    )
+    parent_attestation = verify_catalogue_root_attestation(
+        parent_bundle,
+        parent_subject,
+        policy=policy,
+        verifier=verifier,
+    )
+    # Reconstruct the exact catalogue descriptors and root blobs from their
+    # immutable commits. The subject bytes alone do not prove that the caller
+    # read those bytes from the claimed commit.
+    parent_subject_roots = dict(parent_subject.family_root_sha256)
+    child_subject_roots = dict(subject.family_root_sha256)
+    parent_current_raw = _read_exact_commit_file(
+        port,
+        parent_subject.memory_commit_sha,
+        MEMORY_CATALOGUE_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_current_raw = _read_exact_commit_file(
+        port,
+        subject.memory_commit_sha,
+        MEMORY_CATALOGUE_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        parent_current_raw != parent_subject.current_bytes
+        or child_current_raw != subject.current_bytes
+    ):
+        raise CatalogueTrustError("Catalogue subject bytes are not present at their exact commits")
+
+    parent_current = _strict_json_object(parent_current_raw, "parent catalogue/current.json")
+    child_current = _strict_json_object(child_current_raw, "child catalogue/current.json")
+    event_ledger_transition = _verify_successor_event_ledger_transition(
+        port,
+        parent_subject.memory_commit_sha,
+        subject.memory_commit_sha,
+        parent_current,
+        child_current,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    event_ledger_transition_sha256 = event_ledger_transition["sha256"]
+    parent_snapshot_binding = event_ledger_transition["parent_audit_snapshot"]
+    child_snapshot_binding = event_ledger_transition["child_audit_snapshot"]
+    parent_indexes = parent_current.get("catalogue_indexes")
+    child_indexes = child_current.get("catalogue_indexes")
+    if type(parent_indexes) is not dict or type(child_indexes) is not dict:
+        raise CatalogueTrustError("parent or child Catalogue family root pointers are malformed")
+    for catalogue_family in CATALOGUE_FAMILIES:
+        old_pointer = parent_indexes.get(catalogue_family)
+        new_pointer = child_indexes.get(catalogue_family)
+        if type(old_pointer) is not dict or type(new_pointer) is not dict:
+            raise CatalogueTrustError("Catalogue family root pointer is malformed")
+        for exact_commit_sha, pointer in (
+            (parent_subject.memory_commit_sha, old_pointer),
+            (subject.memory_commit_sha, new_pointer),
+        ):
+            root_path = pointer.get("path")
+            root_digest = pointer.get("sha256")
+            root_raw = _read_exact_commit_file(
+                port,
+                exact_commit_sha,
+                root_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            if (
+                type(root_raw) is not bytes
+                or content_digest(root_raw) != root_digest
+            ):
+                raise CatalogueTrustError("Catalogue family root descriptor is missing or corrupt")
+            if catalogue_family == family:
+                expected_raw = (
+                    parent_root_bytes
+                    if exact_commit_sha == parent_subject.memory_commit_sha
+                    else child_root_bytes
+                )
+                if root_raw != expected_raw:
+                    raise CatalogueTrustError("path-copy root bytes do not match the exact commit subject")
+            elif old_pointer != new_pointer and exact_commit_sha == subject.memory_commit_sha:
+                raise CatalogueTrustError("non-selected Catalogue family pointer changed")
+
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family=family,
+        parent_commit_sha=parent_commit_sha,
+        child_commit_sha=child_commit_sha,
+        parent_root_bytes=parent_root_bytes,
+        child_root_bytes=child_root_bytes,
+        inserted_digest=inserted_digest,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+        max_node_reads=max_node_reads,
+    )
+    if (
+        type(parent_attestation) is not VerifiedCatalogueRootAttestation
+        or type(parent_attestation.subject) is not ExactCatalogueSubject
+        or type(subject) is not ExactCatalogueSubject
+    ):
+        raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
+    parent_predicate = dict(parent_attestation.predicate)
+    for field, expected_value in parent_snapshot_binding.items():
+        if parent_predicate.get(field) != expected_value:
+            raise CatalogueTrustError(
+                "parent audit attestation EventLedger/Lineage snapshot is not bound to its exact commit roots"
+            )
+    for field, expected_value in child_snapshot_binding.items():
+        if child_audit_predicate.get(field) != expected_value:
+            raise CatalogueTrustError(
+                "child audit report EventLedger/Lineage snapshot is not bound to its exact commit roots"
+            )
+    parent_roots = dict(parent_attestation.subject.family_root_sha256)
+    child_roots = dict(subject.family_root_sha256)
+    if (
+        proof.parent_commit_sha != parent_attestation.subject.memory_commit_sha
+        or proof.child_commit_sha != subject.memory_commit_sha
+        or parent_predicate.get("catalogue_family_root_sha256") != parent_roots
+        or parent_roots.get(proof.family) != proof.old_root_sha256
+        or child_roots.get(proof.family) != proof.new_root_sha256
+        or proof.new_record_count != proof.old_record_count + 1
+    ):
+        raise CatalogueTrustError("successor proof is not linked to the exact attested parent/root")
+
+    # A path-copy proof covers exactly one family's ordered and membership
+    # trees. It cannot authorize changing any of the other three family roots.
+    # Their exact digests must remain inherited from the previously audited
+    # parent subject; otherwise a successor could smuggle an unaudited graph
+    # into the new current.json while presenting a valid proof for one family.
+    for other_family in CATALOGUE_FAMILIES:
+        if other_family != proof.family and child_roots.get(other_family) != parent_roots.get(other_family):
+            raise CatalogueTrustError(
+                "successor path-copy changed a non-selected catalogue family root"
+            )
+
+    # The complete Catalogue descriptor is also part of the signed subject.
+    # Permit only the one-family root/count update plus the Store's monotonic
+    # generation, event head and timestamp fields. Taxonomy, source snapshots,
+    # namespace, format and all other descriptor metadata remain inherited.
+    parent_current = _strict_json_object(
+        parent_attestation.subject.current_bytes,
+        "parent catalogue/current.json",
+    )
+    child_current = _strict_json_object(
+        subject.current_bytes,
+        "child catalogue/current.json",
+    )
+    if set(parent_current) != set(child_current):
+        raise CatalogueTrustError("successor Catalogue descriptor field set changed")
+    mutable_catalogue_fields = {
+        "catalogue_indexes",
+        "event_head",
+        "generation",
+        "updated_at",
+    }
+    for field in set(parent_current) - mutable_catalogue_fields:
+        if child_current[field] != parent_current[field]:
+            raise CatalogueTrustError(
+                "successor changed Catalogue metadata outside the append transition"
+            )
+    parent_generation = parent_current.get("generation")
+    child_generation = child_current.get("generation")
+    if (
+        type(parent_generation) is not int
+        or parent_generation < 0
+        or type(child_generation) is not int
+        or child_generation != parent_generation + 1
+    ):
+        raise CatalogueTrustError("successor Catalogue generation is not one monotonic append")
+    parent_indexes = parent_current.get("catalogue_indexes")
+    child_indexes = child_current.get("catalogue_indexes")
+    if (
+        type(parent_indexes) is not dict
+        or type(child_indexes) is not dict
+        or set(parent_indexes) != set(CATALOGUE_FAMILIES)
+        or set(child_indexes) != set(CATALOGUE_FAMILIES)
+    ):
+        raise CatalogueTrustError("successor Catalogue family root set is incomplete")
+    for other_family in CATALOGUE_FAMILIES:
+        old_pointer = parent_indexes.get(other_family)
+        new_pointer = child_indexes.get(other_family)
+        if type(old_pointer) is not dict or type(new_pointer) is not dict:
+            raise CatalogueTrustError("successor Catalogue family pointer is malformed")
+        if other_family != proof.family:
+            if new_pointer != old_pointer:
+                raise CatalogueTrustError(
+                    "successor changed a non-selected Catalogue family pointer"
+                )
+            continue
+        if (
+            new_pointer.get("sha256") != proof.new_root_sha256
+            or old_pointer.get("sha256") != proof.old_root_sha256
+            or type(old_pointer.get("count")) is not int
+            or type(new_pointer.get("count")) is not int
+            or old_pointer["count"] != proof.old_record_count
+            or new_pointer["count"] != proof.new_record_count
+        ):
+            raise CatalogueTrustError(
+                "successor selected-family pointer does not match the exact path-copy proof"
+            )
+
+    child_event_head = child_current.get("event_head")
+    if (
+        type(child_event_head) is not dict
+        or set(child_event_head) != {"event_id", "event_sha256", "sequence"}
+        or type(child_event_head.get("event_id")) is not str
+        or not child_event_head["event_id"]
+        or type(child_event_head.get("event_sha256")) is not str
+        or _SHA256_REF_RE.fullmatch(child_event_head["event_sha256"]) is None
+        or type(child_event_head.get("sequence")) is not int
+        or child_event_head["sequence"] != child_generation
+    ):
+        raise CatalogueTrustError("successor Catalogue event head is not bound to its generation")
+    if (
+        type(child_current.get("updated_at")) is not str
+        or not child_current["updated_at"]
+    ):
+        raise CatalogueTrustError("successor Catalogue timestamp is malformed")
+    return {
+        "format": PREDICATE_FORMAT,
+        "schema_version": 1,
+        "attestation_kind": "path_copy",
+        "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+        "repository": child_audit_predicate["repository"],
+        "memory_commit_sha": subject.memory_commit_sha,
+        "catalogue_current_sha256": subject.catalogue_current_sha256,
+        "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+        "event_head_sha256": child_audit_predicate["event_head_sha256"],
+        "event_root_sha256": child_audit_predicate["event_root_sha256"],
+        "facet_assignment_lineage_head_sha256": (
+            child_audit_predicate["facet_assignment_lineage_head_sha256"]
+        ),
+        "facet_assignment_lineage_root_sha256": dict(
+            child_audit_predicate["facet_assignment_lineage_root_sha256"]
+        ),
+        "audit_profile_sha256": child_audit_predicate["audit_profile_sha256"],
+        "audit_report_sha256": child_audit_predicate["audit_report_sha256"],
+        "audit_snapshot_sha256": child_audit_predicate["audit_snapshot_sha256"],
+        "completed_phases": child_audit_predicate["completed_phases"],
+        "required_phases": child_audit_predicate["required_phases"],
+        "historical_index_audit_sha256": child_audit_predicate["historical_index_audit_sha256"],
+        "historical_index_counts": child_audit_predicate["historical_index_counts"],
+        "parent_memory_commit_sha": proof.parent_commit_sha,
+        "parent_attestation_bundle_sha256": parent_attestation.bundle_sha256,
+        "bootstrap_attestation_bundle_sha256": parent_attestation.bootstrap_bundle_sha256,
+        "path_copy_proof_sha256": proof.proof_sha256,
+        "path_copy_family": proof.family,
+        "path_copy_inserted_digest": proof.inserted_digest,
+        "event_ledger_transition_sha256": event_ledger_transition_sha256,
+    }
+
+
+def verify_successor_attestation(
+    bundle: bytes,
+    subject: ExactCatalogueSubject,
+    *,
+    parent_bundle: bytes | None,
+    parent_subject: ExactCatalogueSubject,
+    port: Any,
+    family: str,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    inserted_digest: str,
+    audit_profile: Any,
+    audit_report: Mapping[str, Any],
+    historical_index_result: Any,
+    policy: TrustedSignerPolicy,
+    verifier: ArtifactAttestationVerifier,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+    max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+) -> VerifiedCatalogueRootAttestation:
+    verified = verify_catalogue_root_attestation(
+        bundle,
+        subject,
+        policy=policy,
+        verifier=verifier,
+    )
+    expected = build_successor_predicate(
+        parent_bundle,
+        parent_subject,
+        subject,
+        port=port,
+        family=family,
+        parent_commit_sha=parent_commit_sha,
+        child_commit_sha=child_commit_sha,
+        parent_root_bytes=parent_root_bytes,
+        child_root_bytes=child_root_bytes,
+        inserted_digest=inserted_digest,
+        audit_profile=audit_profile,
+        audit_report=audit_report,
+        historical_index_result=historical_index_result,
+        policy=policy,
+        verifier=verifier,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+        max_node_reads=max_node_reads,
+    )
+    if dict(verified.predicate) != expected:
+        raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
+    return VerifiedCatalogueRootAttestation(
+        subject=verified.subject,
+        predicate=verified.predicate,
+        bundle_sha256=verified.bundle_sha256,
+        bootstrap_bundle_sha256=(
+            verified.predicate["bootstrap_attestation_bundle_sha256"]
+            if verified.predicate["attestation_kind"] == "path_copy"
+            else verified.bundle_sha256
+        ),
+    )
