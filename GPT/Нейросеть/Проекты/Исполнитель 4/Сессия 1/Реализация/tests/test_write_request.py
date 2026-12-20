@@ -1075,3 +1075,22 @@ def test_pinned_directory_open_support_survives_os_open_instrumentation(
     assert observed
     assert any(directory_fd is not None for _name, directory_fd in observed)
 
+
+def test_payload_loader_rejects_hostile_path_string_before_regex_or_path_use(tmp_path) -> None:
+    from sfra_memory.write_request import _load_payload
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled length must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled hash must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled equality must not run")
+
+    with pytest.raises(MemoryWriteRequestError, match="content-addressed"):
+        _load_payload(
+            {"path": HostileString("payloads/" + "a" * 64 + ".bin")},
+            tmp_path,
+        )
