@@ -196,6 +196,8 @@ class TrustedSignerPolicy:
     """Pinned identity of the reusable workflow allowed to sign trust receipts."""
 
     repository: str
+    repository_id: str
+    repository_owner_id: str
     signer_workflow: str
     signer_digest: str
     predicate_type: str
@@ -206,6 +208,16 @@ class TrustedSignerPolicy:
             r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository
         ):
             raise CatalogueTrustError("trusted signer repository is invalid")
+        if (
+            type(self.repository_id) is not str
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_id)
+        ):
+            raise CatalogueTrustError("trusted signer repository ID must be a positive decimal identifier")
+        if (
+            type(self.repository_owner_id) is not str
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_owner_id)
+        ):
+            raise CatalogueTrustError("trusted signer repository-owner ID must be a positive decimal identifier")
         if type(self.signer_workflow) is not str or not self.signer_workflow.startswith(
             self.repository + "/"
         ):
@@ -234,6 +246,8 @@ class VerifiedArtifactAttestation:
     predicate_type: str
     predicate: Mapping[str, Any]
     signer_repository: str
+    signer_repository_id: str
+    signer_repository_owner_id: str
     signer_workflow: str
     signer_digest: str
     signature_verified: bool
@@ -294,6 +308,7 @@ class GhAttestationVerifier:
                 policy.signer_workflow,
                 "--signer-digest",
                 policy.signer_digest,
+                "--deny-self-hosted-runners",
                 "--bundle",
                 str(bundle_path),
                 "--format",
@@ -341,6 +356,17 @@ class GhAttestationVerifier:
                 timestamps = verification.get("verifiedTimestamps")
                 if type(certificate) is not dict or type(timestamps) is not list or not timestamps:
                     continue
+                if any(type(timestamp) is not dict for timestamp in timestamps):
+                    continue
+                repository_id = certificate.get("sourceRepositoryIdentifier")
+                repository_owner_id = certificate.get("sourceRepositoryOwnerIdentifier")
+                if (
+                    type(repository_id) is not str
+                    or repository_id != policy.repository_id
+                    or type(repository_owner_id) is not str
+                    or repository_owner_id != policy.repository_owner_id
+                ):
+                    continue
                 predicate = statement.get("predicate")
                 if type(predicate) is not dict:
                     continue
@@ -352,6 +378,8 @@ class GhAttestationVerifier:
                         predicate_type=statement.get("predicateType"),
                         predicate=predicate,
                         signer_repository=policy.repository,
+                        signer_repository_id=repository_id,
+                        signer_repository_owner_id=repository_owner_id,
                         signer_workflow=policy.signer_workflow,
                         signer_digest=policy.signer_digest,
                         signature_verified=True,
@@ -626,6 +654,8 @@ def verify_catalogue_root_attestation(
         verified.signature_verified is not True
         or verified.transparency_verified is not True
         or verified.signer_repository != policy.repository
+        or verified.signer_repository_id != policy.repository_id
+        or verified.signer_repository_owner_id != policy.repository_owner_id
         or verified.signer_workflow != policy.signer_workflow
         or verified.signer_digest != policy.signer_digest
         or verified.predicate_type != policy.predicate_type
