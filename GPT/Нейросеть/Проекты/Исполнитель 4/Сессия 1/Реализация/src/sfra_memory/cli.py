@@ -15,6 +15,7 @@ from .capture_pipeline import (
     submit_capture_bundle,
 )
 from .github_gitdata import GitDataError, GitHubGitDataPort
+from .catalogue_trust import PREDICATE_TYPE, TrustedSignerPolicy
 from .store import MemoryStore, MemoryStoreError
 from .auditor import MemoryAuditError, MemoryAuditor
 from .audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
@@ -49,6 +50,42 @@ from .write_request import (
     _read_regular_file,
     process_write_request,
 )
+
+
+_CATALOGUE_TRUST_ENV_FIELDS = {
+    "repository_id": "SFRA_CATALOGUE_TRUST_REPOSITORY_ID",
+    "repository_owner_id": "SFRA_CATALOGUE_TRUST_REPOSITORY_OWNER_ID",
+    "signer_workflow": "SFRA_CATALOGUE_TRUST_SIGNER_WORKFLOW",
+    "signer_digest": "SFRA_CATALOGUE_TRUST_SIGNER_DIGEST",
+    "audit_profile_sha256": "SFRA_CATALOGUE_TRUST_AUDIT_PROFILE_SHA256",
+}
+
+
+def _catalogue_trust_policy_from_environment(
+    repository: str,
+) -> TrustedSignerPolicy | None:
+    """Load one complete, explicitly pinned trust policy or remain fail-closed."""
+    values = {
+        field: os.environ.get(variable)
+        for field, variable in _CATALOGUE_TRUST_ENV_FIELDS.items()
+    }
+    configured = [value is not None for value in values.values()]
+    if not any(configured):
+        return None
+    if not all(configured) or any(
+        type(value) is not str or not value.strip()
+        for value in values.values()
+    ):
+        raise ValueError("Catalogue trust environment must define every pinned signer field")
+    return TrustedSignerPolicy(
+        repository=repository,
+        repository_id=values["repository_id"],
+        repository_owner_id=values["repository_owner_id"],
+        signer_workflow=values["signer_workflow"],
+        signer_digest=values["signer_digest"],
+        predicate_type=PREDICATE_TYPE,
+        audit_profile_sha256=values["audit_profile_sha256"],
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1515,7 +1552,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        port = GitHubGitDataPort(args.repository, token)
+        catalogue_trust_policy = _catalogue_trust_policy_from_environment(
+            args.repository
+        )
+        if catalogue_trust_policy is None:
+            port = GitHubGitDataPort(args.repository, token)
+        else:
+            port = GitHubGitDataPort(
+                args.repository,
+                token,
+                catalogue_trust_policy=catalogue_trust_policy,
+            )
         store = MemoryStore(port)
         result = process_write_request(
             args.request_file,
