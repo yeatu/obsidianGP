@@ -807,14 +807,6 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_length = 0
             continue
 
-        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if opening is not None:
-            marker = opening.group(1)
-            info = opening.group(2)
-            if marker[0] != "\x60" or "\x60" not in info:
-                fence_char = marker[0]
-                fence_length = len(marker)
-                continue
 
         # Markdown headings/lists inside HTML comments are not visible source
         # structure. Carry comment state across lines and preserve visible text
@@ -841,7 +833,16 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 position = len(line)
                 break
             position = closing_index + 3
-        visible_lines.append("".join(visible_parts))
+        visible_line = "".join(visible_parts)
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", visible_line)
+        if opening is not None:
+            marker = opening.group(1)
+            info = opening.group(2)
+            if marker[0] != "\x60" or "\x60" not in info:
+                fence_char = marker[0]
+                fence_length = len(marker)
+                continue
+        visible_lines.append(visible_line)
     return visible_lines
 
 
