@@ -210,6 +210,18 @@ def test_local_capture_producers_cli_previews_then_stages_and_submits_separately
     monkeypatch.setattr(cli, "GitHubGitDataPort", forbidden_github)
     monkeypatch.setattr(sfra_context_builder, "TiktokenCounter", SyntheticWordCounter)
 
+    stage_errors = []
+    original_stage_capture_bundle = cli.stage_capture_bundle
+
+    def capture_stage_error(*args, **kwargs):
+        try:
+            return original_stage_capture_bundle(*args, **kwargs)
+        except Exception as exc:
+            stage_errors.append(exc)
+            raise
+
+    monkeypatch.setattr(cli, "stage_capture_bundle", capture_stage_error)
+
     vault = tmp_path / "local-synthetic-vault"
     vault.mkdir()
     (vault / "Synthetic.md").write_text(
@@ -254,7 +266,11 @@ def test_local_capture_producers_cli_previews_then_stages_and_submits_separately
     bundle = tmp_path / "prepared-local-bundle"
     stage_exit = cli.main(base_args + ["--stage-dir", str(bundle)])
     stage_output = capsys.readouterr()
-    assert stage_exit == 0
+    assert stage_exit == 0, (
+        f"stage failed: {type(stage_errors[-1]).__name__}: {stage_errors[-1]}"
+        if stage_errors
+        else stage_output.err
+    )
     staged = json.loads(stage_output.out)
     assert staged["bundle_staged"] is True
     assert staged["stage_files_written"] is True
