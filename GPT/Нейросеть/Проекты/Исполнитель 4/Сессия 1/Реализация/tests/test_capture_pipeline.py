@@ -437,6 +437,90 @@ def test_bundle_loader_binds_manifest_paths_to_request_identity_and_payload_refe
         capture_pipeline._load_capture_bundle(bundle)
 
 
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("sha256", "not-a-sha256"),
+        ("byte_size", True),
+        ("byte_size", 512 * 1024 + 1),
+        ("media_type", "not-a-media-type"),
+    ],
+)
+def test_bundle_loader_rejects_malformed_payload_reference_before_payload_read(
+    tmp_path,
+    monkeypatch,
+    field,
+    replacement,
+):
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-invalid-payload-reference"
+    request, payload = _artifact(
+        "invalid-payload-ref-test",
+        "E2",
+        "other",
+        b"invalid-payload-reference-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest = json.loads(
+        (bundle / "capture-manifest.json").read_text(encoding="utf-8")
+    )
+    request_path = bundle / manifest["artifacts"][0]["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request["payload_ref"][field] = replacement
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_reads: list[str] = []
+
+    def recording_reader(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="canonical, bounded content address"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert payload_reads == []
+
+
+def test_bundle_loader_rejects_payload_bytes_that_disagree_with_declared_size_and_digest(
+    tmp_path,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-payload-integrity"
+    request, payload = _artifact(
+        "payload-integrity-check",
+        "E2",
+        "other",
+        b"payload-integrity-check-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    request_path = bundle / entry["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request["payload_ref"]["byte_size"] = len(payload) + 1
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="payload bytes do not match their declared size and SHA-256",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+
 def test_bundle_loader_rejects_mismatched_payload_path_before_opening_payload(
     tmp_path,
     monkeypatch,
