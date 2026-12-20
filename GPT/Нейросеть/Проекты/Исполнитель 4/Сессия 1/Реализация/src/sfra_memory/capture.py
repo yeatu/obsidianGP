@@ -24,6 +24,10 @@ from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
+    _open_pinned_directory,
+    _open_pinned_child_directory,
+    _stat_signature,
+    _verify_pinned_read_directories,
     _parse_json_object,
     _read_regular_file,
     _scan_sensitive_bytes,
@@ -666,11 +670,12 @@ def build_e1_index_snapshot_request(
     verify_state: Callable[[str | Path], Mapping[str, Any]],
     created_at: str | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    """Bundle an E1-verified database and manifest; this includes indexed source text.
+    """Bundle an E1-verified database and manifest from one pinned state snapshot.
 
-    E1 vault_ref/vault_commit_sha identify the input vault revision. source_binding
-    independently pins the SFRA main:ГП/ source revision. These provenance axes
-    are deliberately not conflated.
+    Both files are read through one pinned state directory descriptor. The
+    trusted verifier receives a detached directory populated with exactly
+    those bytes, not the caller's mutable path, so it cannot reopen a swapped
+    directory and accidentally verify a different database/manifest pair.
     """
     root = Path(state_dir).expanduser()
     manifest_path = root / "state" / "manifest.json"
@@ -682,19 +687,72 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 state snapshot is incomplete")
     if not callable(verify_state):
         raise CaptureError("trusted E1 verify_state callback is required")
-    # Read a bounded, symlink-checked snapshot before invoking the verifier.
-    # This prevents an oversized local SQLite file or manifest from being
-    # allocated in full merely to discover the capture-size limit afterwards.
+
+    root_descriptor = -1
+    state_descriptor = -1
+    parent_descriptors: dict[str, int] = {}
+    parent_signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
     try:
+        root_descriptor = _open_pinned_directory(root)
+        state_descriptor, state_signature = _open_pinned_child_directory(
+            root_descriptor,
+            "state",
+        )
+        root_signature = _stat_signature(os.fstat(root_descriptor))
+        parent_descriptors["state"] = state_descriptor
+        parent_signatures["state"] = state_signature
+
         manifest_bytes = _read_regular_file(
-            manifest_path, root, max_bytes=MAX_REQUEST_BYTES
+            manifest_path,
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+            root_descriptor=root_descriptor,
+            expected_root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
         )
         database_bytes = _read_regular_file(
-            database_path, root, max_bytes=MAX_PAYLOAD_BYTES
+            database_path,
+            root,
+            max_bytes=MAX_PAYLOAD_BYTES,
+            root_descriptor=root_descriptor,
+            expected_root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
+        )
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
         )
     except MemoryWriteRequestError:
-        raise CaptureError("E1 state manifest or database is unreadable or oversized") from None
-    verified = verify_state(root)
+        raise CaptureError(
+            "E1 state manifest or database is unreadable, oversized or changed"
+        ) from None
+    finally:
+        if state_descriptor >= 0:
+            os.close(state_descriptor)
+        if root_descriptor >= 0:
+            os.close(root_descriptor)
+
+    # The verifier must inspect the exact pair already read above. Reopening the
+    # original state_dir would reintroduce a directory replacement window after
+    # the pinned reads. A detached temporary layout preserves the E1 contract.
+    with tempfile.TemporaryDirectory(prefix="sfra-e1-pinned-state-") as verifier_root_name:
+        verifier_root = Path(verifier_root_name)
+        verifier_state = verifier_root / "state"
+        verifier_state.mkdir()
+        (verifier_state / "manifest.json").write_bytes(manifest_bytes)
+        (verifier_state / "structure.sqlite3").write_bytes(database_bytes)
+        try:
+            verified = verify_state(verifier_root)
+        except Exception:
+            raise CaptureError(
+                "trusted E1 state verifier rejected the pinned snapshot"
+            ) from None
+
     if not isinstance(verified, Mapping):
         raise CaptureError("E1 verifier did not return a manifest mapping")
     try:
@@ -751,7 +809,6 @@ def build_e1_index_snapshot_request(
         created_at=created_at,
     )
     return request, payload
-
 
 def _validate_sqlite_snapshot(payload: bytes, required_tables: set[str]) -> None:
     if not payload.startswith(b"SQLite format 3\x00"):
