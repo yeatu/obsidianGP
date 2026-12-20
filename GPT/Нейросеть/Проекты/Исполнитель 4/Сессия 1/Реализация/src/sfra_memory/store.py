@@ -3030,7 +3030,27 @@ class MemoryStore:
             index_tree_get_budget = None
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            if index_api_get_budget is not None:
+                budgeted_branch_head = getattr(
+                    self.port,
+                    "branch_head_with_budget",
+                    None,
+                )
+                if not callable(budgeted_branch_head):
+                    raise MemoryStoreError(
+                        "budgeted candidate index reads require branch_head_with_budget()"
+                    )
+                try:
+                    head = budgeted_branch_head(
+                        MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate memory branch head could not be read within the shared GET budget"
+                    ) from None
+            else:
+                head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(
                 head,
                 schema_name,
