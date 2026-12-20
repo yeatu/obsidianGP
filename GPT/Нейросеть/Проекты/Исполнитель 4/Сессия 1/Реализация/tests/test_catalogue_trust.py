@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import subprocess
 from types import MappingProxyType, SimpleNamespace
 
 from sfra_memory.catalogue_trust import CataloguePathCopyProof
@@ -23,6 +24,10 @@ from sfra_memory.catalogue_index import (
     catalogue_index_node_path,
 )
 from sfra_memory.catalogue_trust import (
+    ATTESTATION_VERIFY_TIMEOUT_SECONDS,
+    MAX_ATTESTATION_BYTES,
+    MAX_VERIFICATION_OUTPUT_BYTES,
+    MAX_VERIFICATION_RESULTS,
     CATALOGUE_FAMILIES,
     PREDICATE_TYPE,
     CatalogueTrustError,
@@ -37,6 +42,61 @@ from sfra_memory.catalogue_trust import (
     verify_catalogue_root_attestation,
     verify_successor_attestation,
 )
+
+
+class _TrackedVerifierStream:
+    def __init__(self, value: bytes) -> None:
+        self.value = value
+        self.offset = 0
+        self.requested_sizes: list[int] = []
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self.requested_sizes.append(size)
+        if size < 0:
+            size = len(self.value) - self.offset
+        result = self.value[self.offset:self.offset + size]
+        self.offset += len(result)
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeVerifierProcess:
+    def __init__(
+        self,
+        stdout: bytes,
+        *,
+        returncode: int = 0,
+        timeout_once: bool = False,
+    ) -> None:
+        self.stdout = _TrackedVerifierStream(stdout)
+        self.returncode = returncode
+        self.timeout_once = timeout_once
+        self.wait_timeouts: list[int | None] = []
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        self.wait_timeouts.append(timeout)
+        if timeout is not None and self.timeout_once:
+            self.timeout_once = False
+            raise subprocess.TimeoutExpired("gh attestation verify", timeout)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, object]]] | None = None):
+    def factory(command, **kwargs):
+        if calls is not None:
+            calls.append((command, kwargs))
+        assert kwargs.get("stdout") is subprocess.PIPE
+        assert kwargs.get("stderr") is subprocess.DEVNULL
+        assert kwargs.get("bufsize") == 0
+        return process
+    return factory
 
 
 def digest_number(value: int) -> str:
@@ -558,18 +618,18 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
         }
     }]
     calls = []
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
 
-    def runner(command, *, capture_output, text, check):
-        calls.append(command)
-        assert capture_output is True and text is True and check is False
-        return SimpleNamespace(returncode=0, stdout=json.dumps(output))
-
-    verified = GhAttestationVerifier(runner=runner).verify(
+    verified = GhAttestationVerifier(
+        _popen_factory=_fake_verifier_factory(process, calls)
+    ).verify(
         bundle,
         subject_bytes=subject.current_bytes,
         policy=policy,
     )
-    command = calls[0]
+    command, kwargs = calls[0]
+    assert process.wait_timeouts == [ATTESTATION_VERIFY_TIMEOUT_SECONDS]
+    assert process.stdout.closed is True
     assert command[0:3] == ["gh", "attestation", "verify"]
     assert command[command.index("--repo") + 1] == policy.repository
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
@@ -605,11 +665,12 @@ def test_gh_attestation_verifier_rejects_same_name_repository_with_different_sta
         }
     }]
 
-    def runner(_command, *, capture_output, text, check):
-        return SimpleNamespace(returncode=0, stdout=json.dumps(output))
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
 
     with pytest.raises(CatalogueTrustError, match="unambiguous exact subject"):
-        GhAttestationVerifier(runner=runner).verify(
+        GhAttestationVerifier(
+            _popen_factory=_fake_verifier_factory(process)
+        ).verify(
             b'{"synthetic":"bundle"}',
             subject_bytes=subject.current_bytes,
             policy=policy,
@@ -621,15 +682,116 @@ def test_gh_attestation_verifier_fails_closed_when_github_cli_rejects_bundle():
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
 
-    def runner(_command, **_kwargs):
-        return SimpleNamespace(returncode=1, stdout="")
+    process = _FakeVerifierProcess(b"", returncode=1)
 
     with pytest.raises(CatalogueTrustError, match="signature or signer"):
-        GhAttestationVerifier(runner=runner).verify(
+        GhAttestationVerifier(
+            _popen_factory=_fake_verifier_factory(process)
+        ).verify(
             b"bad bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
+
+
+
+def test_gh_attestation_verifier_streams_only_limit_plus_one_stdout_bytes():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    process = _FakeVerifierProcess(b" " * (MAX_VERIFICATION_OUTPUT_BYTES + 4096))
+
+    with pytest.raises(CatalogueTrustError, match="streaming byte limit"):
+        GhAttestationVerifier(
+            _popen_factory=_fake_verifier_factory(process)
+        ).verify(
+            b'{"synthetic":"bundle"}',
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+    assert process.killed is True
+    assert process.stdout.offset == MAX_VERIFICATION_OUTPUT_BYTES + 1
+    assert process.stdout.closed is True
+
+
+def test_gh_attestation_verifier_rejects_oversized_subject_before_process_start():
+    subject = make_subject("a" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    process_calls = []
+
+    def popen_factory(*_args, **_kwargs):
+        process_calls.append(True)
+        raise AssertionError("oversized subject must be rejected before Popen")
+
+    with pytest.raises(CatalogueTrustError, match="subject is empty or exceeds"):
+        GhAttestationVerifier(_popen_factory=popen_factory).verify(
+            b"synthetic bundle",
+            subject_bytes=b" " * (MAX_ATTESTATION_BYTES + 1),
+            policy=policy,
+        )
+
+    assert process_calls == []
+
+
+def test_gh_attestation_verifier_timeout_kills_process_and_fails_closed():
+    subject = make_subject("b" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    process = _FakeVerifierProcess(b"", timeout_once=True)
+
+    with pytest.raises(CatalogueTrustError, match="timed out"):
+        GhAttestationVerifier(
+            _popen_factory=_fake_verifier_factory(process)
+        ).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+    assert process.killed is True
+    assert process.wait_timeouts == [ATTESTATION_VERIFY_TIMEOUT_SECONDS, None]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b'[{"verificationResult":{}, "verificationResult":{}}]',
+        b'[{"verificationResult":{"value":NaN}}]',
+    ],
+)
+def test_gh_attestation_verifier_rejects_duplicate_keys_and_nonstandard_json(stdout):
+    subject = make_subject("c" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    process = _FakeVerifierProcess(stdout)
+
+    with pytest.raises(CatalogueTrustError, match="malformed or contains duplicate keys"):
+        GhAttestationVerifier(
+            _popen_factory=_fake_verifier_factory(process)
+        ).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_gh_attestation_verifier_bounds_number_of_results():
+    subject = make_subject("d" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    process = _FakeVerifierProcess(json.dumps([{}] * (MAX_VERIFICATION_RESULTS + 1)).encode())
+
+    with pytest.raises(CatalogueTrustError, match="oversized result list"):
+        GhAttestationVerifier(
+            _popen_factory=_fake_verifier_factory(process)
+        ).verify(
+            b"synthetic bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
 
 
 def test_public_root_verifier_rejects_mutable_backing_for_subject_roots():
