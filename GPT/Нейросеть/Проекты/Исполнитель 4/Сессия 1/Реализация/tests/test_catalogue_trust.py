@@ -400,6 +400,7 @@ def make_bootstrap(
     profile, report, historical = make_audit_evidence(subject)
     predicate = build_bootstrap_predicate(
         subject,
+        expected_repository="yeatu/obsidianGP",
         audit_profile=profile,
         audit_report=report,
         historical_index_result=historical,
@@ -432,12 +433,31 @@ def test_exact_catalogue_subject_binds_commit_descriptor_and_all_family_roots():
         ExactCatalogueSubject.capture("1" * 40, canonical_json_bytes(value))
 
 
+def test_bootstrap_predicate_rejects_audit_from_another_repository() -> None:
+    subject = make_subject("2" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    wrong_repository_report = dict(report)
+    wrong_snapshot = dict(report["snapshot"])
+    wrong_snapshot["repository"] = "another-owner/obsidianGP"
+    wrong_repository_report["snapshot"] = wrong_snapshot
+
+    with pytest.raises(CatalogueTrustError, match="not bound to the exact catalogue subject"):
+        build_bootstrap_predicate(
+            subject,
+            expected_repository="yeatu/obsidianGP",
+            audit_profile=profile,
+            audit_report=wrong_repository_report,
+            historical_index_result=historical,
+        )
+
+
 def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_root():
     subject = make_subject("2" * 40)
     profile, report, historical = make_audit_evidence(subject)
 
     predicate = build_bootstrap_predicate(
         subject,
+        expected_repository="yeatu/obsidianGP",
         audit_profile=profile,
         audit_report=report,
         historical_index_result=historical,
@@ -470,6 +490,7 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
     with pytest.raises(CatalogueTrustError, match="did not complete"):
         build_bootstrap_predicate(
             subject,
+            expected_repository="yeatu/obsidianGP",
             audit_profile=profile,
             audit_report=partial,
             historical_index_result=historical,
@@ -493,6 +514,7 @@ def test_bootstrap_predicate_refuses_orphan_or_wrong_commit_historical_audit(ove
     with pytest.raises(CatalogueTrustError):
         build_bootstrap_predicate(
             subject,
+            expected_repository="yeatu/obsidianGP",
             audit_profile=profile,
             audit_report=report,
             historical_index_result=changed,
@@ -510,6 +532,7 @@ def test_bootstrap_predicate_rejects_duck_typed_historical_audit_results() -> No
     with pytest.raises(CatalogueTrustError, match="exact Auditor result type"):
         build_bootstrap_predicate(
             subject,
+            expected_repository="yeatu/obsidianGP",
             audit_profile=profile,
             audit_report=report,
             historical_index_result=fake_result,
@@ -544,6 +567,7 @@ def test_bootstrap_predicate_rejects_inconsistent_historical_audit_counters(
     with pytest.raises(CatalogueTrustError):
         build_bootstrap_predicate(
             subject,
+            expected_repository="yeatu/obsidianGP",
             audit_profile=profile,
             audit_report=report,
             historical_index_result=changed,
@@ -561,6 +585,7 @@ def test_bootstrap_predicate_rejects_duck_typed_audit_profiles() -> None:
     with pytest.raises(CatalogueTrustError, match="exact AuditProfile type"):
         build_bootstrap_predicate(
             subject,
+            expected_repository="yeatu/obsidianGP",
             audit_profile=fake_profile,
             audit_report=report,
             historical_index_result=historical,
