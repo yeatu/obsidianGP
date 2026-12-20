@@ -1317,6 +1317,42 @@ def test_catalogue_audit_profile_binds_all_historical_auditor_default_limits():
     }
 
 
+
+def test_catalogue_audit_profile_is_deeply_immutable_and_digest_stable() -> None:
+    from types import MappingProxyType
+
+    from sfra_memory.catalogue_audit_attestation import (
+        CATALOGUE_AUDIT_PROFILE,
+        CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES,
+        CATALOGUE_AUDIT_PROFILE_SHA256,
+        load_catalogue_audit_profile,
+    )
+
+    assert isinstance(CATALOGUE_AUDIT_PROFILE, MappingProxyType)
+    assert isinstance(CATALOGUE_AUDIT_PROFILE["resource_limits"], MappingProxyType)
+    assert isinstance(CATALOGUE_AUDIT_PROFILE["required_checks"], tuple)
+    with pytest.raises(TypeError):
+        CATALOGUE_AUDIT_PROFILE["auditor_contract"] = "changed"
+    with pytest.raises(TypeError):
+        CATALOGUE_AUDIT_PROFILE["resource_limits"]["api_gets"] = 1
+    with pytest.raises(AttributeError):
+        CATALOGUE_AUDIT_PROFILE["required_checks"].append("caller-added-check")
+
+    local_copy = load_catalogue_audit_profile()
+    local_copy["resource_limits"]["api_gets"] = 1
+    local_copy["required_checks"].clear()
+    fresh_copy = load_catalogue_audit_profile()
+
+    assert fresh_copy["resource_limits"]["api_gets"] == 800
+    assert len(fresh_copy["required_checks"]) == 11
+    assert canonical_json_bytes(fresh_copy) == CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES
+    assert content_digest(CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES) == (
+        CATALOGUE_AUDIT_PROFILE_SHA256
+    )
+    with pytest.raises(TypeError):
+        CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES[0] = 0  # type: ignore[index]
+
+
 def test_catalogue_audit_subject_rejects_malformed_repository_and_commit_identity(
     repository,
     commit_sha: str,
