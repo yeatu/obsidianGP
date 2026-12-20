@@ -32,6 +32,7 @@ from sfra_memory.event_ledger import (
     audit_event_ledger_stream,
     build_event_ledger_indexes,
     event_ledger_node_path,
+    event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
 )
