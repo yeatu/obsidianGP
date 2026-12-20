@@ -1222,3 +1222,94 @@ def test_capture_inbox_write_uses_pinned_child_descriptor_during_symlink_swap(
             swapped_path.unlink()
         if parked.exists() and not swapped_path.exists():
             parked.rename(swapped_path)
+
+
+def test_artifact_batch_detaches_earlier_nested_dict_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    first_payload = b'{"batch":"first"}'
+    second_payload = b'{"batch":"second"}'
+    first = build_computation_artifact_request(
+        request_id="batch-mapping-cross-mutation-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=first_payload,
+        media_type="application/json",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id="batch-mapping-cross-mutation-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=second_payload,
+        media_type="application/json",
+    )
+    first["record"]["producer"]["version"] = "before"
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("request snapshot must not trust caller Mapping.__len__")
+
+        def __getitem__(self, key):
+            first["record"]["producer"]["version"] = "after"
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, first_payload),
+        (MutatingRequest(), second_payload),
+    ])
+
+    assert first["record"]["producer"]["version"] == "after"
+    assert snapshot[0][0]["record"]["producer"]["version"] == "before"
+    assert snapshot[0][0] is not first
+
+
+def test_artifact_batch_detaches_earlier_nested_list_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    first_payload = b'{"batch":"first-list"}'
+    second_payload = b'{"batch":"second-list"}'
+    first = build_computation_artifact_request(
+        request_id="batch-list-cross-mutation-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=first_payload,
+        media_type="application/json",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id="batch-list-cross-mutation-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=second_payload,
+        media_type="application/json",
+    )
+    first["record"]["facet_assignments"] = ["sha256:" + "a" * 64]
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("request snapshot must not trust caller Mapping.__len__")
+
+        def __getitem__(self, key):
+            first["record"]["facet_assignments"][0] = "sha256:" + "b" * 64
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, first_payload),
+        (MutatingRequest(), second_payload),
+    ])
+
+    assert first["record"]["facet_assignments"] == ["sha256:" + "b" * 64]
+    assert snapshot[0][0]["record"]["facet_assignments"] == [
+        "sha256:" + "a" * 64
+    ]
+    assert snapshot[0][0] is not first
+
