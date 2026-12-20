@@ -145,6 +145,7 @@ def _read_exact(
             for marker in ("network_backed", "is_network_backed")
         )
         or callable(budgeted_reader)
+        or callable(getattr(store.port, "branch_head_with_budget", None))
     )
     if network_backed:
         raise MemoryStoreError(
