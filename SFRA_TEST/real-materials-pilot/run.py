@@ -18,6 +18,24 @@ class PilotFailure(RuntimeError):
     pass
 
 
+def format_failure_report(exc: Exception) -> str:
+    """Emit a fixed diagnostic code without serializing exception or cause details."""
+    if isinstance(exc, PilotFailure):
+        error_code = "PILOT_VALIDATION_FAILED"
+    elif isinstance(exc, sqlite3.Error):
+        error_code = "DATABASE_ERROR"
+    elif isinstance(exc, OSError):
+        error_code = "FILESYSTEM_ERROR"
+    elif isinstance(exc, (AttributeError, KeyError, TypeError, ValueError)):
+        error_code = "INVALID_RUNTIME_INPUT"
+    else:
+        error_code = "UNEXPECTED_RUNTIME_ERROR"
+    return json.dumps(
+        {"status": "failed", "error_code": error_code},
+        ensure_ascii=False,
+    )
+
+
 _HASH_READ_CHUNK_BYTES = 1024 * 1024
 
 
@@ -1158,20 +1176,8 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except PilotFailure as exc:
-        print(json.dumps({"status": "failed", "reason": str(exc)}, ensure_ascii=False))
+        print(format_failure_report(exc))
         raise SystemExit(1)
     except Exception as exc:
-        payload = {"status": "failed", "error_type": type(exc).__name__}
-        if type(exc).__name__ in {"AttributeError", "KeyError", "TypeError", "ValueError"}:
-            payload["message"] = str(exc)
-        if type(exc).__name__ == "EphemeralSnapshotError":
-            payload["reason"] = str(exc)
-            cause = exc.__cause__
-            if cause is not None:
-                payload["cause_type"] = type(cause).__name__
-                if type(cause).__name__ == "IntegrityError":
-                    payload["constraint"] = str(cause)
-                elif type(cause).__name__ in {"ValueError", "AttributeError", "KeyError", "TypeError", "StateError"}:
-                    payload["cause_message"] = str(cause)
-        print(json.dumps(payload, ensure_ascii=False))
+        print(format_failure_report(exc))
         raise SystemExit(1)
