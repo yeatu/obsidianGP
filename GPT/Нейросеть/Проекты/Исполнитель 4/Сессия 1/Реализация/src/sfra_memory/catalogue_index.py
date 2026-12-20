@@ -110,6 +110,18 @@ def _validate_tree_group_snapshot_binding(
 
     persisted = tuple(tree for tree in trees if tree._read_port is not None)
     if not persisted:
+        if any(
+            tree._read_commit_sha is not None
+            or getattr(tree, "_read_tree_get_budget", None) is not None
+            or getattr(tree, "_read_api_request_budget", None) is not None
+            or tree._read_node_path_prefix != INDEX_NODE_PATH_PREFIX
+            or tree._read_node_path_sharded is not True
+            or tree._read_path_streaming is not False
+            for tree in trees
+        ):
+            raise CatalogueIndexError(
+                f"{label} has detached persisted snapshot binding metadata"
+            )
         return
     if len(persisted) != len(trees):
         raise CatalogueIndexError(f"{label} mixes persisted and in-memory B+ trees")
