@@ -2901,6 +2901,34 @@ def test_gitdata_commit_snapshots_bytes_subclass_before_truthiness_and_length(mo
     assert stored == expected
     assert type(stored) is bytes
 
+def test_gitdata_commit_rejects_oversized_bytes_subclass_before_copy_or_http(monkeypatch):
+    class OversizedHostileBytes(bytes):
+        def __bytes__(self):
+            raise AssertionError("oversized bytes must be rejected before copying")
+
+        def __bool__(self):
+            raise AssertionError("oversized bytes truthiness must not be evaluated")
+
+        def __len__(self):
+            raise AssertionError("oversized bytes length hook must not be invoked")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    oversized = OversizedHostileBytes(b"x" * (MAX_BLOB_BYTES + 1))
+
+    with pytest.raises(
+        ValueError,
+        match="memory blob exceeds the configured size limit",
+    ):
+        port.commit_files(
+            {"memory/v1/objects/oversized-hostile.bin": oversized},
+            expected_head=fake.branch_head,
+            message="reject oversized bytes subclass before copying",
+        )
+
+    assert fake.calls == []
+
+
 def test_gitdata_commit_rejects_unsafe_paths_before_any_github_request(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
