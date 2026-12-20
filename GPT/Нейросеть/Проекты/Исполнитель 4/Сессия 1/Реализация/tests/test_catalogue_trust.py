@@ -32,20 +32,7 @@ from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
-    facet_assignment_lineage_root_path,
-)
-from sfra_memory.event_ledger import (
-    EVENT_LEDGER_HEAD_PATH,
-    build_event_ledger_indexes,
-    event_id_key,
-    event_ledger_node_path,
-    event_ledger_root_path,
-    event_record_path,
-)
-from sfra_memory.facet_assignment_lineage import (
-    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-    FacetAssignmentLineageIndex,
-    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
 from sfra_memory.github_gitdata import (
@@ -647,6 +634,24 @@ def store_catalogue_subject(
         "schema_version": 2,
         "sequence": generation,
     })
+
+    # Every audited exact-commit fixture carries a pinned Lineage sidecar,
+    # including the valid empty state required by orphan-reference auditing.
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=2,
+        fanout=3,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    for node_digest, node_bytes in lineage.created_nodes.items():
+        files[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    files[facet_assignment_lineage_root_path(lineage_root_sha)] = lineage_root_bytes
+    event_head = json.loads(files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=generation,
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=lineage_root_bytes,
+    )
 
 
 
@@ -1969,7 +1974,7 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
             verifier=verifier,
         )
 
-def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_event():
+def test_successor_rejects_lineage_root_change_without_a_facet_assignment_event():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
     parent_sha = "a" * 40
@@ -2013,14 +2018,20 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         event_record_bytes=child_event_bytes,
     )
 
+    # Change exact lineage-root bytes without adding a facet-assignment event.
+    # The child has a valid sidecar, but an ordinary event cannot change roots.
     lineage = FacetAssignmentLineageIndex.create_empty(
-        leaf_capacity=2,
-        fanout=3,
+        leaf_capacity=3,
+        fanout=4,
     )
     lineage_root_bytes = lineage.root_descriptor()
     lineage_root_sha = content_digest(lineage_root_bytes)
+    for node_digest, node_bytes in lineage.created_nodes.items():
+        port.snapshots[child_sha][facet_assignment_lineage_node_path(node_digest)] = (
+            node_bytes
+        )
     child_event_head_raw = json.loads(
-        port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH]
+        port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH].decode("utf-8")
     )
     port.snapshots[child_sha][facet_assignment_lineage_root_path(lineage_root_sha)] = (
         lineage_root_bytes
@@ -2036,7 +2047,7 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
 
     with pytest.raises(
         CatalogueTrustError,
-        match="sidecar presence without an assignment event",
+        match="changed facet-assignment lineage roots without an assignment event",
     ):
         build_successor_predicate(
             parent_bundle,
