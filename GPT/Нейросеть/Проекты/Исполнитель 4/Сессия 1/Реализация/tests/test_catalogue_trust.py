@@ -1890,6 +1890,60 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         policy=parent_policy,
         verifier=verifier,
     )
+
+    class UnexpectedVerifier:
+        def verify(self, *_args, **_kwargs):
+            raise AssertionError("sealed parent attestation must be reused without re-verification")
+
+    reused_parent_predicate = build_successor_predicate(
+        None,
+        parent_subject,
+        child_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_audit,
+        policy=parent_policy,
+        verifier=UnexpectedVerifier(),
+        verified_parent_attestation=parent_attestation,
+    )
+    assert reused_parent_predicate == successor_predicate
+
+    unsealed_parent = trust_module.VerifiedCatalogueRootAttestation(
+        subject=parent_attestation.subject,
+        predicate=parent_attestation.predicate,
+        bundle_sha256=parent_attestation.bundle_sha256,
+        bootstrap_bundle_sha256=parent_attestation.bootstrap_bundle_sha256,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="preverified parent attestation is not a sealed exact-subject result",
+    ):
+        build_successor_predicate(
+            None,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_audit,
+            policy=parent_policy,
+            verifier=UnexpectedVerifier(),
+            verified_parent_attestation=unsealed_parent,
+        )
+
     successor_bundle = verifier.sign(
         child_subject.current_bytes,
         parent_policy,
