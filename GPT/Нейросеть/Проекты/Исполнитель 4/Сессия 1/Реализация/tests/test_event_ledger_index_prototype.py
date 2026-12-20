@@ -7527,3 +7527,25 @@ def test_event_ledger_constructor_rejects_split_read_ports() -> None:
             commit_sha="a" * 40,
             root_sha=parent.root_sha,
         )
+
+
+def test_event_ledger_public_read_rejects_noncanonical_shared_path_mode() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_path_streaming = False
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="persisted path configuration is not canonical",
+    ):
+        pair.page(0, 1)
+
+    assert port.calls == []
