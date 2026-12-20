@@ -7428,6 +7428,13 @@ def test_event_ledger_prepare_revalidates_mutated_tree_snapshot_before_port_read
         EventLedgerIndexError,
         match="one exact shared memory snapshot",
     ):
+        pair.page(0, 1)
+    assert port.calls == []
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
         prepare_event_ledger_commit(
             pair,
             expected_head_sha="a" * 40,
