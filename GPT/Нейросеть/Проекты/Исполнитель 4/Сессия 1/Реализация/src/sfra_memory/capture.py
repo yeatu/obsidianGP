@@ -44,6 +44,14 @@ _MAX_CAPTURE_REFERENCE_ITEMS = 4096
 MAX_CAPTURE_BATCH_PAYLOAD_BYTES = 64 * 1024 * 1024
 _MAX_NODE_ID_CHARS = 2048
 _MAX_REFERENCE_ROLE_CHARS = 128
+
+# Cache capability discovery before callers/tests can monkeypatch os.open or
+# os.stat to exercise descriptor-relative replacement races. The actual calls
+# remain dynamically resolved so such instrumentation still observes the I/O.
+_DIR_FD_REQUIRED_CALLS_SUPPORTED = all(
+    function in getattr(os, "supports_dir_fd", set())
+    for function in (os.open, os.stat, os.mkdir, os.unlink)
+)
 _WRITE_REQUEST_FIELDS = {
     "format", "schema_version", "request_id", "record_kind", "actor_type",
     "actor_id", "created_at", "target_type", "record", "payload_ref", "taxonomy_action",
@@ -578,10 +586,8 @@ def _write_new_file(path: Path, content: bytes) -> None:
 
 
 def _pinned_directory_flags() -> int:
-    required = (os.open, os.stat, os.mkdir, os.unlink)
-    supported = getattr(os, "supports_dir_fd", set())
     if (
-        any(function not in supported for function in required)
+        not _DIR_FD_REQUIRED_CALLS_SUPPORTED
         or not hasattr(os, "O_NOFOLLOW")
         or not hasattr(os, "O_DIRECTORY")
     ):
