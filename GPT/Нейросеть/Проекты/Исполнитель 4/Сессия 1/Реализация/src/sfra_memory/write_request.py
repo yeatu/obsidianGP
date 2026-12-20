@@ -106,9 +106,12 @@ def _relative_inbox_parts(path: Path, root: Path) -> tuple[str, ...]:
         raise MemoryWriteRequestError("inbox input is outside the configured root") from None
     parts = relative.parts
     if (
-        len(parts) != 2
-        or parts[0] not in {"requests", "payloads"}
+        len(parts) not in {1, 2}
         or any(part in {"", ".", ".."} for part in parts)
+        or (
+            len(parts) == 2
+            and parts[0] not in {"requests", "payloads"}
+        )
     ):
         raise MemoryWriteRequestError("inbox input path is outside the v1 file layout")
     return parts
@@ -456,6 +459,13 @@ def _process_write_request_pinned(
     root = inbox_root
     file_path = Path(request_file)
     relative_parts = _relative_inbox_parts(file_path, root)
+    relative_request = Path(*relative_parts)
+    if (
+        len(relative_parts) != 2
+        or relative_parts[0] != "requests"
+        or relative_request.suffix != ".json"
+    ):
+        raise MemoryWriteRequestError("request file must be requests/<request-id>.json")
     raw = _read_regular_file(
         file_path,
         root,
@@ -470,14 +480,6 @@ def _process_write_request_pinned(
         ).validate(request)
     except (ValidationError, RecursionError):
         raise MemoryWriteRequestError("write request does not match the v1 contract") from None
-
-    relative_request = Path(*relative_parts)
-    if (
-        len(relative_parts) != 2
-        or relative_parts[0] != "requests"
-        or relative_request.suffix != ".json"
-    ):
-        raise MemoryWriteRequestError("request file must be requests/<request-id>.json")
 
     request_id = request["request_id"]
     if relative_request.stem != request_id or not _REQUEST_ID_RE.fullmatch(request_id):
