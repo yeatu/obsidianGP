@@ -137,8 +137,8 @@ class FakeGitHubApi:
                     "id": commit.get("author_id", 41898282),
                 },
                 "committer": {
-                    "login": commit.get("committer_login", "github-actions[bot]"),
-                    "id": commit.get("committer_id", 41898282),
+                    "login": commit.get("committer_login", "web-flow"),
+                    "id": commit.get("committer_id", 19864447),
                 },
                 "commit": {
                     "author": {
@@ -149,11 +149,8 @@ class FakeGitHubApi:
                         ),
                     },
                     "committer": {
-                        "name": commit.get("committer_name", "github-actions[bot]"),
-                        "email": commit.get(
-                            "committer_email",
-                            "41898282+github-actions[bot]@users.noreply.github.com",
-                        ),
+                        "name": commit.get("committer_name", "GitHub"),
+                        "email": commit.get("committer_email", "noreply@github.com"),
                     },
                     "verification": {
                         "verified": verified,
@@ -299,6 +296,9 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
 
 
 def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(monkeypatch):
+    # Existing sfra-memory commits are authored by github-actions[bot] and
+    # GitHub's web-flow committer. Keep this exact verified identity pair;
+    # neither identity is supplied manually in the Git Data API create request.
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     budget = GitHubGetRequestBudget(limit=1)
@@ -326,10 +326,8 @@ def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(mon
         {"committer_login": "yeatu"},
         {"committer_id": 80479754},
         {"committer_email": "owner@example.com"},
-        {"committer_login": "web-flow"},
-        {"committer_id": 19864447},
-        {"committer_email": "noreply@github.com"},
-        {"committer_name": "GitHub"},
+        {"committer_name": "Other Committer"},
+        {"committer_email": "other@example.com"},
         {"parent": None},
         {"parent": "not-a-full-sha"},
         {"reported_sha": "2" * 40},
