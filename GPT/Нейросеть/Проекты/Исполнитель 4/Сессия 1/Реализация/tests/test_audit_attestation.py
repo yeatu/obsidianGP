@@ -152,6 +152,7 @@ def test_verified_attestation_pins_subject_predicate_and_signer_policy() -> None
         SIGNER_WORKFLOW,
         "--signer-digest",
         SIGNER_DIGEST,
+        "--deny-self-hosted-runners",
         "--predicate-type",
         AUDIT_ATTESTATION_PREDICATE_TYPE,
         "--format",
