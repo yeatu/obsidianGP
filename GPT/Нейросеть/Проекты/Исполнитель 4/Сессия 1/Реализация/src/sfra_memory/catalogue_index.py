@@ -144,6 +144,7 @@ def _validate_tree_group_snapshot_binding(
         )
         or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
         or path_streaming
+        or path_streaming
     )
     if (tree_get_budget is None) != (request_budget is None):
         raise CatalogueIndexError(
@@ -152,6 +153,10 @@ def _validate_tree_group_snapshot_binding(
     if network_backed and tree_get_budget is None:
         raise CatalogueIndexError(
             f"{label} network-backed reads require a linked API/Tree GET budget pair"
+        )
+    if tree_get_budget is not None and not path_streaming:
+        raise CatalogueIndexError(
+            f"{label} linked Tree/API GET budgets require streaming persisted reads"
         )
     if tree_get_budget is not None and (
         type(request_budget) is not GitHubGetRequestBudget
@@ -817,6 +822,10 @@ class PersistentBPlusTree:
             or callable(budgeted_reader)
             or read_path_streaming
         )
+        if tree_get_budget is not None and not read_path_streaming:
+            raise CatalogueIndexError(
+                "linked Tree/API GET budgets require streaming persisted reads"
+            )
         if tree_get_budget is None and request_budget is None:
             if network_backed:
                 raise CatalogueIndexError(
