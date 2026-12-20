@@ -1039,3 +1039,39 @@ def test_write_request_rejects_payload_directory_change_after_request_read(
 
     assert mutated is True
     assert store.calls == []
+
+
+
+def test_pinned_directory_open_support_survives_os_open_instrumentation(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import stat
+    import sfra_memory.write_request as write_request_module
+
+    if not write_request_module._SUPPORTS_OPEN_DIR_FD:
+        pytest.skip("platform does not expose descriptor-relative os.open")
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    original_open = os.open
+    observed: list[tuple[str, int | None]] = []
+
+    def instrumented_open(file, flags, mode=0o777, *, dir_fd=None):
+        observed.append((file, dir_fd))
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    # os is a shared module object. Replacing write_request_module.os.open also
+    # changes os.open globally, as the race-injection tests intentionally do.
+    # It must not erase the platform's already-established dir_fd capability.
+    monkeypatch.setattr(write_request_module.os, "open", instrumented_open)
+    descriptor = write_request_module._open_pinned_directory(root)
+    try:
+        assert stat.S_ISDIR(os.fstat(descriptor).st_mode)
+    finally:
+        os.close(descriptor)
+
+    assert observed
+    assert any(directory_fd is not None for _name, directory_fd in observed)
+
