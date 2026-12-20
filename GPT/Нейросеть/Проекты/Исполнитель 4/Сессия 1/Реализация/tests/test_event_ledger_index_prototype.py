@@ -7209,3 +7209,116 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     assert read_summary["all_exact_commit"] is True
     assert read_summary["first_event"] is True
     assert read_summary["last_event"] is True
+
+
+def test_event_ledger_normalizes_hostile_commit_sha_before_port_reads() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(rows, leaf_capacity=2, fanout=3)
+    port = LedgerPort(persist_all_nodes(source_pair))
+    expected_commit = "a" * 40
+
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        HostileCommitSHA(expected_commit),
+        descriptor,
+    )
+
+    assert type(loaded.commit_sha) is str
+    assert loaded.commit_sha == expected_commit
+    assert loaded.page(0, 1) == [(1, rows[0][1])]
+    assert port.calls
+    assert all(type(commit_sha) is str for commit_sha, _path in port.calls)
+    assert {commit_sha for commit_sha, _path in port.calls} == {expected_commit}
+
+
+def test_event_ledger_constructor_detaches_optional_commit_sha_subclass() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+    pair, _descriptor = build_event_ledger_indexes([])
+    detached = EventLedgerIndexPair(
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+        commit_sha=HostileCommitSHA("b" * 40),
+    )
+
+    assert type(detached.commit_sha) is str
+    assert detached.commit_sha == "b" * 40
+
+
+def test_event_ledger_rejects_hostile_expected_commit_before_sidecar_port_read() -> None:
+    class OversizedCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+    pair, _descriptor = build_event_ledger_indexes([])
+    port = LedgerPort({})
+    pair.ordered._read_port = port
+    pair.ordered._read_commit_sha = "c" * 40
+    pair.commit_sha = "c" * 40
+
+    with pytest.raises(EventLedgerIndexError, match="expected event-ledger commit SHA is invalid"):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha=OversizedCommitSHA("c" * 4_000_000),
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_empty_bootstrap_rejects_hostile_commit_before_port_callback() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+    callbacks = []
+
+    class Port:
+        @property
+        def read_file(self):
+            callbacks.append("read_file")
+            raise AssertionError("invalid commit must be rejected before adapter access")
+
+    with pytest.raises(EventLedgerIndexError, match="event-ledger bootstrap commit SHA is invalid"):
+        event_ledger_module.empty_event_ledger_pair_for_commit(
+            Port(),
+            HostileCommitSHA("not-a-commit"),
+        )
+
+    assert callbacks == []
