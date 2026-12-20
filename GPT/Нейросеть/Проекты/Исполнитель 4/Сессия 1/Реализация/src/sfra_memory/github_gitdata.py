@@ -120,77 +120,137 @@ class BranchConflict(GitDataError):
     """The memory branch changed since the writer read its head."""
 
 
-@dataclass(slots=True)
 class GitHubGetRequestBudget:
-    """Shared ceiling over all outbound GitHub REST GET attempts."""
+    """Shared GET ceiling with immutable configuration and a private monotonic counter.
 
-    limit: int
-    used: int = 0
-    purpose: str = "GitHub REST API"
-    parent: "GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+    The request ceiling, purpose and parent chain are fixed at construction.
+    Callers can observe the usage counter but only consume() can advance it.
+    """
 
-    def __post_init__(self) -> None:
-        if type(self.limit) is not int or self.limit < 1:
+    __slots__ = ("_limit", "_used", "_purpose", "_parent")
+
+    def __init__(
+        self,
+        limit: int,
+        used: int = 0,
+        purpose: str = "GitHub REST API",
+        parent: "GitHubGetRequestBudget | None" = None,
+    ) -> None:
+        if type(limit) is not int or limit < 1:
             raise ValueError("GitHub GET request budget limit must be a positive integer")
-        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+        if type(used) is not int or not 0 <= used <= limit:
             raise ValueError("GitHub GET request budget usage is invalid")
         try:
-            self.purpose = _builtin_text(
-                self.purpose,
+            normalized_purpose = _builtin_text(
+                purpose,
                 "GitHub GET request budget purpose",
                 maximum_length=256,
             )
         except ValueError:
             raise ValueError("GitHub GET request budget purpose must be non-empty") from None
-        if not self.purpose.strip():
+        if not normalized_purpose.strip():
             raise ValueError("GitHub GET request budget purpose must be non-empty")
-        if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
+        if parent is not None and type(parent) is not GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be another API budget")
+        object.__setattr__(self, "_limit", limit)
+        object.__setattr__(self, "_used", used)
+        object.__setattr__(self, "_purpose", normalized_purpose)
+        object.__setattr__(self, "_parent", parent)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("GitHub GET request budget configuration and usage are read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("GitHub GET request budget configuration and usage are read-only")
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def purpose(self) -> str:
+        return self._purpose
+
+    @property
+    def parent(self) -> "GitHubGetRequestBudget | None":
+        return self._parent
 
     def consume(self) -> None:
-        if self.used >= self.limit:
+        if self._used >= self._limit:
             raise GitDataError(
-                f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
+                f"{self._purpose} exceeded its {self._limit}-request GitHub GET budget"
             )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        if self._parent is not None:
+            self._parent.consume()
+        object.__setattr__(self, "_used", self._used + 1)
 
 
-@dataclass(slots=True)
 class GitTreeRequestBudget:
-    """Shared ceiling over actual non-recursive Git tree GET attempts.
+    """Shared Tree GET ceiling with immutable configuration and parent binding.
 
     The counter is consumed in the outbound request retry loop, before each
     network attempt. When nested, each Tree GET also consumes its parent API
-    budget.
+    budget or enclosing Tree scope.
     """
 
-    limit: int
-    used: int = 0
-    purpose: str = "payload inventory"
-    parent: "GitTreeRequestBudget | GitHubGetRequestBudget | None" = field(default=None, repr=False, compare=False)
+    __slots__ = ("_limit", "_used", "_purpose", "_parent")
 
-    def __post_init__(self) -> None:
-        if type(self.limit) is not int or self.limit < 1:
+    def __init__(
+        self,
+        limit: int,
+        used: int = 0,
+        purpose: str = "payload inventory",
+        parent: "GitTreeRequestBudget | GitHubGetRequestBudget | None" = None,
+    ) -> None:
+        if type(limit) is not int or limit < 1:
             raise ValueError("Git tree request budget limit must be a positive integer")
-        if type(self.used) is not int or not 0 <= self.used <= self.limit:
+        if type(used) is not int or not 0 <= used <= limit:
             raise ValueError("Git tree request budget usage is invalid")
         try:
-            self.purpose = _builtin_text(
-                self.purpose,
+            normalized_purpose = _builtin_text(
+                purpose,
                 "Git tree request budget purpose",
                 maximum_length=256,
             )
         except ValueError:
             raise ValueError("Git tree request budget purpose must be non-empty") from None
-        if not self.purpose.strip():
+        if not normalized_purpose.strip():
             raise ValueError("Git tree request budget purpose must be non-empty")
-        if self.parent is not None and type(self.parent) not in (
+        if parent is not None and type(parent) not in (
             GitTreeRequestBudget,
             GitHubGetRequestBudget,
         ):
             raise ValueError("Git tree request budget parent must be another request budget")
+        object.__setattr__(self, "_limit", limit)
+        object.__setattr__(self, "_used", used)
+        object.__setattr__(self, "_purpose", normalized_purpose)
+        object.__setattr__(self, "_parent", parent)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("Git tree request budget configuration and usage are read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("Git tree request budget configuration and usage are read-only")
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def used(self) -> int:
+        return self._used
+
+    @property
+    def purpose(self) -> str:
+        return self._purpose
+
+    @property
+    def parent(self) -> "GitTreeRequestBudget | GitHubGetRequestBudget | None":
+        return self._parent
 
     def child(self, limit: int, *, purpose: str) -> "GitTreeRequestBudget":
         """Create a per-walk ceiling that also consumes this invocation budget."""
@@ -203,14 +263,14 @@ class GitTreeRequestBudget:
     def consume(self) -> None:
         # Check this scope first so an exhausted local ceiling does not consume
         # an invocation-level slot for a request that must not be sent.
-        if self.used >= self.limit:
+        if self._used >= self._limit:
             raise GitDataError(
-                f"{self.purpose} exceeded its "
-                f"{self.limit}-request non-recursive Git tree GET budget"
+                f"{self._purpose} exceeded its "
+                f"{self._limit}-request non-recursive Git tree GET budget"
             )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        if self._parent is not None:
+            self._parent.consume()
+        object.__setattr__(self, "_used", self._used + 1)
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.
