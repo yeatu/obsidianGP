@@ -338,12 +338,17 @@ def test_incremental_writer_validates_at_supported_fanout_boundaries(
     assert membership.validate().count == len(values)
 
 
-def test_catalogue_index_rejects_unsupported_fanout_two() -> None:
-    with pytest.raises(ValueError, match="fanout must be an integer >= 3"):
-        PersistentBPlusTree("ordered", fanout=2)
+def test_catalogue_index_v3_rejects_fanout_two() -> None:
+    with pytest.raises(ValueError, match="v3 height metadata requires fanout >= 3"):
+        PersistentBPlusTree(
+            "ordered",
+            fanout=2,
+            height_metadata_enabled=True,
+        )
 
     _ordered, _membership, root_bytes = build_catalogue_indexes([])
     root = json.loads(root_bytes)
+    assert root["schema_version"] == 3
     root["fanout"] = 2
     malformed = canonical_json_bytes(root)
     with pytest.raises(CatalogueIndexError, match="catalogue index root descriptor is malformed"):
@@ -352,6 +357,62 @@ def test_catalogue_index_rejects_unsupported_fanout_two() -> None:
             "a" * 40,
             malformed,
         )
+
+
+def test_legacy_v2_fanout_two_roots_remain_readable_and_path_copy_writable() -> None:
+    from sfra_memory.catalogue_index import catalogue_index_node_path
+
+    values = [digest_for(number) for number in range(8)]
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=2,
+    )
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        [(digest, digest) for digest in sorted(values)],
+        leaf_capacity=2,
+        fanout=2,
+    )
+    pair = CatalogueIndexPair(ordered, membership)
+    root_bytes = pair.root_descriptor()
+    root = json.loads(root_bytes)
+    assert root["format"] == "sfra.memory.catalogue-index-root.v2"
+    assert root["schema_version"] == 2
+    assert root["fanout"] == 2
+    assert "height" not in root["ordered_root"]
+    assert "height" not in root["membership_root"]
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for tree in (ordered, membership)
+        for digest, raw in tree.nodes.items()
+    }
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, root_bytes)
+    assert reader.page(0, len(values)) == list(enumerate(values))
+    assert reader.contains(values[3]) is True
+
+    persisted = CatalogueIndexPair.from_root_descriptor(port, "a" * 40, root_bytes)
+    new_digest = digest_for(8)
+    assert persisted.append(new_digest) is True
+    updated_root_bytes = persisted.root_descriptor()
+    updated_root = json.loads(updated_root_bytes)
+    assert updated_root["format"] == "sfra.memory.catalogue-index-root.v2"
+    assert updated_root["schema_version"] == 2
+    assert updated_root["fanout"] == 2
+    assert "height" not in updated_root["ordered_root"]
+    assert "height" not in updated_root["membership_root"]
+    assert all(
+        "height" not in json.loads(raw)
+        for raw in persisted.created_nodes.values()
+    )
+    port.files.update(persisted.created_node_paths)
+
+    reopened = PersistentCatalogueIndexReader(port, "b" * 40, updated_root_bytes)
+    assert reopened.page(0, len(values) + 1) == list(enumerate(values + [new_digest]))
+    assert reopened.contains(new_digest) is True
 
 
 def test_path_copy_splits_keep_previous_roots_and_exact_replay_is_idempotent() -> None:
@@ -1614,7 +1675,7 @@ def test_bulk_load_enforces_the_same_maximum_tree_height_as_incremental_insert(
 
 
 @pytest.mark.parametrize("kind", ["ordered", "membership"])
-def test_fanout_two_incremental_and_bulk_writers_reject_unsupported_order(
+def test_fanout_two_is_preserved_for_legacy_v2_but_rejected_for_v3(
     kind: str,
 ) -> None:
     values = sorted(digest_for(number) for number in range(5))
@@ -1624,14 +1685,39 @@ def test_fanout_two_incremental_and_bulk_writers_reject_unsupported_order(
         else [(digest, digest) for digest in values]
     )
 
-    with pytest.raises(ValueError, match="fanout must be an integer >= 3"):
-        PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
-    with pytest.raises(ValueError, match="fanout must be an integer >= 3"):
+    incremental = PersistentBPlusTree(kind, leaf_capacity=2, fanout=2)
+    for key, value in bulk_items:
+        if kind == "ordered":
+            assert incremental.append(value) is True
+        else:
+            assert incremental.insert(key, value) is True
+    assert incremental.validate().count == len(values)
+    assert incremental.root.height is None
+
+    bulk = PersistentBPlusTree.bulk_load(
+        kind,
+        bulk_items,
+        leaf_capacity=2,
+        fanout=2,
+    )
+    assert bulk.validate().count == len(values)
+    assert bulk.root.height is None
+    assert json.loads(bulk.nodes[bulk.root.sha256])["format"] == FORMAT_NODE
+
+    with pytest.raises(ValueError, match="v3 height metadata requires fanout >= 3"):
+        PersistentBPlusTree(
+            kind,
+            leaf_capacity=2,
+            fanout=2,
+            height_metadata_enabled=True,
+        )
+    with pytest.raises(ValueError, match="v3 height metadata requires fanout >= 3"):
         PersistentBPlusTree.bulk_load(
             kind,
             bulk_items,
             leaf_capacity=2,
             fanout=2,
+            height_metadata_enabled=True,
         )
 
 
