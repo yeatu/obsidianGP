@@ -919,25 +919,29 @@ class GitHubGitDataPort:
         """
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-        if not _safe_isinstance(entry, GitBlobEntry):
-            raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
+        if type(entry) is not GitBlobEntry:
+            raise TypeError("entry must be an exact GitBlobEntry returned by iter_file_entries")
+        # Snapshot every descriptor field once before network activity. A
+        # caller cannot mutate or override a field between HMAC validation
+        # and the response's exact blob/size verification.
         commit_sha = _builtin_text(entry.commit_sha, "entry commit SHA", maximum_length=40)
         path = self._validate_memory_path(entry.path)
         blob_sha = _builtin_text(entry.blob_sha, "entry blob SHA", maximum_length=40)
         signature = _builtin_text(entry._signature, "entry signature", maximum_length=64)
+        entry_size = entry.size
         if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("entry commit SHA is invalid")
         if not _SHA_RE.fullmatch(blob_sha):
             raise ValueError("entry blob SHA is invalid")
-        if entry.size is not None and (
-            type(entry.size) is not int or entry.size < 0 or entry.size > MAX_BLOB_BYTES
+        if entry_size is not None and (
+            type(entry_size) is not int or entry_size < 0 or entry_size > MAX_BLOB_BYTES
         ):
             raise ValueError("entry blob size is invalid")
         expected_signature = self._blob_entry_signature(
             commit_sha,
             path,
             blob_sha,
-            entry.size,
+            entry_size,
         )
         if not hmac.compare_digest(
             signature,
@@ -962,11 +966,11 @@ class GitHubGitDataPort:
             raise GitDataError("GitHub returned an invalid blob payload") from None
         if len(content) > MAX_BLOB_BYTES:
             raise GitDataError("memory object exceeds the configured blob size limit")
-        if entry.size is not None and len(content) != entry.size:
+        if entry_size is not None and len(content) != entry_size:
             raise GitDataError("GitHub blob content size differs from its exact-commit tree entry")
         git_blob_header = f"blob {len(content)}\x00".encode("ascii")
         actual_blob_sha = hashlib.sha1(git_blob_header + content).hexdigest()
-        if actual_blob_sha != entry.blob_sha:
+        if actual_blob_sha != blob_sha:
             raise GitDataError("GitHub blob content does not match its immutable Git blob SHA")
         return content
 
