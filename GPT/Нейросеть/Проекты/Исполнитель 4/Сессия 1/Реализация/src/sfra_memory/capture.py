@@ -351,14 +351,34 @@ def preview_computation_artifact(
     return report
 
 
+def _snapshot_artifact_batch(
+    artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
+) -> tuple[tuple[Mapping[str, Any], bytes], ...]:
+    """Take one bounded snapshot so callers never trust a Sequence's reported length."""
+    if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
+        raise CaptureError("artifacts must be a sequence")
+    try:
+        declared_length = len(artifacts)
+    except Exception:
+        raise CaptureError("artifact batch length cannot be determined safely") from None
+    if not 1 <= declared_length <= 100:
+        raise CaptureError("artifact batch must contain between 1 and 100 items")
+
+    snapshot = []
+    for item in artifacts:
+        if len(snapshot) >= 100:
+            raise CaptureError("artifact batch exceeds the configured item limit")
+        snapshot.append(item)
+    if len(snapshot) != declared_length:
+        raise CaptureError("artifact batch changed while it was being read")
+    return tuple(snapshot)
+
+
 def preview_computation_artifact_batch(
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
 ) -> dict[str, Any]:
     """Validate a bounded set of computation artifacts without writing or networking."""
-    if isinstance(artifacts, (str, bytes)) or not isinstance(artifacts, Sequence):
-        raise CaptureError("artifacts must be a sequence")
-    if not 1 <= len(artifacts) <= 100:
-        raise CaptureError("artifact batch must contain between 1 and 100 items")
+    artifacts = _snapshot_artifact_batch(artifacts)
 
     reports: list[dict[str, Any]] = []
     request_ids: set[str] = set()
