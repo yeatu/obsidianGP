@@ -73,6 +73,97 @@ def test_build_capture_from_producers_rejects_hostile_string_subclasses_before_f
         )
 
 
+def test_stage_cleanup_removes_failed_temporary_tree_using_pinned_descriptors(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-cleanup-failure",
+        "E2",
+        "other",
+        b'{"fixture":"cleanup"}',
+    )
+
+    def fail_after_temporary_tree_is_opened(
+        _temporary_root,
+        _temporary_descriptor,
+        _requests_descriptor,
+        _payloads_descriptor,
+        _request,
+        _payload,
+    ):
+        raise CaptureError("injected append failure")
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_append_computation_artifact_to_pinned_inbox",
+        fail_after_temporary_tree_is_opened,
+    )
+    output = tmp_path / "failed-bundle"
+
+    with pytest.raises(CaptureError, match="injected append failure"):
+        stage_capture_bundle(output, [artifact])
+
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_stage_cleanup_never_removes_directory_replaced_at_temporary_path(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-cleanup-replaced-root",
+        "E2",
+        "other",
+        b'{"fixture":"replacement"}',
+    )
+    replacement = tmp_path / "external-replacement"
+    replacement.mkdir()
+    sentinel = replacement / "keep.txt"
+    sentinel.write_text("external data must survive", encoding="utf-8")
+    detached: list[Path] = []
+    replaced: list[Path] = []
+
+    def replace_temporary_name_then_fail(
+        temporary_root,
+        _temporary_descriptor,
+        _requests_descriptor,
+        _payloads_descriptor,
+        _request,
+        _payload,
+    ):
+        detached_root = tmp_path / "detached-original-staging-root"
+        temporary_root.rename(detached_root)
+        replacement.rename(temporary_root)
+        detached.append(detached_root)
+        replaced.append(temporary_root)
+        raise CaptureError("injected temporary root replacement")
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_append_computation_artifact_to_pinned_inbox",
+        replace_temporary_name_then_fail,
+    )
+    output = tmp_path / "replaced-bundle"
+
+    with pytest.raises(CaptureError, match="injected temporary root replacement"):
+        stage_capture_bundle(output, [artifact])
+
+    assert not output.exists()
+    assert len(detached) == 1
+    assert len(replaced) == 1
+    assert (replaced[0] / "keep.txt").read_text(encoding="utf-8") == (
+        "external data must survive"
+    )
+    assert detached[0].is_dir()
+    assert list(detached[0].iterdir()) == []
+
+
 def test_stage_and_submit_are_separate_local_append_only_steps(tmp_path):
     artifacts = [
         _artifact("bundle-e1", "E1", "snapshot_manifest", b'{"fixture":"e1"}'),
