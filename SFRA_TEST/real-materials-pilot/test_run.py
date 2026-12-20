@@ -2343,6 +2343,7 @@ def test_markdown_scanners_do_not_open_fences_inside_html_comments() -> None:
     [
         "../outside.md",
         "C:/outside.md",
+        "C:outside.md",
         "folder/" + chr(0x7F) + "note.md",
         "x" * 4097,
         "folder/" + chr(0xD800) + "note.md",
