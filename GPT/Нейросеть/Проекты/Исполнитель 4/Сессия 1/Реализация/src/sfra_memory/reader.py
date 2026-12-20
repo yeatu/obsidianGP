@@ -35,13 +35,26 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+)
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
     alias_candidates,
     build_entity_registry,
 )
+
+def _safe_isinstance(value: Any, expected_type: type | tuple[type, ...]) -> bool:
+    """Check caller-controlled values without consulting a spoofed __class__."""
+    return issubclass(type(value), expected_type)
+
 
 def _builtin_reader_text(
     value: Any,
@@ -53,7 +66,7 @@ def _builtin_reader_text(
     """Normalize caller strings without invoking subclass hooks or copying oversized input."""
     if value is None and optional:
         return None
-    if not isinstance(value, str):
+    if not _safe_isinstance(value, str):
         raise ValueError(f"{label} must be a string")
     if str.__len__(value) > maximum_length:
         raise ValueError(f"{label} exceeds the configured length limit")
@@ -69,6 +82,11 @@ _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
+# A single catalogue page is capped at 256 records and a 64-edge B+ descent.
+# These shared ceilings include the family root descriptor, every B+ node,
+# exact-path Tree reads, blob GETs and bounded retries for one page invocation.
+MAX_CATALOGUE_PAGE_TREE_GETS = 1024
+MAX_CATALOGUE_PAGE_API_GETS = 4096
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -111,7 +129,7 @@ def _validate_catalogue_v2(catalogue: Mapping[str, Any]) -> None:
 def _candidate_created_at(record: Mapping[str, Any]) -> tuple[bool, datetime]:
     """Return an absolute UTC creation-time key; legacy records without one sort last."""
     value = record.get("created_at")
-    if not isinstance(value, str):
+    if not _safe_isinstance(value, str):
         return False, datetime.min.replace(tzinfo=timezone.utc)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -170,7 +188,7 @@ class _JsonArrayObjectProjector:
         self._after_comma = False
 
     def feed(self, chunk: bytes) -> None:
-        if not isinstance(chunk, bytes):
+        if not _safe_isinstance(chunk, bytes):
             raise MemoryReadError("interaction transcript chunk is not bytes")
         try:
             text = self._utf8.decode(chunk, final=False)
@@ -274,7 +292,7 @@ class _JsonArrayObjectProjector:
                         raise MemoryReadError(
                             "interaction transcript entry contains trailing JSON data"
                         )
-                    if not isinstance(item, dict):
+                    if not _safe_isinstance(item, dict):
                         raise MemoryReadError(
                             "interaction transcript payload must contain entry objects"
                         )
@@ -355,12 +373,37 @@ class MemoryReader:
             value = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
-        if not isinstance(value, dict):
+        if not _safe_isinstance(value, dict):
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
 
-    def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
+    def _read_exact_file(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        """Read one exact-commit blob, optionally charging a shared page budget."""
+        if tree_get_budget is not None or request_budget is not None:
+            if tree_get_budget is None or request_budget is None:
+                raise MemoryReadError("bounded exact-path reads require both page budgets")
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if not callable(budgeted_reader):
+                raise MemoryReadError(
+                    "bounded exact-path reads require read_file_streaming_with_budget()"
+                )
+            return budgeted_reader(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(commit_sha, path)
@@ -400,7 +443,7 @@ class MemoryReader:
                     "candidate v2 catalogue has records but its EventLedger HEAD is missing"
                 )
             return None
-        if not isinstance(head_bytes, bytes) or not 1 <= len(head_bytes) <= MAX_BLOB_BYTES:
+        if not _safe_isinstance(head_bytes, bytes) or not 1 <= len(head_bytes) <= MAX_BLOB_BYTES:
             raise MemoryReadError("EventLedger HEAD is empty or exceeds the Git blob size limit")
 
         head = self._json_object(head_bytes, "EventLedger HEAD")
@@ -431,18 +474,18 @@ class MemoryReader:
             or event_count < 1
             or type(sequence) is not int
             or sequence != event_count
-            or not isinstance(event_id_digest, str)
+            or not _safe_isinstance(event_id_digest, str)
             or not _SHA256_RE.fullmatch(event_id_digest)
-            or not isinstance(event_digest, str)
+            or not _safe_isinstance(event_digest, str)
             or not _SHA256_RE.fullmatch(event_digest)
             or (
                 previous_digest is not None
                 and (
-                    not isinstance(previous_digest, str)
+                    not _safe_isinstance(previous_digest, str)
                     or not _SHA256_RE.fullmatch(previous_digest)
                 )
             )
-            or not isinstance(root_digest, str)
+            or not _safe_isinstance(root_digest, str)
             or not _SHA256_RE.fullmatch(root_digest)
             or head.get("root_path") != event_ledger_root_path(root_digest)
         ):
@@ -455,7 +498,7 @@ class MemoryReader:
 
         root_bytes = self._read_exact_file(commit_sha, head["root_path"])
         if (
-            not isinstance(root_bytes, bytes)
+            not _safe_isinstance(root_bytes, bytes)
             or not root_bytes
             or content_digest(root_bytes) != root_digest
         ):
@@ -577,16 +620,31 @@ class MemoryReader:
         commit_sha: str | None = None,
         *,
         allow_v2: bool = False,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> tuple[str, dict[str, Any]]:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
-        head = (
-            self.port.branch_head(MEMORY_BRANCH)
-            if commit_sha is None
-            else commit_sha
-        )
-        if not isinstance(head, str):
+        if commit_sha is None and request_budget is not None:
+            budgeted_branch_head = getattr(
+                self.port,
+                "branch_head_with_budget",
+                None,
+            )
+            if not callable(budgeted_branch_head):
+                raise MemoryReadError(
+                    "bounded page reads require branch_head_with_budget()"
+                )
+            head = budgeted_branch_head(
+                MEMORY_BRANCH,
+                request_budget=request_budget,
+            )
+        elif commit_sha is None:
+            head = self.port.branch_head(MEMORY_BRANCH)
+        else:
+            head = commit_sha
+        if not _safe_isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
         # the caller-owned string before making a builtin copy so an oversized
@@ -598,7 +656,12 @@ class MemoryReader:
         head = str.__str__(head)
         if not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
-        raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+        raw = self._read_exact_file(
+            head,
+            f"{MEMORY_ROOT}catalogue/current.json",
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if raw is None:
             raise MemoryReadError("memory catalogue is missing at the requested commit")
         catalogue = self._json_object(raw, "memory catalogue")
@@ -643,20 +706,72 @@ class MemoryReader:
             "facet_assignments": _MAX_FACET_ASSIGNMENTS,
             "computation_artifacts": _MAX_COMPUTATION_ARTIFACTS,
         }
-        if not isinstance(family, str) or family not in families:
+        try:
+            family = _builtin_reader_text(
+                family,
+                "catalogue page family",
+                maximum_length=64,
+            )
+            cursor = _builtin_reader_text(
+                cursor,
+                "catalogue page cursor",
+                maximum_length=512,
+                optional=True,
+            )
+        except ValueError:
+            raise MemoryReadError("catalogue page family or cursor is invalid") from None
+        if family not in families:
             raise MemoryReadError("catalogue page family is unsupported")
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE_ENTRIES:
             raise MemoryReadError(f"catalogue page limit must be between 1 and {MAX_PAGE_ENTRIES}")
-        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+        if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
-        head, catalogue = self._snapshot(commit_sha, allow_v2=True)
+        budgeted_reader = getattr(
+            self.port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        network_backed = _safe_isinstance(self.port, GitHubGitDataPort)
+        if not network_backed:
+            network_backed = (
+                getattr(self.port, "network_backed", False) is True
+                or getattr(self.port, "is_network_backed", False) is True
+            )
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryReadError(
+                "network-backed Catalogue pages require read_file_streaming_with_budget()"
+            )
+        tree_get_budget = None
+        request_budget = None
+        if callable(budgeted_reader):
+            request_budget = GitHubGetRequestBudget(
+                limit=MAX_CATALOGUE_PAGE_API_GETS,
+                purpose="Catalogue page GitHub GETs",
+            )
+            tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_CATALOGUE_PAGE_TREE_GETS,
+                purpose="Catalogue page exact-path Tree GETs",
+                parent=request_budget,
+            )
+
+        try:
+            head, catalogue = self._snapshot(
+                commit_sha,
+                allow_v2=True,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except GitDataError:
+            raise MemoryReadError(
+                "catalogue page failed snapshot or bounded GET budget checks"
+            ) from None
         catalogue_format = catalogue["format"]
         if catalogue_format == "sfra.memory.catalogue.v1":
             references = catalogue.get(family)
-            if not isinstance(references, list) or len(references) > families[family]:
+            if not _safe_isinstance(references, list) or len(references) > families[family]:
                 raise MemoryReadError(f"v1 catalogue {family} is invalid or exceeds its legacy bound")
-            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in references):
+            if any(not _safe_isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in references):
                 raise MemoryReadError(f"v1 catalogue {family} contains an invalid digest reference")
             if len(set(references)) != len(references):
                 raise MemoryReadError(f"v1 catalogue {family} contains duplicate references")
@@ -680,31 +795,50 @@ class MemoryReader:
             items = references[start:end]
         else:
             indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != set(families):
+            if not _safe_isinstance(indexes, Mapping) or set(indexes) != set(families):
                 raise MemoryReadError("v2 catalogue index root map is missing or malformed")
             pointer = indexes.get(family)
-            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
+            if not _safe_isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
                 raise MemoryReadError("v2 catalogue family root pointer is malformed")
             root_digest = pointer.get("sha256")
             count = pointer.get("count")
             root_path = pointer.get("path")
             if (
-                not isinstance(root_digest, str)
+                not _safe_isinstance(root_digest, str)
                 or not _SHA256_RE.fullmatch(root_digest)
                 or type(count) is not int
                 or count < 0
-                or not isinstance(root_path, str)
+                or not _safe_isinstance(root_path, str)
                 or root_path != (
                     f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
                     f"{root_digest.split(':', 1)[1]}.json"
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
-            root_bytes = self._read_exact_file(head, root_path)
-            if root_bytes is None or content_digest(root_bytes) != root_digest:
-                raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
+            def read_index_file(path: str) -> bytes | None:
+                if callable(budgeted_reader):
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
+                    )
+                # Non-network in-memory adapters may expose only the minimal
+                # GitDataPort protocol. The production GitHub adapter supports
+                # the budgeted capability and always takes the bounded branch.
+                return self._read_exact_file(head, path)
+
             try:
-                index_reader = PersistentCatalogueIndexReader(self.port, head, root_bytes)
+                root_bytes = read_index_file(root_path)
+                if root_bytes is None or content_digest(root_bytes) != root_digest:
+                    raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
+                index_reader = PersistentCatalogueIndexReader(
+                    self.port,
+                    head,
+                    root_bytes,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")
                 if cursor is None:
@@ -719,13 +853,15 @@ class MemoryReader:
                     page = index_reader.page_from_cursor(cursor, limit)
                     items = page["items"]
                     next_cursor = page["next_cursor"]
-            except CatalogueIndexError:
-                raise MemoryReadError("v2 catalogue page failed index integrity or cursor validation") from None
-            if any(not isinstance(item, tuple) or len(item) != 2 for item in items):
+            except (CatalogueIndexError, GitDataError):
+                raise MemoryReadError(
+                    "v2 catalogue page failed index integrity, cursor validation or bounded GET budget checks"
+                ) from None
+            if any(not _safe_isinstance(item, tuple) or len(item) != 2 for item in items):
                 raise MemoryReadError("v2 catalogue page returned malformed sequence entries")
             if any(
                 type(sequence) is not int
-                or not isinstance(digest, str)
+                or not _safe_isinstance(digest, str)
                 or not _SHA256_RE.fullmatch(digest)
                 for sequence, digest in items
             ):
@@ -743,7 +879,7 @@ class MemoryReader:
         }
 
     def _load_object(self, head: str, object_sha256: str) -> dict[str, Any]:
-        if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
+        if not _safe_isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
             raise MemoryReadError("object reference is not an exact SHA-256 identity")
         path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
         raw = self._read_exact_file(head, path)
@@ -780,9 +916,9 @@ class MemoryReader:
 
         if catalogue.get("format") == "sfra.memory.catalogue.v1":
             digests = catalogue.get(family)
-            if not isinstance(digests, list) or len(digests) > maximum:
+            if not _safe_isinstance(digests, list) or len(digests) > maximum:
                 raise MemoryReadError(f"catalogue {family} is invalid or exceeds its bounded read contract")
-            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
+            if any(not _safe_isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests):
                 raise MemoryReadError(f"catalogue {family} contains an invalid digest reference")
             if len(set(digests)) != len(digests):
                 raise MemoryReadError(f"catalogue {family} contains duplicate references")
@@ -797,10 +933,10 @@ class MemoryReader:
             "facet_assignments",
             "computation_artifacts",
         }
-        if not isinstance(indexes, Mapping) or set(indexes) != expected_families:
+        if not _safe_isinstance(indexes, Mapping) or set(indexes) != expected_families:
             raise MemoryReadError("v2 catalogue family index map is malformed")
         pointer = indexes.get(family)
-        count = pointer.get("count") if isinstance(pointer, Mapping) else None
+        count = pointer.get("count") if _safe_isinstance(pointer, Mapping) else None
         if type(count) is not int or not 0 <= count <= maximum:
             raise MemoryReadError(
                 f"v2 catalogue {family} exceeds its bounded object hydration limit"
@@ -825,13 +961,13 @@ class MemoryReader:
                 page.get("memory_commit_sha") != head
                 or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
                 or page.get("family") != family
-                or not isinstance(items, list)
+                or not _safe_isinstance(items, list)
                 or len(items) > page_size
             ):
                 raise MemoryReadError(f"v2 {family} page is not bound to the requested exact snapshot")
             if not items and (observed < count or cursor is not None):
                 raise MemoryReadError(f"v2 {family} pagination returned an unexpected empty page")
-            if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in items):
+            if any(not _safe_isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in items):
                 raise MemoryReadError(f"v2 {family} page contains an invalid object reference")
             for digest in items:
                 if digest in seen_digests:
@@ -863,12 +999,12 @@ class MemoryReader:
         label: str,
     ) -> dict[str, Any]:
         """Load one canonical candidate-v2 content-addressed object at an exact commit."""
-        if not isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
+        if not _safe_isinstance(object_sha256, str) or not _SHA256_RE.fullmatch(object_sha256):
             raise MemoryReadError(f"{label} reference is not an exact SHA-256 identity")
         path = f"{MEMORY_ROOT}objects/sha256/{object_sha256.split(':', 1)[1]}.json"
         raw = self._read_exact_file(head, path)
         if (
-            not isinstance(raw, bytes)
+            not _safe_isinstance(raw, bytes)
             or not raw
             or len(raw) > MAX_BLOB_BYTES
             or content_digest(raw) != object_sha256
@@ -904,10 +1040,10 @@ class MemoryReader:
                 maximum=_MAX_FACET_ASSIGNMENTS,
             )
         if (
-            isinstance(digests, (str, bytes))
-            or not isinstance(digests, Sequence)
+            _safe_isinstance(digests, (str, bytes))
+            or not _safe_isinstance(digests, Sequence)
             or len(digests) > _MAX_FACET_ASSIGNMENTS
-            or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests)
+            or any(not _safe_isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in digests)
             or len(set(digests)) != len(digests)
         ):
             raise MemoryReadError("v2 facet assignment digest sequence is invalid or duplicated")
@@ -931,10 +1067,10 @@ class MemoryReader:
             # sending an invalid target into downstream facet applicability logic.
             target = assignment.get("target")
             if (
-                not isinstance(target, Mapping)
-                or not isinstance(target.get("target_type"), str)
+                not _safe_isinstance(target, Mapping)
+                or not _safe_isinstance(target.get("target_type"), str)
                 or not target.get("target_type")
-                or not isinstance(target.get("target_id"), str)
+                or not _safe_isinstance(target.get("target_id"), str)
                 or not target.get("target_id")
             ):
                 raise MemoryReadError("v2 facet assignment target identity is malformed")
@@ -960,24 +1096,24 @@ class MemoryReader:
     ) -> dict[str, Any]:
         """Load and validate the exact taxonomy snapshot referenced by the catalogue."""
         taxonomy_ref = catalogue.get("taxonomy")
-        if not isinstance(taxonomy_ref, Mapping):
+        if not _safe_isinstance(taxonomy_ref, Mapping):
             raise MemoryReadError("memory catalogue taxonomy reference is invalid")
         taxonomy_id = taxonomy_ref.get("taxonomy_id")
         version = taxonomy_ref.get("version")
         path = taxonomy_ref.get("path")
         expected_digest = taxonomy_ref.get("sha256")
         if (
-            not isinstance(taxonomy_id, str)
+            not _safe_isinstance(taxonomy_id, str)
             or not taxonomy_id
             or type(version) is not int
             or version < 1
-            or not isinstance(path, str)
+            or not _safe_isinstance(path, str)
             or not path.startswith(f"{MEMORY_ROOT}taxonomy/")
             or any(part in {"", ".", ".."} for part in path.split("/"))
         ):
             raise MemoryReadError("memory catalogue taxonomy identity or path is invalid")
         if expected_digest is not None and (
-            not isinstance(expected_digest, str) or not _SHA256_RE.fullmatch(expected_digest)
+            not _safe_isinstance(expected_digest, str) or not _SHA256_RE.fullmatch(expected_digest)
         ):
             raise MemoryReadError("memory catalogue taxonomy digest is invalid")
         raw = self._read_exact_file(head, path)
@@ -1036,12 +1172,12 @@ class MemoryReader:
         record: Mapping[str, Any],
     ) -> bool:
         target = assignment.get("target")
-        if not isinstance(target, Mapping):
+        if not _safe_isinstance(target, Mapping):
             return False
         if "artifact_id" in record:
             payload = record.get("payload")
             source = record.get("source_binding")
-            if not isinstance(payload, Mapping) or not isinstance(source, Mapping):
+            if not _safe_isinstance(payload, Mapping) or not _safe_isinstance(source, Mapping):
                 return False
             return (
                 target.get("target_type") == "artifact"
@@ -1057,15 +1193,15 @@ class MemoryReader:
         target_id = target.get("target_id")
         candidates = {record.get("record_id")}
         body = record.get("body")
-        if isinstance(body, Mapping):
+        if _safe_isinstance(body, Mapping):
             entity = body.get("entity")
             relation = body.get("relation")
-            if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
+            if _safe_isinstance(entity, Mapping) and _safe_isinstance(entity.get("entity_id"), str):
                 candidates.add(entity["entity_id"])
-            if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
+            if _safe_isinstance(relation, Mapping) and _safe_isinstance(relation.get("relation_id"), str):
                 candidates.add(relation["relation_id"])
         source = record.get("source")
-        if isinstance(source, Mapping):
+        if _safe_isinstance(source, Mapping):
             candidates.update({
                 source.get("path"),
                 source.get("node_id"),
@@ -1093,7 +1229,7 @@ class MemoryReader:
             assignment_items = self._candidate_v2_facet_assignments(head, catalogue, taxonomy)
         else:
             digests = catalogue.get("facet_assignments", [])
-            if not isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
+            if not _safe_isinstance(digests, list) or len(digests) > _MAX_FACET_ASSIGNMENTS:
                 raise MemoryReadError("catalogue facet_assignments exceeds its bounded read contract")
             prior: list[Mapping[str, Any]] = []
             assignment_items = []
@@ -1191,11 +1327,11 @@ class MemoryReader:
             prior_assignments.append(assignment)
             catalogue_assignments[assignment_digest] = assignment
             target = assignment.get("target")
-            if not isinstance(target, Mapping):
+            if not _safe_isinstance(target, Mapping):
                 raise MemoryReadError("facet assignment target is malformed")
             target_type = target.get("target_type")
             target_id = target.get("target_id")
-            if not isinstance(target_type, str) or not isinstance(target_id, str) or not target_id:
+            if not _safe_isinstance(target_type, str) or not _safe_isinstance(target_id, str) or not target_id:
                 raise MemoryReadError("facet assignment target identity is malformed")
             if target_type in {"interaction", "message", "artifact"}:
                 continue
@@ -1218,13 +1354,13 @@ class MemoryReader:
             if record.get("format") != "sfra.knowledge-record.v1":
                 raise MemoryReadError("knowledge catalogue points to a different record type")
             record_id = record.get("record_id")
-            if not isinstance(record_id, str) or not _SHA256_RE.fullmatch(record_id):
+            if not _safe_isinstance(record_id, str) or not _SHA256_RE.fullmatch(record_id):
                 raise MemoryReadError("knowledge record logical identity is invalid")
             raw_refs = record.get("facet_assignments", [])
             if (
-                not isinstance(raw_refs, list)
+                not _safe_isinstance(raw_refs, list)
                 or len(raw_refs) > _MAX_FACET_ASSIGNMENTS
-                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in raw_refs)
+                or any(not _safe_isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in raw_refs)
                 or len(set(raw_refs)) != len(raw_refs)
             ):
                 raise MemoryReadError("knowledge record facet reference list is invalid or oversized")
@@ -1241,15 +1377,15 @@ class MemoryReader:
         for digest, record in loaded_records:
             target_ids = {record["record_id"]}
             body = record.get("body")
-            if isinstance(body, Mapping):
+            if _safe_isinstance(body, Mapping):
                 entity = body.get("entity")
                 relation = body.get("relation")
-                if isinstance(entity, Mapping) and isinstance(entity.get("entity_id"), str):
+                if _safe_isinstance(entity, Mapping) and _safe_isinstance(entity.get("entity_id"), str):
                     target_ids.add(entity["entity_id"])
-                if isinstance(relation, Mapping) and isinstance(relation.get("relation_id"), str):
+                if _safe_isinstance(relation, Mapping) and _safe_isinstance(relation.get("relation_id"), str):
                     target_ids.add(relation["relation_id"])
             source = record.get("source")
-            if isinstance(source, Mapping):
+            if _safe_isinstance(source, Mapping):
                 target_ids.update(
                     value for value in (
                         source.get("path"),
@@ -1257,7 +1393,7 @@ class MemoryReader:
                         source.get("content_hash"),
                         source.get("document_hash"),
                     )
-                    if isinstance(value, str) and value
+                    if _safe_isinstance(value, str) and value
                 )
 
             attached: list[tuple[str, dict[str, Any]]] = []
@@ -1324,13 +1460,13 @@ class MemoryReader:
             "facet_assignments",
             "computation_artifacts",
         }
-        if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+        if not _safe_isinstance(indexes, Mapping) or set(indexes) != family_names:
             raise MemoryReadError("v2 entity registry catalogue index map is malformed")
 
         knowledge_pointer = indexes.get("knowledge_records")
         knowledge_count = (
             knowledge_pointer.get("count")
-            if isinstance(knowledge_pointer, Mapping)
+            if _safe_isinstance(knowledge_pointer, Mapping)
             else None
         )
         if type(knowledge_count) is not int or not 0 <= knowledge_count <= _MAX_KNOWLEDGE_RECORDS:
@@ -1352,14 +1488,14 @@ class MemoryReader:
             if (
                 page.get("memory_commit_sha") != head
                 or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
-                or not isinstance(page.get("items"), list)
+                or not _safe_isinstance(page.get("items"), list)
             ):
                 raise MemoryReadError("v2 Entity Registry page is not bound to the requested memory commit")
             digests = page["items"]
             if not digests and (cursor is not None or knowledge_count != 0):
                 raise MemoryReadError("v2 Entity Registry catalogue page is unexpectedly empty")
             for offset, digest in enumerate(digests):
-                if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                if not _safe_isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
                     raise MemoryReadError("v2 knowledge catalogue contains an invalid object reference")
                 if digest in seen_object_digests:
                     raise MemoryReadError("v2 knowledge catalogue contains duplicate object references")
@@ -1369,7 +1505,7 @@ class MemoryReader:
                 )
                 raw = self._read_exact_file(head, object_path)
                 if (
-                    not isinstance(raw, bytes)
+                    not _safe_isinstance(raw, bytes)
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or content_digest(raw) != digest
@@ -1414,7 +1550,7 @@ class MemoryReader:
 
         for record in knowledge_records:
             predecessor_id = record.get("supersedes")
-            if not isinstance(predecessor_id, str):
+            if not _safe_isinstance(predecessor_id, str):
                 continue
             predecessor_position = record_positions.get(predecessor_id)
             record_position = record_positions[record["record_id"]]
@@ -1434,7 +1570,7 @@ class MemoryReader:
         assignment_pointer = indexes.get("facet_assignments")
         assignment_count = (
             assignment_pointer.get("count")
-            if isinstance(assignment_pointer, Mapping)
+            if _safe_isinstance(assignment_pointer, Mapping)
             else None
         )
         if type(assignment_count) is not int or not 0 <= assignment_count <= _MAX_FACET_ASSIGNMENTS:
@@ -1460,7 +1596,7 @@ class MemoryReader:
                 if (
                     page.get("memory_commit_sha") != head
                     or page.get("catalogue_format") != "sfra.memory.catalogue.v2"
-                    or not isinstance(page.get("items"), list)
+                    or not _safe_isinstance(page.get("items"), list)
                 ):
                     raise MemoryReadError("v2 facet assignment page is not bound to the requested commit")
                 digests = page["items"]
@@ -1468,7 +1604,7 @@ class MemoryReader:
                     raise MemoryReadError("v2 facet assignment page is unexpectedly empty")
                 for digest in digests:
                     if (
-                        not isinstance(digest, str)
+                        not _safe_isinstance(digest, str)
                         or not _SHA256_RE.fullmatch(digest)
                         or digest in seen_assignment_digests
                     ):
@@ -1479,7 +1615,7 @@ class MemoryReader:
                     )
                     assignment_raw = self._read_exact_file(head, assignment_path)
                     if (
-                        not isinstance(assignment_raw, bytes)
+                        not _safe_isinstance(assignment_raw, bytes)
                         or not assignment_raw
                         or len(assignment_raw) > MAX_BLOB_BYTES
                         or content_digest(assignment_raw) != digest
@@ -1498,10 +1634,10 @@ class MemoryReader:
                         )
                     target = assignment.get("target")
                     if (
-                        not isinstance(target, Mapping)
-                        or not isinstance(target.get("target_type"), str)
+                        not _safe_isinstance(target, Mapping)
+                        or not _safe_isinstance(target.get("target_type"), str)
                         or not target.get("target_type")
-                        or not isinstance(target.get("target_id"), str)
+                        or not _safe_isinstance(target.get("target_id"), str)
                         or not target.get("target_id")
                     ):
                         raise MemoryReadError("v2 facet assignment target identity is malformed")
@@ -1898,7 +2034,7 @@ class MemoryReader:
             if record.get("format") != "sfra.interaction-record.v1":
                 raise MemoryReadError("interaction catalogue points to a different record type")
             interaction_id = record.get("interaction_id")
-            if not isinstance(interaction_id, str) or not _SHA256_RE.fullmatch(interaction_id):
+            if not _safe_isinstance(interaction_id, str) or not _SHA256_RE.fullmatch(interaction_id):
                 raise MemoryReadError("interaction record logical identity is invalid")
             if logical_record_id(record, "interaction_id") != interaction_id:
                 raise MemoryReadError("interaction record logical identity does not match its content")
@@ -1954,10 +2090,10 @@ class MemoryReader:
                     )
                 existing_assignments.append(assignment)
                 target = assignment.get("target")
-                if not isinstance(target, Mapping) or target.get("target_type") != "interaction":
+                if not _safe_isinstance(target, Mapping) or target.get("target_type") != "interaction":
                     continue
                 target_id = target.get("target_id")
-                item = records_by_id.get(target_id) if isinstance(target_id, str) else None
+                item = records_by_id.get(target_id) if _safe_isinstance(target_id, str) else None
                 if item is None:
                     raise MemoryReadError("interaction facet assignment points to a missing interaction")
                 if not self._assignment_targets_record(assignment, item["record"]):
@@ -2058,12 +2194,12 @@ class MemoryReader:
         entries = record.get("entries", [])
         manifest = record.get("transcript_payload")
         if manifest is None:
-            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            if not _safe_isinstance(entries, list) or any(not _safe_isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
             return entries
         if entries != []:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
-        if not isinstance(manifest, Mapping):
+        if not _safe_isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
         combined = self._read_payload_manifest_bytes(
             head,
@@ -2077,7 +2213,7 @@ class MemoryReader:
             # json.loads() also exposes CPython's integer-string conversion
             # limit as ValueError, not only malformed JSONDecodeError.
             raise MemoryReadError("interaction transcript payload is not valid UTF-8 JSON") from None
-        if not isinstance(decoded, list) or any(not isinstance(item, dict) for item in decoded):
+        if not _safe_isinstance(decoded, list) or any(not _safe_isinstance(item, dict) for item in decoded):
             raise MemoryReadError("interaction transcript payload must be an array of entry objects")
         try:
             canonical = canonical_json_bytes(decoded)
@@ -2110,7 +2246,7 @@ class MemoryReader:
                 })
 
         if manifest is None:
-            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            if not _safe_isinstance(entries, list) or any(not _safe_isinstance(item, dict) for item in entries):
                 raise MemoryReadError("interaction record entries are invalid")
             for entry in entries:
                 collect(entry)
@@ -2118,7 +2254,7 @@ class MemoryReader:
 
         if entries != []:
             raise MemoryReadError("chunked interaction also contains inline transcript entries")
-        if not isinstance(manifest, Mapping):
+        if not _safe_isinstance(manifest, Mapping):
             raise MemoryReadError("interaction transcript manifest is invalid")
 
         projector = _JsonArrayObjectProjector(collect)
@@ -2163,7 +2299,7 @@ class MemoryReader:
             raise MemoryReadError("interaction transcript reference points to another record type")
         interaction_id = record.get("interaction_id")
         if (
-            not isinstance(interaction_id, str)
+            not _safe_isinstance(interaction_id, str)
             or not _SHA256_RE.fullmatch(interaction_id)
             or logical_record_id(record, "interaction_id") != interaction_id
         ):
@@ -2178,7 +2314,7 @@ class MemoryReader:
         commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Restore session records, optionally including complete persisted entries."""
-        if not isinstance(session_id, str) or not session_id:
+        if not _safe_isinstance(session_id, str) or not session_id:
             raise ValueError("session_id is required")
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
         found = self._list_interactions_from_snapshot(
@@ -2206,7 +2342,7 @@ class MemoryReader:
                 [
                     {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
                     for entry in entries
-                    if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+                    if _safe_isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
                 ]
                 if include_transcript
                 else self._load_interaction_decisions(head, record)
@@ -2276,7 +2412,7 @@ class MemoryReader:
                 [
                     {"entry_id": entry.get("entry_id"), "content": entry.get("content")}
                     for entry in entries
-                    if isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
+                    if _safe_isinstance(entry, Mapping) and entry.get("entry_type") == "decision"
                 ]
                 if include_transcripts
                 else self._load_interaction_decisions(head, record)
@@ -2317,7 +2453,7 @@ class MemoryReader:
         """List v1 artifacts; candidate-v2 callers use the bounded query API."""
         head, catalogue = self._snapshot(commit_sha)
         digests = catalogue.get("computation_artifacts", [])
-        if not isinstance(digests, list):
+        if not _safe_isinstance(digests, list):
             raise MemoryReadError("catalogue computation_artifacts is invalid")
         result: list[dict[str, Any]] = []
         for digest in digests:
@@ -2410,24 +2546,24 @@ class MemoryReader:
         complete query view, and payload bytes remain separately loadable.
         """
         if artifact_kind is not None and (
-            not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
+            not _safe_isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS
         ):
             raise ValueError("artifact_kind is not a supported computation artifact kind")
         if source_commit_sha is not None and (
-            not isinstance(source_commit_sha, str)
+            not _safe_isinstance(source_commit_sha, str)
             or not _GIT_SHA_RE.fullmatch(source_commit_sha)
         ):
             raise ValueError("source_commit_sha must be a lowercase 40-character Git SHA")
         if snapshot_id is not None and (
-            not isinstance(snapshot_id, str) or not _SHA256_RE.fullmatch(snapshot_id)
+            not _safe_isinstance(snapshot_id, str) or not _SHA256_RE.fullmatch(snapshot_id)
         ):
             raise ValueError("snapshot_id must be sha256:<64 lowercase hex>")
         if node_content_hash is not None and (
-            not isinstance(node_content_hash, str) or not _SHA256_RE.fullmatch(node_content_hash)
+            not _safe_isinstance(node_content_hash, str) or not _SHA256_RE.fullmatch(node_content_hash)
         ):
             raise ValueError("node_content_hash must be sha256:<64 lowercase hex>")
         if interaction_ref is not None and (
-            not isinstance(interaction_ref, str) or not _SHA256_RE.fullmatch(interaction_ref)
+            not _safe_isinstance(interaction_ref, str) or not _SHA256_RE.fullmatch(interaction_ref)
         ):
             raise ValueError("interaction_ref must be sha256:<64 lowercase hex>")
 
@@ -2441,7 +2577,7 @@ class MemoryReader:
             (node_role, "node_role"),
         ):
             if value is not None and (
-                not isinstance(value, str) or not value or value != value.strip()
+                not _safe_isinstance(value, str) or not value or value != value.strip()
             ):
                 raise ValueError(f"{name} must be a non-empty trimmed string")
 
@@ -2450,12 +2586,12 @@ class MemoryReader:
             (exclude, "exclude"),
             (states, "states"),
         ):
-            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            if _safe_isinstance(value, (str, bytes)) or not _safe_isinstance(value, Sequence):
                 raise ValueError(f"{name} must be a sequence")
         if mode not in {"all", "any"}:
             raise ValueError("mode must be 'all' or 'any'")
         if any(
-            not isinstance(state, str)
+            not _safe_isinstance(state, str)
             or state not in {"proposed", "confirmed", "rejected", "disputed", "superseded"}
             for state in states
         ):
@@ -2529,7 +2665,7 @@ class MemoryReader:
             if record.get("format") != "sfra.computation-artifact.v1":
                 raise MemoryReadError("artifact catalogue points to a different record type")
             artifact_id = record.get("artifact_id")
-            if not isinstance(artifact_id, str) or not _SHA256_RE.fullmatch(artifact_id):
+            if not _safe_isinstance(artifact_id, str) or not _SHA256_RE.fullmatch(artifact_id):
                 raise MemoryReadError("computation artifact logical identity is invalid")
             if logical_record_id(record, "artifact_id") != artifact_id:
                 raise MemoryReadError("computation artifact logical identity does not match its content")
@@ -2540,35 +2676,35 @@ class MemoryReader:
             source = record.get("source_binding")
             producer = record.get("producer")
             if (
-                not isinstance(kind, str)
+                not _safe_isinstance(kind, str)
                 or kind not in _ARTIFACT_KINDS
-                or not isinstance(source, Mapping)
-                or not isinstance(producer, Mapping)
+                or not _safe_isinstance(source, Mapping)
+                or not _safe_isinstance(producer, Mapping)
             ):
                 raise MemoryReadError("computation artifact metadata is malformed")
 
             node_refs = record.get("node_refs", [])
-            if not isinstance(node_refs, list) or len(node_refs) > 10000:
+            if not _safe_isinstance(node_refs, list) or len(node_refs) > 10000:
                 raise MemoryReadError("computation artifact node_refs are invalid or oversized")
             for item in node_refs:
                 if (
-                    not isinstance(item, Mapping)
-                    or not isinstance(item.get("node_id"), str)
+                    not _safe_isinstance(item, Mapping)
+                    or not _safe_isinstance(item.get("node_id"), str)
                     or not item.get("node_id")
-                    or not isinstance(item.get("content_hash"), str)
+                    or not _safe_isinstance(item.get("content_hash"), str)
                     or not _SHA256_RE.fullmatch(item["content_hash"])
                     or (
                         item.get("role") is not None
-                        and (not isinstance(item.get("role"), str) or not item.get("role"))
+                        and (not _safe_isinstance(item.get("role"), str) or not item.get("role"))
                     )
                 ):
                     raise MemoryReadError("computation artifact node_refs are malformed")
 
             interaction_refs = record.get("interaction_refs", [])
             if (
-                not isinstance(interaction_refs, list)
+                not _safe_isinstance(interaction_refs, list)
                 or len(interaction_refs) > 10000
-                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in interaction_refs)
+                or any(not _safe_isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in interaction_refs)
             ):
                 raise MemoryReadError("computation artifact interaction_refs are malformed")
 
@@ -2626,12 +2762,12 @@ class MemoryReader:
                     )
                 prior_assignments.append(assignment)
                 target = assignment.get("target")
-                if not isinstance(target, Mapping):
+                if not _safe_isinstance(target, Mapping):
                     raise MemoryReadError("facet assignment target is malformed")
                 if target.get("target_type") != "artifact":
                     continue
                 target_id = target.get("target_id")
-                if not isinstance(target_id, str) or target_id not in artifacts_by_id:
+                if not _safe_isinstance(target_id, str) or target_id not in artifacts_by_id:
                     raise MemoryReadError("artifact facet assignment points to a missing artifact")
                 if not self._assignment_targets_record(assignment, artifacts_by_id[target_id]["record"]):
                     raise MemoryReadError("artifact facet assignment target does not match its artifact")
@@ -2687,12 +2823,12 @@ class MemoryReader:
         """
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
-        if isinstance(families, (str, bytes)) or not isinstance(families, Sequence):
+        if _safe_isinstance(families, (str, bytes)) or not _safe_isinstance(families, Sequence):
             raise ValueError("families must be a sequence")
         allowed_families = {"knowledge", "interactions", "artifacts"}
         if (
             not families
-            or any(not isinstance(item, str) or item not in allowed_families for item in families)
+            or any(not _safe_isinstance(item, str) or item not in allowed_families for item in families)
             or len(set(families)) != len(families)
         ):
             raise ValueError("families must be a non-empty unique subset of knowledge, interactions and artifacts")
@@ -2862,7 +2998,7 @@ class MemoryReader:
         if candidate_v2 and (
             type(artifact.get("schema_version")) is not int
             or artifact.get("schema_version") != 1
-            or not isinstance(artifact.get("artifact_id"), str)
+            or not _safe_isinstance(artifact.get("artifact_id"), str)
             or not _SHA256_RE.fullmatch(artifact["artifact_id"])
             or artifact["artifact_id"] != logical_record_id(artifact, "artifact_id")
         ):
@@ -2870,7 +3006,7 @@ class MemoryReader:
         if candidate_v2 and artifact.get("format") != "sfra.computation-artifact.v1":
             raise MemoryReadError("v2 artifact payload reference points to another record type")
         payload = artifact.get("payload")
-        if not isinstance(payload, Mapping):
+        if not _safe_isinstance(payload, Mapping):
             raise MemoryReadError("artifact payload manifest is invalid")
         return self._read_payload_manifest_bytes(
             head,
