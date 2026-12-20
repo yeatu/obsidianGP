@@ -91,7 +91,6 @@ class CatalogueSuccessorAuditEvidence:
     event_ledger_transition_sha256: str
     proof_api_get_attempts: int
     proof_tree_get_attempts: int
-    path_copy_node_reads: int
 
 
 def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
@@ -376,4 +375,251 @@ def build_exact_catalogue_bootstrap_audit_evidence(
         historical_index_audit_sha256=predicate["historical_index_audit_sha256"],
         predicate_bytes=predicate_bytes,
         historical_index_result=historical,
+    )
+
+
+
+def build_exact_catalogue_successor_audit_evidence(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    *,
+    family: str,
+    inserted_digest: str,
+    policy: TrustedSignerPolicy,
+    verifier: ArtifactAttestationVerifier,
+    parent_bundle: bytes | None = None,
+    repository: str = "yeatu/obsidianGP",
+    max_event_api_gets: int = DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
+    max_historical_api_gets: int = DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+    max_proof_api_gets: int = DEFAULT_SUCCESSOR_PROOF_API_GETS,
+    max_proof_tree_gets: int = DEFAULT_SUCCESSOR_PROOF_TREE_GETS,
+    max_path_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+) -> CatalogueSuccessorAuditEvidence:
+    """Build signer-ready evidence for one exact Store append commit.
+
+    The child receives a fresh complete nine-phase audit. The parent
+    attestation is independently verified (online when parent_bundle is None),
+    then the successor verifier re-reads both immutable commits, checks the
+    EventLedger/Lineage transition and proves one-family path-copy continuity.
+    This function is read-only: it does not sign, publish a ref or mutate Git.
+    """
+    if type(repository) is not str or repository != "yeatu/obsidianGP":
+        raise CatalogueTrustError("successor audit repository is not the pinned project")
+    if (
+        type(parent_commit_sha) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", parent_commit_sha) is None
+        or type(child_commit_sha) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", child_commit_sha) is None
+        or parent_commit_sha == child_commit_sha
+    ):
+        raise CatalogueTrustError("successor audit requires distinct full lowercase parent/child SHAs")
+    if type(family) is not str or family not in CATALOGUE_FAMILIES:
+        raise CatalogueTrustError("successor audit Catalogue family is invalid")
+    if (
+        type(inserted_digest) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", inserted_digest) is None
+    ):
+        raise CatalogueTrustError("successor audit inserted digest must be a canonical SHA-256 reference")
+    if type(policy) is not TrustedSignerPolicy or policy.repository != repository:
+        raise CatalogueTrustError("successor audit requires the exact pinned repository signer policy")
+    if not callable(getattr(verifier, "verify", None)):
+        raise CatalogueTrustError("successor audit requires an attestation verifier")
+    if parent_bundle is not None and (
+        type(parent_bundle) is not bytes
+        or not parent_bundle
+        or len(parent_bundle) > 2 * 1024 * 1024
+    ):
+        raise CatalogueTrustError("parent attestation bundle is missing or outside its byte limit")
+    if (
+        type(max_proof_api_gets) is not int
+        or not 1 <= max_proof_api_gets <= MAX_SUCCESSOR_PROOF_API_GETS
+        or type(max_proof_tree_gets) is not int
+        or not 1 <= max_proof_tree_gets <= MAX_SUCCESSOR_PROOF_TREE_GETS
+        or type(max_path_node_reads) is not int
+        or not 1 <= max_path_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+    ):
+        raise CatalogueTrustError("successor proof budgets exceed their configured bounds")
+
+    parent_current_bytes = _read_exact_catalogue_current(port, parent_commit_sha)
+    try:
+        parent_subject = ExactCatalogueSubject.capture(
+            parent_commit_sha,
+            parent_current_bytes,
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "exact parent Catalogue subject violates the canonical root contract"
+        ) from None
+
+    # Reuse the complete child Auditor. Its evidence retains the exact
+    # HistoricalIndexAuditResult so the successor predicate is derived from
+    # the same nine-phase run, not reconstructed from caller counters.
+    child_audit = build_exact_catalogue_bootstrap_audit_evidence(
+        port,
+        child_commit_sha,
+        repository=repository,
+        max_event_api_gets=max_event_api_gets,
+        max_historical_api_gets=max_historical_api_gets,
+    )
+    child_subject = child_audit.subject
+    try:
+        audit_report = json.loads(
+            child_audit.audit_report_bytes.decode("utf-8", errors="strict")
+        )
+        if (
+            type(audit_report) is not dict
+            or canonical_json_bytes(audit_report) != child_audit.audit_report_bytes
+        ):
+            raise ValueError("non-canonical audit report")
+    except Exception:
+        raise CatalogueTrustError(
+            "successor child audit report is not a canonical immutable JSON snapshot"
+        ) from None
+    if child_subject.memory_commit_sha != child_commit_sha:
+        raise CatalogueTrustError("successor child audit is bound to another commit")
+
+    proof_api_budget = GitHubGetRequestBudget(
+        limit=max_proof_api_gets,
+        purpose="exact Catalogue successor transition and path-copy proof",
+    )
+    proof_tree_budget = GitTreeRequestBudget(
+        limit=max_proof_tree_gets,
+        purpose="exact Catalogue successor proof Tree GETs",
+        parent=proof_api_budget,
+    )
+
+    verify_commit = getattr(port, "verify_trusted_memory_commit", None)
+    if not callable(verify_commit):
+        raise CatalogueTrustError(
+            "successor audit requires exact GitHub Actions child commit provenance"
+        )
+    try:
+        trusted_child = verify_commit(
+            child_commit_sha,
+            expected_parent_sha=parent_commit_sha,
+            request_budget=proof_api_budget,
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "successor child commit provenance could not be verified"
+        ) from None
+    if trusted_child is not True:
+        raise CatalogueTrustError(
+            "successor child commit is not the exact trusted single-parent Store commit"
+        )
+
+    parent_current = _strict_json_object(
+        parent_subject.current_bytes,
+        "successor parent catalogue/current.json",
+    )
+    child_current = _strict_json_object(
+        child_subject.current_bytes,
+        "successor child catalogue/current.json",
+    )
+
+    def read_family_root(
+        commit_sha: str,
+        current: Mapping[str, Any],
+        label: str,
+    ) -> bytes:
+        indexes = current.get("catalogue_indexes")
+        if type(indexes) is not dict or set(indexes) != set(CATALOGUE_FAMILIES):
+            raise CatalogueTrustError(f"{label} Catalogue family-root map is malformed")
+        pointer = indexes.get(family)
+        if (
+            type(pointer) is not dict
+            or set(pointer) != {"count", "path", "sha256"}
+            or type(pointer.get("path")) is not str
+            or type(pointer.get("sha256")) is not str
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", pointer["sha256"]) is None
+            or type(pointer.get("count")) is not int
+            or pointer["count"] < 0
+        ):
+            raise CatalogueTrustError(f"{label} selected Catalogue root pointer is malformed")
+        try:
+            raw = _read_exact_commit_file(
+                port,
+                commit_sha,
+                pointer["path"],
+                tree_get_budget=proof_tree_budget,
+                request_budget=proof_api_budget,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                f"{label} selected Catalogue root descriptor could not be read within its proof budget"
+            ) from None
+        if type(raw) is not bytes or content_digest(raw) != pointer["sha256"]:
+            raise CatalogueTrustError(
+                f"{label} selected Catalogue root descriptor is missing or corrupt"
+            )
+        return raw
+
+    parent_root_bytes = read_family_root(
+        parent_commit_sha,
+        parent_current,
+        "parent",
+    )
+    child_root_bytes = read_family_root(
+        child_commit_sha,
+        child_current,
+        "child",
+    )
+
+    try:
+        predicate = build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family=family,
+            parent_commit_sha=parent_commit_sha,
+            child_commit_sha=child_commit_sha,
+            parent_root_bytes=parent_root_bytes,
+            child_root_bytes=child_root_bytes,
+            inserted_digest=inserted_digest,
+            audit_profile=child_audit.audit_profile,
+            audit_report=audit_report,
+            historical_index_result=child_audit.historical_index_result,
+            policy=policy,
+            verifier=verifier,
+            tree_get_budget=proof_tree_budget,
+            request_budget=proof_api_budget,
+            max_node_reads=max_path_node_reads,
+        )
+        predicate_bytes = canonical_json_bytes(predicate)
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError(
+            "exact Catalogue successor predicate could not be constructed"
+        ) from None
+
+    if (
+        type(predicate) is not dict
+        or predicate.get("attestation_kind") != "path_copy"
+        or predicate.get("memory_commit_sha") != child_commit_sha
+        or predicate.get("parent_memory_commit_sha") != parent_commit_sha
+        or predicate.get("path_copy_family") != family
+        or predicate.get("path_copy_inserted_digest") != inserted_digest
+    ):
+        raise CatalogueTrustError(
+            "successor predicate does not bind the exact parent/child append transition"
+        )
+
+    return CatalogueSuccessorAuditEvidence(
+        parent_subject=parent_subject,
+        subject=child_subject,
+        family=family,
+        inserted_digest=inserted_digest,
+        audit_profile=child_audit.audit_profile,
+        audit_report_bytes=child_audit.audit_report_bytes,
+        audit_report_sha256=child_audit.audit_report_sha256,
+        predicate_bytes=predicate_bytes,
+        parent_attestation_bundle_sha256=predicate["parent_attestation_bundle_sha256"],
+        bootstrap_attestation_bundle_sha256=predicate["bootstrap_attestation_bundle_sha256"],
+        path_copy_proof_sha256=predicate["path_copy_proof_sha256"],
+        event_ledger_transition_sha256=predicate["event_ledger_transition_sha256"],
+        proof_api_get_attempts=proof_api_budget.used,
+        proof_tree_get_attempts=proof_tree_budget.used,
     )
