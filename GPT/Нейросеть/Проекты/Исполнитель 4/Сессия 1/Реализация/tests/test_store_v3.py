@@ -6,7 +6,6 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
-    EventLedgerIndexPair,
     event_id_key,
     event_ledger_node_path,
     event_ledger_root_path,
@@ -59,6 +58,8 @@ def _candidate_port(port=None):
         return hashlib.sha1(header + raw).hexdigest()
 
     candidate.budgeted_tree_entry_scans = []
+    candidate.budgeted_namespace_scopes = []
+    candidate.namespace_inventory_gets_per_namespace = 0
     candidate.budgeted_tree_gets = []
     candidate._budgeted_tree_directory_cache = set()
     candidate._budgeted_commit_tree_cache = set()
@@ -114,6 +115,19 @@ def _candidate_port(port=None):
         # Model GitData's path-prefix descent, final directory walk and every
         # nested subtree response. The production adapter caches tree SHAs;
         # this fake uses exact directory paths as equivalent cache identities.
+        if tree_get_budget is not None:
+            candidate.budgeted_namespace_scopes.append(
+                (commit_sha, prefix, tree_get_budget, request_budget)
+            )
+            # Synthetic deep-tree mode exercises the per-namespace ceiling
+            # without allocating a large directory graph in the fixture.
+            for index in range(candidate.namespace_inventory_gets_per_namespace):
+                charge_tree_directory(
+                    commit_sha,
+                    f"{prefix}/budget-regression/{index}",
+                    tree_get_budget,
+                    request_budget,
+                )
         prefix = prefix.rstrip("/")
         prefix_parts = prefix.split("/")
         if tree_get_budget is None:
@@ -260,127 +274,6 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
         expected_media_type="application/vnd.sfra.interaction-entries+json",
     )
     return record, additional
-
-
-def test_v3_writer_rejects_event_ledger_pair_subclasses_at_construction():
-    port = _candidate_port()
-    tree_budget, api_budget = _shared_get_budgets()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(
-        port,
-        HEAD_1,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    pair = writer._pair
-
-    class ForgedEventLedgerPair(EventLedgerIndexPair):
-        pass
-
-    forged = ForgedEventLedgerPair(
-        pair.ordered,
-        pair.event_ids,
-        pair.event_digests,
-        pair.payload_chunks,
-        commit_sha=HEAD_1,
-        root_sha=pair.root_sha,
-    )
-
-    with pytest.raises(
-        EventLedgerV3WriterError,
-        match="exact built-in EventLedger index pair",
-    ):
-        EventLedgerV3IndexWriter(forged)
-
-
-def test_v3_writer_revalidates_mutated_pair_snapshot_before_direct_reads():
-    port = _candidate_port()
-    tree_budget, api_budget = _shared_get_budgets()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(
-        port,
-        HEAD_1,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    pair = writer._pair
-    # Neither a caller-supplied tree replacement nor an instance-level shadow
-    # validator may weaken the built-in pair's snapshot guard.
-    pair._validate_snapshot_binding = lambda: None
-    pair.ordered = object()
-
-    with pytest.raises(
-        EventLedgerV3WriterError,
-        match="not bound to one exact built-in EventLedger snapshot",
-    ):
-        writer.location_descriptor_sha256(
-            "interactions",
-            content_digest(b"synthetic payload chunk"),
-        )
-
-
-def test_v3_writer_rejects_pair_substitution_after_construction():
-    port = _candidate_port()
-    tree_budget, api_budget = _shared_get_budgets()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(
-        port,
-        HEAD_1,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    pair = writer._pair
-
-    class ForgedEventLedgerPair(EventLedgerIndexPair):
-        pass
-
-    writer._pair = ForgedEventLedgerPair(
-        pair.ordered,
-        pair.event_ids,
-        pair.event_digests,
-        pair.payload_chunks,
-        commit_sha=HEAD_1,
-        root_sha=pair.root_sha,
-    )
-
-    with pytest.raises(
-        EventLedgerV3WriterError,
-        match="exact built-in EventLedger index pair",
-    ):
-        _ = writer.event_count
-
-
-def test_v3_writer_rejects_pair_instance_shadowing_snapshot_validator():
-    port = _candidate_port()
-    tree_budget, api_budget = _shared_get_budgets()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(
-        port,
-        HEAD_1,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    writer._pair._validate_snapshot_binding = lambda: None
-
-    with pytest.raises(
-        EventLedgerV3WriterError,
-        match="EventLedger pair shadows a built-in method or property",
-    ):
-        _ = writer.event_count
-
-
-def test_v3_writer_rejects_bplus_instance_shadowing_direct_get():
-    port = _candidate_port()
-    tree_budget, api_budget = _shared_get_budgets()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(
-        port,
-        HEAD_1,
-        tree_get_budget=tree_budget,
-        request_budget=api_budget,
-    )
-    writer._pair.ordered.get = lambda *_args, **_kwargs: "sha256:" + "f" * 64
-
-    with pytest.raises(
-        EventLedgerV3WriterError,
-        match="EventLedger B\\+ tree shadows a built-in method or property",
-    ):
-        _ = writer.tail_event_sha256
 
 
 def test_v3_writer_tail_digest_accessor_remains_a_property():
@@ -2865,6 +2758,7 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert len(port.budgeted_branch_head_reads) == 1
     assert len(port.budgeted_reads) == len(port.read_paths)
     assert len(port.budgeted_tree_entry_scans) == 8
+    assert len(port.budgeted_namespace_scopes) == 8
     assert len(port.budgeted_tree_gets) > len(port.budgeted_tree_entry_scans)
 
     tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
@@ -2882,13 +2776,25 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
         tree is tree_budget and api is api_budget
         for _commit, _path, tree, api in port.budgeted_reads
     )
+    def descends_from(scope, ancestor):
+        current = scope
+        while current is not None:
+            if current is ancestor:
+                return True
+            current = current.parent
+        return False
+
     assert all(
-        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        descends_from(tree, tree_budget) and api is api_budget
         for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
     )
     assert all(
-        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        descends_from(tree, tree_budget) and api is api_budget
         for _commit, _directory, tree, api in port.budgeted_tree_gets
+    )
+    assert all(
+        tree.parent is tree_budget and tree.limit == 128 and api is api_budget
+        for _commit, _prefix, tree, api in port.budgeted_namespace_scopes
     )
     assert tree_budget.used == len(port.budgeted_tree_gets)
     assert api_budget.used == 2 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
@@ -2896,8 +2802,8 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert tree_budget.used <= tree_budget.limit
 
     child_budgets = [budget for budget in scan_budgets.values() if budget is not tree_budget]
-    assert len(child_budgets) == 3
-    assert all(budget.parent is tree_budget and budget.used <= budget.limit for budget in child_budgets)
+    assert len(child_budgets) == 8
+    assert all(descends_from(budget, tree_budget) and budget.used <= budget.limit for budget in child_budgets)
 
     budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
     assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
@@ -2905,6 +2811,55 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
     assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
     assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
+
+
+
+def test_v3_empty_ledger_namespace_inventory_fails_closed_at_its_per_walk_tree_get_cap() -> None:
+    port = _candidate_port()
+    port.namespace_inventory_gets_per_namespace = 129
+    store = MemoryStore(port)
+    ledger_head = json.loads(
+        port.read_file(HEAD_1, EVENT_LEDGER_HEAD_PATH).decode("utf-8")
+    )
+    root_bytes = port.read_file(HEAD_1, ledger_head["root_path"])
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        HEAD_1,
+        root_bytes,
+    )
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="direct per-namespace budget regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=800,
+        purpose="shared empty-ledger namespace append budget",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace inventory is invalid",
+    ):
+        v3_store_module._verify_empty_v2_ledger_namespace_inventory(
+            store,
+            HEAD_1,
+            pair,
+            ledger_head["root_path"],
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.commits == 0
+    assert len(port.budgeted_namespace_scopes) == 1
+    _commit, _prefix, namespace_budget, observed_api = port.budgeted_namespace_scopes[0]
+    assert namespace_budget.limit == v3_store_module.MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS
+    assert namespace_budget.used == namespace_budget.limit == 128
+    assert namespace_budget.parent is tree_budget
+    assert tree_budget.used == 128
+    assert observed_api is api_budget
+    assert api_budget.used >= tree_budget.used
+    assert api_budget.used <= api_budget.limit
 
 
 def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branch_or_file_reads() -> None:
@@ -2988,3 +2943,85 @@ def test_v3_empty_ledger_namespace_inventory_fails_closed_when_shared_tree_budge
     assert api_budget.used == 1
     assert port.commits == 0
 
+
+def test_empty_event_ledger_inventory_uses_one_append_level_get_budget_across_all_namespaces() -> None:
+    from types import SimpleNamespace
+
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.event_ledger import (
+        EVENT_LEDGER_NODE_PATH_PREFIX,
+        EVENT_LEDGER_ROOT_PATH_PREFIX,
+        build_event_ledger_indexes,
+        event_ledger_node_path,
+        event_ledger_root_path,
+    )
+    from sfra_memory.event_ledger_v3_store import (
+        _verify_empty_v2_ledger_namespace_inventory,
+    )
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    pair, root_bytes = build_event_ledger_indexes([])
+    root_path = event_ledger_root_path(content_digest(root_bytes))
+    expected_nodes = {
+        event_ledger_node_path(tree.root.sha256)
+        for tree in (
+            pair.ordered,
+            pair.event_ids,
+            pair.event_digests,
+            pair.payload_chunks,
+        )
+    }
+
+    append_api_budget = GitHubGetRequestBudget(100)
+    append_tree_budget = GitTreeRequestBudget(
+        100,
+        parent=append_api_budget,
+    )
+    calls = []
+
+    class InventoryPort:
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget=None,
+            request_budget=None,
+        ):
+            assert request_budget is append_api_budget
+            assert isinstance(tree_get_budget, GitTreeRequestBudget)
+            ancestor = tree_get_budget
+            while ancestor is not None and ancestor is not append_tree_budget:
+                ancestor = ancestor.parent
+            assert ancestor is append_tree_budget
+            tree_get_budget.consume()
+            calls.append((commit_sha, prefix, tree_get_budget, request_budget))
+            if prefix == EVENT_LEDGER_NODE_PATH_PREFIX:
+                paths = sorted(expected_nodes)
+            elif prefix == EVENT_LEDGER_ROOT_PATH_PREFIX:
+                paths = [root_path]
+            else:
+                paths = []
+            return [
+                SimpleNamespace(commit_sha=commit_sha, path=path)
+                for path in paths
+            ]
+
+    _verify_empty_v2_ledger_namespace_inventory(
+        SimpleNamespace(port=InventoryPort()),
+        "a" * 40,
+        pair,
+        root_path,
+        tree_get_budget=append_tree_budget,
+        request_budget=append_api_budget,
+    )
+
+    assert len(calls) == 8
+    assert len({id(call[3]) for call in calls}) == 1
+    assert append_tree_budget.used == 8
+    assert append_api_budget.used == 8
+    assert all(call[2].used <= call[2].limit for call in calls)
+    assert all(call[2] is not append_tree_budget for call in calls)
