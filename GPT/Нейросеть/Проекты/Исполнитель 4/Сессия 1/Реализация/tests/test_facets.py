@@ -4249,3 +4249,65 @@ def test_filter_query_taxonomy_identity_rejects_duplicate_builtin_normalized_key
             [{"facet_id": "subject", "value": "person"}],
             taxonomy=query_taxonomy,
         )
+
+def test_query_taxonomy_rejects_late_custom_mapping_key_without_rereading_values() -> None:
+    from collections.abc import Mapping
+
+    backing = taxonomy()
+    changed = False
+    reads: dict[str, int] = {}
+
+    class MutatingTaxonomy(Mapping):
+        def __iter__(self):
+            # Return a fixed key sequence so a mutation during __getitem__
+            # cannot invalidate this in-progress iterator; the final bounded
+            # key-only check must detect the changed key inventory.
+            return iter(tuple(backing))
+
+        def __len__(self):
+            raise AssertionError("caller-defined taxonomy Mapping length must not run")
+
+        def __getitem__(self, key):
+            nonlocal changed
+            reads[key] = reads.get(key, 0) + 1
+            value = backing[key]
+            if key == "facets" and not changed:
+                backing["unexpected-late-key"] = "must not enter the detached snapshot"
+                changed = True
+            return value
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined taxonomy Mapping.get must not run")
+
+    candidate = {
+        "id": "late-custom-taxonomy-key",
+        "facet_assignments": [
+            assignment(
+                state="confirmed",
+                facet_id="subject.person",
+                value="wizard",
+            ),
+        ],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="taxonomy changed during continuity snapshot",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": "wizard"}],
+            taxonomy=MutatingTaxonomy(),
+            include_descendants=True,
+        )
+
+    assert changed is True
+    assert reads == {
+        "format": 1,
+        "schema_version": 1,
+        "taxonomy_id": 1,
+        "version": 1,
+        "status": 1,
+        "facets": 1,
+    }
+
