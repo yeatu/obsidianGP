@@ -2876,12 +2876,17 @@ class MemoryStore:
                 callable(budgeted_reader)
                 and index_tree_get_budget is not None
             ):
-                return budgeted_reader(
-                    head,
-                    path,
-                    tree_get_budget=index_tree_get_budget,
-                    request_budget=index_api_get_budget,
-                )
+                try:
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate exact-path read exceeded the shared index GET budget or could not be read"
+                    ) from None
             return read_exact(head, path)
 
         def validate_payload_chunks(head: str) -> None:
