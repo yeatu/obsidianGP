@@ -235,6 +235,8 @@ class FakeGitDataPort:
         event_head = json.loads(event_head_raw.decode("utf-8"))
         event_head_sha256 = content_digest(event_head_raw)
         event_root_sha256 = event_head["root_sha256"]
+        if self.catalogue_root_attestation_mode == "wrong_event_root":
+            event_root_sha256 = "sha256:" + "f" * 64
         lineage_head_raw = files.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
         if lineage_head_raw is None:
             lineage_head_sha256 = None
@@ -255,6 +257,9 @@ class FakeGitDataPort:
                 "reviewed_successor": lineage_root["reviewed_successor_root"]["sha256"],
                 "cardinality_group": lineage_root["cardinality_group_root"]["sha256"],
             }
+            if self.catalogue_root_attestation_mode == "wrong_lineage_roots":
+                lineage_root_sha256 = dict(lineage_root_sha256)
+                lineage_root_sha256["assignment_id"] = "sha256:" + "e" * 64
         predicate = MappingProxyType({
             "format": PREDICATE_FORMAT,
             "schema_version": 1,
@@ -1371,6 +1376,33 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
         ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
     ],
 )
+def _seed_empty_lineage_sidecar(port):
+    """Attach an exact empty Lineage root/head to the fake initial commit."""
+    snapshot = port.snapshots[port.head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=port.head,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    root_bytes = lineage.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    snapshot[facet_assignment_lineage_root_path(root_sha)] = root_bytes
+    for tree in (
+        lineage.assignment_sequences,
+        lineage.assignment_ids,
+        lineage.reviewed_successors,
+        lineage.cardinality_groups,
+    ):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=event_head["event_count"],
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=root_bytes,
+    )
+
+
 def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
     mutation,
     expected_error,
@@ -1395,6 +1427,57 @@ def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_re
             sample_interaction(),
             record_kind="interaction_record",
             event_id=f"session-v3-attested-event-ledger-mutation-{mutation}",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_valid_but_wrong_attested_event_ledger_root_digest() -> None:
+    port = make_v2_fake_port()
+    port.catalogue_root_attestation_mode = "wrong_event_root"
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate EventLedger root does not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-wrong-signed-event-root",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None:
+    port = make_v2_fake_port()
+    _seed_empty_lineage_sidecar(port)
+    port.catalogue_root_attestation_mode = "wrong_lineage_roots"
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate Lineage roots do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-wrong-signed-lineage-root",
             actor_type="user",
             actor_id="owner",
             created_at="2026-12-20T12:00:00Z",
