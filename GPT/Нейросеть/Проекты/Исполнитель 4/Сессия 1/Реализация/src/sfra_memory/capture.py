@@ -83,6 +83,7 @@ def _snapshot_mapping_fields(
     allowed_fields: set[str],
     required_fields: set[str],
     label: str,
+    snapshot_fields: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Copy only a small allowlisted mapping without exhausting hostile iterators."""
     if not isinstance(value, Mapping):
@@ -96,7 +97,25 @@ def _snapshot_mapping_fields(
             # before set membership or Mapping lookup can invoke caller hooks.
             if type(key) is not str or key not in allowed_fields or key in result:
                 raise CaptureError(f"{label} fields do not match the v1 contract")
-            result[key] = value[key]
+            item = value[key]
+            if key in snapshot_fields:
+                # Deep-copy nested JSON values before asking the outer Mapping
+                # for its next field. A later __getitem__ callback must not be
+                # able to mutate an earlier record/payload_ref by alias.
+                try:
+                    encoded = canonical_json_bytes(item)
+                    if len(encoded) > MAX_REQUEST_BYTES:
+                        raise CaptureError(
+                            f"{label}.{key} exceeds the configured request byte limit"
+                        )
+                    item = json.loads(encoded.decode("utf-8", errors="strict"))
+                except CaptureError:
+                    raise
+                except Exception:
+                    raise CaptureError(
+                        f"{label}.{key} cannot be snapshotted as bounded JSON"
+                    ) from None
+            result[key] = item
     except CaptureError:
         raise
     except Exception:
@@ -112,6 +131,7 @@ def _snapshot_write_request(value: Mapping[str, Any]) -> dict[str, Any]:
         allowed_fields=_WRITE_REQUEST_FIELDS,
         required_fields=_WRITE_REQUEST_REQUIRED_FIELDS,
         label="request",
+        snapshot_fields=frozenset({"record", "payload_ref"}),
     )
 
 
