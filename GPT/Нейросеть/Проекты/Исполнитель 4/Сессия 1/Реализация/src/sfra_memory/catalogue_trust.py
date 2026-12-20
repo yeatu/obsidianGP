@@ -1225,6 +1225,11 @@ def _validate_predicate(
         or counts["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
         or counts["node_file_count"] != counts["reachable_node_count"]
         or counts["orphan_node_count"] != 0
+        or counts["root_descriptor_count"] != (
+            counts["catalogue_root_descriptor_count"]
+            + counts["event_ledger_root_descriptor_count"]
+            + counts["facet_lineage_root_descriptor_count"]
+        )
     ):
         raise CatalogueTrustError("attestation predicate is incomplete or reports orphan nodes")
     namespace_counts = counts.get("namespace_node_counts")
