@@ -582,10 +582,31 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
     assert verified.transparency_verified is True
 
 
-def test_gh_attestation_verifier_rejects_same_name_repository_with_different_stable_id():
+@pytest.mark.parametrize(
+    ("certificate_field", "certificate_value"),
+    [
+        ("sourceRepositoryIdentifier", "999999999"),
+        ("sourceRepositoryOwnerIdentifier", "999999998"),
+        ("sourceRepositoryIdentifier", None),
+        ("sourceRepositoryOwnerIdentifier", None),
+    ],
+)
+def test_gh_attestation_verifier_rejects_same_name_repository_with_different_stable_id(
+    certificate_field,
+    certificate_value,
+):
     subject = make_subject("8" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
+    certificate = {
+        "subjectAlternativeName": "same repository name",
+        "sourceRepositoryIdentifier": policy.repository_id,
+        "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+    }
+    if certificate_value is None:
+        certificate.pop(certificate_field)
+    else:
+        certificate[certificate_field] = certificate_value
     output = [{
         "verificationResult": {
             "statement": {
@@ -596,11 +617,7 @@ def test_gh_attestation_verifier_rejects_same_name_repository_with_different_sta
                 "predicateType": policy.predicate_type,
                 "predicate": {"synthetic": True},
             },
-            "signature": {"certificate": {
-                "subjectAlternativeName": "same repository name",
-                "sourceRepositoryIdentifier": "999999999",
-                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
-            }},
+            "signature": {"certificate": certificate},
             "verifiedTimestamps": [{"kind": "rekor"}],
         }
     }]
