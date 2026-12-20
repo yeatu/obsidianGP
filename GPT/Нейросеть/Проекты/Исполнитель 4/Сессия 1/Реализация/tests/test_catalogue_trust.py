@@ -3026,6 +3026,7 @@ def make_event_ledger_v3_chunked_append_fixture(
     port: FakeGitDataPort,
     *,
     corrupt_aggregate_digest: bool = False,
+    namespace: str = "interactions",
 ):
     base = make_event_ledger_append_delta_fixture(port, prior_event_count=8)
     parent_sha = base["parent_sha"]
@@ -3051,8 +3052,20 @@ def make_event_ledger_v3_chunked_append_fixture(
     parent_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(parent_head)
     port.snapshots[parent_sha] = parent_files
 
+    if namespace not in {"interactions", "artifacts"}:
+        raise ValueError("synthetic v3 fixture namespace is unsupported")
+    record_kind = (
+        "interaction_record"
+        if namespace == "interactions"
+        else "computation_artifact"
+    )
+    manifest_key = (
+        "transcript_payload"
+        if namespace == "interactions"
+        else "payload"
+    )
     transcript_bytes = canonical_json_bytes([
-        {"role": "user", "content": "bounded multi-chunk v3 transcript"}
+        {"role": "user", "content": "bounded multi-chunk v3 payload"}
     ])
     chunk_count = 3
     chunks = [
@@ -3066,7 +3079,7 @@ def make_event_ledger_v3_chunked_append_fixture(
     for chunk in chunks:
         chunk_sha = content_digest(chunk)
         location = build_payload_chunk_location_object(
-            "interactions",
+            namespace,
             chunk_sha,
             SHA256_PREFIX_2_V1,
         )
@@ -3078,33 +3091,37 @@ def make_event_ledger_v3_chunked_append_fixture(
         })
         chunk_files[location.location.path] = chunk
 
-    record = {
-        "entries": [],
-        "transcript_payload": {
-            "media_type": "application/vnd.sfra.interaction-entries+json",
-            "format": "sfra.memory.payload-chunk-manifest.v2",
-            "schema_version": 2,
-            "sha256": (
-                content_digest(b"incorrect aggregate digest")
-                if corrupt_aggregate_digest
-                else content_digest(transcript_bytes)
-            ),
-            "byte_size": len(transcript_bytes),
-            "parts": [
-                {
-                    "path": part["path"],
-                    "sha256": part["sha256"],
-                    "byte_size": part["byte_size"],
-                    "path_scheme": SHA256_PREFIX_2_V1,
-                }
-                for part in parts
-            ],
-        },
+    manifest_value = {
+        "format": "sfra.memory.payload-chunk-manifest.v2",
+        "schema_version": 2,
+        "sha256": (
+            content_digest(b"incorrect aggregate digest")
+            if corrupt_aggregate_digest
+            else content_digest(transcript_bytes)
+        ),
+        "byte_size": len(transcript_bytes),
+        "parts": [
+            {
+                "path": part["path"],
+                "sha256": part["sha256"],
+                "byte_size": part["byte_size"],
+                "path_scheme": SHA256_PREFIX_2_V1,
+            }
+            for part in parts
+        ],
     }
+    if namespace == "interactions":
+        manifest_value["media_type"] = (
+            "application/vnd.sfra.interaction-entries+json"
+        )
+    record = {manifest_key: manifest_value}
+    if namespace == "interactions":
+        record["entries"] = []
     payload_object_raw = canonical_json_bytes(record)
     parent_event_sha = parent_head["event_sha256"]
     child_event_raw, child_event_head = make_synthetic_event(
         "synthetic-v3-chunked-event",
+        record_kind=record_kind,
         sequence=parent_head["event_count"] + 1,
         previous_event_sha256=parent_event_sha,
         payload_bytes=payload_object_raw,
@@ -3119,7 +3136,7 @@ def make_event_ledger_v3_chunked_append_fixture(
         child_event["event_id"],
         child_event_head["event_sha256"],
         chunk_locations=[
-            ("interactions", part["sha256"], location.sha256)
+            (namespace, part["sha256"], location.sha256)
             for part, location in zip(parts, locations, strict=True)
         ],
     )
@@ -3202,6 +3219,32 @@ def test_event_ledger_payload_delta_proves_v3_multi_insert_and_root_split() -> N
         event_ledger_node_path(payload_root_ref["sha256"])
     ]
     assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
+
+
+def test_event_ledger_payload_delta_proves_v3_artifact_multichunk_append() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(
+        port,
+        namespace="artifacts",
+    )
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
 
 
 def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_digest() -> None:
