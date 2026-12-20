@@ -3110,10 +3110,11 @@ def make_event_ledger_v3_chunked_append_fixture(
             for part in parts
         ],
     }
-    if namespace == "interactions":
-        manifest_value["media_type"] = (
-            "application/vnd.sfra.interaction-entries+json"
-        )
+    manifest_value["media_type"] = (
+        "application/vnd.sfra.interaction-entries+json"
+        if namespace == "interactions"
+        else "application/octet-stream"
+    )
     record = {manifest_key: manifest_value}
     if namespace == "interactions":
         record["entries"] = []
