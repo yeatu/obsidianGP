@@ -908,9 +908,31 @@ def _prepare_payload_chunk_refs(
 
     read_port = pair.payload_chunks._read_port
     streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
-    read_exact = streaming_reader if callable(streaming_reader) else (
-        read_port.read_file if read_port is not None else None
+    budgeted_reader = (
+        getattr(read_port, "read_file_streaming_with_budget", None)
+        if read_port is not None
+        else None
     )
+    tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
+    request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
+    if tree_get_budget is not None and not callable(budgeted_reader):
+        raise EventLedgerIndexError(
+            "budgeted payload chunk reads require read_file_streaming_with_budget()"
+        )
+    if tree_get_budget is not None:
+        def read_exact(commit_sha: str, path: str) -> bytes | None:
+            kwargs = {"tree_get_budget": tree_get_budget}
+            if request_budget is not None:
+                kwargs["request_budget"] = request_budget
+            return budgeted_reader(commit_sha, path, **kwargs)
+    else:
+        plain_reader = streaming_reader if callable(streaming_reader) else (
+            read_port.read_file if read_port is not None else None
+        )
+
+        def read_exact(commit_sha: str, path: str) -> bytes | None:
+            return plain_reader(commit_sha, path) if callable(plain_reader) else None
+
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
