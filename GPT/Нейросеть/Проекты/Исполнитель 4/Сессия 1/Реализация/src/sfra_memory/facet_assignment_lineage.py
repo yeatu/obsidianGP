@@ -305,6 +305,13 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage memory commit SHA is invalid"
                 ) from None
+        if (
+            tree_get_budget is not assignment_sequences._read_tree_get_budget
+            or request_budget is not getattr(assignment_sequences, "_read_api_request_budget", None)
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage object budgets do not match its exact persisted tree bindings"
+            )
         try:
             _validate_tree_group_snapshot_binding(
                 trees,
@@ -495,6 +502,14 @@ class FacetAssignmentLineageIndex:
         )
 
     def _validate_snapshot_binding(self) -> None:
+        if (
+            self._tree_get_budget is not self.assignment_sequences._read_tree_get_budget
+            or self._request_budget
+            is not getattr(self.assignment_sequences, "_read_api_request_budget", None)
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage object budgets do not match its exact persisted tree bindings"
+            )
         try:
             _validate_tree_group_snapshot_binding(
                 (
