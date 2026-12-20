@@ -1357,12 +1357,17 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "budgeted candidate exact-path reads require an exact linked Tree/API budget pair and read_file_streaming_with_budget()"
                 )
-            return budgeted_reader(
-                head,
-                path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+            try:
+                return budgeted_reader(
+                    head,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate exact-path read exceeded the shared index GET budget or could not be read"
+                ) from None
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(head, path)
