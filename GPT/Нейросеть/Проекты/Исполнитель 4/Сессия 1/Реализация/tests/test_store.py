@@ -4141,3 +4141,37 @@ def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() 
         verified.predicate["audit"]["late"] = True
     with pytest.raises(AttributeError):
         verified.predicate["audit"]["completed_phases"].append("mutable")
+
+
+def test_v2_writer_refuses_unbudgeted_branch_head_when_budgeted_reads_are_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    monkeypatch.setattr(port, "branch_head_with_budget", None)
+    monkeypatch.setattr(
+        port,
+        "branch_head",
+        lambda *_args, **_kwargs: pytest.fail(
+            "budget-capable candidate writer must not use an unbudgeted branch-ref read"
+        ),
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate index reads require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-unbudgeted-branch-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.catalogue_root_attestation_reads == []
+    assert port.index_node_reads == []
