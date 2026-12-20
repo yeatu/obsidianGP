@@ -3376,3 +3376,122 @@ def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypa
     assert result is None
     assert budget.used == 0
     assert fake.calls == []
+
+
+def test_gitdata_compare_commit_tree_paths_rejects_hostile_or_unlinked_budgets_before_io(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
+    commit_reads = []
+    original_commit_tree = port._commit_tree_sha
+    original_tree_entries = port._tree_entries
+
+    def counted_commit_tree(commit_sha, *, request_budget=None):
+        commit_reads.append((commit_sha, request_budget))
+        return original_commit_tree(commit_sha, request_budget=request_budget)
+
+    def counted_tree_entries(tree_sha, *, tree_get_budget=None):
+        tree_reads.append(("budgeted", tree_sha, tree_get_budget))
+        return original_tree_entries(tree_sha, tree_get_budget=tree_get_budget)
+
+    monkeypatch.setattr(port, "_commit_tree_sha", counted_commit_tree)
+    monkeypatch.setattr(port, "_tree_entries", counted_tree_entries)
+
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self):
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self):
+            return None
+
+    api_subclass = UnlimitedApiBudget(limit=100)
+    tree_subclass = UnlimitedTreeBudget(limit=100)
+    api_budget = GitHubGetRequestBudget(limit=100)
+    independent_api_budget = GitHubGetRequestBudget(limit=100)
+    unparented_tree_budget = GitTreeRequestBudget(limit=100)
+    unrelated_tree_budget = GitTreeRequestBudget(
+        limit=100,
+        parent=independent_api_budget,
+    )
+
+    with pytest.raises(ValueError, match="exact GitHubGetRequestBudget"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            request_budget=api_subclass,
+        )
+    with pytest.raises(ValueError, match="exact GitTreeRequestBudget"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=tree_subclass,
+        )
+    with pytest.raises(ValueError, match="requires tree_get_budget"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            request_budget=api_budget,
+        )
+    with pytest.raises(ValueError, match="share the same parent chain"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=unrelated_tree_budget,
+            request_budget=api_budget,
+        )
+    with pytest.raises(ValueError, match="request_budget is required"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            tree_get_budget=GitTreeRequestBudget(
+                limit=100,
+                parent=api_budget,
+            ),
+        )
+
+    assert commit_reads == []
+    assert tree_reads == []
+
+    # A standalone Tree budget remains valid, and an API budget is valid only
+    # when it is the exact ancestor of the Tree budget.
+    tree_only_budget = unparented_tree_budget
+    changes = port.compare_commit_tree_paths(
+        parent_commit,
+        child_commit,
+        INDEX_NODE_PATH_PREFIX,
+        tree_get_budget=tree_only_budget,
+    )
+    assert changes
+    assert commit_reads[-2:] == [
+        (parent_commit, None),
+        (child_commit, None),
+    ]
+    assert all(call[2] is tree_only_budget for call in tree_reads if len(call) == 3)
+
+    shared_api_budget = GitHubGetRequestBudget(limit=100)
+    shared_tree_budget = GitTreeRequestBudget(
+        limit=100,
+        parent=shared_api_budget,
+    )
+    commit_reads.clear()
+    tree_reads.clear()
+    changes = port.compare_commit_tree_paths(
+        parent_commit,
+        child_commit,
+        INDEX_NODE_PATH_PREFIX,
+        tree_get_budget=shared_tree_budget,
+        request_budget=shared_api_budget,
+    )
+    assert changes
+    assert commit_reads[-2:] == [
+        (parent_commit, shared_api_budget),
+        (child_commit, shared_api_budget),
+    ]
+    assert tree_reads
+    assert all(call[2] is shared_tree_budget for call in tree_reads if len(call) == 3)
