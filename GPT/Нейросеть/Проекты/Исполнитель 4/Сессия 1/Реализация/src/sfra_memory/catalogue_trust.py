@@ -1305,6 +1305,12 @@ def _validate_catalogue_transition_budgets(
         raise CatalogueTrustError("Catalogue transition Tree budget must be an exact child of its API budget")
     if network_backed and (request_budget is None or tree_get_budget is None):
         raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
+    if (tree_get_budget is not None or request_budget is not None) and not callable(
+        getattr(port, "read_file_streaming_with_budget", None)
+    ):
+        raise CatalogueTrustError(
+            "budgeted Catalogue transitions require read_file_streaming_with_budget()"
+        )
 
 
 def _charge_online_attestation_lookup(request_budget: Any | None) -> None:
@@ -1338,7 +1344,15 @@ class _CountingReadPort:
         if key in self.cache:
             return self.cache[key]
         budgeted = getattr(self.port, "read_file_streaming_with_budget", None)
-        if callable(budgeted) and self.tree_get_budget is not None and self.request_budget is not None:
+        if self.tree_get_budget is not None or self.request_budget is not None:
+            if (
+                self.tree_get_budget is None
+                or self.request_budget is None
+                or not callable(budgeted)
+            ):
+                raise CatalogueTrustError(
+                    "budgeted Catalogue transition read requires the exact budget-aware adapter"
+                )
             value = budgeted(
                 commit_sha,
                 path,
@@ -1689,11 +1703,15 @@ def _read_exact_commit_file(
     if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
         raise CatalogueTrustError("exact commit file path is outside memory/v1")
     budgeted = getattr(port, "read_file_streaming_with_budget", None)
-    if (
-        callable(budgeted)
-        and tree_get_budget is not None
-        and request_budget is not None
-    ):
+    if tree_get_budget is not None or request_budget is not None:
+        if (
+            tree_get_budget is None
+            or request_budget is None
+            or not callable(budgeted)
+        ):
+            raise CatalogueTrustError(
+                "budgeted exact commit read requires the exact budget-aware adapter"
+            )
         return budgeted(
             commit_sha,
             path,
