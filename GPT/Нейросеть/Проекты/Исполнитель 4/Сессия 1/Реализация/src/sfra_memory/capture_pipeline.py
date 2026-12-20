@@ -244,7 +244,7 @@ def stage_capture_bundle(
                 label="batch preview",
             )
         except CaptureError:
-            raise CaptureError("a valid bounded batch preview report is required") from None
+            raise CaptureError("supplied batch preview does not match the bounded batch preview contract") from None
         if preview_snapshot.get("format") != "sfra.memory.capture-preview-batch.v1":
             raise CaptureError("a valid batch preview report is required")
         try:
