@@ -258,6 +258,7 @@ def _verify_empty_ledger_namespace_inventory(
                 for marker in ("network_backed", "is_network_backed")
             )
             or callable(getattr(store.port, "read_file_streaming_with_budget", None))
+            or callable(getattr(store.port, "branch_head_with_budget", None))
         )
         if network_backed:
             raise MemoryStoreError(
