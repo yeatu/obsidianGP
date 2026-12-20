@@ -4134,3 +4134,29 @@ def test_query_taxonomy_identity_keeps_the_first_value_snapshot_across_callbacks
     assert result == [candidate]
     assert changed is True
     assert reads == {"taxonomy_id": 1, "version": 1}
+
+
+def test_filter_query_taxonomy_identity_rejects_duplicate_builtin_normalized_keys() -> None:
+    class ShadowTaxonomyKey(str):
+        def __hash__(self):
+            return str.__hash__(self) ^ 1
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined key equality must not run")
+
+    query_taxonomy = taxonomy()
+    query_taxonomy[ShadowTaxonomyKey("taxonomy_id")] = "ambiguous-taxonomy"
+
+    candidate = {
+        "id": "duplicate-query-taxonomy-identity",
+        "facet_assignments": [assignment(state="confirmed")],
+    }
+    with pytest.raises(
+        ValueError,
+        match="taxonomy contains duplicate canonical mapping keys",
+    ):
+        filter_candidates_by_facets(
+            [candidate],
+            [{"facet_id": "subject", "value": "person"}],
+            taxonomy=query_taxonomy,
+        )

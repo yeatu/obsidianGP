@@ -2052,10 +2052,46 @@ def _snapshot_facet_query_taxonomy_identity(
 
     missing = object()
     if isinstance(taxonomy, dict):
-        # Builtin storage only: dict subclasses may expose virtual entries or
-        # override get(), neither of which is part of the persisted snapshot.
-        taxonomy_id = dict.get(taxonomy, "taxonomy_id", missing)
-        version = dict.get(taxonomy, "version", missing)
+        # Read builtin storage only, but apply the same bounded canonical-key
+        # inventory as a custom Mapping. dict.get() alone would silently ignore
+        # a str-subclass key with a distinct hash that normalizes to one of the
+        # two identity fields, leaving an ambiguous taxonomy snapshot.
+        size = dict.__len__(taxonomy)
+        if size > _MAX_FACET_QUERY_TAXONOMY_MAPPING_FIELDS:
+            raise ValueError("taxonomy exceeds the configured field-count limit")
+        expected_entries: list[tuple[Any, Any]] = []
+        seen: set[str] = set()
+        values: dict[str, Any] = {}
+        try:
+            iterator = iter(dict.items(taxonomy))
+            while True:
+                try:
+                    key, item_value = next(iterator)
+                except StopIteration:
+                    break
+                if len(expected_entries) >= size:
+                    raise ValueError("taxonomy mapping changed during identity snapshot")
+                if not isinstance(key, str) or str.__len__(key) > 128:
+                    raise ValueError("taxonomy contains an invalid mapping key")
+                canonical_key = str.__str__(key)
+                if not canonical_key or canonical_key in seen:
+                    raise ValueError("taxonomy contains duplicate canonical mapping keys")
+                seen.add(canonical_key)
+                expected_entries.append((key, item_value))
+                if canonical_key in {"taxonomy_id", "version"}:
+                    values[canonical_key] = item_value
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("taxonomy mapping could not be enumerated safely") from None
+        if (
+            dict.__len__(taxonomy) != size
+            or len(expected_entries) != size
+            or not _facet_builtin_dict_matches_snapshot(taxonomy, expected_entries)
+        ):
+            raise ValueError("taxonomy mapping changed during identity snapshot")
+        taxonomy_id = values.get("taxonomy_id", missing)
+        version = values.get("version", missing)
     else:
         try:
             iterator = iter(taxonomy)
@@ -2085,7 +2121,7 @@ def _snapshot_facet_query_taxonomy_identity(
             if canonical_key in {"taxonomy_id", "version"}:
                 found.add(canonical_key)
 
-        values: dict[str, Any] = {}
+        values = {}
         for key in ("taxonomy_id", "version"):
             if key in found:
                 try:
