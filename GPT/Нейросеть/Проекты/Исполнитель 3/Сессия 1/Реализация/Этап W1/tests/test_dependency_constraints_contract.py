@@ -6,6 +6,7 @@ import tomllib
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 
 def _repo_root() -> Path:
@@ -179,23 +180,32 @@ def test_worker_constraints_cover_all_declared_runtime_and_build_requirements() 
         (w1 / "pyproject.toml", ("dependencies", "test")),
     ]
 
-    required_runtime: set[str] = set()
-    required_build: set[str] = set()
+    required_runtime: dict[str, list[Requirement]] = {}
+    required_build: dict[str, list[Requirement]] = {}
+
+    def add_requirement(
+        inventory: dict[str, list[Requirement]],
+        raw: str,
+    ) -> None:
+        requirement = Requirement(raw)
+        name = canonicalize_name(requirement.name)
+        inventory.setdefault(name, []).append(requirement)
+
     for path, groups in package_specs:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         build = data.get("build-system", {})
         for raw in build.get("requires", []):
-            required_build.add(canonicalize_name(Requirement(raw).name))
+            add_requirement(required_build, raw)
 
         project = data.get("project", {})
         for raw in project.get("dependencies", []):
-            required_runtime.add(canonicalize_name(Requirement(raw).name))
+            add_requirement(required_runtime, raw)
         optional = project.get("optional-dependencies", {})
         for group in groups:
             if group == "dependencies":
                 continue
             for raw in optional.get(group, []):
-                required_runtime.add(canonicalize_name(Requirement(raw).name))
+                add_requirement(required_runtime, raw)
 
     e1_requirements = (
         root
@@ -208,10 +218,36 @@ def test_worker_constraints_cover_all_declared_runtime_and_build_requirements() 
         / "requirements-dev.txt"
     )
     for raw in _requirement_file_lines(e1_requirements):
-        required_runtime.add(canonicalize_name(Requirement(raw).name))
+        add_requirement(required_runtime, raw)
 
-    assert required_runtime <= set(runtime_pins)
-    assert required_build <= set(build_pins)
+    assert set(required_runtime) <= set(runtime_pins)
+    assert set(required_build) <= set(build_pins)
+
+    # A name-only inventory lets an exact pin violate a declared range while
+    # still passing. Check every declared specifier against the actual pinned
+    # version, including requirements pulled in through nested -r includes.
+    for name, requirements in required_runtime.items():
+        pinned_version = Version(runtime_pins[name])
+        for requirement in requirements:
+            assert requirement.specifier.contains(
+                pinned_version,
+                prereleases=True,
+            ), (
+                f"runtime pin {name}=={pinned_version} violates "
+                f"declared requirement {requirement}"
+            )
+
+    for name, requirements in required_build.items():
+        pinned_version = Version(build_pins[name])
+        for requirement in requirements:
+            assert requirement.specifier.contains(
+                pinned_version,
+                prereleases=True,
+            ), (
+                f"build pin {name}=={pinned_version} violates "
+                f"declared requirement {requirement}"
+            )
+
     assert build_pins == {"setuptools": "84.2.1", "wheel": "0.48.0"}
 
 
