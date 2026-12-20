@@ -24,7 +24,13 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError
-from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
+from sfra_memory.github_gitdata import (
+    MAX_BLOB_BYTES,
+    BranchConflict,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
 from sfra_memory.event_ledger_v3_store import _load_v3_writer
@@ -47,11 +53,28 @@ def _candidate_port(port=None):
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
 
-    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
-        # The candidate V3 Auditor requires immutable file-entry enumeration.
-        # This fake represents each entry at the requested exact snapshot.
+    candidate.budgeted_tree_entry_scans = []
+
+    def iter_file_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        # Model each exact-prefix directory walk as one bounded Tree GET; use
+        # the in-memory snapshot only to describe returned immutable entries.
+        if tree_get_budget is not None:
+            if request_budget is not None:
+                assert tree_get_budget.parent is request_budget
+            tree_get_budget.consume()
+            candidate.budgeted_tree_entry_scans.append(
+                (commit_sha, prefix, tree_get_budget, request_budget)
+            )
+        elif request_budget is not None:
+            raise AssertionError("an API budget requires its linked Tree budget")
         for path in candidate.iter_paths(commit_sha, prefix):
-            raw = candidate.read_file(commit_sha, path)
+            raw = candidate.snapshots[commit_sha].get(path)
             if raw is None:
                 raise KeyError(path)
             yield SimpleNamespace(
@@ -83,6 +106,19 @@ def _candidate_port(port=None):
     candidate.candidate_v3_write_enabled = True
     return candidate
 
+
+
+def _shared_get_budgets():
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
 
 def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
     record = (
@@ -136,7 +172,13 @@ def test_v3_writer_tail_digest_accessor_remains_a_property():
 def test_v3_store_rejects_tail_predecessor_that_disagrees_with_ordered_index(event_count):
     port = _candidate_port()
     store = MemoryStore(port)
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
     event_records = []
     wrong_predecessor = content_digest(b"wrong synthetic predecessor")
 
@@ -202,7 +244,13 @@ def test_v3_store_rejects_tail_predecessor_that_disagrees_with_ordered_index(eve
         MemoryStoreError,
         match="tail predecessor does not match the penultimate indexed event",
     ):
-        _load_v3_writer(store, corrupted_head, catalogue)
+        _load_v3_writer(
+            store,
+            corrupted_head,
+            catalogue,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert port.commits == commits_before_attempt
 
@@ -216,7 +264,14 @@ def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two(
     )
     first_snapshot = port.snapshots[first.commit_sha]
     first_catalogue = json.loads(first_snapshot["memory/v1/catalogue/current.json"])
-    first_writer = _load_v3_writer(store, first.commit_sha, first_catalogue)
+    tree_budget, api_budget = _shared_get_budgets()
+    first_writer = _load_v3_writer(
+        store,
+        first.commit_sha,
+        first_catalogue,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
     assert first_writer.penultimate_event_sha256 is None
 
     second = store.append_record_v3(
@@ -224,7 +279,14 @@ def test_v3_writer_penultimate_digest_is_none_for_one_event_and_indexed_for_two(
     )
     second_snapshot = port.snapshots[second.commit_sha]
     second_catalogue = json.loads(second_snapshot["memory/v1/catalogue/current.json"])
-    second_writer = _load_v3_writer(store, second.commit_sha, second_catalogue)
+    tree_budget, api_budget = _shared_get_budgets()
+    second_writer = _load_v3_writer(
+        store,
+        second.commit_sha,
+        second_catalogue,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
     assert second_writer.penultimate_event_sha256 == first.event_sha256
 
 
@@ -273,7 +335,13 @@ def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
 def test_v3_store_public_append_rejects_mutually_consistent_wrong_tail_predecessor():
     port = _candidate_port()
     base_head = port.head
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, base_head)
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        base_head,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
     first_event = {
         "format": "sfra.memory.event.v1",
         "schema_version": 1,
@@ -466,7 +534,15 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
             self.advance_once = True
             self.commit_expected_heads = []
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            request_budget=None,
+        ):
             self.commit_expected_heads.append(expected_head)
             if self.advance_once:
                 self.advance_once = False
@@ -482,6 +558,7 @@ def test_v3_store_replans_against_the_new_exact_head_after_fast_forward_conflict
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                request_budget=request_budget,
             )
 
     port = _candidate_port(AdvanceHeadOncePort())
@@ -1030,7 +1107,13 @@ def test_v3_payload_preparation_allows_exact_indexed_flat_chunk_reuse():
 
 def test_v3_writer_normalizes_catalogue_index_preflight_read_errors(monkeypatch):
     port = _candidate_port()
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
 
     def fail_lookup(_key):
         raise CatalogueIndexError("synthetic payload map read failure")
@@ -2421,7 +2504,14 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
         port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
     )
 
-    writer = _load_v3_writer(store, HEAD_1, catalogue)
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = _load_v3_writer(
+        store,
+        HEAD_1,
+        catalogue,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
 
     assert writer.commit_sha == HEAD_1
     assert writer.event_count == 0
@@ -2476,7 +2566,14 @@ def test_v3_writer_rejects_orphan_files_behind_an_empty_v2_ledger(
         MemoryStoreError,
         match="empty candidate EventLedger bootstrap namespace",
     ):
-        _load_v3_writer(store, HEAD_1, catalogue)
+        tree_budget, api_budget = _shared_get_budgets()
+        _load_v3_writer(
+            store,
+            HEAD_1,
+            catalogue,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
 
     assert port.head == HEAD_1
     assert port.commits == 0
@@ -2487,7 +2584,13 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
     store = MemoryStore(port)
     snapshot = port.snapshots[HEAD_1]
     catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
-    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
     event_sha = content_digest(b"synthetic event indexed behind an empty HEAD")
     assert writer.append_event("hidden-event", event_sha) is True
 
@@ -2514,4 +2617,95 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
         MemoryStoreError,
         match="candidate EventLedger v2 indexes are not completely empty",
     ):
-        _load_v3_writer(store, HEAD_1, catalogue)
+        _load_v3_writer(
+            store,
+            HEAD_1,
+            catalogue,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+
+def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_get_budget() -> None:
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-shared-budget", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert len(port.budgeted_branch_head_reads) == 1
+    assert len(port.budgeted_reads) == len(port.read_paths)
+    assert len(port.budgeted_tree_entry_scans) == 8
+
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    tree_budgets.update({id(item[2]): item[2] for item in port.budgeted_tree_entry_scans})
+    api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_entry_scans})
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.parent is api_budget
+    assert port.budgeted_branch_head_reads[0][1] is api_budget
+    assert all(
+        tree is tree_budget and api is api_budget
+        for _commit, _path, tree, api in port.budgeted_reads
+    )
+    assert all(
+        tree is tree_budget and api is api_budget
+        for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
+    )
+    assert api_budget.used == 1 + len(port.budgeted_reads) + len(port.budgeted_tree_entry_scans)
+    assert api_budget.used <= api_budget.limit
+    assert tree_budget.used == len(port.budgeted_tree_entry_scans)
+    assert tree_budget.used <= tree_budget.limit
+
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
+    assert "memory/v1/catalogue/current.json" in budgeted_paths
+    assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
+    assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
+    assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
+
+
+def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branch_or_file_reads() -> None:
+    port = _candidate_port()
+    port.network_backed = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-budgeted-reader", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_v3_store_rejects_budgeted_reader_without_budgeted_branch_head_before_io() -> None:
+    port = _candidate_port()
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate v3 writes require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-budgeted-branch-head", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
