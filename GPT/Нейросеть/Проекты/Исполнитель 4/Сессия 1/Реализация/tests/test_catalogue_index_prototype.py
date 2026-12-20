@@ -2503,25 +2503,21 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
 
 
 @pytest.mark.parametrize(
-    ("budget_kind", "budget_factory", "message"),
+    ("budget_factory", "message"),
     [
         (
-            "unlinked_tree_parent",
             "unlinked",
             "Tree GET budget must be parented to the same API GET budget",
         ),
         (
-            "tree_budget_subclass",
             "tree_subclass",
             "tree_get_budget must be an exact GitTreeRequestBudget",
         ),
         (
-            "api_budget_subclass",
             "api_subclass",
             "request_budget must be an exact GitHubGetRequestBudget",
         ),
         (
-            "missing_api_budget",
             "missing_api",
             "request_budget must be an exact GitHubGetRequestBudget",
         ),
@@ -2529,7 +2525,6 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
 )
 def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_read(
     monkeypatch: pytest.MonkeyPatch,
-    budget_kind: str,
     budget_factory: str,
     message: str,
 ) -> None:
@@ -2546,7 +2541,7 @@ def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_rea
         def consume(self) -> None:
             return None
 
-    values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
     api_budget = GitHubGetRequestBudget(limit=64)
     tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
     if budget_factory == "unlinked":
