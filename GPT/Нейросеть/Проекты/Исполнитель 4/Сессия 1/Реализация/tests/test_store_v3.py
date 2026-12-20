@@ -24,7 +24,16 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError
-from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
+from sfra_memory.github_gitdata import (
+    MAX_BLOB_BYTES,
+    MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+    MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+    PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
+    BranchConflict,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
 from sfra_memory.event_ledger_v3_store import _load_v3_writer
@@ -47,16 +56,132 @@ def _candidate_port(port=None):
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
 
-    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
-        # The candidate V3 Auditor requires immutable file-entry enumeration.
-        # This fake represents each entry at the requested exact snapshot.
-        for path in candidate.iter_paths(commit_sha, prefix):
-            raw = candidate.read_file(commit_sha, path)
+    candidate.budgeted_tree_entry_scans = []
+    candidate.budgeted_tree_gets = []
+    candidate._budgeted_tree_directory_cache = set()
+    candidate._budgeted_commit_tree_cache = set()
+    original_budgeted_reader = candidate.read_file_streaming_with_budget
+
+    def charge_tree_directory(commit_sha, directory, tree_budget, request_budget):
+        cache_key = (commit_sha, directory)
+        if cache_key in candidate._budgeted_tree_directory_cache:
+            return
+        tree_budget.consume()
+        candidate._budgeted_tree_directory_cache.add(cache_key)
+        candidate.budgeted_tree_gets.append(
+            (commit_sha, directory, tree_budget, request_budget)
+        )
+
+    def read_file_streaming_with_budget(
+        commit_sha,
+        exact_path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        # Model the first immutable commit-to-tree resolution, every uncached
+        # parent-directory Tree response, and the final blob GET.
+        if request_budget is not None and commit_sha not in candidate._budgeted_commit_tree_cache:
+            request_budget.consume()
+            candidate._budgeted_commit_tree_cache.add(commit_sha)
+        parts = exact_path.split("/")
+        for index in range(len(parts)):
+            directory = "/".join(parts[:index])
+            charge_tree_directory(
+                commit_sha,
+                directory,
+                tree_get_budget,
+                request_budget,
+            )
+        return original_budgeted_reader(
+            commit_sha,
+            exact_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    candidate.read_file_streaming_with_budget = read_file_streaming_with_budget
+
+    def iter_file_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        # Model GitData's path-prefix descent, final directory walk and every
+        # nested subtree response. The production adapter caches tree SHAs;
+        # this fake uses exact directory paths as equivalent cache identities.
+        prefix = prefix.rstrip("/")
+        prefix_parts = prefix.split("/")
+        if tree_get_budget is None:
+            local_tree_budget = None
+        elif (
+            len(prefix_parts) >= 4
+            and prefix_parts[:2] == ["memory", "v1"]
+            and prefix_parts[2] in {"interactions", "artifacts"}
+            and prefix_parts[3] == "chunks"
+        ):
+            local_tree_budget = tree_get_budget.child(
+                MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
+                purpose=f"{prefix_parts[2]} payload chunk namespace inventory",
+            )
+        elif prefix == PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY:
+            local_tree_budget = tree_get_budget.child(
+                MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
+                purpose="v3 payload location descriptor inventory",
+            )
+        else:
+            local_tree_budget = tree_get_budget
+
+        candidate.budgeted_tree_entry_scans.append(
+            (commit_sha, prefix, local_tree_budget, request_budget)
+        )
+        snapshot_paths = tuple(candidate.snapshots[commit_sha])
+        for index in range(len(prefix_parts)):
+            parent = "/".join(prefix_parts[:index])
+            if local_tree_budget is not None:
+                charge_tree_directory(
+                    commit_sha,
+                    parent,
+                    local_tree_budget,
+                    request_budget,
+                )
+            target = "/".join(prefix_parts[:index + 1])
+            target_prefix = target + "/"
+            if not any(path.startswith(target_prefix) for path in snapshot_paths):
+                return
+
+        if local_tree_budget is not None:
+            charge_tree_directory(
+                commit_sha,
+                prefix,
+                local_tree_budget,
+                request_budget,
+            )
+
+        files = tuple(candidate.iter_paths(commit_sha, prefix))
+        nested_directories = set()
+        for exact_path in files:
+            parts = exact_path.split("/")
+            for depth in range(len(prefix_parts) + 1, len(parts)):
+                nested_directories.add("/".join(parts[:depth]))
+        for directory in sorted(nested_directories):
+            if local_tree_budget is not None:
+                charge_tree_directory(
+                    commit_sha,
+                    directory,
+                    local_tree_budget,
+                    request_budget,
+                )
+
+        for exact_path in files:
+            raw = candidate.snapshots[commit_sha].get(exact_path)
             if raw is None:
-                raise KeyError(path)
+                raise KeyError(exact_path)
             yield SimpleNamespace(
                 commit_sha=commit_sha,
-                path=path,
+                path=exact_path,
                 blob_sha=git_blob_sha(raw),
                 size=len(raw),
             )
@@ -65,8 +190,8 @@ def _candidate_port(port=None):
         # Model the real GitHub adapter's exact commit/path/blob identity and
         # declared-size checks before returning the in-memory blob bytes.
         commit_sha = getattr(entry, "commit_sha", None)
-        path = getattr(entry, "path", None)
-        raw = candidate.read_file(commit_sha, path)
+        exact_path = getattr(entry, "path", None)
+        raw = candidate.snapshots[commit_sha].get(exact_path)
         if (
             raw is None
             or len(raw) != getattr(entry, "size", None)
@@ -82,6 +207,31 @@ def _candidate_port(port=None):
     # such capability for the authoritative sfra-memory branch.
     candidate.candidate_v3_write_enabled = True
     return candidate
+
+
+def _shared_get_budgets():
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
+
+def _shared_get_budgets():
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=800,
+        purpose="synthetic v3 writer regression",
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
 
 
 def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
