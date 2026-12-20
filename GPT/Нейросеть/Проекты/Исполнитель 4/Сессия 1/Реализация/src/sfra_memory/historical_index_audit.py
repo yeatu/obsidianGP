@@ -752,6 +752,8 @@ def audit_historical_index_nodes(
     max_reachable_nodes: int = 4_000_000,
     max_tree_gets: int = MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
     max_api_gets: int = DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
+    shared_tree_get_budget: GitTreeRequestBudget | None = None,
+    shared_api_get_budget: GitHubGetRequestBudget | None = None,
 ) -> HistoricalIndexAuditResult:
     """Validate retained roots and prove node reachability at one exact commit.
 
@@ -796,15 +798,40 @@ def audit_historical_index_nodes(
             "read_blob_entry() and read_file_streaming_with_budget()"
         )
 
-    api_get_budget = GitHubGetRequestBudget(
-        max_api_gets,
-        purpose="historical B+ reachability audit",
-    )
-    tree_get_budget = GitTreeRequestBudget(
-        max_tree_gets,
-        purpose="historical B+ reachability Tree GETs",
-        parent=api_get_budget,
-    )
+    if (shared_tree_get_budget is None) != (shared_api_get_budget is None):
+        raise HistoricalIndexAuditError(
+            "shared historical audit budgets must be supplied together"
+        )
+    if shared_api_get_budget is None:
+        api_get_budget = GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="historical B+ reachability audit",
+        )
+        tree_get_budget = GitTreeRequestBudget(
+            max_tree_gets,
+            purpose="historical B+ reachability Tree GETs",
+            parent=api_get_budget,
+        )
+    else:
+        if (
+            not isinstance(shared_api_get_budget, GitHubGetRequestBudget)
+            or not isinstance(shared_tree_get_budget, GitTreeRequestBudget)
+            or shared_tree_get_budget.parent is not shared_api_get_budget
+        ):
+            raise HistoricalIndexAuditError(
+                "shared historical audit budgets are not a matching API/Tree pair"
+            )
+        if (
+            max_api_gets > shared_api_get_budget.limit - shared_api_get_budget.used
+            or max_tree_gets > shared_tree_get_budget.limit - shared_tree_get_budget.used
+        ):
+            raise HistoricalIndexAuditError(
+                "shared historical audit budget exceeds the remaining invocation allowance"
+            )
+        api_get_budget = shared_api_get_budget
+        tree_get_budget = shared_tree_get_budget
+    initial_api_get_attempts = api_get_budget.used
+    initial_tree_get_attempts = tree_get_budget.used
 
     for value, label, maximum in (
         (max_root_descriptors, "root descriptor limit", 1_000_000),
@@ -1120,6 +1147,6 @@ def audit_historical_index_nodes(
         orphan_node_count=0,
         node_total_bytes=node_total_bytes,
         namespace_node_counts=tuple(sorted(namespace_counts.items())),
-        tree_get_attempts=tree_get_budget.used,
-        api_get_attempts=api_get_budget.used,
+        tree_get_attempts=tree_get_budget.used - initial_tree_get_attempts,
+        api_get_attempts=api_get_budget.used - initial_api_get_attempts,
     )
