@@ -33,7 +33,7 @@ from sfra_memory.event_ledger import (
 )
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter
 from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
-from sfra_memory.payload_chunks import FLAT_SHA256_V1
+from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FacetAssignmentLineageIndex,
@@ -3071,14 +3071,14 @@ def make_event_ledger_v3_chunked_append_fixture(
             + ".bin"
         )
         parts.append({
-            "path": chunk_path,
+            "path": location.location.path,
             "sha256": chunk_sha,
             "byte_size": len(chunk),
         })
         location = build_payload_chunk_location_object(
             "interactions",
             chunk_sha,
-            FLAT_SHA256_V1,
+            SHA256_PREFIX_2_V1,
         )
         locations.append(location)
         chunk_files[location.location.path] = chunk
@@ -3087,13 +3087,23 @@ def make_event_ledger_v3_chunked_append_fixture(
         "entries": [],
         "transcript_payload": {
             "media_type": "application/vnd.sfra.interaction-entries+json",
+            "format": "sfra.memory.payload-chunk-manifest.v2",
+            "schema_version": 2,
             "sha256": (
                 content_digest(b"incorrect aggregate digest")
                 if corrupt_aggregate_digest
                 else content_digest(transcript_bytes)
             ),
             "byte_size": len(transcript_bytes),
-            "parts": parts,
+            "parts": [
+                {
+                    "path": part["path"],
+                    "sha256": part["sha256"],
+                    "byte_size": part["byte_size"],
+                    "path_scheme": SHA256_PREFIX_2_V1,
+                }
+                for part in parts
+            ],
         },
     }
     payload_object_raw = canonical_json_bytes(record)
@@ -3208,7 +3218,7 @@ def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_d
 
     with pytest.raises(
         CatalogueTrustError,
-        match="do not match the manifest aggregate digest and size",
+        match="payload manifest parts or aggregate bytes are invalid",
     ):
         trust_module._verify_event_ledger_index_append_delta(
             port,
