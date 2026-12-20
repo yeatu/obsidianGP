@@ -1129,3 +1129,39 @@ def test_artifact_batch_rejects_aggregate_payload_before_preview(monkeypatch) ->
 
     assert preview_calls == []
 
+
+
+def test_artifact_batch_accepts_exact_aggregate_payload_limit(monkeypatch) -> None:
+    monkeypatch.setattr(capture_module, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 16)
+    payload_a = b"a" * 8
+    payload_b = b"b" * 8
+    artifacts = [
+        (
+            build_computation_artifact_request(
+                request_id="aggregate-boundary-a",
+                artifact_kind="other",
+                source_binding=_source_binding(),
+                producer={"component": "fixture", "version": "1"},
+                payload_bytes=payload_a,
+                media_type="application/octet-stream",
+            ),
+            payload_a,
+        ),
+        (
+            build_computation_artifact_request(
+                request_id="aggregate-boundary-b",
+                artifact_kind="other",
+                source_binding=_source_binding(),
+                producer={"component": "fixture", "version": "1"},
+                payload_bytes=payload_b,
+                media_type="application/octet-stream",
+            ),
+            payload_b,
+        ),
+    ]
+
+    preview = capture_module.preview_computation_artifact_batch(artifacts)
+
+    assert preview["artifact_count"] == 2
+    assert preview["total_payload_bytes"] == 16
+
