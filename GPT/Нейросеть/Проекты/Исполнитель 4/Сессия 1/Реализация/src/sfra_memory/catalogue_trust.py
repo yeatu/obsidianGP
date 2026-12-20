@@ -2310,7 +2310,7 @@ def build_successor_predicate(
         or type(subject) is not ExactCatalogueSubject
     ):
         raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
-    parent_predicate = dict(parent_attestation.predicate)
+    parent_predicate = _thaw_verified_json_value(parent_attestation.predicate)
     for field, expected_value in parent_snapshot_binding.items():
         if parent_predicate.get(field) != expected_value:
             raise CatalogueTrustError(
