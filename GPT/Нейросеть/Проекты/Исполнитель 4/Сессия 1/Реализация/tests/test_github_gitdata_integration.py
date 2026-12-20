@@ -2740,3 +2740,59 @@ def test_gitdata_commit_snapshots_branch_head_message_and_update_paths(monkeypat
     committed_tree = fake.trees[fake.commits[result]["tree"]]
     blob_sha = committed_tree["memory/v1/objects/fixture.json"]
     assert fake.blobs[blob_sha] == content
+
+
+def test_gitdata_request_budgets_reject_subclasses_that_can_override_consume(monkeypatch):
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self):
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self):
+            return None
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_subclass = UnlimitedApiBudget(limit=10)
+    tree_subclass = UnlimitedTreeBudget(limit=10)
+
+    with pytest.raises(ValueError, match="parent must be"):
+        GitHubGetRequestBudget(limit=2, parent=api_subclass)
+
+    with pytest.raises(ValueError, match="parent must be"):
+        GitTreeRequestBudget(limit=2, parent=api_subclass)
+
+    with pytest.raises(ValueError, match="parent must be"):
+        GitTreeRequestBudget(limit=2, parent=tree_subclass)
+
+    with pytest.raises(
+        GitDataError,
+        match="exact GitHubGetRequestBudget",
+    ):
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/commits/" + fake.branch_head,
+            request_budget=api_subclass,
+        )
+
+    with pytest.raises(
+        GitDataError,
+        match="exact GitTreeRequestBudget",
+    ):
+        port._request(
+            "GET",
+            "/repos/yeatu/obsidianGP/git/trees/" + fake.initial_tree,
+            tree_get_budget=tree_subclass,
+        )
+
+    with pytest.raises(ValueError, match="exact GitHubGetRequestBudget"):
+        port.branch_head_with_budget(request_budget=api_subclass)
+
+    with pytest.raises(ValueError, match="exact GitTreeRequestBudget"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/missing.json",
+            tree_get_budget=tree_subclass,
+        )
+
+    assert fake.calls == []
