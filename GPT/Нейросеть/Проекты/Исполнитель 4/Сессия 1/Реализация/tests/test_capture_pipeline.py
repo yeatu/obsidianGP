@@ -108,9 +108,9 @@ def test_bundle_loader_pins_one_root_across_manifest_request_and_payload_reads(
     bundle = tmp_path / "bundle"
     artifact = _artifact(
         "pin-bundle-root",
-        "synthetic-producer",
-        "synthetic.kind",
-        b"synthetic-payload",
+        "E1",
+        "snapshot_manifest",
+        b'{"fixture":"pinned-root"}',
     )
     capture_pipeline.stage_capture_bundle(bundle, [artifact])
     replacement = tmp_path / "bundle-replacement"
