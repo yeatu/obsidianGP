@@ -419,8 +419,11 @@ def test_logical_record_id_bounds_custom_mapping_key_enumeration(
     record = InfiniteRecord()
     with pytest.raises(CanonicalizationError, match="item limit"):
         logical_record_id(record, "record_id")
-    assert record.reads == 4
-    assert record.lookups == 3
+    # The canonical byte/item budget can reject during the first pass,
+    # before a final key-inventory replay is needed. Assert the hard ceilings
+    # rather than coupling this test to the exact rejection point.
+    assert 0 < record.reads <= 4
+    assert record.lookups <= 3
 
 
 
