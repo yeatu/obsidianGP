@@ -5,7 +5,6 @@ from types import MappingProxyType
 import pytest
 
 import sfra_memory.store as store_module
-import sfra_memory.catalogue_trust as catalogue_trust_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_trust import (
