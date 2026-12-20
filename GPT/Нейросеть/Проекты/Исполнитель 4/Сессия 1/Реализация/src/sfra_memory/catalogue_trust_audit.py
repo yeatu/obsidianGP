@@ -103,9 +103,13 @@ def _read_exact_catalogue_current(
 ) -> bytes:
     """Read current.json from one exact commit under the caller's linked budget."""
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = isinstance(port, GitHubGitDataPort) or any(
-        getattr(port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
+    network_backed = (
+        isinstance(port, GitHubGitDataPort)
+        or any(
+            getattr(port, marker, False) is True
+            for marker in ("network_backed", "is_network_backed")
+        )
+        or callable(getattr(port, "branch_head_with_budget", None))
     )
     supplied_budget = tree_get_budget is not None or request_budget is not None
     if supplied_budget:
