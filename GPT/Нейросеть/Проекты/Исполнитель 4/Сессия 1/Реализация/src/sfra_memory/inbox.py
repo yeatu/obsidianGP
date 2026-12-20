@@ -61,15 +61,47 @@ def _read_bounded_rejection_text(path: Path) -> str:
     if path.is_symlink() or not path.is_file():
         raise InboxPlanError("rejection record must be a regular file")
 
-    flags = os.O_RDONLY
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_NONBLOCK", 0)
+    # Anchor the read to the validated parent directory. O_NOFOLLOW on the
+    # file alone is insufficient if the rejections directory is replaced.
+    if os.open not in getattr(os, "supports_dir_fd", set()) or os.stat not in getattr(
+        os, "supports_dir_fd", set()
+    ):
+        raise InboxPlanError(
+            "safe relative rejection reads are unavailable on this platform"
+        )
+    directory_flags = os.O_RDONLY
+    directory_flags |= getattr(os, "O_DIRECTORY", 0)
+    directory_flags |= getattr(os, "O_NOFOLLOW", 0)
+    directory_flags |= getattr(os, "O_NONBLOCK", 0)
+    file_flags = os.O_RDONLY
+    file_flags |= getattr(os, "O_NOFOLLOW", 0)
+    file_flags |= getattr(os, "O_NONBLOCK", 0)
     try:
-        descriptor = os.open(path, flags)
+        parent_descriptor = os.open(path.parent, directory_flags)
     except OSError:
-        raise InboxPlanError("rejection record must be a regular file") from None
+        raise InboxPlanError("rejection record directory must be a regular directory") from None
 
+    descriptor: int | None = None
     try:
+        opened_parent = os.fstat(parent_descriptor)
+        if not stat.S_ISDIR(opened_parent.st_mode):
+            raise InboxPlanError("rejection record directory must be a regular directory")
+        try:
+            named_parent = path.parent.lstat()
+        except OSError:
+            raise InboxPlanError("rejection record directory must be a regular directory") from None
+        if (
+            stat.S_ISLNK(named_parent.st_mode)
+            or not stat.S_ISDIR(named_parent.st_mode)
+            or (named_parent.st_dev, named_parent.st_ino)
+            != (opened_parent.st_dev, opened_parent.st_ino)
+        ):
+            raise InboxPlanError("rejection record directory must be a regular directory")
+
+        try:
+            descriptor = os.open(path.name, file_flags, dir_fd=parent_descriptor)
+        except OSError:
+            raise InboxPlanError("rejection record must be a regular file") from None
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode):
             raise InboxPlanError("rejection record must be a regular file")
@@ -78,10 +110,10 @@ def _read_bounded_rejection_text(path: Path) -> str:
                 "rejection record size is outside the configured limit"
             )
 
-        # O_NOFOLLOW is not available on every supported platform. Confirm
-        # that the current path still names the same regular file we opened.
+        # Resolve the basename relative to the anchored directory without
+        # following the final component; compare it with the opened inode.
         try:
-            named = path.lstat()
+            named = os.stat(path.name, dir_fd=parent_descriptor, follow_symlinks=False)
         except OSError:
             raise InboxPlanError("rejection record must be a regular file") from None
         if (
@@ -114,13 +146,16 @@ def _read_bounded_rejection_text(path: Path) -> str:
                 "rejection record size is outside the configured limit"
             )
 
-        # A writer may modify the same inode while this descriptor is being
-        # read. Recheck both the open descriptor and the current path before
-        # decoding; the planner must never accept a mixed-time rejection
-        # snapshot even when the replacement has the same byte length.
+        # Recheck the opened file, its anchored name, and the directory's
+        # configured pathname before decoding.
         try:
             opened_after = os.fstat(descriptor)
-            named_after = path.lstat()
+            named_after = os.stat(
+                path.name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
+            parent_named_after = path.parent.lstat()
         except OSError:
             raise InboxPlanError(
                 "rejection record changed during bounded read"
@@ -130,6 +165,10 @@ def _read_bounded_rejection_text(path: Path) -> str:
             or stat.S_ISLNK(named_after.st_mode)
             or metadata_signature(opened_after) != metadata_signature(opened)
             or metadata_signature(named_after) != metadata_signature(opened)
+            or not stat.S_ISDIR(parent_named_after.st_mode)
+            or stat.S_ISLNK(parent_named_after.st_mode)
+            or (parent_named_after.st_dev, parent_named_after.st_ino)
+            != (opened_parent.st_dev, opened_parent.st_ino)
             or len(raw) != opened.st_size
         ):
             raise InboxPlanError(
@@ -140,7 +179,9 @@ def _read_bounded_rejection_text(path: Path) -> str:
         except UnicodeDecodeError:
             raise InboxPlanError("rejection record is not valid UTF-8 JSON") from None
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
+        os.close(parent_descriptor)
 
 
 def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:

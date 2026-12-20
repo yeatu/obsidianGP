@@ -367,3 +367,51 @@ def test_inbox_tree_rejects_excessive_directory_depth_before_descending(
         inbox_module.build_inbox_plan(root)
 
     assert enumerated == yielded[:3]
+
+def test_rejection_parent_directory_symlink_swap_is_rejected_before_file_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    from pathlib import Path
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    parent = rejection.parent
+    parked_parent = root / "rejections-original"
+    outside = tmp_path / "outside-rejections"
+    outside.mkdir()
+    (outside / rejection.name).write_bytes(rejection.read_bytes())
+    original_open = os.open
+    observed: list[tuple[str, bool]] = []
+
+    def swap_parent_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        path_value = Path(file) if isinstance(file, (str, Path)) else None
+        if dir_fd is None and path_value == parent:
+            parent.rename(parked_parent)
+            parent.symlink_to(outside, target_is_directory=True)
+            observed.append(("parent", bool(flags & getattr(os, "O_NOFOLLOW", 0))))
+            return original_open(file, flags, mode)
+        if dir_fd is not None:
+            observed.append(("relative-file", False))
+            return original_open(file, flags, mode, dir_fd=dir_fd)
+        return original_open(file, flags, mode)
+
+    monkeypatch.setattr(inbox_module.os, "open", swap_parent_before_open)
+    try:
+        with pytest.raises(
+            InboxPlanError,
+            match="rejection record directory must be a regular directory",
+        ):
+            build_inbox_plan(root)
+    finally:
+        if parent.is_symlink():
+            parent.unlink()
+        if parked_parent.exists():
+            parked_parent.rename(parent)
+
+    assert observed == [("parent", True)]
+    assert outside.joinpath(rejection.name).read_bytes() == rejection.read_bytes()
+
+
