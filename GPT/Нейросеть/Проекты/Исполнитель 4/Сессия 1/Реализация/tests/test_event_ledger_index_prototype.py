@@ -646,6 +646,8 @@ def event_record(
 
 
 class AtomicEventLedgerPort:
+    # In-memory immutable snapshot fixture; budgeted methods only model the adapter boundary.
+    network_backed = False
     """In-memory GitDataPort fake; each commit applies the complete update map once."""
 
     def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
