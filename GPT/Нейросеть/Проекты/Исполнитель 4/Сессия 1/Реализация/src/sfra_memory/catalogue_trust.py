@@ -1297,12 +1297,10 @@ def _validate_catalogue_transition_budgets(
         GitHubGetRequestBudget,
         GitHubGitDataPort,
         GitTreeRequestBudget,
+        is_network_backed_gitdata_port,
     )
 
-    network_backed = isinstance(port, GitHubGitDataPort) or any(
-        getattr(port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
-    )
+    network_backed = is_network_backed_gitdata_port(port)
     if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
         raise CatalogueTrustError("Catalogue transition API budget must be an exact GitHubGetRequestBudget")
     if tree_get_budget is not None and (
