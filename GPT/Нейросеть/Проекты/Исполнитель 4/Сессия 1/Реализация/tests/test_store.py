@@ -1324,6 +1324,85 @@ def test_catalogue_audit_subject_and_predicate_bind_every_family_root_and_profil
     assert not validate_verified_catalogue_audit_attestation(subject, wrong_subject)
 
 
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("audit_complete", False),
+        ("auditor_contract", "sfra.memory.untrusted-auditor.v1"),
+        ("memory_commit_sha", "f" * 40),
+        ("catalogue_sha256", content_digest(b"another catalogue")),
+        ("audit_profile_sha256", content_digest(b"another audit profile")),
+        ("audit_result_sha256", "not-a-sha256"),
+    ],
+)
+def test_catalogue_audit_attestation_rejects_mismatched_predicate_fields(
+    field: str,
+    replacement,
+):
+    port = make_v2_fake_port()
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        port.snapshots[port.head][CATALOGUE],
+    )
+    good = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+    predicate = dict(good.predicate)
+    predicate[field] = replacement
+    tampered = VerifiedCatalogueAuditAttestation(
+        subject_sha256=good.subject_sha256,
+        predicate_type=good.predicate_type,
+        predicate=predicate,
+    )
+
+    assert not validate_verified_catalogue_audit_attestation(subject, tampered)
+
+
+def test_catalogue_audit_attestation_rejects_changed_family_root_set_and_predicate_type():
+    port = make_v2_fake_port()
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        port.snapshots[port.head][CATALOGUE],
+    )
+    good = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+
+    changed_families = dict(good.predicate)
+    changed_families["catalogue_family_root_sha256"] = dict(
+        changed_families["catalogue_family_root_sha256"]
+    )
+    changed_families["catalogue_family_root_sha256"]["interaction_records"] = (
+        content_digest(b"another family root")
+    )
+    assert not validate_verified_catalogue_audit_attestation(
+        subject,
+        VerifiedCatalogueAuditAttestation(
+            subject_sha256=good.subject_sha256,
+            predicate_type=good.predicate_type,
+            predicate=changed_families,
+        ),
+    )
+    assert not validate_verified_catalogue_audit_attestation(
+        subject,
+        VerifiedCatalogueAuditAttestation(
+            subject_sha256=good.subject_sha256,
+            predicate_type="https://example.invalid/untrusted-predicate",
+            predicate=good.predicate,
+        ),
+    )
+
+
+def test_catalogue_audit_subject_rejects_noncanonical_or_incomplete_family_roots():
+    port = make_v2_fake_port()
+    raw = json.loads(port.snapshots[port.head][CATALOGUE])
+    raw["catalogue_indexes"].pop("interaction_records")
+    with pytest.raises(ValueError, match="every required family root"):
+        build_catalogue_audit_subject(
+            port.repository,
+            port.head,
+            canonical_json_bytes(raw),
+        )
+
+
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     port = make_v2_fake_port()
     calls = []
