@@ -324,3 +324,199 @@ class GhCliAuditAttestationVerifier:
             predicate_type=AUDIT_ATTESTATION_PREDICATE_TYPE,
             verification_count=matching_results,
         )
+
+
+def build_exact_root_attestation_material(
+    catalogue_descriptor_bytes: bytes,
+    *,
+    audit_report: Any,
+    expected_repository: str,
+    expected_memory_commit_sha: str,
+) -> "ExactRootAttestationMaterial":
+    """Build the only supported bootstrap subject/predicate from a complete audit.
+
+    The subject is the canonical exact `memory/v1/catalogue/current.json`
+    descriptor. The predicate binds the immutable commit, every family root,
+    the event/lineage roots, the complete canonical report, its profile and
+    its phase counters. The report must cover every currently supported audit
+    phase; a partial or narrower audit cannot establish a trusted root.
+    """
+    from .audit_contract import (
+        SUPPORTED_AUDIT_PHASES,
+        serialize_audit_report,
+    )
+
+    if (
+        type(expected_repository) is not str
+        or not _REPOSITORY_RE.fullmatch(expected_repository)
+    ):
+        raise AuditAttestationError("expected_repository must be an owner/name pair")
+    if (
+        type(expected_memory_commit_sha) is not str
+        or not re.fullmatch(r"[0-9a-f]{40}", expected_memory_commit_sha)
+    ):
+        raise AuditAttestationError(
+            "expected_memory_commit_sha must be a lowercase 40-character Git SHA"
+        )
+    if type(catalogue_descriptor_bytes) is not bytes or not catalogue_descriptor_bytes:
+        raise AuditAttestationError("catalogue descriptor subject must be non-empty bytes")
+    if len(catalogue_descriptor_bytes) > _MAX_SUBJECT_BYTES:
+        raise AuditAttestationError("catalogue descriptor subject exceeds the size limit")
+
+    # This file is the in-toto subject. Do not normalize it: the digest in the
+    # attestation must identify the exact immutable bytes read at the commit.
+    catalogue = _strict_json_loads(
+        catalogue_descriptor_bytes.decode("utf-8", errors="strict")
+    )
+    if (
+        type(catalogue) is not dict
+        or canonical_json_bytes(catalogue) != catalogue_descriptor_bytes
+        or catalogue.get("format") != "sfra.memory.catalogue.v2"
+        or type(catalogue.get("schema_version")) is not int
+        or catalogue.get("schema_version") != 2
+        or catalogue.get("branch") != "sfra-memory"
+        or catalogue.get("root") != "memory/v1"
+        or type(catalogue.get("generation")) is not int
+        or catalogue.get("generation") < 0
+    ):
+        raise AuditAttestationError(
+            "catalogue descriptor is not an exact canonical candidate-v2 root"
+        )
+
+    try:
+        report_bytes = serialize_audit_report(audit_report)
+        report = _strict_json_loads(report_bytes.decode("utf-8", errors="strict"))
+    except AuditAttestationError:
+        raise
+    except Exception:
+        raise AuditAttestationError(
+            "audit report is invalid and cannot establish a root trust anchor"
+        ) from None
+    if type(report) is not dict:
+        raise AuditAttestationError("audit report is not an object")
+    coverage = report.get("phase_coverage")
+    if (
+        report.get("completion_status") != "complete"
+        or type(coverage) is not dict
+        or coverage.get("required") != list(SUPPORTED_AUDIT_PHASES)
+        or coverage.get("completed") != list(SUPPORTED_AUDIT_PHASES)
+        or coverage.get("incomplete") != []
+        or coverage.get("not_requested") != []
+    ):
+        raise AuditAttestationError(
+            "exact-root attestation requires every supported audit phase to be requested and complete"
+        )
+
+    snapshot = report.get("snapshot")
+    if type(snapshot) is not dict:
+        raise AuditAttestationError("complete audit report has no exact snapshot")
+    if (
+        snapshot.get("repository") != expected_repository
+        or snapshot.get("memory_commit_sha") != expected_memory_commit_sha
+    ):
+        raise AuditAttestationError(
+            "audit report is not bound to the expected repository and exact memory commit"
+        )
+    descriptor_digest = content_digest(catalogue_descriptor_bytes)
+    if snapshot.get("catalogue_descriptor_sha256") != descriptor_digest:
+        raise AuditAttestationError(
+            "audit report Catalogue descriptor digest does not match the exact subject"
+        )
+
+    expected_families = (
+        "knowledge_records",
+        "interaction_records",
+        "facet_assignments",
+        "computation_artifacts",
+    )
+    pointers = catalogue.get("catalogue_indexes")
+    family_roots = snapshot.get("catalogue_family_root_sha256")
+    if (
+        type(pointers) is not dict
+        or set(pointers) != set(expected_families)
+        or type(family_roots) is not dict
+        or set(family_roots) != set(expected_families)
+    ):
+        raise AuditAttestationError(
+            "Catalogue and audit report do not name the exact four family roots"
+        )
+
+    normalized_roots: dict[str, str] = {}
+    for family in expected_families:
+        pointer = pointers[family]
+        digest = family_roots[family]
+        if (
+            type(pointer) is not dict
+            or set(pointer) != {"count", "path", "sha256"}
+            or type(pointer.get("count")) is not int
+            or pointer["count"] < 0
+            or type(digest) is not str
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+            or pointer.get("sha256") != digest
+        ):
+            raise AuditAttestationError(
+                f"Catalogue family root {family} does not match the complete audit snapshot"
+            )
+        expected_path = (
+            f"memory/v1/catalogue/index-roots/{family}/sha256/"
+            f"{digest.split(':', 1)[1]}.json"
+        )
+        if pointer.get("path") != expected_path:
+            raise AuditAttestationError(
+                f"Catalogue family root {family} has a non-canonical content-addressed path"
+            )
+        normalized_roots[family] = digest
+
+    profile = report.get("audit_profile")
+    counters = report.get("phase_counters")
+    if type(profile) is not dict or type(counters) is not dict:
+        raise AuditAttestationError("complete audit report is missing profile or counters")
+
+    predicate = {
+        "audit_profile_sha256": report["audit_profile_sha256"],
+        "audit_report_sha256": content_digest(report_bytes),
+        "auditor_contract": report["auditor_contract"],
+        "catalogue_descriptor_sha256": descriptor_digest,
+        "catalogue_family_root_sha256": normalized_roots,
+        "completion_status": "complete",
+        "format": "sfra.memory.audit-attestation-predicate.v1",
+        "memory_commit_sha": expected_memory_commit_sha,
+        "phase_counters": counters,
+        "phase_coverage": coverage,
+        "repository": expected_repository,
+        "schema_version": 1,
+        "snapshot": snapshot,
+    }
+    try:
+        predicate_json = canonical_json_bytes(predicate)
+    except (RecursionError, TypeError, ValueError):
+        raise AuditAttestationError(
+            "exact-root audit predicate cannot be encoded as canonical JSON"
+        ) from None
+    if len(predicate_json) > _MAX_EXPECTED_PREDICATE_BYTES:
+        raise AuditAttestationError(
+            "exact-root audit predicate exceeds the size limit"
+        )
+    return ExactRootAttestationMaterial(
+        subject_bytes=catalogue_descriptor_bytes,
+        predicate_json=predicate_json,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ExactRootAttestationMaterial:
+    """Detached exact Catalogue subject and expected audit predicate."""
+
+    subject_bytes: bytes
+    predicate_json: bytes
+
+    @property
+    def subject_sha256(self) -> str:
+        return hashlib.sha256(self.subject_bytes).hexdigest()
+
+    @property
+    def predicate(self) -> dict[str, Any]:
+        value = _strict_json_loads(self.predicate_json.decode("utf-8"))
+        if type(value) is not dict:
+            raise AuditAttestationError("exact-root predicate is not an object")
+        return value
