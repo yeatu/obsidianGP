@@ -489,3 +489,95 @@ def test_run_once_cli_accepts_explicit_snapshot_output(tmp_path, capsys):
     assert snapshot_path.is_file()
     assert str(snapshot_path) not in output.out
     assert not persistent_db.exists()
+
+
+
+def test_one_shot_runtime_rejects_oversized_query_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.normalize import MAX_SEARCH_QUERY_CHARS
+    from sfra_search.runtime import search_structural_database
+
+    with pytest.raises(ValueError, match="character search limit"):
+        search_structural_database(
+            missing_source,
+            "x" * (MAX_SEARCH_QUERY_CHARS + 1),
+        )
+
+
+def test_one_shot_runtime_bounds_entity_iterable_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.normalize import MAX_SEARCH_ENTITY_NAMES
+    from sfra_search.runtime import search_structural_database
+
+    consumed: list[int] = []
+
+    def too_many_entities():
+        for number in range(MAX_SEARCH_ENTITY_NAMES + 100):
+            consumed.append(number)
+            yield f"Entity {number}"
+
+    with pytest.raises(ValueError, match="name search limit"):
+        search_structural_database(
+            missing_source,
+            "query",
+            entities=too_many_entities(),
+        )
+
+    assert len(consumed) == MAX_SEARCH_ENTITY_NAMES + 1
+
+
+
+def test_one_shot_runtime_rejects_invalid_limit_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.runtime import search_structural_database
+
+    with pytest.raises(TypeError, match="built-in integer"):
+        search_structural_database(missing_source, "query", limit="20")
+
+
+
+def test_one_shot_runtime_rejects_hostile_integer_limit_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.runtime import search_structural_database
+
+    class HostileInt(int):
+        def __int__(self):
+            raise AssertionError("custom __int__ must never be invoked")
+
+    with pytest.raises(TypeError, match="built-in integer"):
+        search_structural_database(missing_source, "query", limit=HostileInt(20))
+
+
+
+def test_one_shot_runtime_rejects_too_many_query_terms_before_reading_source(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.normalize import MAX_SEARCH_QUERY_TERMS
+    from sfra_search.runtime import search_structural_database
+
+    query = " ".join(f"термин{number:03d}" for number in range(MAX_SEARCH_QUERY_TERMS + 1))
+    with pytest.raises(ValueError, match="term search limit"):
+        search_structural_database(missing_source, query)
+
+
+def test_one_shot_runtime_normalizes_entity_iterator_failure_before_source_read(tmp_path):
+    missing_source = tmp_path / "does-not-exist.sqlite3"
+    from sfra_search.runtime import search_structural_database
+
+    class BrokenIterator:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("untrusted runtime iterator detail")
+
+    with pytest.raises(
+        ValueError,
+        match="entity iterable could not be consumed safely",
+    ) as exc:
+        search_structural_database(
+            missing_source,
+            "query",
+            entities=BrokenIterator(),
+        )
+
+    assert "untrusted runtime iterator detail" not in str(exc.value)
