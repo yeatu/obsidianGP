@@ -1527,7 +1527,7 @@ def build_successor_predicate(
         or type(child_event_head.get("event_id")) is not str
         or not child_event_head["event_id"]
         or type(child_event_head.get("event_sha256")) is not str
-        or _SHA256_RE.fullmatch(child_event_head["event_sha256"]) is None
+        or _SHA256_REF_RE.fullmatch(child_event_head["event_sha256"]) is None
         or type(child_event_head.get("sequence")) is not int
         or child_event_head["sequence"] != child_generation
     ):
