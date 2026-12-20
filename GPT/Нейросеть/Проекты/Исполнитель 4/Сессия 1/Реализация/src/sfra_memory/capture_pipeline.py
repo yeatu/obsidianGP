@@ -29,6 +29,7 @@ from .capture import (
     _snapshot_artifact_batch,
     _snapshot_mapping_fields,
     _BATCH_PREVIEW_FIELDS,
+    _MEDIA_TYPE_RE,
     write_computation_artifact_to_inbox,
 )
 from .write_request import (
@@ -347,6 +348,7 @@ def _load_capture_bundle(
             raise CaptureError("capture bundle manifest does not match the v1 contract")
 
         artifacts: list[tuple[dict[str, Any], bytes]] = []
+        seen_request_files: set[str] = set()
         total_payload_bytes = 0
         for item in manifest["artifacts"]:
             if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
@@ -382,14 +384,38 @@ def _load_capture_bundle(
                 type(request_id) is not str
                 or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
                 or request_file != f"requests/{request_id}.json"
-                or not isinstance(payload_ref, Mapping)
+                or request_file in seen_request_files
+                or type(payload_ref) is not dict
+                or set(payload_ref) != {"path", "sha256", "byte_size", "media_type"}
                 or payload_file != payload_ref.get("path")
             ):
                 raise CaptureError(
                     "capture bundle manifest paths do not match request identity and payload reference"
                 )
+            seen_request_files.add(request_file)
+
+            payload_sha256 = payload_ref.get("sha256")
+            payload_byte_size = payload_ref.get("byte_size")
+            payload_media_type = payload_ref.get("media_type")
+            if (
+                type(payload_sha256) is not str
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", payload_sha256) is None
+                or payload_file != f"payloads/{payload_sha256.split(':', 1)[1]}.bin"
+                or type(payload_byte_size) is not int
+                or not 1 <= payload_byte_size <= MAX_PAYLOAD_BYTES
+                or type(payload_media_type) is not str
+                or len(payload_media_type) > 128
+                or _MEDIA_TYPE_RE.fullmatch(payload_media_type) is None
+            ):
+                raise CaptureError(
+                    "capture bundle payload reference is not a canonical, bounded content address"
+                )
 
             remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+            if payload_byte_size > remaining_payload_bytes:
+                raise CaptureError(
+                    "capture bundle payload reference exceeds the remaining aggregate byte limit"
+                )
             if remaining_payload_bytes <= 0:
                 raise CaptureError(
                     "capture bundle exceeds the aggregate payload byte limit of "
@@ -410,6 +436,13 @@ def _load_capture_bundle(
                     "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
                 ) from None
 
+            if (
+                len(payload) != payload_byte_size
+                or content_digest(payload) != payload_sha256
+            ):
+                raise CaptureError(
+                    "capture bundle payload bytes do not match their declared size and SHA-256"
+                )
             total_payload_bytes += len(payload)
             artifacts.append((request, payload))
 
