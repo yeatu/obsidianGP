@@ -10,6 +10,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.catalogue_trust import (
     AUDITOR_PROTOCOL_VERSION,
     PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
     ExactCatalogueSubject,
     VerifiedCatalogueRootAttestation,
 )
@@ -224,21 +225,42 @@ class FakeGitDataPort:
         predicate = MappingProxyType({
             "format": PREDICATE_FORMAT,
             "schema_version": 1,
-            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
             "attestation_kind": "bootstrap",
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "repository": "yeatu/obsidianGP",
             "memory_commit_sha": attested_subject.memory_commit_sha,
             "catalogue_current_sha256": attested_subject.catalogue_current_sha256,
             "catalogue_family_root_sha256": dict(attested_subject.family_root_sha256),
             "audit_profile_sha256": content_digest(b"synthetic audit profile"),
             "audit_report_sha256": content_digest(b"synthetic audit report"),
             "audit_snapshot_sha256": content_digest(b"synthetic audit snapshot"),
+            "completed_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "required_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
             "historical_index_audit_sha256": content_digest(b"synthetic historical audit"),
+            "historical_index_counts": {
+                "root_descriptor_count": 4,
+                "catalogue_root_descriptor_count": 4,
+                "event_ledger_root_descriptor_count": 0,
+                "facet_lineage_root_descriptor_count": 0,
+                "node_file_count": 0,
+                "reachable_node_count": 0,
+                "orphan_node_count": 0,
+                "node_total_bytes": 0,
+                "tree_get_attempts": 0,
+                "api_get_attempts": 0,
+            },
         })
+        bundle_sha256 = content_digest(b"synthetic verified bundle")
+        bootstrap_bundle_sha256 = (
+            content_digest(b"wrong bootstrap bundle")
+            if self.catalogue_root_attestation_mode == "bootstrap_digest_mismatch"
+            else bundle_sha256
+        )
         return VerifiedCatalogueRootAttestation(
             subject=attested_subject,
             predicate=predicate,
-            bundle_sha256=content_digest(b"synthetic verified bundle"),
-            bootstrap_bundle_sha256=content_digest(b"synthetic bootstrap bundle"),
+            bundle_sha256=bundle_sha256,
+            bootstrap_bundle_sha256=bootstrap_bundle_sha256,
         )
 
     def read_file(self, commit_sha, path):
@@ -1296,7 +1318,7 @@ def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
     assert port.trusted_commit_publications == 0
 
 
-@pytest.mark.parametrize("attestation_mode", ["missing", "wrong_commit", "raw_result"])
+@pytest.mark.parametrize("attestation_mode", ["missing", "wrong_commit", "raw_result", "bootstrap_digest_mismatch"])
 def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     attestation_mode: str,
 ) -> None:
