@@ -125,11 +125,11 @@ class FakeGitHubApi:
             commit_sha = route.rsplit("/", 1)[1]
             commit = self.commits[commit_sha]
             verified = commit.get("verified", True)
-            parents = (
-                []
-                if commit.get("parent") is None
-                else [{"sha": commit["parent"]}]
-            )
+            parents = []
+            if commit.get("parent") is not None:
+                parents.append({"sha": commit["parent"]})
+            if commit.get("second_parent") is not None:
+                parents.append({"sha": commit["second_parent"]})
             return FakeResponse({
                 "sha": commit.get("reported_sha", commit_sha),
                 "author": {
@@ -330,6 +330,7 @@ def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(mon
         {"committer_email": "other@example.com"},
         {"parent": None},
         {"parent": "not-a-full-sha"},
+        {"second_parent": "f" * 40},
         {"reported_sha": "2" * 40},
     ],
 )
