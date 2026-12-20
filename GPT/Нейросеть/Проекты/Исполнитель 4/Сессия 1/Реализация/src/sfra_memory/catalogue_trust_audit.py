@@ -481,6 +481,28 @@ def build_exact_catalogue_successor_audit_evidence(
         parent=proof_api_budget,
     )
 
+    # Reject an untrusted child before reading either Catalogue descriptor or
+    # running the expensive full EventLedger/Historical Index Auditor.
+    verify_commit = getattr(port, "verify_trusted_memory_commit", None)
+    if not callable(verify_commit):
+        raise CatalogueTrustError(
+            "successor audit requires exact GitHub Actions child commit provenance"
+        )
+    try:
+        trusted_child = verify_commit(
+            child_commit_sha,
+            expected_parent_sha=parent_commit_sha,
+            request_budget=proof_api_budget,
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "successor child commit provenance could not be verified"
+        ) from None
+    if trusted_child is not True:
+        raise CatalogueTrustError(
+            "successor child commit is not the exact trusted single-parent Store commit"
+        )
+
     parent_current_bytes = _read_exact_catalogue_current(
         port,
         parent_commit_sha,
@@ -527,26 +549,6 @@ def build_exact_catalogue_successor_audit_evidence(
         ) from None
     if child_subject.memory_commit_sha != child_commit_sha:
         raise CatalogueTrustError("successor child audit is bound to another commit")
-
-    verify_commit = getattr(port, "verify_trusted_memory_commit", None)
-    if not callable(verify_commit):
-        raise CatalogueTrustError(
-            "successor audit requires exact GitHub Actions child commit provenance"
-        )
-    try:
-        trusted_child = verify_commit(
-            child_commit_sha,
-            expected_parent_sha=parent_commit_sha,
-            request_budget=proof_api_budget,
-        )
-    except Exception:
-        raise CatalogueTrustError(
-            "successor child commit provenance could not be verified"
-        ) from None
-    if trusted_child is not True:
-        raise CatalogueTrustError(
-            "successor child commit is not the exact trusted single-parent Store commit"
-        )
 
     parent_current = _strict_json_object(
         parent_subject.current_bytes,
