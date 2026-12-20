@@ -2872,10 +2872,11 @@ class MemoryStore:
                 "read_file_streaming_with_budget",
                 None,
             )
-            if (
-                callable(budgeted_reader)
-                and index_tree_get_budget is not None
-            ):
+            if index_tree_get_budget is not None:
+                if not callable(budgeted_reader):
+                    raise MemoryStoreError(
+                        "candidate exact-path index reads require read_file_streaming_with_budget()"
+                    )
                 try:
                     return budgeted_reader(
                         head,
@@ -3028,14 +3029,20 @@ class MemoryStore:
                 "branch_head_with_budget",
                 None,
             )
-            if (
-                index_api_get_budget is not None
-                and callable(budgeted_branch_head)
-            ):
-                head = budgeted_branch_head(
-                    MEMORY_BRANCH,
-                    request_budget=index_api_get_budget,
-                )
+            if index_api_get_budget is not None:
+                if not callable(budgeted_branch_head):
+                    raise MemoryStoreError(
+                        "candidate index reads require branch_head_with_budget() for the shared GET budget"
+                    )
+                try:
+                    head = budgeted_branch_head(
+                        MEMORY_BRANCH,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate branch-head read exceeded the shared index GET budget or could not be read"
+                    ) from None
             else:
                 head = self.port.branch_head(MEMORY_BRANCH)
             self._schema_validate(
