@@ -194,6 +194,17 @@ def _run_bounded_attestation_verifier(
         daemon=True,
     )
     reader.start()
+
+    def finish_reader() -> bool:
+        reader.join(timeout=5)
+        if reader.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
+            reader.join(timeout=1)
+        return reader.is_alive()
+
     try:
         returncode = process.wait(timeout=ATTESTATION_VERIFY_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -205,11 +216,7 @@ def _run_bounded_attestation_verifier(
             process.wait()
         except Exception:
             pass
-        reader.join()
-        try:
-            stream.close()
-        except Exception:
-            pass
+        finish_reader()
         raise CatalogueTrustError("GitHub attestation verifier timed out") from None
     except OSError:
         try:
@@ -220,14 +227,13 @@ def _run_bounded_attestation_verifier(
             process.wait()
         except Exception:
             pass
-        reader.join()
-        try:
-            stream.close()
-        except Exception:
-            pass
+        finish_reader()
         raise CatalogueTrustError("GitHub attestation verifier execution failed") from None
 
-    reader.join()
+    if finish_reader():
+        raise CatalogueTrustError(
+            "GitHub attestation verifier stdout pipe did not close after process exit"
+        )
     try:
         stream.close()
     except Exception:
