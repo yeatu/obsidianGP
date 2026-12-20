@@ -443,7 +443,12 @@ def _check_unicode(
                 f"{current_path} is not a built-in JSON array"
             )
 
-        parent[parent_key] = current
+        # json.dumps would later inspect an arbitrary object's __class__
+        # while composing its TypeError. Reject unsupported scalar objects
+        # here so caller-defined attribute hooks never enter the encoder.
+        raise CanonicalizationError(
+            f"{current_path} contains an unsupported canonical JSON value"
+        )
 
     # Revalidate every mutable source created by this snapshot. Callers may
     # retain the guard lists and revalidate them after later user callbacks.
