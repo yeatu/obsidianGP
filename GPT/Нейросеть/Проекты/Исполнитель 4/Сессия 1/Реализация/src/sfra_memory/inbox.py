@@ -564,6 +564,7 @@ def _build_inbox_plan_from_root(
     directory_flags |= getattr(os, "O_NONBLOCK", 0)
     try:
         for directory_name, expected_identity in directory_identities.items():
+            directory_descriptor = -1
             try:
                 directory_descriptor = os.open(
                     directory_name,
@@ -577,6 +578,8 @@ def _build_inbox_plan_from_root(
                     follow_symlinks=False,
                 )
             except OSError:
+                if directory_descriptor >= 0:
+                    os.close(directory_descriptor)
                 raise InboxPlanError(
                     "inbox directory changed during plan construction"
                 ) from None
