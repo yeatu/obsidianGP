@@ -943,7 +943,7 @@ def verify_catalogue_root_attestation(
         raise
     except Exception:
         raise CatalogueTrustError("exact-root attestation cryptographic verification failed") from None
-    if not isinstance(verified, VerifiedArtifactAttestation):
+    if type(verified) is not VerifiedArtifactAttestation:
         raise CatalogueTrustError("attestation verifier returned an untrusted result type")
     if (
         verified.signature_verified is not True
