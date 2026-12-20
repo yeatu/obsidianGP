@@ -2030,6 +2030,45 @@ def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
     assert len(port.calls) <= 3 + MAX_INDEX_TREE_HEIGHT + 2
 
 
+def test_persisted_root_height_scan_bounds_frontier_before_loading_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.catalogue_index as catalogue_module
+
+    monkeypatch.setattr(
+        catalogue_module,
+        "MAX_INDEX_HEIGHT_SCAN_NODE_VISITS",
+        2,
+    )
+    values = [digest_for(number) for number in range(1_024)]
+    port, ordered, _membership, _root = make_persisted_index_port(
+        values,
+        height_metadata_enabled=False,
+    )
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=16,
+        fanout=8,
+        port=port,
+        commit_sha="e" * 40,
+    )
+    # from_persisted_root already verified and cached the root. The legacy
+    # height scan must reject its eight-child frontier before reading any child.
+    port.calls.clear()
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="configured structural node bound",
+    ):
+        persisted._maximum_tree_height()
+
+    assert port.calls == []
+    assert persisted.nodes == {}
+    assert persisted.refs == {}
+    assert persisted._maximum_height_cache is None
+
+
 def test_pinned_reader_rejects_underfull_nonroot_internal_node_at_larger_fanout() -> None:
     from sfra_memory.canonical import canonical_json_bytes
     from sfra_memory.catalogue_index import (
