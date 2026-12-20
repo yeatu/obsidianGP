@@ -2308,3 +2308,29 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
             policy=policy,
             verifier=verifier,
         )
+
+
+def test_gitdata_catalogue_attestation_requires_shared_budget_before_online_verifier():
+    subject = make_subject("9" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+
+    class RecordingVerifier:
+        calls = 0
+
+        def verify(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("online verifier must not run without a shared GET budget")
+
+    verifier = RecordingVerifier()
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "synthetic-token",
+        catalogue_trust_policy=policy,
+        catalogue_attestation_verifier=verifier,
+    )
+
+    with pytest.raises(GitDataError, match="requires a shared GET request budget"):
+        port.verify_catalogue_root_attestation(subject)
+
+    assert verifier.calls == 0
