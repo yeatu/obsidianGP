@@ -194,7 +194,13 @@ def _snapshot_location_fields(
 ) -> tuple[str, str, str, str]:
     """Read dataclass instance storage without invoking subclass attribute hooks."""
     try:
-        fields = object.__getattribute__(location, "__dict__")
+        # object.__getattribute__(instance, "__dict__") still honors a
+        # subclass-defined data descriptor named __dict__. Resolve the base
+        # dataclass's builtin instance-dict descriptor directly so a hostile
+        # subclass cannot substitute a forged field dictionary.
+        base_namespace = type.__getattribute__(PayloadChunkLocation, "__dict__")
+        instance_dict_descriptor = base_namespace["__dict__"]
+        fields = instance_dict_descriptor.__get__(location, PayloadChunkLocation)
         if type(fields) is not dict:
             raise TypeError("location instance storage is not a builtin dictionary")
         namespace = dict.__getitem__(fields, "namespace")

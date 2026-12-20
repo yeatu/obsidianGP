@@ -496,3 +496,32 @@ def test_payload_chunk_shard_inventory_rejects_oversized_path_before_prefix_scan
         count_payload_chunk_shards([path], namespace="interactions")
 
 
+def test_payload_chunk_location_ignores_spoofed_subclass_dict_property() -> None:
+    digest = "sha256:" + "56" + "d" * 62
+    canonical_path = payload_chunk_path(
+        "interactions",
+        digest,
+        FLAT_SHA256_V1,
+    )
+    property_calls: list[bool] = []
+
+    class SpoofedDictLocation(PayloadChunkLocation):
+        @property
+        def __dict__(self):
+            property_calls.append(True)
+            return {
+                "namespace": "interactions",
+                "sha256": digest,
+                "path_scheme": FLAT_SHA256_V1,
+                "path": canonical_path,
+            }
+
+    with pytest.raises(PayloadChunkPathError, match="namespace"):
+        SpoofedDictLocation(
+            namespace="not-allowed",
+            sha256=digest,
+            path_scheme=FLAT_SHA256_V1,
+            path="not-the-canonical-path",
+        )
+
+    assert property_calls == []
