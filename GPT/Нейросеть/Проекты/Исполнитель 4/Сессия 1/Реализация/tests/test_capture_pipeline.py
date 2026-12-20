@@ -5,6 +5,7 @@ import json
 import pytest
 
 from sfra_memory.capture import build_computation_artifact_request
+from sfra_memory.write_request import MemoryWriteRequestError
 from sfra_memory.capture_pipeline import (
     CaptureError,
     stage_capture_bundle,
