@@ -317,7 +317,11 @@ class FacetAssignmentLineageIndex:
                 trees,
                 commit_sha,
                 label="facet-assignment lineage index group",
-                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, assignment_sequences._read_tree_get_budget is not None),
+                expected_path_config=(
+                    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+                    True,
+                    assignment_sequences._read_tree_get_budget is not None,
+                ),
             )
         except CatalogueIndexError:
             raise FacetAssignmentLineageError(
@@ -501,7 +505,7 @@ class FacetAssignmentLineageIndex:
                 network_backed=network_backed,
             )
 
-        except CatalogueIndexError as exc:
+        except CatalogueIndexError:
             raise FacetAssignmentLineageError(
                 f"persisted lineage root initialization failed: {exc}"
             ) from None
@@ -525,7 +529,11 @@ class FacetAssignmentLineageIndex:
                 ),
                 self.commit_sha,
                 label="facet-assignment lineage index group",
-                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, self.assignment_sequences._read_tree_get_budget is not None),
+                expected_path_config=(
+                    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+                    True,
+                    self.assignment_sequences._read_tree_get_budget is not None,
+                ),
             )
         except CatalogueIndexError:
             raise FacetAssignmentLineageError(
