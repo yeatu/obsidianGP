@@ -365,12 +365,18 @@ def build_exact_root_attestation_material(
 
     # This file is the in-toto subject. Do not normalize it: the digest in the
     # attestation must identify the exact immutable bytes read at the commit.
-    catalogue = _strict_json_loads(
-        catalogue_descriptor_bytes.decode("utf-8", errors="strict")
-    )
+    try:
+        catalogue = _strict_json_loads(
+            catalogue_descriptor_bytes.decode("utf-8", errors="strict")
+        )
+        canonical_catalogue_bytes = canonical_json_bytes(catalogue)
+    except (UnicodeDecodeError, RecursionError, TypeError, ValueError):
+        raise AuditAttestationError(
+            "catalogue descriptor is not strict canonical UTF-8 JSON"
+        ) from None
     if (
         type(catalogue) is not dict
-        or canonical_json_bytes(catalogue) != catalogue_descriptor_bytes
+        or canonical_catalogue_bytes != catalogue_descriptor_bytes
         or catalogue.get("format") != "sfra.memory.catalogue.v2"
         or type(catalogue.get("schema_version")) is not int
         or catalogue.get("schema_version") != 2
