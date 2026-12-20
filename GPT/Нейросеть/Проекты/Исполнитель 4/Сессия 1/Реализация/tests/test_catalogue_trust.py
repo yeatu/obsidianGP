@@ -25,6 +25,14 @@ from sfra_memory.catalogue_index import (
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    build_event_ledger_indexes,
+    event_id_key,
+    event_ledger_node_path,
+    event_ledger_root_path,
+    event_record_path,
+)
 from sfra_memory.catalogue_trust import (
     ATTESTATION_VERIFY_TIMEOUT_SECONDS,
     MAX_ATTESTATION_BYTES,
@@ -432,12 +440,42 @@ def append_pair(
     return child_root_bytes, changed
 
 
+def make_synthetic_event(event_id: str, *, record_kind: str = "interaction_record"):
+    event_type = {
+        "knowledge_record": "knowledge_record_added",
+        "interaction_record": "interaction_record_added",
+        "computation_artifact": "computation_artifact_added",
+        "facet_assignment": "facet_assignment_proposed",
+    }[record_kind]
+    event = {
+        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
+        "created_at": "2026-12-20T12:00:00Z",
+        "event_id": event_id,
+        "event_type": event_type,
+        "format": "sfra.memory.event.v1",
+        "metadata": {"record_kind": record_kind},
+        "payload_sha256": content_digest(b"synthetic event payload"),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+    }
+    raw = canonical_json_bytes(event)
+    return raw, {
+        "event_id": event_id,
+        "event_sha256": content_digest(raw),
+        "sequence": 1,
+    }
+
+
 def store_catalogue_subject(
     port: FakeGitDataPort,
     subject: ExactCatalogueSubject,
     root_bytes_by_family: dict[str, bytes],
+    *,
+    event_record_bytes: bytes | None = None,
 ) -> None:
-    """Materialize exact Catalogue/current and family-root blobs in a fake commit."""
+    """Materialize exact Catalogue and EventLedger roots in a fake commit."""
     files = port.snapshots[subject.memory_commit_sha]
     current = json.loads(subject.current_bytes)
     files["memory/v1/catalogue/current.json"] = subject.current_bytes
@@ -447,6 +485,52 @@ def store_catalogue_subject(
         pointer = current["catalogue_indexes"][family]
         assert content_digest(root_bytes) == pointer["sha256"]
         files[pointer["path"]] = root_bytes
+
+    generation = current["generation"]
+    if generation == 0:
+        assert current.get("event_head") is None
+        assert event_record_bytes is None
+        events = []
+    else:
+        assert generation == 1
+        assert type(event_record_bytes) is bytes
+        event = json.loads(event_record_bytes.decode("utf-8"))
+        catalogue_head = current["event_head"]
+        assert event["sequence"] == generation
+        assert event["event_id"] == catalogue_head["event_id"]
+        assert content_digest(event_record_bytes) == catalogue_head["event_sha256"]
+        events = [(event["event_id"], catalogue_head["event_sha256"])]
+
+    pair, event_root_bytes = build_event_ledger_indexes(
+        events,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    for node_digest, node_bytes in pair.created_nodes.items():
+        files[event_ledger_node_path(node_digest)] = node_bytes
+    event_root_sha = content_digest(event_root_bytes)
+    event_root_path = event_ledger_root_path(event_root_sha)
+    files[event_root_path] = event_root_bytes
+    if events:
+        event_id, event_sha = events[0]
+        event_id_digest = event_id_key(event_id)
+        files[event_record_path(event_sha)] = event_record_bytes
+        previous_event_sha = json.loads(event_record_bytes.decode("utf-8"))["previous_event_sha256"]
+    else:
+        event_id_digest = None
+        event_sha = None
+        previous_event_sha = None
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": generation,
+        "event_id_key": event_id_digest,
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_event_sha,
+        "root_path": event_root_path,
+        "root_sha256": event_root_sha,
+        "schema_version": 2,
+        "sequence": generation,
+    })
 
 
 def make_bootstrap(
