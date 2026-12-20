@@ -34,6 +34,7 @@ from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
+from .audit_contract import SUPPORTED_AUDIT_PHASES
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
     CatalogueIndexError,
@@ -976,6 +977,9 @@ def _validate_predicate(
         type(required) is not list
         or not required
         or any(type(item) is not str for item in required)
+        or len(set(required)) != len(required)
+        or any(phase not in SUPPORTED_AUDIT_PHASES for phase in required)
+        or type(completed) is not list
         or completed != required
         or any(phase not in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
     ):
