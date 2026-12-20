@@ -491,12 +491,13 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
         return original_reader(path, root, **kwargs)
 
     monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
-    with pytest.raises(CaptureError, match="aggregate byte limit"):
+    with pytest.raises(CaptureError, match="aggregate.*byte limit"):
         capture_pipeline._load_capture_bundle(bundle)
 
-    # First payload uses the full per-file allowance. Before the second body
-    # read, only seven bytes remain, so the 8-byte file is rejected by fstat.
-    assert payload_read_limits == [16, 7]
+    # The first payload body is read with the complete remaining allowance.
+    # The second request JSON declares an 8-byte payload while only seven bytes
+    # remain, so the loader rejects the reference before opening its .bin file.
+    assert payload_read_limits == [16]
 
 
 
