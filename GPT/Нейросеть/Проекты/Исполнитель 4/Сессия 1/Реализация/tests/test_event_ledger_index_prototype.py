@@ -7300,6 +7300,68 @@ def test_event_ledger_rejects_hostile_expected_commit_before_sidecar_port_read()
     assert port.calls == []
 
 
+
+
+def test_event_ledger_prepare_revalidates_mutated_hostile_pair_commit_sha() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.commit_sha = HostileCommitSHA("d" * 40)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger pair is not pinned to the exact expected commit",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="c" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+        )
+
+
+def test_event_ledger_prepare_revalidates_mutated_hostile_lineage_commit_sha() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.commit_sha = "c" * 40
+    lineage = FacetAssignmentLineageIndex.create_empty()
+    lineage.commit_sha = HostileCommitSHA("d" * 40)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="facet-assignment lineage index is not pinned to the exact expected commit",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="c" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+            facet_assignment_lineage=lineage,
+        )
+
 def test_event_ledger_empty_bootstrap_rejects_hostile_commit_before_port_callback() -> None:
     class HostileCommitSHA(str):
         def __len__(self):
