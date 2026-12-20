@@ -26,6 +26,8 @@ from .capture import (
     build_e2_retrieval_result_request,
     preview_computation_artifact_batch,
     _snapshot_artifact_batch,
+    _snapshot_mapping_fields,
+    _BATCH_PREVIEW_FIELDS,
     write_computation_artifact_to_inbox,
 )
 from .write_request import (
