@@ -337,21 +337,6 @@ def build_exact_catalogue_bootstrap_audit_evidence(
         audit_profile=profile,
         audit_report_bytes=report_bytes,
         audit_report_sha256=content_digest(report_bytes),
-        historical_index_audit_sha256=content_digest(
-            canonical_json_bytes({
-                "commit_sha": historical.commit_sha,
-                "root_descriptor_count": historical.root_descriptor_count,
-                "catalogue_root_descriptor_count": historical.catalogue_root_descriptor_count,
-                "event_ledger_root_descriptor_count": historical.event_ledger_root_descriptor_count,
-                "facet_lineage_root_descriptor_count": historical.facet_lineage_root_descriptor_count,
-                "node_file_count": historical.node_file_count,
-                "reachable_node_count": historical.reachable_node_count,
-                "orphan_node_count": historical.orphan_node_count,
-                "node_total_bytes": historical.node_total_bytes,
-                "namespace_node_counts": list(historical.namespace_node_counts),
-                "tree_get_attempts": historical.tree_get_attempts,
-                "api_get_attempts": historical.api_get_attempts,
-            })
-        ),
+        historical_index_audit_sha256=predicate["historical_index_audit_sha256"],
         predicate_bytes=predicate_bytes,
     )
