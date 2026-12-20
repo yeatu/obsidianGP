@@ -1,3 +1,102 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import subprocess
+from dataclasses import replace
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
+
+from sfra_memory.catalogue_trust import CataloguePathCopyProof
+from sfra_memory.historical_index_audit import HistoricalIndexAuditResult
+
+import pytest
+
+from sfra_memory.audit_contract import (
+    AuditProfile,
+    AuditSnapshot,
+    SUPPORTED_AUDIT_PHASES,
+    build_audit_report,
+)
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+)
+from sfra_memory.catalogue_index import (
+    CatalogueIndexPair,
+    INDEX_NODE_PATH_PREFIX,
+    build_catalogue_indexes,
+    catalogue_index_node_path,
+)
+from sfra_memory.catalogue_trust import (
+    ATTESTATION_VERIFY_TIMEOUT_SECONDS,
+    MAX_ATTESTATION_BYTES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+    MAX_VERIFICATION_OUTPUT_BYTES,
+    MAX_VERIFICATION_RESULTS,
+    CATALOGUE_FAMILIES,
+    PREDICATE_TYPE,
+    CatalogueTrustError,
+    ExactCatalogueSubject,
+    GhAttestationVerifier,
+    TrustedSignerPolicy,
+    VerifiedArtifactAttestation,
+    VerifiedCatalogueRootAttestation,
+    build_bootstrap_predicate,
+    build_successor_predicate,
+    verify_catalogue_pair_path_copy,
+    verify_catalogue_root_attestation,
+    verify_successor_attestation,
+)
+
+
+class _TrackedVerifierStream:
+    def __init__(self, value: bytes) -> None:
+        self.value = value
+        self.offset = 0
+        self.requested_sizes: list[int] = []
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self.requested_sizes.append(size)
+        if size < 0:
+            size = len(self.value) - self.offset
+        result = self.value[self.offset:self.offset + size]
+        self.offset += len(result)
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeVerifierProcess:
+    def __init__(
+        self,
+        stdout: bytes,
+        *,
+        returncode: int = 0,
+        timeout_once: bool = False,
+    ) -> None:
+        self.stdout = _TrackedVerifierStream(stdout)
+        self.returncode = returncode
+        self.timeout_once = timeout_once
+        self.wait_timeouts: list[int | None] = []
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        self.wait_timeouts.append(timeout)
+        if timeout is not None and self.timeout_once:
+            self.timeout_once = False
+            raise subprocess.TimeoutExpired("gh attestation verify", timeout)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
 def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, object]]] | None = None):
     def factory(command, **kwargs):
         if calls is not None:
@@ -463,39 +562,52 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
 def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
     subject = make_subject("2" * 40)
     profile, report, historical = make_audit_evidence(subject)
-    deceptive_get_calls = []
+    required = list(profile.required_phases)
+
+    partial = dict(report)
+    partial_coverage = dict(report["phase_coverage"])
+    partial_coverage["completed"] = required[:-1]
+    partial_coverage["incomplete"] = required[-1:]
+    partial["phase_coverage"] = partial_coverage
+    partial["completion_status"] = "partial"
 
     class MisleadingReport(dict):
         def get(self, key, default=None):
-            deceptive_get_calls.append(key)
+            # Indexed contents and serialized digest remain a valid partial
+            # report. Only later .get() callbacks lie about the phase envelope
+            # after Audit Contract has detached/serialized its canonical data.
             if key == "phase_coverage":
                 return {
-                    "required": list(profile.required_phases),
-                    "completed": [],
-                    "incomplete": list(profile.required_phases),
-                    "not_requested": [],
+                    "required": required,
+                    "completed": required,
+                    "incomplete": [],
+                    "not_requested": report["phase_coverage"]["not_requested"],
                 }
             if key == "completion_status":
-                return "partial"
+                return "complete"
             return dict.get(self, key, default)
 
-    # Audit Contract must serialize by its bounded snapshot path. It must not
-    # consult this Mapping's later .get() callbacks when deciding completeness.
-    predicate = build_bootstrap_predicate(
-        subject,
-        expected_repository="yeatu/obsidianGP",
-        audit_profile=profile,
-        audit_report=MisleadingReport(report),
-        historical_index_result=historical,
-    )
-
-    assert deceptive_get_calls == []
-    assert predicate["completed_phases"] == list(profile.required_phases)
-    assert predicate["audit_report_sha256"] == content_digest(
-        canonical_json_bytes(report)
-    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="bootstrap audit did not complete every required phase",
+    ):
+        build_bootstrap_predicate(
+            subject,
+            expected_repository="yeatu/obsidianGP",
+            audit_profile=profile,
+            audit_report=MisleadingReport(partial),
+            historical_index_result=historical,
+        )
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"orphan_node_count": 1},
+        {"reachable_node_count": 26},
+        {"commit_sha": "3" * 40},
+    ],
+)
 def test_bootstrap_predicate_refuses_orphan_or_wrong_commit_historical_audit(override):
     subject = make_subject("4" * 40)
     profile, report, historical = make_audit_evidence(subject)
