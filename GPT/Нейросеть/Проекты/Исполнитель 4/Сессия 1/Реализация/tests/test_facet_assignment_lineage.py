@@ -840,3 +840,34 @@ def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
         match="object budgets do not match its exact persisted tree bindings",
     ):
         opened.root_descriptor()
+
+
+@pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
+def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
+    budget_pair: str,
+) -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+    if budget_pair == "missing_api":
+        request_budget = None
+    elif budget_pair == "missing_tree":
+        tree_budget = None
+        request_budget = api_budget
+    else:
+        request_budget = GitHubGetRequestBudget(100)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact linked Tree/API GET budget pair|requires its exact linked Tree GET budget",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=request_budget,
+        )
