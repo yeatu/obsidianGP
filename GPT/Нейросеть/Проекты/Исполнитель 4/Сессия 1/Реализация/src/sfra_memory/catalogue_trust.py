@@ -22,6 +22,7 @@ workflow/permission integration remain deliberately separate follow-up work.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import threading
@@ -56,6 +57,7 @@ _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_VERIFICATION_RESULTS = 30
+MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS = 8
 ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 MAX_CHANGED_NODE_PATHS = 1024
@@ -299,15 +301,18 @@ def _run_bounded_attestation_verifier(
     command: list[str],
     *,
     popen_factory: Any,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run gh while retaining at most the configured stdout bytes in memory."""
     try:
-        process = popen_factory(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
+        process_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "bufsize": 0,
+        }
+        if environment is not None:
+            process_kwargs["env"] = dict(environment)
+        process = popen_factory(command, **process_kwargs)
     except OSError:
         raise CatalogueTrustError("GitHub attestation verifier is unavailable") from None
 
@@ -422,8 +427,16 @@ class GhAttestationVerifier:
     this module additionally checks numeric repository IDs and the predicate.
     """
 
-    def __init__(self, *, popen_factory=subprocess.Popen) -> None:
+    def __init__(
+        self,
+        *,
+        popen_factory=subprocess.Popen,
+        token: str | None = None,
+    ) -> None:
+        if token is not None and (type(token) is not str or not token.strip()):
+            raise ValueError("attestation verifier token must be a non-empty string")
         self._popen_factory = popen_factory
+        self._token = token
 
     def verify(
         self,
@@ -432,6 +445,10 @@ class GhAttestationVerifier:
         subject_bytes: bytes,
         policy: TrustedSignerPolicy,
     ) -> VerifiedArtifactAttestation:
+        if bundle is None and self._token is None:
+            raise CatalogueTrustError(
+                "online attestation verification requires an explicit GitHub token"
+            )
         if bundle is not None and (
             type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
         ):
@@ -467,16 +484,21 @@ class GhAttestationVerifier:
             if bundle is None:
                 # Online lookup binds the attestation to the repository's
                 # current numeric identity, not only the name in an offline
-                # certificate.
-                command.extend(["--limit", str(MAX_VERIFICATION_RESULTS)])
+                # certificate. Keep API and bundle fetch work tightly bounded.
+                command.extend(["--limit", str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)])
             else:
                 bundle_path = Path(directory) / "attestation.jsonl"
                 bundle_path.write_bytes(bundle)
                 command.extend(["--bundle", str(bundle_path)])
             command.extend(["--format", "json"])
+            environment = None
+            if bundle is None:
+                environment = os.environ.copy()
+                environment["GH_TOKEN"] = self._token
             returncode, stdout = _run_bounded_attestation_verifier(
                 command,
                 popen_factory=self._popen_factory,
+                environment=environment,
             )
             if returncode != 0:
                 raise CatalogueTrustError(
