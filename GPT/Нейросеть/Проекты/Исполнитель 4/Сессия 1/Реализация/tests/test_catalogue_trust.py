@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 from sfra_memory.catalogue_trust import CataloguePathCopyProof
 
@@ -516,6 +516,28 @@ def test_gh_attestation_verifier_fails_closed_when_github_cli_rejects_bundle():
             b"bad bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
+        )
+
+
+def test_public_root_verifier_rejects_mutable_backing_for_subject_roots():
+    verifier = FakeAttestationVerifier()
+    subject = make_subject("8" * 40)
+    policy, bundle, _verified, _predicate = make_bootstrap(subject, verifier)
+    mutable_roots = dict(subject.family_root_sha256)
+    forged = ExactCatalogueSubject(
+        memory_commit_sha=subject.memory_commit_sha,
+        catalogue_current_sha256=subject.catalogue_current_sha256,
+        family_root_sha256=MappingProxyType(mutable_roots),
+        current_bytes=subject.current_bytes,
+    )
+    mutable_roots["knowledge_records"] = digest_number(123456)
+
+    with pytest.raises(CatalogueTrustError, match="not derived from its exact bytes"):
+        verify_catalogue_root_attestation(
+            bundle,
+            forged,
+            policy=policy,
+            verifier=verifier,
         )
 
 
