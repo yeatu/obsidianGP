@@ -865,6 +865,137 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         build_successor_predicate(parent_attestation, child_subject, forged_proof)
 
 
+def test_successor_proof_rejects_a_changed_non_selected_family_root():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "1" * 40
+    child_sha = "2" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=16,
+    )
+    _policy, _bundle, parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    forged_other_root = build_catalogue_indexes(
+        [digest_number(7001)],
+        leaf_capacity=2,
+        fanout=3,
+    )[2]
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=17,
+        generation=1,
+        event_head={
+            "event_id": "synthetic-event-17",
+            "event_sha256": digest_number(17017),
+            "sequence": 1,
+        },
+        updated_at="2026-12-20T12:00:00Z",
+        root_overrides={"facet_assignments": forged_other_root},
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="non-selected catalogue family root",
+    ):
+        build_successor_predicate(
+            parent_attestation,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            changed_node_paths=changed,
+        )
+
+
+def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_transition():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "3" * 40
+    child_sha = "4" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=16,
+    )
+    _policy, _bundle, parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=17,
+        generation=1,
+        event_head={
+            "event_id": "synthetic-event-17",
+            "event_sha256": digest_number(17017),
+            "sequence": 1,
+        },
+        updated_at="2026-12-20T12:00:00Z",
+        taxonomy_override={
+            "taxonomy_id": "sfra.core",
+            "version": 2,
+            "path": "memory/v1/taxonomy/core-v2.json",
+            "sha256": digest_number(8002),
+            "status": "active",
+        },
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="Catalogue metadata outside the append transition",
+    ):
+        build_successor_predicate(
+            parent_attestation,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            changed_node_paths=changed,
+        )
+
+
 def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
