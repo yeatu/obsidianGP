@@ -37,6 +37,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
 )
 from .historical_index_audit import (
     DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS,
@@ -61,14 +62,7 @@ class CatalogueBootstrapAuditEvidence:
 def _read_exact_catalogue_current(port: Any, commit_sha: str) -> bytes:
     """Read current.json from one exact commit with a bounded path resolver."""
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(port, GitHubGitDataPort)
-        or any(
-            getattr(port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(getattr(port, "branch_head_with_budget", None))
-    )
+    network_backed = is_network_backed_gitdata_port(port)
     if callable(budgeted_reader):
         api_budget = GitHubGetRequestBudget(
             16,
