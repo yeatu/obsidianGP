@@ -32,7 +32,10 @@ from sfra_memory.event_ledger import (
     event_payload_object_path,
 )
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter
-from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
+from sfra_memory.payload_chunk_location_objects import (
+    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+    build_payload_chunk_location_object,
+)
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
