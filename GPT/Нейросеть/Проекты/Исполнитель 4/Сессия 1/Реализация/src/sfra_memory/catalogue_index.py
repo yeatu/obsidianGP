@@ -330,7 +330,18 @@ class PersistentBPlusTree:
                         raise CatalogueIndexError(
                             "index tree exceeds the configured height limit"
                         )
-                    for child_data in reversed(node["children"]):
+                    child_descriptors = node["children"]
+                    # Bound the traversal frontier before allocating child refs.
+                    # The visit ceiling alone is insufficient: a wide node can
+                    # enqueue many siblings before the next visit-count check.
+                    if (
+                        visited_nodes + len(pending) + len(child_descriptors)
+                        > maximum_node_visits
+                    ):
+                        raise CatalogueIndexError(
+                            "index tree exceeds the configured structural node bound"
+                        )
+                    for child_data in reversed(child_descriptors):
                         pending.append((
                             NodeRef(
                                 child_data["sha256"],
