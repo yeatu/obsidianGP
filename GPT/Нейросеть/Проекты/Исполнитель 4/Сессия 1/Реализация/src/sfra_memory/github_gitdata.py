@@ -698,6 +698,8 @@ class GitHubGitDataPort:
             directory_path, old_tree_sha, new_tree_sha = pending.pop()
             if old_tree_sha == new_tree_sha:
                 continue
+            if compared_trees >= max_compared_trees:
+                raise GitDataError("tree-diff traversal exceeded its compared-directory bound")
 
             old_entries = (
                 self._tree_entries(old_tree_sha, tree_get_budget=tree_get_budget)
@@ -710,8 +712,6 @@ class GitHubGitDataPort:
                 else []
             )
             compared_trees += 1
-            if compared_trees > max_compared_trees:
-                raise GitDataError("tree-diff traversal exceeded its compared-directory bound")
 
             old_by_name = {item["path"]: item for item in old_entries}
             new_by_name = {item["path"]: item for item in new_entries}
@@ -736,6 +736,10 @@ class GitHubGitDataPort:
                         ):
                             raise GitDataError("tree-diff encountered an invalid directory entry")
                         if old_sha != new_sha:
+                            if len(pending) >= MAX_PENDING_TREE_NODES:
+                                raise GitDataError(
+                                    "tree-diff traversal exceeded its pending-directory bound"
+                                )
                             pending.append((path, old_sha, new_sha))
                         continue
                     if old_type == "blob" and new_type == "blob":
@@ -769,6 +773,10 @@ class GitHubGitDataPort:
                             or item.get("mode") != "040000"
                         ):
                             raise GitDataError("tree-diff encountered an invalid added/removed directory")
+                        if len(pending) >= MAX_PENDING_TREE_NODES:
+                            raise GitDataError(
+                                "tree-diff traversal exceeded its pending-directory bound"
+                            )
                         pending.append((
                             path,
                             item_sha if old_item is not None else None,
