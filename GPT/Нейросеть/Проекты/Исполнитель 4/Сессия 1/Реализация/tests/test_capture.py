@@ -1858,3 +1858,35 @@ def test_computation_artifact_builder_rejects_hostile_scalar_subclasses() -> Non
     for candidate in candidates:
         with pytest.raises(CaptureError):
             build_computation_artifact_request(**candidate)
+
+
+def test_sqlite_snapshot_rejects_oversized_bytes_before_temporary_file_write(monkeypatch):
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 16)
+
+    def unexpected_temporary_directory(*_args, **_kwargs):
+        raise AssertionError("oversized SQLite payload must be rejected before tempfile allocation")
+
+    monkeypatch.setattr(capture_module.tempfile, "TemporaryDirectory", unexpected_temporary_directory)
+    payload = b"SQLite format 3\x00" + b"x" * 16
+
+    with pytest.raises(CaptureError, match="configured payload byte limit"):
+        capture_module._validate_sqlite_snapshot(payload, set())
+
+
+def test_sqlite_snapshot_rejects_bytes_subclasses_before_caller_methods(monkeypatch):
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    def unexpected_temporary_directory(*_args, **_kwargs):
+        raise AssertionError("non-builtin bytes must be rejected before tempfile allocation")
+
+    monkeypatch.setattr(capture_module.tempfile, "TemporaryDirectory", unexpected_temporary_directory)
+    with pytest.raises(CaptureError, match="built-in bytes"):
+        capture_module._validate_sqlite_snapshot(
+            HostileBytes(b"SQLite format 3\x00"),
+            set(),
+        )
