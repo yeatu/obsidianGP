@@ -121,6 +121,7 @@ def _read_bounded_rejection_text(
     relative_path: str,
     inbox_root: Path,
     expected_root_identity: tuple[int, int],
+    expected_rejections_identity: tuple[int, int],
     root_descriptor: int,
 ) -> str:
     """Read one rejection record beneath a pinned inbox-root directory."""
@@ -184,7 +185,11 @@ def _read_bounded_rejection_text(
                 "rejection record directory must be a regular directory"
             ) from None
         opened_parent = os.fstat(parent_descriptor)
-        if not stat.S_ISDIR(opened_parent.st_mode):
+        if (
+            not stat.S_ISDIR(opened_parent.st_mode)
+            or (opened_parent.st_dev, opened_parent.st_ino)
+            != expected_rejections_identity
+        ):
             raise InboxPlanError("rejection record directory must be a regular directory")
         try:
             named_parent = os.stat(
@@ -200,7 +205,7 @@ def _read_bounded_rejection_text(
             stat.S_ISLNK(named_parent.st_mode)
             or not stat.S_ISDIR(named_parent.st_mode)
             or (named_parent.st_dev, named_parent.st_ino)
-            != (opened_parent.st_dev, opened_parent.st_ino)
+            != expected_rejections_identity
         ):
             raise InboxPlanError("rejection record directory must be a regular directory")
 
@@ -282,7 +287,7 @@ def _read_bounded_rejection_text(
             or not stat.S_ISDIR(parent_named_after.st_mode)
             or stat.S_ISLNK(parent_named_after.st_mode)
             or (parent_named_after.st_dev, parent_named_after.st_ino)
-            != (opened_parent.st_dev, opened_parent.st_ino)
+            != expected_rejections_identity
             or not stat.S_ISDIR(opened_root_after.st_mode)
             or (opened_root_after.st_dev, opened_root_after.st_ino)
             != expected_root_identity
@@ -311,6 +316,7 @@ def _load_rejection(
     expected_id: str,
     inbox_root: Path,
     expected_root_identity: tuple[int, int],
+    expected_rejections_identity: tuple[int, int],
     root_descriptor: int,
 ) -> dict[str, Any]:
     try:
@@ -318,6 +324,7 @@ def _load_rejection(
             relative_path,
             inbox_root,
             expected_root_identity,
+            expected_rejections_identity,
             root_descriptor,
         )
         value = json.loads(
@@ -435,6 +442,7 @@ def _build_inbox_plan_from_root(
     requests: dict[str, str] = {}
     rejection_paths: dict[str, str] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
+    directory_identities: dict[str, tuple[int, int]] = {}
     tree_entries: list[tuple[str, os.stat_result]] = []
     try:
         tree_iterator = iter(_iter_inbox_tree_entries(root_descriptor))
@@ -466,6 +474,7 @@ def _build_inbox_plan_from_root(
         if stat.S_ISDIR(metadata.st_mode):
             if relative not in allowed_directories:
                 raise InboxPlanError("inbox tree contains an unexpected directory")
+            directory_identities[relative] = (metadata.st_dev, metadata.st_ino)
             continue
         if not stat.S_ISREG(metadata.st_mode):
             raise InboxPlanError("inbox tree contains a non-regular entry")
@@ -502,6 +511,7 @@ def _build_inbox_plan_from_root(
             request_id,
             root,
             expected_root_identity,
+            directory_identities.get("rejections", (0, 0)),
             root_descriptor,
         )
         rejections[request_id] = rejection
@@ -532,6 +542,23 @@ def _build_inbox_plan_from_root(
         or (root_before_return.st_dev, root_before_return.st_ino) != expected_root_identity
     ):
         raise InboxPlanError("inbox root changed during plan construction")
+    for directory_name, expected_identity in directory_identities.items():
+        try:
+            current_directory = os.stat(
+                directory_name,
+                dir_fd=root_descriptor,
+                follow_symlinks=False,
+            )
+        except OSError:
+            raise InboxPlanError(
+                "inbox directory changed during plan construction"
+            ) from None
+        if (
+            stat.S_ISLNK(current_directory.st_mode)
+            or not stat.S_ISDIR(current_directory.st_mode)
+            or (current_directory.st_dev, current_directory.st_ino) != expected_identity
+        ):
+            raise InboxPlanError("inbox directory changed during plan construction")
     for parent in (root, *root.parents):
         if parent.is_symlink():
             raise InboxPlanError("inbox root changed during plan construction")
