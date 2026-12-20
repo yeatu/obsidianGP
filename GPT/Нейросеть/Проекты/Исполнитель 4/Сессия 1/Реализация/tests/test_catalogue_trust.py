@@ -357,6 +357,23 @@ def append_pair(
     return child_root_bytes, changed
 
 
+def store_catalogue_subject(
+    port: FakeGitDataPort,
+    subject: ExactCatalogueSubject,
+    root_bytes_by_family: dict[str, bytes],
+) -> None:
+    """Materialize exact Catalogue/current and family-root blobs in a fake commit."""
+    files = port.snapshots[subject.memory_commit_sha]
+    current = json.loads(subject.current_bytes)
+    files["memory/v1/catalogue/current.json"] = subject.current_bytes
+    empty_root = empty_index_root()
+    for family in CATALOGUE_FAMILIES:
+        root_bytes = root_bytes_by_family.get(family, empty_root)
+        pointer = current["catalogue_indexes"][family]
+        assert content_digest(root_bytes) == pointer["sha256"]
+        files[pointer["path"]] = root_bytes
+
+
 def make_bootstrap(
     subject: ExactCatalogueSubject,
     verifier: FakeAttestationVerifier,
@@ -835,6 +852,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         selected_root=parent_root,
         selected_count=32,
     )
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     parent_policy, parent_bundle, parent_attestation, _parent_predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -868,6 +886,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         },
         updated_at="2026-12-20T12:00:00Z",
     )
+    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
     successor_predicate = build_successor_predicate(
         parent_bundle,
         parent_subject,
@@ -987,6 +1006,7 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         selected_root=parent_root,
         selected_count=16,
     )
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -1015,6 +1035,14 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         },
         updated_at="2026-12-20T12:00:00Z",
         root_overrides={"facet_assignments": forged_other_root},
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {
+            "knowledge_records": child_root,
+            "facet_assignments": forged_other_root,
+        },
     )
 
     with pytest.raises(
@@ -1054,6 +1082,7 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
         selected_root=parent_root,
         selected_count=16,
     )
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -1117,6 +1146,7 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=16)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
     child_root, changed = append_pair(
         port,
@@ -1146,6 +1176,7 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         },
         updated_at="2026-12-20T12:00:00Z",
     )
+    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
     predicate = build_successor_predicate(
         parent_bundle,
         parent_subject,
