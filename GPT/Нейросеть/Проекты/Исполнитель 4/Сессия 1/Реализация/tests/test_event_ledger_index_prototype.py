@@ -7665,3 +7665,25 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
             pair.payload_chunks,
             commit_sha="d" * 40,
         )
+
+
+def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+    tree_parent = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=tree_parent)
+    different_api_budget = GitHubGetRequestBudget(100)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="exact linked Tree/API GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            tree_get_budget=tree_budget,
+            request_budget=different_api_budget,
+        )
+
+    assert port.calls == []

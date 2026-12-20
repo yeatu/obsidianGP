@@ -785,3 +785,100 @@ def test_lineage_iterator_revalidates_binding_when_iteration_starts() -> None:
         match="one exact shared memory snapshot",
     ):
         next(items)
+
+
+def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, root_sha = persist(index, port)
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+
+    def read_budgeted(
+        commit_sha: str,
+        exact_path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        assert tree_get_budget is tree_budget
+        assert request_budget is api_budget
+        return port.read_file(commit_sha, exact_path)
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", read_budgeted, raising=False)
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    other_api_budget = GitHubGetRequestBudget(100)
+    other_tree_budget = GitTreeRequestBudget(50, parent=other_api_budget)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="object budgets do not match its exact persisted tree bindings",
+    ):
+        FacetAssignmentLineageIndex(
+            opened.assignment_sequences,
+            opened.assignment_ids,
+            opened.reviewed_successors,
+            opened.cardinality_groups,
+            commit_sha=COMMIT,
+            root_sha=root_sha,
+            tree_get_budget=other_tree_budget,
+            request_budget=other_api_budget,
+        )
+
+    opened._request_budget = other_api_budget
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="object budgets do not match its exact persisted tree bindings",
+    ):
+        opened.root_descriptor()
+
+
+@pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
+def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
+    budget_pair: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+    read_calls: list[str] = []
+    original_reader = port.read_file
+
+    def recording_reader(commit_sha: str, exact_path: str) -> bytes | None:
+        read_calls.append(exact_path)
+        return original_reader(commit_sha, exact_path)
+
+    monkeypatch.setattr(port, "read_file", recording_reader)
+
+    api_budget = GitHubGetRequestBudget(100)
+    tree_budget = GitTreeRequestBudget(50, parent=api_budget)
+    if budget_pair == "missing_api":
+        request_budget = None
+    elif budget_pair == "missing_tree":
+        tree_budget = None
+        request_budget = api_budget
+    else:
+        request_budget = GitHubGetRequestBudget(100)
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact linked Tree/API GET budget pair|requires its exact linked Tree GET budget",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            root_bytes,
+            tree_get_budget=tree_budget,
+            request_budget=request_budget,
+        )
+
+    assert read_calls == []

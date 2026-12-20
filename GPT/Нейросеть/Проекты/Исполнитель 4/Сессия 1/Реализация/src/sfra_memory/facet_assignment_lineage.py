@@ -305,6 +305,13 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage memory commit SHA is invalid"
                 ) from None
+        if (
+            tree_get_budget is not assignment_sequences._read_tree_get_budget
+            or request_budget is not getattr(assignment_sequences, "_read_api_request_budget", None)
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage object budgets do not match its exact persisted tree bindings"
+            )
         try:
             _validate_tree_group_snapshot_binding(
                 trees,
@@ -377,20 +384,19 @@ class FacetAssignmentLineageIndex:
             or getattr(port, "network_backed", False) is True
             or getattr(port, "is_network_backed", False) is True
         )
-        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
-            raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
-        if request_budget is not None:
-            if not isinstance(request_budget, GitHubGetRequestBudget) or tree_get_budget is None:
+        if tree_get_budget is None:
+            if request_budget is not None:
                 raise FacetAssignmentLineageError(
-                    "lineage reader GitHub GET budget requires a valid Tree GET budget"
+                    "lineage reader request budget requires its exact linked Tree GET budget"
                 )
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise FacetAssignmentLineageError(
-                    "lineage Tree and GitHub GET budgets must share the same parent chain"
-                )
+        elif (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage reader requires an exact linked Tree/API GET budget pair"
+            )
         if network_backed and (
             tree_get_budget is None
             or request_budget is None
@@ -468,33 +474,47 @@ class FacetAssignmentLineageIndex:
             _mapping_node_ref(root["reviewed_successor_root"], "reviewed successor", successor_count),
             _mapping_node_ref(root["cardinality_group_root"], "cardinality group", group_count),
         )
-        trees = [
-            PersistentBPlusTree.from_persisted_root(
-                "mapping",
-                node_ref,
-                leaf_capacity=leaf_capacity,
-                fanout=fanout,
-                port=port,
+        try:
+            trees = [
+                PersistentBPlusTree.from_persisted_root(
+                    "mapping",
+                    node_ref,
+                    leaf_capacity=leaf_capacity,
+                    fanout=fanout,
+                    port=port,
+                    commit_sha=commit_sha,
+                    node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+                    node_path_sharded=True,
+                    read_path_streaming=tree_get_budget is not None,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+                for node_ref in refs
+            ]
+            return cls(
+                *trees,
                 commit_sha=commit_sha,
-                node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
-                node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                root_sha=content_digest(root_bytes),
+                last_assignment_event_sequence=last_sequence,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                network_backed=network_backed,
             )
-            for node_ref in refs
-        ]
-        return cls(
-            *trees,
-            commit_sha=commit_sha,
-            root_sha=content_digest(root_bytes),
-            last_assignment_event_sequence=last_sequence,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-            network_backed=network_backed,
-        )
+
+        except CatalogueIndexError as exc:
+            raise FacetAssignmentLineageError(
+                f"persisted lineage root initialization failed: {exc}"
+            ) from None
 
     def _validate_snapshot_binding(self) -> None:
+        if (
+            self._tree_get_budget is not self.assignment_sequences._read_tree_get_budget
+            or self._request_budget
+            is not getattr(self.assignment_sequences, "_read_api_request_budget", None)
+        ):
+            raise FacetAssignmentLineageError(
+                "lineage object budgets do not match its exact persisted tree bindings"
+            )
         try:
             _validate_tree_group_snapshot_binding(
                 (

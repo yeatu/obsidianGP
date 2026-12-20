@@ -436,6 +436,21 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
+        from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
+        if tree_get_budget is None:
+            if request_budget is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger request budget requires its exact linked Tree GET budget"
+                )
+        elif (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger reader requires an exact linked Tree/API GET budget pair"
+            )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
@@ -492,66 +507,72 @@ class EventLedgerIndexPair:
         )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
-        ordered = PersistentBPlusTree.from_persisted_root(
-            "ordered",
-            ordered_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=tree_get_budget is not None,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        event_ids = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            id_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=tree_get_budget is not None,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        event_digests = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            digest_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=tree_get_budget is not None,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        payload_chunks = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            chunk_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=tree_get_budget is not None,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        return cls(
-            ordered,
-            event_ids,
-            event_digests,
-            payload_chunks,
-            commit_sha=commit_sha,
-            root_sha=content_digest(root_bytes),
-        )
+        try:
+            ordered = PersistentBPlusTree.from_persisted_root(
+                "ordered",
+                ordered_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=tree_get_budget is not None,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            event_ids = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                id_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=tree_get_budget is not None,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            event_digests = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                digest_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=tree_get_budget is not None,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            payload_chunks = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                chunk_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=tree_get_budget is not None,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            return cls(
+                ordered,
+                event_ids,
+                event_digests,
+                payload_chunks,
+                commit_sha=commit_sha,
+                root_sha=content_digest(root_bytes),
+            )
+
+        except CatalogueIndexError as exc:
+            raise EventLedgerIndexError(
+                f"persisted event-ledger root initialization failed: {exc}"
+            ) from None
 
     @property
     def event_count(self) -> int:
