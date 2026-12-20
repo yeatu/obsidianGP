@@ -2187,3 +2187,23 @@ def test_markdown_scanners_preserve_visible_content_around_inline_html_comments(
     assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
         "- actual task ",
     )
+
+
+def test_markdown_scanners_do_not_open_fences_inside_html_comments() -> None:
+    raw_text = (
+        "<!-- commented example\n"
+        "```markdown\n"
+        "#### 7.1. Fake heading\n"
+        "- fake task bullet\n"
+        "```\n"
+        "-->\n"
+        "#### 7.1. Actual heading\n"
+        "- actual task bullet\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- actual task bullet",
+    )
