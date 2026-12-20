@@ -60,7 +60,24 @@ from .event_ledger import (
     event_sequence_key,
     event_payload_object_path,
     event_ledger_node_path,
+    payload_chunk_key,
+    MAX_EVENT_PAYLOAD_BYTES,
 )
+from .event_ledger_payload_contract import (
+    parse_payload_chunk_root_value_contract,
+)
+from .payload_chunk_location_objects import (
+    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+    PayloadChunkLocationObjectError,
+    parse_payload_chunk_location_object,
+    payload_chunk_location_object_path,
+)
+from .payload_chunk_manifest import (
+    PayloadChunkManifestError,
+    parse_payload_chunk_manifest,
+    verify_payload_chunk_manifest,
+)
+from .payload_chunks import SHA256_PREFIX_2_V1
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_FORMAT,
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
@@ -108,6 +125,7 @@ _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 _VERIFIED_ROOT_ATTESTATION_SEAL = object()
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
+MAX_SUCCESSOR_PAYLOAD_CHUNK_REFERENCES = 64
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -1814,14 +1832,14 @@ def _load_exact_event_ledger_head(
     )
     if type(root_raw) is not bytes or content_digest(root_raw) != root_sha:
         raise CatalogueTrustError("exact EventLedger root descriptor is missing or corrupt")
+    try:
+        parse_payload_chunk_root_value_contract(root_raw)
+    except Exception:
+        raise CatalogueTrustError(
+            "exact EventLedger root descriptor has an unsupported payload-map contract"
+        ) from None
     root = _strict_json_object(root_raw, "exact EventLedger root descriptor")
-    if (
-        root.get("format") != EVENT_LEDGER_FORMAT
-        or type(root.get("schema_version")) is not int
-        or root["schema_version"] != 2
-        or type(root.get("event_count")) is not int
-        or root["event_count"] != count
-    ):
+    if type(root.get("event_count")) is not int or root["event_count"] != count:
         raise CatalogueTrustError("exact EventLedger root descriptor does not match its HEAD")
     return head, raw, root_raw
 
@@ -1838,13 +1856,15 @@ def _verify_event_ledger_index_append_delta(
     tree_get_budget: Any | None,
     request_budget: Any | None,
 ) -> dict[str, Any]:
-    """Prove one bounded path-copy append across the three EventLedger event indexes.
+    """Prove one bounded EventLedger append across all four index roots.
 
-    The payload-chunk index must remain identical for this fast path. New payload
-    chunks still require the complete Historical Index Auditor. The parent
-    bootstrap receipt establishes that every pre-existing node is reachable;
-    this proof verifies that the exact child commit adds only the new nodes
-    reachable from its three updated EventLedger roots.
+    The three event indexes are proved by bounded path-copy comparison. The
+    payload map is independently reconstructed by replaying only the chunk
+    references in the appended event manifest against the exact parent root.
+    New v3 location descriptors and physical chunks are verified at the exact
+    child commit, and every changed Git namespace must equal that derived set.
+    The complete Historical Index Auditor remains responsible for the full
+    historical graph and aggregate payload validation.
     """
     parent_sha = _require_git_sha(parent_commit_sha, "EventLedger delta parent commit")
     child_sha = _require_git_sha(child_commit_sha, "EventLedger delta child commit")
@@ -1868,21 +1888,43 @@ def _verify_event_ledger_index_append_delta(
         )
 
     try:
+        parent_payload_contract = parse_payload_chunk_root_value_contract(parent_root_bytes)
+        child_payload_contract = parse_payload_chunk_root_value_contract(child_root_bytes)
+        if parent_payload_contract.schema_version != child_payload_contract.schema_version:
+            raise CatalogueTrustError(
+                "EventLedger append cannot change the payload-chunk value contract"
+            )
+
+        def legacy_index_view(root_bytes: bytes, schema_version: int) -> bytes:
+            if schema_version == 2:
+                return root_bytes
+            root_value = _strict_json_object(
+                root_bytes,
+                "EventLedger v3 root descriptor",
+            )
+            legacy_value = dict(root_value)
+            legacy_value["format"] = EVENT_LEDGER_FORMAT
+            legacy_value["schema_version"] = 2
+            legacy_value.pop("payload_chunk_value", None)
+            return canonical_json_bytes(legacy_value)
+
         old_pair = EventLedgerIndexPair.from_root_descriptor(
             port,
             parent_sha,
-            parent_root_bytes,
+            legacy_index_view(parent_root_bytes, parent_payload_contract.schema_version),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
         new_pair = EventLedgerIndexPair.from_root_descriptor(
             port,
             child_sha,
-            child_root_bytes,
+            legacy_index_view(child_root_bytes, child_payload_contract.schema_version),
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
-    except EventLedgerIndexError:
+    except CatalogueTrustError:
+        raise
+    except Exception:
         raise CatalogueTrustError(
             "exact EventLedger append delta root descriptors are malformed"
         ) from None
@@ -1890,17 +1932,17 @@ def _verify_event_ledger_index_append_delta(
     if (
         old_pair.event_count + 1 != new_pair.event_count
         or new_pair.event_count != child_event.get("sequence")
-        or old_pair.payload_chunk_count != new_pair.payload_chunk_count
-        or old_pair.payload_chunks.root != new_pair.payload_chunks.root
         or old_pair.ordered.leaf_capacity != new_pair.ordered.leaf_capacity
         or old_pair.ordered.fanout != new_pair.ordered.fanout
         or old_pair.event_ids.leaf_capacity != new_pair.event_ids.leaf_capacity
         or old_pair.event_ids.fanout != new_pair.event_ids.fanout
         or old_pair.event_digests.leaf_capacity != new_pair.event_digests.leaf_capacity
         or old_pair.event_digests.fanout != new_pair.event_digests.fanout
+        or old_pair.payload_chunks.leaf_capacity != new_pair.payload_chunks.leaf_capacity
+        or old_pair.payload_chunks.fanout != new_pair.payload_chunks.fanout
     ):
         raise CatalogueTrustError(
-            "EventLedger append delta changed index geometry, payload chunks or event count unexpectedly"
+            "EventLedger append delta changed index geometry or event count unexpectedly"
         )
 
     event_sha = _require_sha256(child_event_sha256, "EventLedger appended event digest")
@@ -2263,10 +2305,22 @@ def _verify_event_ledger_index_append_delta(
         raise CatalogueTrustError(
             "successor EventLedger payload object is missing or corrupt"
         )
-    payload_record = _strict_json_object(
-        payload_object_raw,
-        "successor EventLedger payload object",
-    )
+    metadata = child_event.get("metadata")
+    record_kind = metadata.get("record_kind") if type(metadata) is dict else None
+    payload_record: dict[str, Any] | None
+    try:
+        payload_record = _strict_json_object(
+            payload_object_raw,
+            "successor EventLedger payload object",
+        )
+    except CatalogueTrustError:
+        # Non-assignment EventLedger payload bytes are opaque at this boundary.
+        # Chunk-map changes are still rejected unless a canonical chunk manifest
+        # can be derived and fully reconciled below. Assignment payloads are
+        # parsed by the Lineage proof and therefore remain strict here.
+        if record_kind == "facet_assignment":
+            raise
+        payload_record = None
     parent_payload_object_raw = _read_exact_commit_file(
         port,
         parent_sha,
@@ -2283,8 +2337,389 @@ def _verify_event_ledger_index_append_delta(
             "content-addressed EventLedger payload object changed immutable bytes"
         )
     exact_namespace_delta(EVENT_OBJECT_PATH_PREFIX, expected_payload_object_delta)
+    # Reconstruct the fourth-root transition from the exact event payload
+    # manifest. Simulating each insertion against the pinned parent B+ tree
+    # proves the full multi-key path-copy result without scanning the map.
+    manifest = None
+    manifest_parts: dict[str, dict[str, Any]] = {}
+    payload_manifest_namespace: str | None = None
+    if payload_record is not None:
+        manifest_key: str | None = None
+        namespace: str | None = None
+        expected_media_type: str | None = None
+        if record_kind == "interaction_record":
+            manifest_key = "transcript_payload"
+            namespace = "interactions"
+            expected_media_type = "application/vnd.sfra.interaction-entries+json"
+        elif record_kind == "computation_artifact":
+            manifest_key = "payload"
+            namespace = "artifacts"
+
+        manifest_value = (
+            payload_record.get(manifest_key)
+            if manifest_key is not None
+            else None
+        )
+        if record_kind == "interaction_record" and manifest_value is None:
+            entries = payload_record.get("entries", [])
+            if type(entries) is not list or any(type(entry) is not dict for entry in entries):
+                raise CatalogueTrustError(
+                    "successor inline interaction entries are malformed"
+                )
+        elif manifest_value is not None:
+            if (
+                record_kind == "interaction_record"
+                and payload_record.get("entries", []) != []
+            ):
+                raise CatalogueTrustError(
+                    "successor chunked interaction also contains inline transcript entries"
+                )
+            try:
+                manifest = parse_payload_chunk_manifest(
+                    manifest_value,
+                    namespace=namespace,
+                    expected_media_type=expected_media_type,
+                    max_total_bytes=MAX_EVENT_PAYLOAD_BYTES,
+                    max_parts=MAX_SUCCESSOR_PAYLOAD_CHUNK_REFERENCES,
+                )
+            except PayloadChunkManifestError:
+                raise CatalogueTrustError(
+                    "successor payload chunk manifest is malformed or exceeds the bounded delta reference limit"
+                ) from None
+            if (
+                parent_payload_contract.schema_version == 2
+                and manifest.version != 1
+            ):
+                raise CatalogueTrustError(
+                    "EventLedger v2 payload maps require the legacy v1 flat-path manifest contract"
+                )
+            payload_manifest_namespace = manifest.namespace
+            for part in manifest.parts:
+                try:
+                    map_key = payload_chunk_key(manifest.namespace, part.sha256)
+                except (EventLedgerIndexError, TypeError, ValueError):
+                    raise CatalogueTrustError(
+                        "successor payload chunk manifest contains an invalid namespace/digest key"
+                    ) from None
+                manifest_parts[map_key] = {
+                    "path": part.path,
+                    "sha256": part.sha256,
+                    "byte_size": part.byte_size,
+                    "path_scheme": part.path_scheme,
+                }
+        elif record_kind == "computation_artifact":
+            raise CatalogueTrustError(
+                "successor computation artifact is missing its versioned payload manifest"
+            )
+    old_payload_tree = old_pair.payload_chunks
+    new_payload_tree = new_pair.payload_chunks
+    if (
+        getattr(old_payload_tree, "_read_commit_sha", None) != parent_sha
+        or getattr(new_payload_tree, "_read_commit_sha", None) != child_sha
+        or getattr(old_payload_tree, "_read_port", None) is not port
+        or getattr(new_payload_tree, "_read_port", None) is not port
+        or old_payload_tree.kind != "mapping"
+        or new_payload_tree.kind != "mapping"
+    ):
+        raise CatalogueTrustError(
+            "EventLedger payload index is not bound to the exact parent/child snapshots"
+        )
+
+    payload_insertions: list[tuple[str, str]] = []
+    payload_values: dict[str, str] = {}
+    for map_key, part in sorted(manifest_parts.items()):
+        try:
+            parent_value = old_payload_tree.get(map_key)
+            child_value = new_payload_tree.get(map_key)
+        except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError):
+            raise CatalogueTrustError(
+                "successor payload chunk lookup failed at an exact EventLedger root"
+            ) from None
+        if type(child_value) is not str:
+            raise CatalogueTrustError(
+                "successor EventLedger payload map omits a chunk from the exact event manifest"
+            )
+        if parent_value is not None and parent_value != child_value:
+            raise CatalogueTrustError(
+                "successor EventLedger payload map changed an existing immutable chunk reference"
+            )
+        if parent_payload_contract.schema_version == 2:
+            if child_value != part["sha256"]:
+                raise CatalogueTrustError(
+                    "EventLedger v2 payload map value disagrees with the event chunk digest"
+                )
+        elif not _SHA256_REF_RE.fullmatch(child_value):
+            raise CatalogueTrustError(
+                "EventLedger v3 payload map value is not a location-descriptor SHA-256 reference"
+            )
+        payload_values[map_key] = child_value
+        if parent_value is None:
+            payload_insertions.append((map_key, child_value))
+
+    if len(payload_insertions) > MAX_SUCCESSOR_PAYLOAD_CHUNK_REFERENCES:
+        raise CatalogueTrustError(
+            "successor payload index insertion count exceeds the bounded delta reference limit"
+        )
+    expected_payload_count = old_payload_tree.root.count + len(payload_insertions)
+    if new_payload_tree.root.count != expected_payload_count:
+        raise CatalogueTrustError(
+            "successor payload chunks map count does not equal the exact event-manifest insertion set"
+        )
+
+    try:
+        for map_key, descriptor_or_digest in payload_insertions:
+            old_payload_tree.insert(map_key, descriptor_or_digest)
+    except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError):
+        raise CatalogueTrustError(
+            "successor payload map could not be reconstructed from the exact event manifest"
+        ) from None
+    if old_payload_tree.root != new_payload_tree.root:
+        raise CatalogueTrustError(
+            "successor payload chunks map root is not the exact bounded insertion of the event manifest"
+        )
+
+    payload_tree_node_reads = (
+        len(old_payload_tree.nodes) - len(old_payload_tree.created_nodes)
+        + len(new_payload_tree.nodes) - len(new_payload_tree.created_nodes)
+    )
+    if payload_tree_node_reads > MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
+        raise CatalogueTrustError(
+            "successor payload map proof exceeded its B+ node-read ceiling"
+        )
+
+    expected_payload_node_blobs: dict[str, bytes] = {}
+    visited_payload_node_shas: set[str] = set()
+    pending_payload_nodes = [old_payload_tree.root.sha256]
+    while pending_payload_nodes:
+        node_sha = pending_payload_nodes.pop()
+        if node_sha in visited_payload_node_shas:
+            continue
+        visited_payload_node_shas.add(node_sha)
+        raw = old_payload_tree.created_nodes.get(node_sha)
+        if raw is None:
+            continue
+        expected_payload_node_blobs[event_ledger_node_path(node_sha)] = raw
+        try:
+            node_value = _strict_json_object(raw, "reconstructed EventLedger payload index node")
+        except CatalogueTrustError:
+            raise CatalogueTrustError(
+                "reconstructed EventLedger payload index node is not canonical"
+            ) from None
+        if node_value.get("leaf") is False:
+            children = node_value.get("children")
+            if type(children) is not list:
+                raise CatalogueTrustError(
+                    "reconstructed EventLedger payload index child list is malformed"
+                )
+            pending_payload_nodes.extend(
+                child.get("sha256") for child in children if type(child) is dict
+            )
+
+    expected_payload_chunk_paths = {"interactions": set(), "artifacts": set()}
+    expected_location_descriptor_paths: set[str] = set()
+    resolved_chunk_paths: dict[str, str] = {}
+    new_payload_keys = {key for key, _value in payload_insertions}
+    for map_key, part in sorted(manifest_parts.items()):
+        if payload_manifest_namespace not in {"interactions", "artifacts"}:
+            raise CatalogueTrustError(
+                "successor payload chunk manifest has no supported namespace"
+            )
+        namespace = payload_manifest_namespace
+        digest = part["sha256"]
+        descriptor_or_digest = payload_values[map_key]
+        is_new_reference = map_key in new_payload_keys
+        if parent_payload_contract.schema_version == 2:
+            chunk_path = part["path"]
+        else:
+            descriptor_path = payload_chunk_location_object_path(descriptor_or_digest)
+            descriptor_raw = _read_exact_commit_file(
+                port,
+                child_sha,
+                descriptor_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            try:
+                descriptor = parse_payload_chunk_location_object(
+                    descriptor_raw,
+                    expected_object_sha256=descriptor_or_digest,
+                    namespace=namespace,
+                    chunk_sha256=digest,
+                )
+            except PayloadChunkLocationObjectError:
+                raise CatalogueTrustError(
+                    "successor payload location descriptor is missing, corrupt or bound to another chunk"
+                ) from None
+            if (
+                descriptor.location.path != part["path"]
+                or descriptor.location.path_scheme != part["path_scheme"]
+            ):
+                raise CatalogueTrustError(
+                    "successor EventLedger location descriptor disagrees with the exact payload manifest path"
+                )
+            if (
+                is_new_reference
+                and descriptor.location.path_scheme != SHA256_PREFIX_2_V1
+            ):
+                raise CatalogueTrustError(
+                    "new EventLedger v3 payload chunks must use sha256-prefix-2-v1 locations"
+                )
+            chunk_path = descriptor.location.path
+            parent_descriptor_raw = _read_exact_commit_file(
+                port,
+                parent_sha,
+                descriptor_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            if is_new_reference:
+                if parent_descriptor_raw is not None:
+                    raise CatalogueTrustError(
+                        "new EventLedger payload reference reuses an unindexed parent location descriptor"
+                    )
+                expected_location_descriptor_paths.add(descriptor_path)
+            elif parent_descriptor_raw != descriptor_raw:
+                raise CatalogueTrustError(
+                    "existing EventLedger payload location descriptor changed across immutable commits"
+                )
+
+        resolved_chunk_paths[map_key] = chunk_path
+        if is_new_reference:
+            parent_chunk_raw = _read_exact_commit_file(
+                port,
+                parent_sha,
+                chunk_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            if parent_chunk_raw is not None:
+                raise CatalogueTrustError(
+                    "new EventLedger payload reference reuses an unindexed parent chunk path"
+                )
+            expected_payload_chunk_paths[namespace].add(chunk_path)
+
+    if manifest is not None:
+        def read_manifest_part(part: Any) -> bytes | None:
+            try:
+                map_key = payload_chunk_key(manifest.namespace, part.sha256)
+            except (EventLedgerIndexError, TypeError, ValueError):
+                raise CatalogueTrustError(
+                    "successor payload manifest contains an invalid namespace/digest key"
+                ) from None
+            if resolved_chunk_paths.get(map_key) != part.path:
+                raise CatalogueTrustError(
+                    "successor payload manifest path is not bound to the exact EventLedger location"
+                )
+            child_chunk_raw = _read_exact_commit_file(
+                port,
+                child_sha,
+                part.path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            if map_key not in new_payload_keys:
+                parent_chunk_raw = _read_exact_commit_file(
+                    port,
+                    parent_sha,
+                    part.path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+                if parent_chunk_raw != child_chunk_raw:
+                    raise CatalogueTrustError(
+                        "existing EventLedger payload chunk changed across immutable commits"
+                    )
+            return child_chunk_raw
+
+        try:
+            verify_payload_chunk_manifest(
+                manifest,
+                read_part=read_manifest_part,
+            )
+        except CatalogueTrustError:
+            raise
+        except PayloadChunkManifestError:
+            raise CatalogueTrustError(
+                "successor payload manifest parts or aggregate bytes are invalid at the exact child commit"
+            ) from None
+
     for namespace in ("interactions", "artifacts"):
-        exact_namespace_delta(f"memory/v1/{namespace}/chunks/", set())
+        exact_namespace_delta(
+            f"memory/v1/{namespace}/chunks/",
+            expected_payload_chunk_paths[namespace],
+        )
+    exact_namespace_delta(
+        PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+        expected_location_descriptor_paths,
+    )
+
+    if len(set(child_node_candidates).union(expected_payload_node_blobs)) > MAX_CHANGED_NODE_PATHS:
+        raise CatalogueTrustError(
+            "successor EventLedger node delta exceeds its changed-path ceiling"
+        )
+
+    expected_node_additions: set[str] = set()
+    for node_path in child_node_candidates:
+        child_raw = _read_exact_commit_file(
+            port,
+            child_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        parent_raw = _read_exact_commit_file(
+            port,
+            parent_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if type(child_raw) is not bytes:
+            raise CatalogueTrustError("child EventLedger append node is missing")
+        expected_payload_raw = expected_payload_node_blobs.get(node_path)
+        if expected_payload_raw is not None and child_raw != expected_payload_raw:
+            raise CatalogueTrustError(
+                "child EventLedger payload index node differs from deterministic parent path-copy output"
+            )
+        if parent_raw is None:
+            expected_node_additions.add(node_path)
+        elif parent_raw != child_raw:
+            raise CatalogueTrustError(
+                "content-addressed EventLedger append node changed immutable bytes"
+            )
+    for node_path, expected_raw in expected_payload_node_blobs.items():
+        if node_path in child_node_candidates:
+            continue
+        child_raw = _read_exact_commit_file(
+            port,
+            child_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        parent_raw = _read_exact_commit_file(
+            port,
+            parent_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if type(child_raw) is not bytes or child_raw != expected_raw:
+            raise CatalogueTrustError(
+                "child EventLedger payload index node differs from deterministic parent path-copy output"
+            )
+        if parent_raw is None:
+            expected_node_additions.add(node_path)
+        elif parent_raw != child_raw:
+            raise CatalogueTrustError(
+                "content-addressed EventLedger payload index node changed immutable bytes"
+            )
+    exact_namespace_delta(EVENT_LEDGER_NODE_PATH_PREFIX, expected_node_additions)
+
+    child_root_path = event_ledger_root_path(content_digest(child_root_bytes))
+    exact_namespace_delta(EVENT_LEDGER_ROOT_PATH_PREFIX, {child_root_path})
+    child_event_path = event_record_path(event_sha)
+    exact_namespace_delta(EVENT_RECORD_PATH_PREFIX, {child_event_path})
 
     payload = {
         "child_commit_sha": child_sha,
@@ -2295,14 +2730,29 @@ def _verify_event_ledger_index_append_delta(
         "parent_event_root_sha256": content_digest(parent_root_bytes),
         "payload_chunk_root_sha256": new_pair.payload_chunks.root.sha256,
         "payload_chunk_count": new_pair.payload_chunk_count,
+        "payload_chunk_delta": {
+            "inserted_reference_count": len(payload_insertions),
+            "schema_version": child_payload_contract.schema_version,
+            "node_reads": payload_tree_node_reads,
+            "new_location_descriptor_count": len(expected_location_descriptor_paths),
+            "new_chunk_file_count": sum(
+                len(paths) for paths in expected_payload_chunk_paths.values()
+            ),
+        },
     }
     return {
         "sha256": content_digest(canonical_json_bytes(payload)),
-        "node_reads": sum(item["node_reads"] for item in tree_proofs.values()),
+        "node_reads": (
+            sum(item["node_reads"] for item in tree_proofs.values())
+            + payload_tree_node_reads
+        ),
         "unchanged_sibling_refs": sum(
             item["unchanged_sibling_refs"] for item in tree_proofs.values()
         ),
-        "payload_record": payload_record,
+        "payload_record": (
+            payload_record if record_kind == "facet_assignment" else None
+        ),
+        "payload_chunk_delta": payload["payload_chunk_delta"],
     }
 
 
