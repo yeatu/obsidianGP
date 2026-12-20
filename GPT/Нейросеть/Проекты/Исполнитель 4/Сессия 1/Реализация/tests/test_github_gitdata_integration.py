@@ -382,22 +382,20 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
     def tree_entry(name, sha):
         return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
 
-    def blob_entry(name, sha, mode="100644"):
-        return {"path": name, "mode": mode, "type": "blob", "sha": sha}
+    parent_ids = [f"{index:040x}" for index in range(1, len(components) + 3)]
+    child_ids = [f"{index:040x}" for index in range(101, 101 + len(components) + 2)]
 
-    for commit_prefix in ("p", "c"):
+    for identifiers in (parent_ids, child_ids):
         for depth, component in enumerate(components):
-            current = f"{commit_prefix}{depth}"
-            next_tree = f"{commit_prefix}{depth + 1}"
-            trees[current] = [tree_entry(component, next_tree)]
-        trees[f"{commit_prefix}{len(components)}"] = [
-            tree_entry("aa", f"{commit_prefix}a"),
-            tree_entry("bb", f"{commit_prefix}b"),
+            trees[identifiers[depth]] = [tree_entry(component, identifiers[depth + 1])]
+        trees[identifiers[len(components)]] = [
+            tree_entry("aa", identifiers[len(components) + 1]),
+            tree_entry("bb", identifiers[len(components) + 2]),
         ]
 
     class TreeDeltaPort:
         def _commit_tree_sha(self, commit_sha, *, request_budget=None):
-            return "p0" if commit_sha == parent_commit else "c0"
+            return parent_ids[0] if commit_sha == parent_commit else child_ids[0]
 
         def _tree_entries(self, tree_sha, *, tree_get_budget=None):
             reads.append(tree_sha)
