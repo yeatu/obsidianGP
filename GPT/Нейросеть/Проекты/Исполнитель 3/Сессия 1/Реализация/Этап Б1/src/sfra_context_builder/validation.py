@@ -91,7 +91,7 @@ def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
             or path.startswith("/")
             or chr(92) in path
             or any(part in {"", ".", ".."} for part in parts)
-            or any(ord(char) < 32 for char in path)
+            or any(ord(char) < 32 or ord(char) == 127 for char in path)
         ):
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
