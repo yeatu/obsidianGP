@@ -830,6 +830,9 @@ def parse_candidate(
 
     node_id = _string(obj["node_id"], "candidate.node_id")
     source_path = _string(obj["source_path"], "candidate.source_path")
+    source_path = _relative_path_tuple(
+        (source_path,), "candidate.source_path"
+    )[0]
     heading_path = _string_tuple(obj.get("heading_path"), "candidate.heading_path")
     line_start = _integer(obj["line_start"], "candidate.line_start", minimum=1)
     line_end = _integer(obj["line_end"], "candidate.line_end", minimum=1)
