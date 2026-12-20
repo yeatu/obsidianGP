@@ -1391,6 +1391,35 @@ def test_catalogue_audit_attestation_rejects_changed_family_root_set_and_predica
     )
 
 
+def test_catalogue_audit_attestation_rejects_custom_mapping_callbacks():
+    from collections.abc import Mapping
+
+    port = make_v2_fake_port()
+    subject = build_catalogue_audit_subject(
+        port.repository,
+        port.head,
+        port.snapshots[port.head][CATALOGUE],
+    )
+    good = port.verify_catalogue_root_audit_attestation(subject.canonical_bytes)
+
+    class HostilePredicate(Mapping):
+        def __iter__(self):
+            raise AssertionError("caller-controlled predicate iteration must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-controlled predicate length must not run")
+
+        def __getitem__(self, _key):
+            raise AssertionError("caller-controlled predicate lookup must not run")
+
+    hostile = VerifiedCatalogueAuditAttestation(
+        subject_sha256=good.subject_sha256,
+        predicate_type=good.predicate_type,
+        predicate=HostilePredicate(),
+    )
+    assert not validate_verified_catalogue_audit_attestation(subject, hostile)
+
+
 def test_catalogue_audit_subject_rejects_noncanonical_or_incomplete_family_roots():
     port = make_v2_fake_port()
     raw = json.loads(port.snapshots[port.head][CATALOGUE])
