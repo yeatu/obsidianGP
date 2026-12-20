@@ -91,3 +91,27 @@ def test_worker_checkout_pins_event_sha_and_excludes_persisted_state():
     assert "git -c core.quotePath=false sparse-checkout list" in worker_job
     assert 'grep -Fxq "ГП"' in worker_job
     assert "W1_SOURCE_SHA_AND_STATE_GUARDS=PASSED" in worker_job
+
+
+def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
+    workflow = (
+        _repo_root() / ".github" / "workflows" / "sfra-w1-issue-worker.yml"
+    ).read_text(encoding="utf-8")
+    header, jobs = workflow.split("\\njobs:\\n", maxsplit=1)
+    admission_job = jobs.split("  admission:", maxsplit=1)[1].split(
+        "  w1-worker:", maxsplit=1
+    )[0]
+    worker_job = jobs.split("  w1-worker:", maxsplit=1)[1]
+
+    exclusion = "!startsWith(github.event.issue.title, '[SFRA] [SYNTHETIC-TEST]')"
+    assert header.count("  issues:\\n    types: [opened]") == 1
+    assert exclusion in admission_job
+    assert exclusion in worker_job
+    assert admission_job.index(exclusion) < admission_job.index(
+        "startsWith(github.event.issue.title, '[SFRA]')"
+    )
+    assert worker_job.index(exclusion) < worker_job.index(
+        "startsWith(github.event.issue.title, '[SFRA]')"
+    )
+    assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in admission_job
+    assert "vars.SFRA_W1_PRODUCTION_ENABLED == '1'" in worker_job
