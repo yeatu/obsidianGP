@@ -114,6 +114,7 @@ def test_stage_cleanup_rolls_back_bundle_when_post_publish_verification_fails(
     tmp_path,
     monkeypatch,
 ):
+    from pathlib import Path
     import sfra_memory.capture_pipeline as capture_pipeline
 
     artifact = _artifact(
