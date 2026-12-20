@@ -1393,7 +1393,10 @@ class GitHubGitDataPort:
                 request_budget=request_budget,
             )
         else:
-            base_tree = self._commit_tree_sha(expected_head)
+            base_tree = self._commit_tree_sha(
+                expected_head,
+                request_budget=request_budget,
+            )
             tree_items = []
             for path, content in sorted(updates.items()):
                 blob = self._request(
