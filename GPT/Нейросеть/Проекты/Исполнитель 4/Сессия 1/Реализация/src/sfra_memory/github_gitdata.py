@@ -1371,13 +1371,19 @@ class GitHubGitDataPort:
                 raise ValueError("memory file updates contain duplicate normalized paths")
             if not _safe_isinstance(content, bytes):
                 raise ValueError("Git blobs must be non-empty bytes")
-            # bytes.__bytes__ bypasses a bytes-subclass __bytes__ override and
-            # returns a detached builtin bytes object before bool/length checks.
-            content = bytes.__bytes__(content)
-            if not content:
+            # Inspect the underlying builtin bytes length before copying. The
+            # base descriptor bypasses subclass __len__ hooks and prevents an
+            # oversized caller buffer from forcing a second large allocation.
+            raw_size = bytes.__len__(content)
+            if raw_size <= 0:
                 raise ValueError("Git blobs must be non-empty bytes")
-            if bytes.__len__(content) > MAX_BLOB_BYTES:
+            if raw_size > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
+            # Only bounded input is detached; bytes.__bytes__ bypasses a
+            # subclass __bytes__ override and returns exact builtin bytes.
+            content = bytes.__bytes__(content)
+            if type(content) is not bytes or bytes.__len__(content) != raw_size:
+                raise ValueError("Git blob could not be snapshotted as exact bytes")
             normalized_updates[path] = content
         updates = normalized_updates
 
