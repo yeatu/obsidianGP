@@ -595,6 +595,9 @@ def validate_verified_catalogue_root_attestation(
         return False
     if any(type(key) is not str or type(digest) is not str for key, digest in family_roots.items()):
         return False
+    attestation_kind = predicate.get("attestation_kind")
+    memory_commit_sha = predicate.get("memory_commit_sha")
+    catalogue_current_sha256 = predicate.get("catalogue_current_sha256")
     if (
         type(predicate.get("format")) is not str
         or predicate.get("format") != PREDICATE_FORMAT
@@ -602,9 +605,12 @@ def validate_verified_catalogue_root_attestation(
         or predicate.get("schema_version") != 1
         or type(predicate.get("auditor_protocol_version")) is not str
         or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
-        or predicate.get("attestation_kind") not in {"bootstrap", "path_copy"}
-        or predicate.get("memory_commit_sha") != expected.memory_commit_sha
-        or predicate.get("catalogue_current_sha256") != expected.catalogue_current_sha256
+        or type(attestation_kind) is not str
+        or attestation_kind not in {"bootstrap", "path_copy"}
+        or type(memory_commit_sha) is not str
+        or memory_commit_sha != expected.memory_commit_sha
+        or type(catalogue_current_sha256) is not str
+        or catalogue_current_sha256 != expected.catalogue_current_sha256
         or family_roots != dict(expected.family_root_sha256)
     ):
         return False
