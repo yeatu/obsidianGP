@@ -628,6 +628,54 @@ def test_successor_audit_evidence_rejects_a_corrupt_child_root_before_predicate(
     assert predicate_called == []
 
 
+def test_successor_audit_evidence_rejects_a_signer_policy_for_another_audit_profile(
+    monkeypatch,
+):
+    current_bytes, roots = _successor_current_and_roots()
+    child_audit = SimpleNamespace(
+        subject=ExactCatalogueSubject.capture(CHILD_COMMIT_SHA, current_bytes),
+        audit_profile=_audit_profile(),
+        audit_report_bytes=canonical_json_bytes({"format": "synthetic-complete-child-audit"}),
+        audit_report_sha256=content_digest(b"synthetic report"),
+        historical_index_result=_historical_result(CHILD_COMMIT_SHA),
+    )
+    port = ExactSuccessorReadPort(
+        current_bytes_by_commit={
+            PARENT_COMMIT_SHA: current_bytes,
+            CHILD_COMMIT_SHA: current_bytes,
+        },
+        root_bytes_by_commit=roots,
+    )
+    policy = replace(
+        _successor_policy(),
+        audit_profile_sha256=content_digest(b"a different profile"),
+    )
+    monkeypatch.setattr(
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
+        lambda *_args, **_kwargs: child_audit,
+    )
+    predicate_called = []
+    monkeypatch.setattr(
+        trust_audit,
+        "build_successor_predicate",
+        lambda *_args, **_kwargs: predicate_called.append(True),
+    )
+
+    with pytest.raises(CatalogueTrustError, match="different complete audit profile"):
+        trust_audit.build_exact_catalogue_successor_audit_evidence(
+            port,
+            PARENT_COMMIT_SHA,
+            CHILD_COMMIT_SHA,
+            family="knowledge_records",
+            inserted_digest=INSERTED_DIGEST,
+            policy=policy,
+            verifier=SimpleNamespace(verify=lambda *_args, **_kwargs: None),
+        )
+    assert port.provenance_calls == []
+    assert predicate_called == []
+
+
 def test_successor_audit_evidence_rejects_untrusted_child_commit_before_root_proof(
     monkeypatch,
 ):
