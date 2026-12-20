@@ -2836,6 +2836,22 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if (
+                callable(budgeted_reader)
+                and index_tree_get_budget is not None
+                and index_api_get_budget is not None
+            ):
+                return budgeted_reader(
+                    head,
+                    path,
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
                 return streaming_reader(head, path)
