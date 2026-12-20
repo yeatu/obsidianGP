@@ -270,10 +270,13 @@ class AuditProfile:
         max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
         max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES,
     ) -> "AuditProfile":
-        """Build the one canonical profile for candidate EventLedger stream runs.
+        """Build the canonical profile for one exact-commit audit.
 
-        Scan flags become selected report phases. Cursor advancement and replay
-        budgets are profile inputs too, so a resume cannot silently change them.
+        Scan flags select the EventLedger inventory phases. The optional
+        historical-reachability phase is deliberately deferred to the separate
+        Historical Index Auditor; EventLedger leaves it incomplete until that
+        second exact-commit scan succeeds. Cursor/replay budgets remain profile
+        inputs so a resume cannot silently change them.
         """
         scan_options = {
             "orphan_event_records": scan_orphan_event_records,
