@@ -673,10 +673,11 @@ def test_inbox_plan_rechecks_directory_after_file_identity_validation(
             parent = os.fstat(directory_descriptor)
             if (parent.st_dev, parent.st_ino) == requests_identity:
                 request_file_stats += 1
-                # The first stat inventories the file. The second is the
-                # final per-file identity recheck, after the first directory
-                # signature pass has already completed.
-                if request_file_stats == 2:
+                # This is the final per-file identity recheck, after the
+                # first directory-signature pass has already completed.
+                # Inject immediately after its stat result so only the final
+                # post-file directory-signature pass can detect the addition.
+                if request_file_stats == 1:
                     (requests_directory / "late-unexpected-entry.txt").write_text(
                         "added during file identity validation",
                         encoding="utf-8",
@@ -692,7 +693,7 @@ def test_inbox_plan_rechecks_directory_after_file_identity_validation(
     ):
         build_inbox_plan(root)
 
-    assert request_file_stats == 2
+    assert request_file_stats == 1
     assert injected is True
     assert (requests_directory / "late-unexpected-entry.txt").is_file()
 
