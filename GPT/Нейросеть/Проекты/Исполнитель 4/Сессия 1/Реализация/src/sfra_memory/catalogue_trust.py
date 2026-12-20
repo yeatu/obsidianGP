@@ -33,9 +33,12 @@ from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
-from .canonical import canonical_json_bytes, content_digest
+from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
+
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import (
     CatalogueIndexError,
+    CatalogueIndexPair,
     NodeRef,
     PersistentCatalogueIndexReader,
     INDEX_NODE_PATH_PREFIX,
@@ -46,14 +49,21 @@ from .event_ledger import (
     EVENT_LEDGER_FORMAT,
     EVENT_LEDGER_HEAD_PATH,
     EventLedgerIndexError,
+    EventLedgerIndexPair,
+    _payload_chunk_manifest,
     _validated_event_record,
     event_id_key,
     event_ledger_root_path,
+    event_payload_object_path,
     event_record_path,
+    payload_chunk_key,
+    prepare_event_ledger_commit,
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_FORMAT,
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
+    FacetAssignmentLineageError,
     validate_facet_assignment_lineage_head,
 )
 
@@ -2094,6 +2104,473 @@ def _verify_successor_event_ledger_transition(
         "child_audit_snapshot": child_audit_snapshot,
     }
 
+
+
+
+_BOUNDED_STORE_RECORD_KINDS = {
+    "knowledge_record": (
+        "record_id",
+        "knowledge-record.schema.json",
+        "knowledge_records",
+    ),
+    "interaction_record": (
+        "interaction_id",
+        "interaction-record.schema.json",
+        "interaction_records",
+    ),
+    "computation_artifact": (
+        "artifact_id",
+        "computation-artifact.schema.json",
+        "computation_artifacts",
+    ),
+}
+
+
+def _verify_bounded_store_successor_write_set(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_current: Mapping[str, Any],
+    child_current: Mapping[str, Any],
+    *,
+    family: str,
+    parent_root_bytes: bytes,
+    child_root_bytes: bytes,
+    inserted_digest: str,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+    max_node_reads: int,
+) -> dict[str, Any] | None:
+    """Rebuild a supported Store append from exact parent bytes and compare its full Git write set.
+
+    This fast path is deliberately limited to interaction, computation-artifact
+    and ordinary knowledge records. Facet assignments retain the full Auditor
+    path until taxonomy/cardinality/review semantics are independently replayed;
+    Entity and Relation records retain the full Auditor path until the complete
+    historical registry transition can be proved here.
+
+    The verifier re-runs the same pure EventLedger and Catalogue planners against
+    the exact parent commit. It then compares the deterministic expected updates
+    with a bounded tree diff of the entire repository. Any extra, missing,
+    modified, deleted or out-of-namespace file fails closed. This gives an
+    inductive proof over the already fully audited parent without scanning its
+    historical node graph again.
+    """
+    parent_sha = _require_git_sha(parent_commit_sha, "bounded Store parent commit")
+    child_sha = _require_git_sha(child_commit_sha, "bounded Store child commit")
+    record_kind_values = (
+        parent_current.get("event_head"),
+        child_current.get("event_head"),
+    )
+    if any(type(value) is not dict for value in record_kind_values):
+        return None
+
+    child_head, child_head_raw = _load_exact_event_ledger_head(
+        port,
+        child_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_event_path = event_record_path(child_head["event_sha256"])
+    child_event_raw = _read_exact_commit_file(
+        port,
+        child_sha,
+        child_event_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(child_event_raw) is not bytes
+        or content_digest(child_event_raw) != child_head["event_sha256"]
+    ):
+        raise CatalogueTrustError("bounded Store successor event record is missing or corrupt")
+    try:
+        child_event = _validated_event_record(child_event_raw)
+    except EventLedgerIndexError:
+        raise CatalogueTrustError("bounded Store successor event record is malformed") from None
+
+    metadata = child_event.get("metadata")
+    record_kind = metadata.get("record_kind") if type(metadata) is dict else None
+    if type(record_kind) is not str:
+        return None
+    if record_kind == "facet_assignment":
+        return None
+    schema_spec = _BOUNDED_STORE_RECORD_KINDS.get(record_kind)
+    if schema_spec is None:
+        return None
+    id_field, schema_name, expected_family = schema_spec
+    if family != expected_family:
+        raise CatalogueTrustError("bounded Store successor record kind selects a different Catalogue family")
+
+    payload_sha256 = child_event["payload_sha256"]
+    payload_object_path = event_payload_object_path(payload_sha256)
+    payload_object_bytes = _read_exact_commit_file(
+        port,
+        child_sha,
+        payload_object_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(payload_object_bytes) is not bytes
+        or content_digest(payload_object_bytes) != payload_sha256
+    ):
+        raise CatalogueTrustError("bounded Store successor payload object is missing or corrupt")
+    payload_record = _strict_json_object(payload_object_bytes, "bounded Store successor payload")
+
+    # Entity/Relation records have temporal cross-record semantics in the
+    # historical registry. Keep those on the full exact-child Auditor path.
+    if record_kind == "knowledge_record" and payload_record.get("record_kind") in {
+        "entity",
+        "relation",
+    }:
+        return None
+    if payload_record.get(id_field) != logical_record_id(payload_record, id_field):
+        raise CatalogueTrustError("bounded Store successor payload logical identity is invalid")
+
+    schema_path = f"memory/v1/schemas/{schema_name}"
+    schema_bytes = _read_exact_commit_file(
+        port,
+        parent_sha,
+        schema_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_schema_bytes = _read_exact_commit_file(
+        port,
+        child_sha,
+        schema_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(schema_bytes) is not bytes
+        or child_schema_bytes != schema_bytes
+    ):
+        raise CatalogueTrustError("bounded Store successor changed or lost its record schema")
+    schema = _strict_json_object(schema_bytes, "bounded Store record schema")
+    try:
+        Draft202012Validator.check_schema(schema)
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(payload_record)
+    except (SchemaError, ValidationError, TypeError, ValueError):
+        raise CatalogueTrustError("bounded Store successor payload failed its exact parent schema") from None
+
+    counter = _CountingReadPort(
+        port,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+
+    parent_head, parent_head_raw = _load_exact_event_ledger_head(
+        counter,
+        parent_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    parent_event_root_bytes = _read_exact_commit_file(
+        counter,
+        parent_sha,
+        parent_head["root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(parent_event_root_bytes) is not bytes
+        or content_digest(parent_event_root_bytes) != parent_head["root_sha256"]
+    ):
+        raise CatalogueTrustError("bounded Store parent EventLedger root is missing or corrupt")
+    try:
+        event_pair = EventLedgerIndexPair.from_root_descriptor(
+            counter,
+            parent_sha,
+            parent_event_root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    except EventLedgerIndexError:
+        raise CatalogueTrustError("bounded Store parent EventLedger root is invalid") from None
+
+    parent_lineage_head, _parent_lineage_head_raw, _parent_lineage_root_sha, _parent_lineage_digests = (
+        _load_exact_lineage_head(
+            counter,
+            parent_sha,
+            parent_head,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    )
+    lineage_index: FacetAssignmentLineageIndex | None = None
+    if parent_lineage_head is not None:
+        parent_lineage_root_bytes = _read_exact_commit_file(
+            counter,
+            parent_sha,
+            parent_lineage_head["lineage_root_path"],
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if (
+            type(parent_lineage_root_bytes) is not bytes
+            or content_digest(parent_lineage_root_bytes)
+            != parent_lineage_head["lineage_root_sha256"]
+        ):
+            raise CatalogueTrustError("bounded Store parent Lineage root is missing or corrupt")
+        try:
+            lineage_index = FacetAssignmentLineageIndex.from_root_descriptor(
+                counter,
+                parent_sha,
+                parent_lineage_root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except FacetAssignmentLineageError:
+            raise CatalogueTrustError("bounded Store parent Lineage root is invalid") from None
+
+    additional_blobs: dict[str, bytes] = {}
+    try:
+        manifest = _payload_chunk_manifest(payload_record, record_kind)
+        if manifest is not None:
+            namespace, _total_size, _total_digest, parts = manifest
+            for part in parts:
+                digest = part["sha256"]
+                path = part["path"]
+                key = payload_chunk_key(namespace, digest)
+                existing = event_pair.payload_chunks.get(key)
+                if existing is not None:
+                    if existing != digest:
+                        raise CatalogueTrustError(
+                            "bounded Store parent payload-chunk index has a conflicting digest"
+                        )
+                    continue
+                chunk_bytes = _read_exact_commit_file(
+                    counter,
+                    child_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+                if (
+                    type(chunk_bytes) is not bytes
+                    or len(chunk_bytes) != part["byte_size"]
+                    or content_digest(chunk_bytes) != digest
+                ):
+                    raise CatalogueTrustError(
+                        "bounded Store successor chunk bytes do not match their content address"
+                    )
+                additional_blobs[path] = chunk_bytes
+        plan = prepare_event_ledger_commit(
+            event_pair,
+            expected_head_sha=parent_sha,
+            event_bytes=child_event_raw,
+            payload_object_bytes=payload_object_bytes,
+            additional_blobs=additional_blobs,
+            facet_assignment_lineage=lineage_index,
+            facet_assignment_cardinality_one=None,
+        )
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError("bounded Store EventLedger planner rejected the exact successor") from None
+    if plan is None:
+        raise CatalogueTrustError("bounded Store successor unexpectedly resolves as an event replay")
+    if (
+        plan.sequence != child_head["event_count"]
+        or plan.event_sha256 != child_head["event_sha256"]
+        or plan.root_sha256 != child_head["root_sha256"]
+        or plan.updates.get(EVENT_LEDGER_HEAD_PATH) != child_head_raw
+    ):
+        raise CatalogueTrustError("bounded Store EventLedger plan does not reproduce the exact child HEAD")
+    child_lineage_head, child_lineage_head_raw, _child_lineage_root_sha, _child_lineage_digests = (
+        _load_exact_lineage_head(
+            counter,
+            child_sha,
+            child_head,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    )
+    if lineage_index is None:
+        if child_lineage_head is not None or FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in plan.updates:
+            raise CatalogueTrustError("bounded non-assignment successor introduced a Lineage sidecar")
+    elif (
+        child_lineage_head is None
+        or plan.updates.get(FACET_ASSIGNMENT_LINEAGE_HEAD_PATH) != child_lineage_head_raw
+    ):
+        raise CatalogueTrustError("bounded Store plan does not reproduce the child Lineage HEAD")
+
+    parent_indexes = parent_current.get("catalogue_indexes")
+    child_indexes = child_current.get("catalogue_indexes")
+    if type(parent_indexes) is not dict or type(child_indexes) is not dict:
+        raise CatalogueTrustError("bounded Store Catalogue root pointers are malformed")
+    parent_pointer = parent_indexes.get(family)
+    child_pointer = child_indexes.get(family)
+    if type(parent_pointer) is not dict or type(child_pointer) is not dict:
+        raise CatalogueTrustError("bounded Store selected Catalogue pointer is malformed")
+    try:
+        parent_catalogue_pair = CatalogueIndexPair.from_root_descriptor(
+            counter,
+            parent_sha,
+            parent_root_bytes,
+            read_path_streaming=True,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        root_metadata = PersistentCatalogueIndexReader(counter, parent_sha, parent_root_bytes)
+        if root_metadata.record_count != parent_pointer.get("count"):
+            raise CatalogueTrustError("bounded Store parent Catalogue count differs from current.json")
+        index_changed = parent_catalogue_pair.append(inserted_digest)
+        expected_root_bytes = (
+            parent_catalogue_pair.root_descriptor()
+            if index_changed
+            else parent_root_bytes
+        )
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError("bounded Store Catalogue planner rejected the exact successor") from None
+
+    expected_updates = dict(plan.updates)
+    object_path = f"memory/v1/objects/sha256/{payload_sha256.split(':', 1)[1]}.json"
+    expected_updates[object_path] = payload_object_bytes
+    if index_changed:
+        expected_root_sha = content_digest(expected_root_bytes)
+        expected_root_path = (
+            f"{CATALOGUE_ROOT_PATH_PREFIX}{family}/sha256/"
+            f"{expected_root_sha.split(':', 1)[1]}.json"
+        )
+        expected_pointer = {
+            "count": root_metadata.record_count + 1,
+            "path": expected_root_path,
+            "sha256": expected_root_sha,
+        }
+        expected_updates[expected_root_path] = expected_root_bytes
+        expected_updates.update(parent_catalogue_pair.created_node_paths)
+    else:
+        expected_pointer = dict(parent_pointer)
+    if expected_root_bytes != child_root_bytes or child_pointer != expected_pointer:
+        raise CatalogueTrustError("bounded Store Catalogue plan does not reproduce its exact child root")
+
+    expected_catalogue = dict(parent_current)
+    expected_indexes = dict(parent_indexes)
+    expected_indexes[family] = expected_pointer
+    expected_catalogue["catalogue_indexes"] = expected_indexes
+    expected_catalogue["generation"] = plan.sequence
+    expected_catalogue["event_head"] = {
+        "sequence": plan.sequence,
+        "event_id": child_event["event_id"],
+        "event_sha256": plan.event_sha256,
+    }
+    expected_catalogue["updated_at"] = child_event["created_at"]
+    expected_catalogue_bytes = canonical_json_bytes(expected_catalogue)
+    if expected_catalogue_bytes != subject_bytes if False else False:
+        # Keep the byte equality in the explicit check below so this branch is
+        # deliberately free of any caller-derived subject alias.
+        raise CatalogueTrustError("bounded Store Catalogue serialization changed unexpectedly")
+    if expected_catalogue_bytes != _validated_catalogue_subject_bytes(child_current):
+        raise CatalogueTrustError("bounded Store plan does not reproduce exact child catalogue/current.json")
+    expected_updates[MEMORY_CATALOGUE_PATH] = expected_catalogue_bytes
+
+    if len(expected_updates) > MAX_CHANGED_NODE_PATHS:
+        raise CatalogueTrustError("bounded Store expected write set exceeds its changed-path limit")
+    for path, raw in expected_updates.items():
+        if (
+            type(path) is not str
+            or not path.startswith("memory/v1/")
+            or type(raw) is not bytes
+        ):
+            raise CatalogueTrustError("bounded Store planner emitted an unsafe write path or non-byte blob")
+
+    compare = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare):
+        raise CatalogueTrustError("bounded Store verifier requires exact whole-repository Git tree diff support")
+    try:
+        observed_diff = compare(
+            parent_sha,
+            child_sha,
+            ".",
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=MAX_CHANGED_NODE_PATHS,
+        )
+    except Exception:
+        raise CatalogueTrustError("bounded Store exact repository tree diff failed") from None
+    if type(observed_diff) is not dict or len(observed_diff) > MAX_CHANGED_NODE_PATHS:
+        raise CatalogueTrustError("bounded Store exact repository diff is malformed or over its path limit")
+
+    expected_diff: dict[str, str] = {}
+    update_commitments: list[list[str]] = []
+    immutable_prefixes = (
+        "memory/v1/catalogue/index-roots/",
+        "memory/v1/catalogue/index-nodes/",
+        "memory/v1/events/",
+        "memory/v1/event-ledger/",
+        "memory/v1/facet-assignment-lineage/",
+        "memory/v1/objects/",
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    )
+    mutable_paths = {
+        MEMORY_CATALOGUE_PATH,
+        EVENT_LEDGER_HEAD_PATH,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    }
+    for path, expected_bytes in sorted(expected_updates.items()):
+        prior_bytes = counter.read_file(parent_sha, path)
+        child_bytes = counter.read_file(child_sha, path)
+        if child_bytes != expected_bytes:
+            raise CatalogueTrustError("bounded Store child blob differs from the deterministic parent replay")
+        if prior_bytes is not None and prior_bytes != expected_bytes:
+            if path not in mutable_paths:
+                raise CatalogueTrustError("bounded Store successor attempted to overwrite immutable content")
+            expected_diff[path] = "modified"
+        elif prior_bytes is None:
+            expected_diff[path] = "added"
+        update_commitments.append([
+            path,
+            content_digest(expected_bytes),
+            expected_diff.get(path, "unchanged"),
+        ])
+    if observed_diff != expected_diff:
+        raise CatalogueTrustError(
+            "bounded Store full repository diff contains an unexpected, missing or deleted path"
+        )
+
+    node_prefixes = (
+        INDEX_NODE_PATH_PREFIX,
+        "memory/v1/event-ledger/index-nodes/",
+        "memory/v1/facet-assignment-lineage/index-nodes/",
+    )
+    node_reads = sum(
+        1
+        for (_commit, path), _raw in counter.cache.items()
+        if path.startswith(node_prefixes)
+    )
+    if node_reads > max_node_reads:
+        raise CatalogueTrustError("bounded Store successor exceeded its node-read ceiling")
+    proof_payload = {
+        "format": "sfra.bounded-store-successor-write-set.v1",
+        "parent_memory_commit_sha": parent_sha,
+        "child_memory_commit_sha": child_sha,
+        "record_kind": record_kind,
+        "event_sha256": plan.event_sha256,
+        "event_ledger_root_sha256": plan.root_sha256,
+        "catalogue_family": family,
+        "catalogue_parent_root_sha256": content_digest(parent_root_bytes),
+        "catalogue_child_root_sha256": content_digest(child_root_bytes),
+        "lineage_head_sha256": (
+            None if child_lineage_head_raw is None else content_digest(child_lineage_head_raw)
+        ),
+        "expected_update_count": len(expected_updates),
+        "observed_change_count": len(observed_diff),
+        "payload_chunk_addition_count": len(additional_blobs),
+        "node_reads": node_reads,
+        "update_commitments": update_commitments,
+        "repository_diff_sha256": content_digest(canonical_json_bytes(observed_diff)),
+    }
+    return {
+        "mode": "bounded_store_write_set_v1",
+        "sha256": content_digest(canonical_json_bytes(proof_payload)),
+        "payload": proof_payload,
+    }
 
 def build_successor_predicate(
     parent_bundle: bytes | None,
