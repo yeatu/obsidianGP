@@ -1225,3 +1225,15 @@ def test_capture_inbox_write_uses_pinned_child_descriptor_during_symlink_swap(
             swapped_path.unlink()
         if parked.exists() and not swapped_path.exists():
             parked.rename(swapped_path)
+
+
+def test_timestamp_rejects_str_subclasses_before_custom_length_or_replace_hooks() -> None:
+    class HostileTimestamp(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined replace must not run")
+
+    with pytest.raises(CaptureError, match="bounded ISO 8601"):
+        capture_module._timestamp(HostileTimestamp("2026-12-20T12:00:00Z"))
