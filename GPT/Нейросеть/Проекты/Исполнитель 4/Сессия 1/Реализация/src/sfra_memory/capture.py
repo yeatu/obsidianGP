@@ -81,6 +81,49 @@ def _timestamp(value: str | None) -> str:
     return value
 
 
+def _bounded_json_snapshot(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+) -> tuple[Any, bytes]:
+    """Copy untrusted JSON under item/depth/byte bounds before encoding it."""
+    if type(maximum_bytes) is not int or maximum_bytes < 1:
+        raise CaptureError(f"{label} byte limit must be a positive integer")
+    try:
+        # Store owns the shared iterative JSON snapshot contract. Import lazily:
+        # Store does not depend on Capture, and producer-only use need not load
+        # the full writer stack until an untrusted nested JSON value is present.
+        from .store import _copy_bounded_json_value
+
+        normalized = _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
+        encoded = canonical_json_bytes(normalized)
+        if len(encoded) > maximum_bytes:
+            raise CaptureError(
+                f"{label} exceeds the configured JSON byte limit"
+            )
+        snapshot = json.loads(encoded.decode("utf-8", errors="strict"))
+    except CaptureError:
+        raise
+    except ValueError as exc:
+        if "configured JSON UTF-8 byte limit" in str(exc):
+            raise CaptureError(
+                f"{label} exceeds the configured JSON byte limit"
+            ) from None
+        raise CaptureError(
+            f"{label} cannot be snapshotted as bounded JSON"
+        ) from None
+    except Exception:
+        raise CaptureError(
+            f"{label} cannot be snapshotted as bounded JSON"
+        ) from None
+    return snapshot, encoded
+
+
 def _snapshot_mapping_fields(
     value: Mapping[str, Any],
     *,
@@ -103,22 +146,15 @@ def _snapshot_mapping_fields(
                 raise CaptureError(f"{label} fields do not match the v1 contract")
             item = value[key]
             if key in snapshot_fields:
-                # Deep-copy nested JSON values before asking the outer Mapping
-                # for its next field. A later __getitem__ callback must not be
-                # able to mutate an earlier record/payload_ref by alias.
-                try:
-                    encoded = canonical_json_bytes(item)
-                    if len(encoded) > MAX_REQUEST_BYTES:
-                        raise CaptureError(
-                            f"{label}.{key} exceeds the configured request byte limit"
-                        )
-                    item = json.loads(encoded.decode("utf-8", errors="strict"))
-                except CaptureError:
-                    raise
-                except Exception:
-                    raise CaptureError(
-                        f"{label}.{key} cannot be snapshotted as bounded JSON"
-                    ) from None
+                # Detach nested JSON values before asking the outer Mapping for
+                # its next field. The shared iterative copier applies depth,
+                # item and byte preflight, then verifies builtin descendants
+                # after any custom Mapping callbacks have completed.
+                item, _encoded = _bounded_json_snapshot(
+                    item,
+                    label=f"{label}.{key}",
+                    maximum_bytes=MAX_REQUEST_BYTES,
+                )
             result[key] = item
     except CaptureError:
         raise
@@ -147,15 +183,11 @@ def _snapshot_json_mapping(
     """Capture a bounded JSON Mapping before any later caller callbacks."""
     if not isinstance(value, Mapping):
         raise CaptureError(f"{label} must be a mapping")
-    try:
-        encoded = canonical_json_bytes(value)
-        if len(encoded) > MAX_PAYLOAD_BYTES:
-            raise CaptureError(f"{label} exceeds the configured payload byte limit")
-        snapshot = json.loads(encoded.decode("utf-8", errors="strict"))
-    except CaptureError:
-        raise
-    except Exception:
-        raise CaptureError(f"{label} cannot be snapshotted as bounded JSON") from None
+    snapshot, encoded = _bounded_json_snapshot(
+        value,
+        label=label,
+        maximum_bytes=MAX_PAYLOAD_BYTES,
+    )
     if type(snapshot) is not dict:
         raise CaptureError(f"{label} must be a JSON object")
     return snapshot, encoded
