@@ -1226,6 +1226,7 @@ def verify_catalogue_root_attestation(
         predicate=MappingProxyType(dict(verified.predicate)),
         bundle_sha256=verified.bundle_sha256,
         bootstrap_bundle_sha256=bootstrap_digest,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
 
 
@@ -2498,4 +2499,5 @@ def verify_successor_attestation(
             if verified.predicate["attestation_kind"] == "path_copy"
             else verified.bundle_sha256
         ),
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
