@@ -27,7 +27,7 @@ import os
 import re
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
@@ -73,6 +73,8 @@ MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_VERIFICATION_RESULTS = 30
 MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS = 8
+_MAPPING_PROXY_TYPE = type(MappingProxyType({}))
+_VERIFIED_ROOT_ATTESTATION_SEAL = object()
 ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 MAX_CHANGED_NODE_PATHS = 1024
@@ -605,12 +607,79 @@ class GhAttestationVerifier:
             return matches[0]
 
 
+def _thaw_verified_json_value(value: Any) -> Any:
+    """Detach a recursively frozen JSON value without invoking user hooks."""
+    if type(value) is _MAPPING_PROXY_TYPE:
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate snapshot contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) is dict:
+        result = {}
+        for key, item in dict.items(value):
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate snapshot contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) is tuple:
+        return [_thaw_verified_json_value(item) for item in value]
+    if type(value) is list:
+        return [_thaw_verified_json_value(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
+def _freeze_verified_json_value(value: Any) -> Any:
+    """Freeze a detached JSON tree before exposing it as verified."""
+    if type(value) is dict:
+        return MappingProxyType({
+            key: _freeze_verified_json_value(item)
+            for key, item in dict.items(value)
+        })
+    if type(value) is list:
+        return tuple(_freeze_verified_json_value(item) for item in value)
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCatalogueRootAttestation:
     subject: ExactCatalogueSubject
     predicate: Mapping[str, Any]
     bundle_sha256: str
     bootstrap_bundle_sha256: str
+    _verification_seal: object | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        # MappingProxyType only freezes the outer map. Detach and deep-freeze
+        # every signed predicate value before Store can retain the result.
+        try:
+            detached = _thaw_verified_json_value(self.predicate)
+            if type(detached) is not dict:
+                raise CatalogueTrustError("verified predicate must be an object")
+            encoded = canonical_json_bytes(detached)
+            normalized = _strict_json_value(
+                encoded.decode("utf-8", errors="strict"),
+                "verified Catalogue predicate snapshot",
+            )
+            if type(normalized) is not dict:
+                raise CatalogueTrustError("verified predicate snapshot must be an object")
+            frozen = _freeze_verified_json_value(normalized)
+        except CatalogueTrustError:
+            raise
+        except Exception:
+            raise CatalogueTrustError(
+                "verified Catalogue predicate could not be detached and frozen"
+            ) from None
+        object.__setattr__(self, "predicate", frozen)
 
 
 def _historical_audit_payload(result: Any) -> dict[str, Any]:
