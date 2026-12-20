@@ -1378,6 +1378,11 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     )
     assert len(port.provenance_reads) == 2
     assert len(port.catalogue_root_attestation_reads) == 1
+    assert port.all_index_node_reads_before_attestation == [0]
+    assert port.catalogue_root_descriptors_before_attestation == [4]
+    paths_before_attestation = port.read_paths_before_attestation[0]
+    assert EVENT_LEDGER_HEAD_PATH not in paths_before_attestation
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in paths_before_attestation
     attested_subject, _attestation_budget = port.catalogue_root_attestation_reads[0]
     assert attested_subject.memory_commit_sha == HEAD_1
     assert attested_subject.current_bytes == port.snapshots[HEAD_1][CATALOGUE]
