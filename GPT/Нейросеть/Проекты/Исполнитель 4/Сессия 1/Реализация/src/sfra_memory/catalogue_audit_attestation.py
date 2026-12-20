@@ -59,9 +59,13 @@ CATALOGUE_AUDIT_PROFILE = {
         "orphan_node_reconciliation",
     ],
     "resource_limits": {
+        "root_descriptors": 100_000,
+        "node_files": 1_000_000,
+        "node_total_bytes": 512 * 1024 * 1024,
+        "pending_nodes": 8_192,
+        "reachable_nodes": 4_000_000,
+        "tree_gets": 4_096,
         "api_gets": 800,
-        "tree_gets": 4096,
-        "pending_nodes": 8192,
         "blob_bytes": _MAX_CATALOGUE_BYTES,
     },
 }
