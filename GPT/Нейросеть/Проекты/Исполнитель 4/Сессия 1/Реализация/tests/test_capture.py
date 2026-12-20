@@ -777,3 +777,43 @@ def test_capture_mapping_normalizers_stop_after_the_allowlist(
 
     with pytest.raises(CaptureError, match="bounded contract"):
         getattr(capture_module, f"_{normalizer}")(UnboundedMapping())
+
+
+def test_preview_rejects_unbounded_top_level_request_mapping() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    fields = (
+        "format", "schema_version", "request_id", "record_kind", "actor_type",
+        "actor_id", "created_at", "target_type", "record", "payload_ref",
+        "taxonomy_action",
+    )
+
+    class UnboundedRequestMapping(Mapping):
+        def __getitem__(self, key):
+            return {
+                "format": "sfra.memory.write-request.v1",
+                "schema_version": 1,
+                "request_id": "unbounded-request",
+                "record_kind": "computation_artifact",
+                "actor_type": "assistant",
+                "actor_id": "assistant",
+                "created_at": "2026-12-20T00:00:00Z",
+                "target_type": "artifact",
+                "record": {},
+                "payload_ref": {},
+                "taxonomy_action": "propose",
+            }[key]
+
+        def __iter__(self):
+            yield from fields
+            index = 0
+            while True:
+                yield f"unexpected-{index}"
+                index += 1
+
+        def __len__(self):
+            return len(fields)
+
+    with pytest.raises(CaptureError, match="bounded contract"):
+        capture_module.preview_computation_artifact(UnboundedRequestMapping(), b"payload")
