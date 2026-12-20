@@ -1770,7 +1770,7 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     )
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
 
-    mismatched_parent_predicate = dict(parent_attestation.predicate)
+    mismatched_parent_predicate = trust_module._thaw_verified_json_value(parent_attestation.predicate)
     mismatched_parent_predicate["event_root_sha256"] = digest_number(777001)
     mismatched_parent_bundle = verifier.sign(
         parent_subject.current_bytes,
