@@ -562,42 +562,37 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
 def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
     subject = make_subject("2" * 40)
     profile, report, historical = make_audit_evidence(subject)
-    required = list(profile.required_phases)
-
-    partial = dict(report)
-    partial_coverage = dict(report["phase_coverage"])
-    partial_coverage["completed"] = required[:-1]
-    partial_coverage["incomplete"] = required[-1:]
-    partial["phase_coverage"] = partial_coverage
-    partial["completion_status"] = "partial"
+    deceptive_get_calls = []
 
     class MisleadingReport(dict):
         def get(self, key, default=None):
-            # Indexed contents and serialized digest remain a valid partial
-            # report. Only later .get() callbacks lie about the phase envelope
-            # after Audit Contract has detached/serialized its canonical data.
+            deceptive_get_calls.append(key)
             if key == "phase_coverage":
                 return {
-                    "required": required,
-                    "completed": required,
-                    "incomplete": [],
-                    "not_requested": report["phase_coverage"]["not_requested"],
+                    "required": list(profile.required_phases),
+                    "completed": [],
+                    "incomplete": list(profile.required_phases),
+                    "not_requested": [],
                 }
             if key == "completion_status":
-                return "complete"
+                return "partial"
             return dict.get(self, key, default)
 
-    with pytest.raises(
-        CatalogueTrustError,
-        match="bootstrap audit did not complete every required phase",
-    ):
-        build_bootstrap_predicate(
-            subject,
-            expected_repository="yeatu/obsidianGP",
-            audit_profile=profile,
-            audit_report=MisleadingReport(partial),
-            historical_index_result=historical,
-        )
+    # Audit Contract snapshots builtin dict storage directly. Later user .get()
+    # callbacks must not be used by trust decisions after serialization.
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository="yeatu/obsidianGP",
+        audit_profile=profile,
+        audit_report=MisleadingReport(report),
+        historical_index_result=historical,
+    )
+
+    assert deceptive_get_calls == []
+    assert predicate["completed_phases"] == list(profile.required_phases)
+    assert predicate["audit_report_sha256"] == content_digest(
+        canonical_json_bytes(report)
+    )
 
 
 @pytest.mark.parametrize(
