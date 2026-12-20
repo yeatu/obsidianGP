@@ -14,7 +14,6 @@ import re
 import secrets
 import shutil
 import stat
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
@@ -393,6 +392,7 @@ def stage_capture_bundle(
         _verify_pinned_directory_path(temporary_root, temporary_descriptor)
         _write_new_file_at(temporary_descriptor, "capture-manifest.json", manifest_bytes)
         _write_new_file_at(temporary_descriptor, "preview.json", preview_bytes)
+        os.fsync(temporary_descriptor)
         _verify_pinned_child_directory(
             temporary_descriptor,
             "requests",
@@ -430,6 +430,7 @@ def stage_capture_bundle(
             src_dir_fd=parent_descriptor,
             dst_dir_fd=parent_descriptor,
         )
+        os.fsync(parent_descriptor)
         _verify_pinned_directory_path(root, temporary_descriptor)
         final_named = os.stat(root.name, dir_fd=parent_descriptor, follow_symlinks=False)
         if (
