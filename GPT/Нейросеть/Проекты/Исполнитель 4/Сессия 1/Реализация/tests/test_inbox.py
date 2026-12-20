@@ -417,16 +417,13 @@ def test_rejection_parent_directory_symlink_swap_is_rejected_before_file_open(
             parent.symlink_to(outside, target_is_directory=True)
             observed.append(("parent", bool(flags & getattr(os, "O_NOFOLLOW", 0))))
             return original_open(file, flags, mode, dir_fd=dir_fd)
-        if dir_fd is not None:
-            observed.append(("unexpected-relative-child", False))
-            return original_open(file, flags, mode, dir_fd=dir_fd)
-        return original_open(file, flags, mode)
+        return original_open(file, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(inbox_module.os, "open", swap_parent_before_open)
     try:
         with pytest.raises(
             InboxPlanError,
-            match="rejection record directory must be a regular directory",
+            match="inbox directory changed or is unsafe during tree enumeration",
         ):
             build_inbox_plan(root)
     finally:
@@ -483,3 +480,88 @@ def test_rejection_root_symlink_swap_before_root_open_is_rejected(
     assert len(observed_root_flags) == 1
     assert observed_root_flags[0] & getattr(os, "O_NOFOLLOW", 0)
     assert outside_record.read_text(encoding="utf-8") == json.dumps(value)
+
+
+def test_tree_inventory_is_anchored_when_root_path_is_swapped_and_restored(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["one"])
+    target = tmp_path / "target.json"
+    target.write_text("{}", encoding="utf-8")
+    (root / "requests" / "linked.json").symlink_to(target)
+
+    outside = tmp_path / "outside-inbox"
+    shutil.copytree(root, outside, symlinks=False)
+    assert (outside / "requests" / "linked.json").is_file()
+    assert not (outside / "requests" / "linked.json").is_symlink()
+
+    parked_root = root.with_name("inbox-original")
+    original_scandir = inbox_module.os.scandir
+    swapped = False
+    restored = False
+
+    class RestoreRootAfterAnchoredScan:
+        def __init__(self, descriptor):
+            self._iterator = original_scandir(descriptor)
+
+        def __enter__(self):
+            self._iterator.__enter__()
+            return self
+
+        def _restore(self):
+            nonlocal restored
+            if restored:
+                return
+            if root.is_symlink():
+                root.unlink()
+            if parked_root.exists():
+                parked_root.rename(root)
+            restored = True
+
+        def __exit__(self, *args):
+            try:
+                return self._iterator.__exit__(*args)
+            finally:
+                self._restore()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            try:
+                return next(self._iterator)
+            except StopIteration:
+                self._restore()
+                raise
+
+    def swap_root_during_fd_scan(descriptor):
+        nonlocal swapped
+        if isinstance(descriptor, int) and not swapped:
+            root.rename(parked_root)
+            root.symlink_to(outside, target_is_directory=True)
+            swapped = True
+            return RestoreRootAfterAnchoredScan(descriptor)
+        return original_scandir(descriptor)
+
+    monkeypatch.setattr(
+        inbox_module.os,
+        "scandir",
+        swap_root_during_fd_scan,
+    )
+    try:
+        with pytest.raises(InboxPlanError, match="inbox tree contains a symlink"):
+            build_inbox_plan(root)
+    finally:
+        if root.is_symlink():
+            root.unlink()
+        if parked_root.exists():
+            parked_root.rename(root)
+
+    assert swapped is True
+    assert restored is True
+    assert (root / "requests" / "linked.json").is_symlink()
+    assert (outside / "requests" / "linked.json").is_file()
