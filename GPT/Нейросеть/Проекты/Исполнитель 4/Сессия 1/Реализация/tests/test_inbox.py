@@ -565,3 +565,36 @@ def test_tree_inventory_is_anchored_when_root_path_is_swapped_and_restored(
     assert restored is True
     assert (root / "requests" / "linked.json").is_symlink()
     assert (outside / "requests" / "linked.json").is_file()
+
+
+def test_rejection_file_replacement_after_inventory_is_rejected(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    original_path = rejection.with_name("bad.original.json")
+    original_open = os.open
+    replaced = False
+
+    def replace_before_rejection_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal replaced
+        if dir_fd is not None and file == rejection.name and not replaced:
+            rejection.rename(original_path)
+            rejection.write_bytes(original_path.read_bytes())
+            replaced = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(inbox_module.os, "open", replace_before_rejection_open)
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record changed during bounded read",
+    ):
+        build_inbox_plan(root)
+
+    assert replaced is True
+    assert original_path.is_file()
+    assert rejection.is_file()

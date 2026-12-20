@@ -122,6 +122,7 @@ def _read_bounded_rejection_text(
     inbox_root: Path,
     expected_root_identity: tuple[int, int],
     expected_rejections_identity: tuple[int, int],
+    expected_file_signature: tuple[int, int, int, int, int, int],
     root_descriptor: int,
 ) -> str:
     """Read one rejection record beneath a pinned inbox-root directory."""
@@ -218,8 +219,11 @@ def _read_bounded_rejection_text(
         except OSError:
             raise InboxPlanError("rejection record must be a regular file") from None
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode):
-            raise InboxPlanError("rejection record must be a regular file")
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or metadata_signature(opened) != expected_file_signature
+        ):
+            raise InboxPlanError("rejection record changed during bounded read")
         if opened.st_size <= 0 or opened.st_size > _MAX_REJECTION_BYTES:
             raise InboxPlanError(
                 "rejection record size is outside the configured limit"
@@ -237,8 +241,9 @@ def _read_bounded_rejection_text(
             stat.S_ISLNK(named.st_mode)
             or not stat.S_ISREG(named.st_mode)
             or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+            or metadata_signature(named) != expected_file_signature
         ):
-            raise InboxPlanError("rejection record must be a regular file")
+            raise InboxPlanError("rejection record changed during bounded read")
         if named.st_size <= 0 or named.st_size > _MAX_REJECTION_BYTES:
             raise InboxPlanError(
                 "rejection record size is outside the configured limit"
@@ -317,6 +322,7 @@ def _load_rejection(
     inbox_root: Path,
     expected_root_identity: tuple[int, int],
     expected_rejections_identity: tuple[int, int],
+    expected_file_signature: tuple[int, int, int, int, int, int],
     root_descriptor: int,
 ) -> dict[str, Any]:
     try:
@@ -325,6 +331,7 @@ def _load_rejection(
             inbox_root,
             expected_root_identity,
             expected_rejections_identity,
+            expected_file_signature,
             root_descriptor,
         )
         value = json.loads(
@@ -443,6 +450,7 @@ def _build_inbox_plan_from_root(
     rejection_paths: dict[str, str] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
     directory_identities: dict[str, tuple[int, int]] = {}
+    file_identities: dict[str, tuple[int, int, int, int, int, int]] = {}
     tree_entries: list[tuple[str, os.stat_result]] = []
     try:
         tree_iterator = iter(_iter_inbox_tree_entries(root_descriptor))
@@ -478,6 +486,14 @@ def _build_inbox_plan_from_root(
             continue
         if not stat.S_ISREG(metadata.st_mode):
             raise InboxPlanError("inbox tree contains a non-regular entry")
+        file_identities[relative] = (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_mode,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
         if relative == "README.md":
             continue
         request_match = _REQUEST_RE.fullmatch(relative)
@@ -512,6 +528,7 @@ def _build_inbox_plan_from_root(
             root,
             expected_root_identity,
             directory_identities.get("rejections", (0, 0)),
+            file_identities[path],
             root_descriptor,
         )
         rejections[request_id] = rejection
@@ -542,23 +559,76 @@ def _build_inbox_plan_from_root(
         or (root_before_return.st_dev, root_before_return.st_ino) != expected_root_identity
     ):
         raise InboxPlanError("inbox root changed during plan construction")
-    for directory_name, expected_identity in directory_identities.items():
-        try:
-            current_directory = os.stat(
-                directory_name,
-                dir_fd=root_descriptor,
-                follow_symlinks=False,
+    directory_descriptors: dict[str, int] = {}
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        for directory_name, expected_identity in directory_identities.items():
+            try:
+                directory_descriptor = os.open(
+                    directory_name,
+                    directory_flags,
+                    dir_fd=root_descriptor,
+                )
+                opened_directory = os.fstat(directory_descriptor)
+                named_directory = os.stat(
+                    directory_name,
+                    dir_fd=root_descriptor,
+                    follow_symlinks=False,
+                )
+            except OSError:
+                raise InboxPlanError(
+                    "inbox directory changed during plan construction"
+                ) from None
+            if (
+                not stat.S_ISDIR(opened_directory.st_mode)
+                or (opened_directory.st_dev, opened_directory.st_ino) != expected_identity
+                or stat.S_ISLNK(named_directory.st_mode)
+                or not stat.S_ISDIR(named_directory.st_mode)
+                or (named_directory.st_dev, named_directory.st_ino) != expected_identity
+            ):
+                os.close(directory_descriptor)
+                raise InboxPlanError("inbox directory changed during plan construction")
+            directory_descriptors[directory_name] = directory_descriptor
+
+        for relative_path, expected_signature in file_identities.items():
+            if "/" in relative_path:
+                parent_name, file_name = relative_path.split("/", 1)
+                parent_descriptor = directory_descriptors.get(parent_name)
+                if parent_descriptor is None or "/" in file_name:
+                    raise InboxPlanError(
+                        "inbox file path is outside the validated layout"
+                    )
+            else:
+                file_name = relative_path
+                parent_descriptor = root_descriptor
+            try:
+                current_file = os.stat(
+                    file_name,
+                    dir_fd=parent_descriptor,
+                    follow_symlinks=False,
+                )
+            except OSError:
+                raise InboxPlanError(
+                    "inbox file changed during plan construction"
+                ) from None
+            current_signature = (
+                current_file.st_dev,
+                current_file.st_ino,
+                current_file.st_mode,
+                current_file.st_size,
+                current_file.st_mtime_ns,
+                current_file.st_ctime_ns,
             )
-        except OSError:
-            raise InboxPlanError(
-                "inbox directory changed during plan construction"
-            ) from None
-        if (
-            stat.S_ISLNK(current_directory.st_mode)
-            or not stat.S_ISDIR(current_directory.st_mode)
-            or (current_directory.st_dev, current_directory.st_ino) != expected_identity
-        ):
-            raise InboxPlanError("inbox directory changed during plan construction")
+            if (
+                stat.S_ISLNK(current_file.st_mode)
+                or not stat.S_ISREG(current_file.st_mode)
+                or current_signature != expected_signature
+            ):
+                raise InboxPlanError("inbox file changed during plan construction")
+    finally:
+        for directory_descriptor in directory_descriptors.values():
+            os.close(directory_descriptor)
     for parent in (root, *root.parents):
         if parent.is_symlink():
             raise InboxPlanError("inbox root changed during plan construction")
