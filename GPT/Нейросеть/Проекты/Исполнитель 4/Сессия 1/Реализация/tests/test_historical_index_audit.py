@@ -36,7 +36,12 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
-from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import (
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
 import sfra_memory.historical_index_audit as historical_index_audit
 from sfra_memory.historical_index_audit import (
     HistoricalIndexAuditError,
@@ -697,6 +702,54 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
         if call[0] == "GET" and "/git/trees/" in call[1]
     ]
     assert len(tree_calls) == 1
+
+
+def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(monkeypatch) -> None:
+    from test_github_gitdata_integration import FakeGitHubApi, make_port
+
+    fixture = populated_fixture()
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    exact_commit = port.commit_files(
+        fixture.files,
+        expected_head=port.branch_head(),
+        message="Synthetic historical audit shared invocation budgets",
+    )
+    port._tree_cache.clear()
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="synthetic outer append invocation",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=4096,
+        purpose="synthetic outer append Tree GETs",
+        parent=api_budget,
+    )
+    # Model requests already consumed by Store before the Auditor is invoked.
+    api_budget.consume()
+    tree_budget.consume()
+    initial_api_used = api_budget.used
+    initial_tree_used = tree_budget.used
+
+    result = audit_historical_index_nodes(
+        port,
+        exact_commit,
+        max_api_gets=api_budget.limit - initial_api_used,
+        max_tree_gets=tree_budget.limit - initial_tree_used,
+        shared_api_get_budget=api_budget,
+        shared_tree_get_budget=tree_budget,
+    )
+
+    assert result.api_get_attempts == api_budget.used - initial_api_used
+    assert result.tree_get_attempts == tree_budget.used - initial_tree_used
+    assert result.api_get_attempts > 0
+    assert result.tree_get_attempts > 0
+    # The report deliberately excludes the two earlier invocation requests.
+    assert result.api_get_attempts < api_budget.used
+    assert result.tree_get_attempts < tree_budget.used
 
 
 def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_reads() -> None:
