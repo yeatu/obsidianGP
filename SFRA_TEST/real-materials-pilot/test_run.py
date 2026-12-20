@@ -2426,3 +2426,32 @@ def test_canonical_source_path_validator_rejects_4097_utf8_bytes() -> None:
     validate = _RUNNER_NAMESPACE["validate_canonical_source_path"]
     with pytest.raises(PilotFailure, match="configured byte limit"):
         validate("é" * 2049)
+
+
+def test_markdown_scanners_do_not_promote_text_after_leading_inline_html_comments() -> None:
+    raw_text = (
+        "<!-- hidden prefix -->#### 7.1. Fake heading\n"
+        "<!-- hidden prefix -->- fake task bullet\n"
+        "  <!-- hidden prefix -->#### 7.2. Also fake\n"
+        "  <!-- hidden prefix -->- also fake task\n"
+        "#### 7.3. Actual heading\n"
+        "- actual task bullet\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.3. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- actual task bullet",
+    )
+
+
+def test_markdown_scanners_accept_visible_markdown_before_inline_html_comment() -> None:
+    raw_text = "#### 7.1. Actual heading <!-- hidden suffix -->\n- actual task <!-- hidden suffix -->\n"
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- actual task ",
+    )
