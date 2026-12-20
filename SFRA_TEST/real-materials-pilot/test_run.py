@@ -1672,7 +1672,7 @@ def test_require_expected_search_content_ignores_fenced_code_when_matching_subhe
     require = _RUNNER_NAMESPACE["require_expected_search_content"]
     heading = "7. Открытые вопросы и направления дальнейшей работы"
     complete_text = "#### 7.1. Alpha\n"
-    fenced_text = "~~~markdown\n#### 7.1. Alpha\n~~~\n"
+    fenced_text = "~~~markdown\n#### 7.1. Alpha\n~~~ \t\n"
     candidate_text = fenced_text if mismatch_layer == "SearchVault result" else complete_text
     b1_text = fenced_text if mismatch_layer == "B1 Context Pack" else complete_text
     w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
