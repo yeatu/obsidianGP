@@ -2494,3 +2494,68 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
         match="candidate EventLedger v2 indexes are not completely empty",
     ):
         _load_v3_writer(store, HEAD_1, catalogue)
+
+
+def test_v3_writer_rejects_orphan_files_behind_an_empty_v2_ledger(
+    orphan_namespace: str,
+) -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+    orphan_bytes = canonical_json_bytes({"orphan_namespace": orphan_namespace})
+    orphan_sha = content_digest(orphan_bytes)
+    paths = {
+        "index_node": event_ledger_node_path(orphan_sha),
+        "root_descriptor": event_ledger_root_path(orphan_sha),
+        "event_record": event_record_path(orphan_sha),
+        "event_payload_object": event_payload_object_path(orphan_sha),
+        "legacy_event": "memory/v1/events/orphan.json",
+        "interaction_chunk": payload_chunk_path(
+            "interactions",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "artifact_chunk": payload_chunk_path(
+            "artifacts",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "location_descriptor": payload_chunk_location_object_path(orphan_sha),
+    }
+    port.snapshots[HEAD_1][paths[orphan_namespace]] = orphan_bytes
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace",
+    ):
+        _load_v3_writer(store, HEAD_1, catalogue)
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
+
+
+
+
+def test_v3_writer_empty_ledger_namespace_inventory_fails_closed_on_shared_budget_exhaustion():
+    port = _candidate_port()
+    port.namespace_inventory_gets_per_namespace = 129
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="namespace inventory is invalid or exceeded its shared GET budget",
+    ):
+        _load_v3_writer(store, HEAD_1, catalogue)
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
+    assert len(port.namespace_inventory_calls) == 1
+    _commit_sha, _prefix, tree_budget, api_budget = port.namespace_inventory_calls[0]
+    assert tree_budget.used == 128
+    assert api_budget.used == 128
+
