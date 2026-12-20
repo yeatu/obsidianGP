@@ -128,8 +128,14 @@ def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, objec
     return factory
 
 
+_SYNTHETIC_CATALOGUE_OBJECTS: dict[str, bytes] = {}
+
+
 def digest_number(value: int) -> str:
-    return "sha256:" + f"{value:064x}"
+    raw = f"synthetic-catalogue-object-{value}".encode("ascii")
+    digest = content_digest(raw)
+    _SYNTHETIC_CATALOGUE_OBJECTS[digest] = raw
+    return digest
 
 
 def empty_index_root() -> bytes:
@@ -482,6 +488,18 @@ def append_pair(
     assert pair.append(inserted_digest) is True
     child_root_bytes = pair.root_descriptor()
     child_files = dict(port.snapshots[parent_sha])
+    object_bytes = _SYNTHETIC_CATALOGUE_OBJECTS.get(inserted_digest)
+    if type(object_bytes) is not bytes or content_digest(object_bytes) != inserted_digest:
+        raise AssertionError("synthetic Catalogue append object bytes are not registered")
+    object_path = (
+        "memory/v1/objects/sha256/"
+        f"{inserted_digest.split(':', 1)[1]}.json"
+    )
+    existing_object = child_files.get(object_path)
+    if existing_object is None:
+        child_files[object_path] = object_bytes
+    elif existing_object != object_bytes:
+        raise AssertionError("synthetic Catalogue object path has conflicting immutable bytes")
     changed: dict[str, str] = {}
     for path, raw in pair.created_node_paths.items():
         if path not in child_files:
