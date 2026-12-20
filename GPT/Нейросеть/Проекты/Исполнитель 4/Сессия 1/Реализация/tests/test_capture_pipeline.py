@@ -147,3 +147,74 @@ def test_bundle_loader_pins_one_root_across_manifest_request_and_payload_reads(
 
     assert swapped is True
 
+
+
+def test_bundle_loader_rejects_manifest_paths_outside_typed_layout_before_file_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-typed-paths"
+    stage_capture_bundle(
+        bundle,
+        [_artifact("typed-path-request", "E1", "other", b"typed-path-payload")],
+    )
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifacts"][0]["request_file"] = "preview.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    original_reader = capture_pipeline._read_regular_file
+    file_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        file_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="requests/<request-id>.json"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    # The bundle root may be opened, but no manifest-declared file is read:
+    # the request path is rejected before trusting it as an input.
+    assert file_reads == ["capture-manifest.json"]
+
+
+def test_bundle_loader_rejects_payload_path_not_bound_by_request_before_payload_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-payload-binding"
+    request, payload = _artifact(
+        "payload-path-binding",
+        "E2",
+        "other",
+        b"payload-path-binding-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    alternate_path = "payloads/" + "f" * 64 + ".bin"
+    shutil.copyfile(bundle / manifest["artifacts"][0]["payload_file"], bundle / alternate_path)
+    manifest["artifacts"][0]["payload_file"] = alternate_path
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        if path.suffix == ".bin":
+            payload_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="do not match the request identity and payload reference"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert payload_reads == []
+
+
