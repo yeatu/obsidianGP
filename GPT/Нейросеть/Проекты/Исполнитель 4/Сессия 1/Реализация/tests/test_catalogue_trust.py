@@ -1,0 +1,816 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from sfra_memory.audit_contract import (
+    AuditProfile,
+    AuditSnapshot,
+    SUPPORTED_AUDIT_PHASES,
+    build_audit_report,
+)
+from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.catalogue_index import (
+    CatalogueIndexPair,
+    INDEX_NODE_PATH_PREFIX,
+    build_catalogue_indexes,
+    catalogue_index_node_path,
+)
+from sfra_memory.catalogue_trust import (
+    CATALOGUE_FAMILIES,
+    PREDICATE_TYPE,
+    CatalogueTrustError,
+    ExactCatalogueSubject,
+    GhAttestationVerifier,
+    TrustedSignerPolicy,
+    VerifiedArtifactAttestation,
+    VerifiedCatalogueRootAttestation,
+    build_bootstrap_predicate,
+    build_successor_predicate,
+    verify_catalogue_pair_path_copy,
+    verify_catalogue_root_attestation,
+    verify_successor_attestation,
+)
+
+
+def digest_number(value: int) -> str:
+    return "sha256:" + f"{value:064x}"
+
+
+def empty_index_root() -> bytes:
+    return build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
+
+
+def make_current_bytes(
+    root_bytes_by_family: dict[str, bytes],
+    *,
+    counts: dict[str, int] | None = None,
+    generation: int = 0,
+) -> bytes:
+    pointers = {}
+    counts = counts or {}
+    for family in CATALOGUE_FAMILIES:
+        root_bytes = root_bytes_by_family[family]
+        root_digest = content_digest(root_bytes)
+        pointers[family] = {
+            "count": counts.get(family, json.loads(root_bytes)["record_count"]),
+            "path": (
+                f"memory/v1/catalogue/index-roots/{family}/sha256/"
+                f"{root_digest.split(':', 1)[1]}.json"
+            ),
+            "sha256": root_digest,
+        }
+    return canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v2",
+        "schema_version": 2,
+        "generation": generation,
+        "branch": "sfra-memory",
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "path": "memory/v1/taxonomy/core-v1.json",
+            "sha256": None,
+            "status": "draft",
+        },
+        "source_snapshots": [],
+        "catalogue_indexes": pointers,
+        "event_head": None,
+        "updated_at": None,
+    })
+
+
+def make_subject(
+    commit_sha: str,
+    *,
+    selected_family: str = "knowledge_records",
+    selected_root: bytes | None = None,
+    selected_count: int = 0,
+) -> ExactCatalogueSubject:
+    roots = {family: empty_index_root() for family in CATALOGUE_FAMILIES}
+    counts = {family: 0 for family in CATALOGUE_FAMILIES}
+    if selected_root is not None:
+        roots[selected_family] = selected_root
+        counts[selected_family] = selected_count
+    return ExactCatalogueSubject.capture(
+        commit_sha,
+        make_current_bytes(roots, counts=counts),
+    )
+
+
+def make_audit_evidence(subject: ExactCatalogueSubject):
+    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+    snapshot = AuditSnapshot(
+        repository="yeatu/obsidianGP",
+        memory_commit_sha=subject.memory_commit_sha,
+        event_head_sha256=digest_number(9001),
+        event_root_sha256=digest_number(9002),
+        catalogue_descriptor_sha256=subject.catalogue_current_sha256,
+        catalogue_family_root_sha256=dict(subject.family_root_sha256),
+        facet_assignment_lineage_head_sha256=digest_number(9003),
+        facet_assignment_lineage_root_sha256={
+            "assignment_event_sequence": digest_number(9101),
+            "assignment_id": digest_number(9102),
+            "reviewed_successor": digest_number(9103),
+            "cardinality_group": digest_number(9104),
+        },
+    )
+    report = build_audit_report(
+        profile,
+        snapshot,
+        completed_phases=profile.required_phases,
+    )
+    historical = SimpleNamespace(
+        commit_sha=subject.memory_commit_sha,
+        root_descriptor_count=10,
+        catalogue_root_descriptor_count=4,
+        event_ledger_root_descriptor_count=2,
+        facet_lineage_root_descriptor_count=4,
+        node_file_count=27,
+        reachable_node_count=27,
+        orphan_node_count=0,
+        node_total_bytes=8192,
+        namespace_node_counts=(
+            ("catalogue", 19),
+            ("event_ledger", 4),
+            ("facet_lineage", 4),
+        ),
+        tree_get_attempts=19,
+        api_get_attempts=31,
+    )
+    return profile, report, historical
+
+
+class FakeAttestationVerifier:
+    """HMAC is a test-only signature stand-in; production uses GitHub/Sigstore."""
+
+    def __init__(self) -> None:
+        self.key = b"synthetic-only-attestation-test-key"
+
+    def sign(
+        self,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+        predicate: dict,
+        *,
+        signer_overrides: dict | None = None,
+    ) -> bytes:
+        signer = {
+            "repository": policy.repository,
+            "workflow": policy.signer_workflow,
+            "digest": policy.signer_digest,
+        }
+        signer.update(signer_overrides or {})
+        payload = {
+            "subject_name": "current.json",
+            "subject_sha256": hashlib.sha256(subject_bytes).hexdigest(),
+            "predicate_type": policy.predicate_type,
+            "predicate": predicate,
+            "signer": signer,
+            "signature_verified": True,
+            "transparency_verified": True,
+        }
+        signature = hmac.new(
+            self.key,
+            canonical_json_bytes(payload),
+            hashlib.sha256,
+        ).hexdigest()
+        return canonical_json_bytes({"payload": payload, "signature": signature})
+
+    def verify(
+        self,
+        bundle: bytes,
+        *,
+        subject_bytes: bytes,
+        policy: TrustedSignerPolicy,
+    ) -> VerifiedArtifactAttestation:
+        try:
+            envelope = json.loads(bundle.decode("utf-8"))
+            payload = envelope["payload"]
+            signature = envelope["signature"]
+            expected = hmac.new(
+                self.key,
+                canonical_json_bytes(payload),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(signature, expected):
+                raise ValueError("invalid signature")
+            signer = payload["signer"]
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            raise CatalogueTrustError("synthetic verifier rejected unsigned/tampered bundle") from None
+
+        return VerifiedArtifactAttestation(
+            bundle_sha256=content_digest(bundle),
+            subject_name=payload["subject_name"],
+            subject_sha256=payload["subject_sha256"],
+            predicate_type=payload["predicate_type"],
+            predicate=payload["predicate"],
+            signer_repository=signer["repository"],
+            signer_workflow=signer["workflow"],
+            signer_digest=signer["digest"],
+            signature_verified=payload["signature_verified"],
+            transparency_verified=payload["transparency_verified"],
+        )
+
+
+def make_policy(profile_sha256: str) -> TrustedSignerPolicy:
+    return TrustedSignerPolicy(
+        repository="yeatu/obsidianGP",
+        signer_workflow=(
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+        signer_digest="a" * 40,
+        predicate_type=PREDICATE_TYPE,
+        audit_profile_sha256=profile_sha256,
+    )
+
+
+class FakeGitDataPort:
+    def __init__(self) -> None:
+        self.snapshots: dict[str, dict[str, bytes]] = {}
+        self.read_order: list[tuple[str, str]] = []
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        self.read_order.append((commit_sha, path))
+        return self.snapshots[commit_sha].get(path)
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file(commit_sha, path)
+
+
+def seed_pair(
+    port: FakeGitDataPort,
+    parent_sha: str,
+    digests: list[str],
+    *,
+    leaf_capacity: int = 2,
+    fanout: int = 3,
+):
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        digests,
+        leaf_capacity=leaf_capacity,
+        fanout=fanout,
+    )
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for node_sha, raw in tree.nodes.items():
+            path = catalogue_index_node_path(f"sha256:{node_sha}", sharded=True)
+            files[path] = raw
+    port.snapshots[parent_sha] = files
+    return root_bytes
+
+
+def append_pair(
+    port: FakeGitDataPort,
+    parent_sha: str,
+    child_sha: str,
+    parent_root_bytes: bytes,
+    inserted_digest: str,
+):
+    pair = CatalogueIndexPair.from_root_descriptor(
+        port,
+        parent_sha,
+        parent_root_bytes,
+    )
+    assert pair.append(inserted_digest) is True
+    child_root_bytes = pair.root_descriptor()
+    child_files = dict(port.snapshots[parent_sha])
+    changed: dict[str, str] = {}
+    for path, raw in pair.created_node_paths.items():
+        if path not in child_files:
+            changed[path] = "added"
+            child_files[path] = raw
+        else:
+            assert child_files[path] == raw
+    port.snapshots[child_sha] = child_files
+    return child_root_bytes, changed
+
+
+def make_bootstrap(
+    subject: ExactCatalogueSubject,
+    verifier: FakeAttestationVerifier,
+):
+    profile, report, historical = make_audit_evidence(subject)
+    predicate = build_bootstrap_predicate(
+        subject,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    policy = make_policy(profile.sha256)
+    bundle = verifier.sign(subject.current_bytes, policy, predicate)
+    verified = verify_catalogue_root_attestation(
+        bundle,
+        subject,
+        policy=policy,
+        verifier=verifier,
+    )
+    return policy, bundle, verified, predicate
+
+
+def test_exact_catalogue_subject_binds_commit_descriptor_and_all_family_roots():
+    roots = {family: empty_index_root() for family in CATALOGUE_FAMILIES}
+    raw = make_current_bytes(roots)
+    subject = ExactCatalogueSubject.capture("1" * 40, raw)
+
+    assert subject.memory_commit_sha == "1" * 40
+    assert subject.catalogue_current_sha256 == content_digest(raw)
+    assert set(subject.family_root_sha256) == set(CATALOGUE_FAMILIES)
+    assert subject.subject_name == "current.json"
+    assert subject.subject_sha256 == hashlib.sha256(raw).hexdigest()
+
+    value = json.loads(raw)
+    value["catalogue_indexes"]["knowledge_records"]["path"] = "memory/v1/catalogue/other.json"
+    with pytest.raises(CatalogueTrustError, match="not canonical"):
+        ExactCatalogueSubject.capture("1" * 40, canonical_json_bytes(value))
+
+
+def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_root():
+    subject = make_subject("2" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+
+    predicate = build_bootstrap_predicate(
+        subject,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    assert predicate["attestation_kind"] == "bootstrap"
+    assert predicate["memory_commit_sha"] == subject.memory_commit_sha
+    assert predicate["catalogue_current_sha256"] == subject.catalogue_current_sha256
+    assert predicate["completed_phases"] == list(profile.required_phases)
+    assert predicate["historical_index_counts"]["orphan_node_count"] == 0
+
+    partial = build_audit_report(
+        profile,
+        AuditSnapshot(
+            repository="yeatu/obsidianGP",
+            memory_commit_sha=subject.memory_commit_sha,
+            event_head_sha256=digest_number(9001),
+            event_root_sha256=digest_number(9002),
+            catalogue_descriptor_sha256=subject.catalogue_current_sha256,
+            catalogue_family_root_sha256=dict(subject.family_root_sha256),
+            facet_assignment_lineage_head_sha256=digest_number(9003),
+            facet_assignment_lineage_root_sha256={
+                "assignment_event_sequence": digest_number(9101),
+                "assignment_id": digest_number(9102),
+                "reviewed_successor": digest_number(9103),
+                "cardinality_group": digest_number(9104),
+            },
+        ),
+        completed_phases=profile.required_phases[:-1],
+    )
+    with pytest.raises(CatalogueTrustError, match="did not complete"):
+        build_bootstrap_predicate(
+            subject,
+            audit_profile=profile,
+            audit_report=partial,
+            historical_index_result=historical,
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"orphan_node_count": 1},
+        {"reachable_node_count": 26},
+        {"commit_sha": "3" * 40},
+    ],
+)
+def test_bootstrap_predicate_refuses_orphan_or_wrong_commit_historical_audit(override):
+    subject = make_subject("4" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    values = vars(historical).copy()
+    values.update(override)
+    changed = SimpleNamespace(**values)
+    with pytest.raises(CatalogueTrustError):
+        build_bootstrap_predicate(
+            subject,
+            audit_profile=profile,
+            audit_report=report,
+            historical_index_result=changed,
+        )
+
+
+def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject():
+    subject = make_subject("5" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, bundle, verified, predicate = make_bootstrap(subject, verifier)
+
+    assert verified.subject == subject
+    assert verified.predicate["attestation_kind"] == "bootstrap"
+    assert verified.bootstrap_bundle_sha256 == verified.bundle_sha256
+
+    forged_signer_bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        predicate,
+        signer_overrides={"workflow": "yeatu/obsidianGP/.github/workflows/untrusted.yml"},
+    )
+    with pytest.raises(CatalogueTrustError, match="signer"):
+        verify_catalogue_root_attestation(
+            forged_signer_bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+    unsigned_json = canonical_json_bytes({"predicate": predicate})
+    with pytest.raises(CatalogueTrustError, match="cryptographic"):
+        verify_catalogue_root_attestation(
+            unsigned_json,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+    stale_subject = ExactCatalogueSubject.capture("6" * 40, subject.current_bytes)
+    with pytest.raises(CatalogueTrustError, match="exact commit/root/profile"):
+        verify_catalogue_root_attestation(
+            bundle,
+            stale_subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
+def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type():
+    subject = make_subject("7" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    bundle = b'{"synthetic":"bundle"}'
+    output = [{
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {"subjectAlternativeName": "test"}},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        }
+    }]
+    calls = []
+
+    def runner(command, *, capture_output, text, check):
+        calls.append(command)
+        assert capture_output is True and text is True and check is False
+        return SimpleNamespace(returncode=0, stdout=json.dumps(output))
+
+    verified = GhAttestationVerifier(runner=runner).verify(
+        bundle,
+        subject_bytes=subject.current_bytes,
+        policy=policy,
+    )
+    command = calls[0]
+    assert command[0:3] == ["gh", "attestation", "verify"]
+    assert command[command.index("--repo") + 1] == policy.repository
+    assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
+    assert command[command.index("--signer-digest") + 1] == policy.signer_digest
+    assert command[command.index("--predicate-type") + 1] == policy.predicate_type
+    assert verified.signature_verified is True
+    assert verified.transparency_verified is True
+
+
+def test_gh_attestation_verifier_fails_closed_when_github_cli_rejects_bundle():
+    subject = make_subject("8" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+
+    def runner(_command, **_kwargs):
+        return SimpleNamespace(returncode=1, stdout="")
+
+    with pytest.raises(CatalogueTrustError, match="signature or signer"):
+        GhAttestationVerifier(runner=runner).verify(
+            b"bad bundle",
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
+
+
+def test_path_copy_proof_handles_a_root_split_and_both_catalogue_indexes():
+    port = FakeGitDataPort()
+    parent_sha = "1" * 40
+    child_sha = "2" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(1), digest_number(2)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(3),
+    )
+
+    assert json.loads(parent_root)["ordered_root"]["height"] == 0
+    assert json.loads(child_root)["ordered_root"]["height"] == 1
+
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(3),
+        changed_node_paths=changed,
+    )
+    assert proof.old_record_count == 2
+    assert proof.new_record_count == 3
+    assert proof.old_root_sha256 == content_digest(parent_root)
+    assert proof.new_root_sha256 == content_digest(child_root)
+    assert proof.added_node_paths
+    assert proof.proof_sha256.startswith("sha256:")
+
+
+def test_path_copy_proof_reads_changed_paths_and_skips_untouched_sibling_blobs():
+    port = FakeGitDataPort()
+    parent_sha = "3" * 40
+    child_sha = "4" * 40
+    values = [digest_number(index) for index in range(1, 65)]
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        values,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_descriptor = json.loads(parent_root)
+    ordered_root_path = catalogue_index_node_path(
+        parent_descriptor["ordered_root"]["sha256"],
+        sharded=True,
+    )
+    ordered_root_node = json.loads(port.snapshots[parent_sha][ordered_root_path])
+    assert ordered_root_node["leaf"] is False
+    untouched_sibling_sha = ordered_root_node["children"][0]["sha256"]
+    untouched_sibling_path = catalogue_index_node_path(
+        untouched_sibling_sha,
+        sharded=True,
+    )
+
+    inserted = digest_number(9999)
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        inserted,
+    )
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=inserted,
+        changed_node_paths=changed,
+    )
+
+    assert proof.unchanged_sibling_refs > 0
+    assert proof.node_reads < len(port.snapshots[parent_sha])
+    assert (parent_sha, untouched_sibling_path) not in port.read_order
+    assert (child_sha, untouched_sibling_path) not in port.read_order
+
+
+def test_path_copy_proof_rejects_a_forged_untouched_sibling_height():
+    port = FakeGitDataPort()
+    parent_sha = "5" * 40
+    child_sha = "6" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 33)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+
+    root = json.loads(child_root)
+    root_node_path = catalogue_index_node_path(
+        root["ordered_root"]["sha256"],
+        sharded=True,
+    )
+    root_node = json.loads(port.snapshots[child_sha][root_node_path])
+    assert root_node["leaf"] is False
+    root_node["children"][0]["height"] += 1
+    forged_node_bytes = canonical_json_bytes(root_node)
+    forged_node_digest = content_digest(forged_node_bytes)
+    forged_node_path = catalogue_index_node_path(forged_node_digest, sharded=True)
+    port.snapshots[child_sha][forged_node_path] = forged_node_bytes
+    changed[forged_node_path] = "added"
+    root["ordered_root"]["sha256"] = forged_node_digest
+    forged_root_bytes = canonical_json_bytes(root)
+
+    with pytest.raises(CatalogueTrustError):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=forged_root_bytes,
+            inserted_digest=digest_number(999),
+            changed_node_paths=changed,
+        )
+
+
+def test_path_copy_proof_rejects_an_unreferenced_added_index_node():
+    port = FakeGitDataPort()
+    parent_sha = "7" * 40
+    child_sha = "8" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    orphan_path = INDEX_NODE_PATH_PREFIX + "ff/" + ("f" * 62) + ".json"
+    changed[orphan_path] = "added"
+
+    with pytest.raises(CatalogueTrustError, match="unreferenced"):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            changed_node_paths=changed,
+        )
+
+
+def test_path_copy_proof_rejects_node_modifications_and_deletions():
+    port = FakeGitDataPort()
+    parent_sha = "9" * 40
+    child_sha = "a" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    path = next(iter(changed))
+    for status in ("modified", "removed"):
+        delta = dict(changed)
+        delta[path] = status
+        with pytest.raises(CatalogueTrustError, match="modification or deletion"):
+            verify_catalogue_pair_path_copy(
+                port,
+                family="knowledge_records",
+                parent_commit_sha=parent_sha,
+                child_commit_sha=child_sha,
+                parent_root_bytes=parent_root,
+                child_root_bytes=child_root,
+                inserted_digest=digest_number(999),
+                changed_node_paths=delta,
+            )
+
+
+def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "b" * 40
+    child_sha = "c" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 33)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=32,
+    )
+    parent_policy, _parent_bundle, parent_attestation, _parent_predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        changed_node_paths=changed,
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=33,
+    )
+    successor_predicate = build_successor_predicate(
+        parent_attestation,
+        child_subject,
+        proof,
+    )
+    successor_bundle = verifier.sign(
+        child_subject.current_bytes,
+        parent_policy,
+        successor_predicate,
+    )
+    successor = verify_successor_attestation(
+        successor_bundle,
+        child_subject,
+        parent_attestation=parent_attestation,
+        proof=proof,
+        policy=parent_policy,
+        verifier=verifier,
+    )
+    assert successor.predicate["attestation_kind"] == "path_copy"
+    assert successor.predicate["parent_attestation_bundle_sha256"] == parent_attestation.bundle_sha256
+    assert successor.bootstrap_bundle_sha256 == parent_attestation.bundle_sha256
+
+
+def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "d" * 40
+    child_sha = "e" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 17)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=16)
+    policy, _bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
+    child_root, changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        changed_node_paths=changed,
+    )
+    child_subject = make_subject(child_sha, selected_root=child_root, selected_count=17)
+    predicate = build_successor_predicate(parent_attestation, child_subject, proof)
+    predicate["parent_attestation_bundle_sha256"] = digest_number(123456)
+    bundle = verifier.sign(child_subject.current_bytes, policy, predicate)
+
+    with pytest.raises(CatalogueTrustError, match="parent proof"):
+        verify_successor_attestation(
+            bundle,
+            child_subject,
+            parent_attestation=parent_attestation,
+            proof=proof,
+            policy=policy,
+            verifier=verifier,
+        )
