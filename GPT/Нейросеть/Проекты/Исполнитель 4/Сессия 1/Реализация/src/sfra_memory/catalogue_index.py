@@ -64,7 +64,7 @@ class CatalogueIndexError(ValueError):
     """An index identity, ordering, size, or cursor invariant failed."""
 
 
-def _safe__safe_isinstance(value: Any, expected_type: type) -> bool:
+def _safe_isinstance(value: Any, expected_type: type) -> bool:
     """Check caller inputs without consulting a spoofed or hostile __class__."""
     return issubclass(type(value), expected_type)
 
