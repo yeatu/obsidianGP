@@ -2037,3 +2037,43 @@ def test_structured_filter_projection_rejects_ascii_control_path_characters(path
             [{"source_path": path, "raw_text": "- [ ] task"}],
             literal_line_markers=("- [ ] ",),
         )
+
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [chr(0x2028), chr(0x2029), chr(0x85), chr(0x0B), chr(0x0C)],
+)
+def test_markdown_heading_and_bullet_scanners_reject_non_markdown_line_separators(
+    separator: str,
+) -> None:
+    raw_text = (
+        "ordinary paragraph"
+        + separator
+        + "#### 7.1. Fake heading"
+        + separator
+        + "- fake task bullet"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == set()
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == ()
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r", "\r\n"])
+def test_markdown_heading_and_bullet_scanners_accept_actual_markdown_line_endings(
+    line_ending: str,
+) -> None:
+    raw_text = (
+        "ordinary paragraph"
+        + line_ending
+        + "#### 7.1. Actual heading"
+        + line_ending
+        + "- actual task bullet"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- actual task bullet",
+    )
