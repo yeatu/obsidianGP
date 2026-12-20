@@ -625,8 +625,11 @@ def build_e2_retrieval_result_request(
         raise CaptureError("E2 report has no successful index integrity check")
     if not isinstance(search, Mapping) or not isinstance(search.get("results"), list):
         raise CaptureError("E2 report has no results array")
+    hits = _bounded_reference_sequence(search["results"], "E2 results")
     refs = []
-    for hit in search["results"]:
+    for hit in hits:
+        if len(refs) >= _MAX_CAPTURE_REFERENCE_ITEMS:
+            raise CaptureError("E2 results exceeds the configured reference item limit")
         if not isinstance(hit, Mapping):
             raise CaptureError("E2 results must contain objects")
         refs.append({
@@ -662,23 +665,45 @@ def build_b1_context_pack_request(
         raise CaptureError("B1 Context Pack must be a mapping")
     if not callable(validate_context_pack):
         raise CaptureError("B1 producer validator is required")
+    if context_pack.get("schema_version") != "sfra.context_pack.v1":
+        raise CaptureError("B1 Context Pack schema version is unsupported")
+
+    # Preflight reference cardinality before invoking the producer validator or
+    # constructing an intermediate list of node references.
+    sections = (("Included", "included"), ("Deferred", "deferred"), ("Known", "known"))
+    section_values: list[tuple[str, str, list[Any]]] = []
+    reference_count = 0
+    for section, role in sections:
+        entries = context_pack.get(section, [])
+        if not isinstance(entries, list):
+            raise CaptureError(f"B1 {section} section must be an array")
+        if len(entries) > _MAX_CAPTURE_REFERENCE_ITEMS - reference_count:
+            raise CaptureError("B1 references exceed the configured reference item limit")
+        reference_count += len(entries)
+        section_values.append((section, role, entries))
+
+    version_changes = context_pack.get("Version Changes", [])
+    if not isinstance(version_changes, list):
+        raise CaptureError("B1 Version Changes section must be an array")
+    if len(version_changes) > (_MAX_CAPTURE_REFERENCE_ITEMS - reference_count) // 2:
+        raise CaptureError("B1 references exceed the configured reference item limit")
+
     try:
         validate_context_pack(context_pack)
     except Exception as exc:
         raise CaptureError("B1 Context Pack failed producer validation") from exc
-    if context_pack.get("schema_version") != "sfra.context_pack.v1":
-        raise CaptureError("B1 Context Pack schema version is unsupported")
 
     refs: list[dict[str, str]] = []
-    for section, role in (("Included", "included"), ("Deferred", "deferred"), ("Known", "known")):
-        entries = context_pack.get(section, [])
-        if not isinstance(entries, list):
-            raise CaptureError(f"B1 {section} section must be an array")
+    for section, role, entries in section_values:
         for item in entries:
+            if len(refs) >= _MAX_CAPTURE_REFERENCE_ITEMS:
+                raise CaptureError("B1 references exceed the configured reference item limit")
             if not isinstance(item, Mapping):
                 raise CaptureError(f"B1 {section} entries must be objects")
             refs.append({"node_id": item.get("node_id"), "content_hash": item.get("content_hash"), "role": role})
-    for item in context_pack.get("Version Changes", []):
+    for item in version_changes:
+        if len(refs) + 2 > _MAX_CAPTURE_REFERENCE_ITEMS:
+            raise CaptureError("B1 references exceed the configured reference item limit")
         if not isinstance(item, Mapping):
             raise CaptureError("B1 Version Changes entries must be objects")
         for field, role in (("known_hash", "version_known"), ("current_hash", "version_current")):
