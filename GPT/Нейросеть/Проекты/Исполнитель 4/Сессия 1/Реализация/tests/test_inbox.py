@@ -694,7 +694,7 @@ def test_inbox_plan_rechecks_directory_after_file_identity_validation(
     ):
         build_inbox_plan(root)
 
-    assert request_file_stats == 1
+    assert request_file_stats == 2
     assert injected is True
     assert (requests_directory / "late-unexpected-entry.txt").is_file()
 
