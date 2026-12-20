@@ -421,8 +421,13 @@ class GhAttestationVerifier:
     ) -> VerifiedArtifactAttestation:
         if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
             raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
-        if type(subject_bytes) is not bytes or not subject_bytes:
-            raise CatalogueTrustError("attestation subject bytes are missing")
+        if (
+            type(subject_bytes) is not bytes
+            or not subject_bytes
+            or len(subject_bytes) > MAX_ATTESTATION_BYTES
+        ):
+            raise CatalogueTrustError("attestation subject is empty or exceeds its byte limit")
+        _strict_json_object(subject_bytes, "attestation subject")
 
         with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
             subject_path = Path(directory) / "current.json"
