@@ -2648,9 +2648,9 @@ def test_empty_event_ledger_inventory_uses_one_child_of_append_level_get_budgets
 def test_network_empty_event_ledger_inventory_requires_append_level_get_budgets_before_walk() -> None:
     from types import SimpleNamespace
 
-    from sfra.memory.canonical import content_digest
-    from sfra.memory.event_ledger import build_event_ledger_indexes, event_ledger_root_path
-    from sfra.memory.event_ledger_v3_store import _verify_empty_v2_ledger_namespace_inventory
+    from sfra_memory.canonical import content_digest
+    from sfra_memory.event_ledger import build_event_ledger_indexes, event_ledger_root_path
+    from sfra_memory.event_ledger_v3_store import _verify_empty_v2_ledger_namespace_inventory
     from sfra_memory.store import MemoryStoreError
 
     pair, root_bytes = build_event_ledger_indexes([])
