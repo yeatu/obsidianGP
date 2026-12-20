@@ -1270,7 +1270,7 @@ def test_v3_store_reuses_a_valid_exact_root_attestation_without_full_inventory_s
         catalogue=json.loads(catalogue_raw),
     )
     assert attestation is not None
-    assert attestation["parent_commit_sha"] == port.provenance_reads[0][0]
+    assert attestation["parent_commit_sha"] == port.provenance_reads[0][1]
     assert attestation["audit_anchor"]["commit_sha"] == "1" * 40
 
 
