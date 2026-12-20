@@ -18,6 +18,8 @@ from sfra_memory.capture import (
     build_e2_index_snapshot_request,
     build_e2_retrieval_result_request,
     write_computation_artifact_to_inbox,
+    _digest_refs,
+    _node_refs,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 
@@ -418,4 +420,70 @@ def test_batch_preview_rejects_an_invalid_member_without_emitting_a_report():
         preview_computation_artifact_batch([
             (valid_request, valid_payload),
             (invalid_request, b"tampered"),
+        ])
+
+
+
+def test_digest_reference_normalization_is_ordered_and_deduplicated_in_linear_pass() -> None:
+    first = "sha256:" + "1" * 64
+    second = "sha256:" + "2" * 64
+
+    assert _digest_refs([first, second, first, second, first], "interaction_refs") == [
+        first,
+        second,
+    ]
+
+
+def test_capture_reference_sequences_are_rejected_before_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sfra_memory.capture as capture_module
+    from collections.abc import Sequence
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+
+    class OversizedSequence(Sequence):
+        def __len__(self) -> int:
+            return 3
+
+        def __getitem__(self, index):
+            raise AssertionError("oversized sequence must be rejected before iteration")
+
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._digest_refs(OversizedSequence(), "interaction_refs")
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._node_refs(OversizedSequence())
+
+
+def test_capture_reference_iteration_is_still_bounded_when_sequence_lies_about_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+    from collections.abc import Sequence
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+    digest = "sha256:" + "a" * 64
+
+    class UnderreportedSequence(Sequence):
+        def __len__(self) -> int:
+            return 0
+
+        def __getitem__(self, index):
+            if index < 3:
+                return digest
+            raise IndexError
+
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module._digest_refs(UnderreportedSequence(), "interaction_refs")
+
+
+def test_node_reference_text_fields_have_explicit_bounds() -> None:
+    import sfra_memory.capture as capture_module
+
+    digest = "sha256:" + "a" * 64
+    with pytest.raises(CaptureError, match="node_id"):
+        capture_module._node_refs([
+            {"node_id": "n" * (capture_module._MAX_NODE_ID_CHARS + 1), "content_hash": digest}
+        ])
+    with pytest.raises(CaptureError, match="role"):
+        capture_module._node_refs([
+            {"node_id": "node-1", "content_hash": digest, "role": "r" * (capture_module._MAX_REFERENCE_ROLE_CHARS + 1)}
         ])
