@@ -2136,14 +2136,18 @@ def _verify_event_ledger_index_append_delta(
     )
     tree_proofs: dict[str, Any] = {}
     child_node_candidates: set[str] = set()
+    node_reads_used = 0
     for name, old_tree, new_tree, inserted_key, inserted_value in expected_trees:
+        remaining_node_reads = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS - node_reads_used
         proof = prove_tree_append(
             old_tree,
             new_tree,
             expected_key=inserted_key,
             expected_value=inserted_value,
+            max_node_reads=remaining_node_reads,
         )
         tree_proofs[name] = proof
+        node_reads_used += proof["node_reads"]
         child_node_candidates.update(proof["added_node_candidates"])
 
     def exact_namespace_delta(prefix: str, expected: set[str]) -> None:
