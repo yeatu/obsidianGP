@@ -82,18 +82,42 @@ def _verify_builtin_json_snapshots(
             raise CanonicalizationError(
                 "mapping changed during canonical JSON snapshot"
             )
+        # Re-read builtin storage and compare object identities rather than
+        # performing keyed lookup. A caller callback may have replaced an
+        # exact str key with a hostile str subclass using the same hash; even
+        # dict.__getitem__ can then invoke that stored key's __eq__.
+        current_by_identity: dict[int, tuple[Any, Any]] = {}
         try:
-            for key, expected_value in expected_entries:
-                if dict.__getitem__(original, key) is not expected_value:
+            iterator = iter(dict.items(original))
+            while True:
+                try:
+                    key, current_value = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_by_identity) >= expected_size:
                     raise CanonicalizationError(
                         "mapping changed during canonical JSON snapshot"
                     )
+                current_by_identity[id(key)] = (key, current_value)
         except CanonicalizationError:
             raise
-        except Exception as exc:
+        except Exception:
             raise CanonicalizationError(
                 "mapping changed during canonical JSON snapshot"
-            ) from exc
+            ) from None
+        if (
+            dict.__len__(original) != expected_size
+            or len(current_by_identity) != expected_size
+        ):
+            raise CanonicalizationError(
+                "mapping changed during canonical JSON snapshot"
+            )
+        for key, expected_value in expected_entries:
+            current = current_by_identity.get(id(key))
+            if current is None or current[0] is not key or current[1] is not expected_value:
+                raise CanonicalizationError(
+                    "mapping changed during canonical JSON snapshot"
+                )
 
     for original, expected_items in list_guards:
         if list.__len__(original) != len(expected_items):
