@@ -3164,3 +3164,23 @@ def test_v3_empty_ledger_namespace_inventory_fails_closed_when_shared_tree_budge
     assert api_budget.used == 1
     assert port.commits == 0
 
+
+def test_v3_store_rejects_branch_budget_only_adapter_before_any_reads() -> None:
+    port = _candidate_port()
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+    assert callable(port.branch_head_with_budget)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-branch-budget-reader-required", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
