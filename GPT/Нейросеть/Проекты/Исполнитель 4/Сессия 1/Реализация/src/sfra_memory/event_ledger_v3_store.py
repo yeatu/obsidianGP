@@ -53,7 +53,9 @@ from .payload_chunk_manifest import (
 )
 from .github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -64,6 +66,10 @@ from .payload_chunks import SHA256_PREFIX_2_V1
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+# One immutable budget pair bounds the complete eight-namespace inventory for
+# the synthetic empty-V2 bootstrap. Deep/empty directory trees fail closed.
+MAX_EMPTY_V2_NAMESPACE_INVENTORY_API_GETS = 128
+MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS = 128
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -162,11 +168,12 @@ def _verify_empty_v2_ledger_namespace_inventory(
     pair: EventLedgerIndexPair,
     root_path: str,
 ) -> None:
-    """Reject orphaned files hidden behind an otherwise empty v2 EventLedger root.
+    """Reject orphaned files in all legacy EventLedger namespaces under one shared GET cap.
 
-    The candidate writer is synthetic-only. Its read port must therefore expose
-    immutable exact-commit file-entry enumeration; a port that cannot prove the
-    empty namespaces is not allowed to bootstrap v3.
+    The candidate writer is synthetic-only. Inventory is read from the exact
+    immutable commit through file-entry enumeration. One Tree/API budget pair
+    is shared by every namespace; an unbudgeted adapter or an exhausted walk
+    cannot authorize an empty-ledger bootstrap.
     """
     from .store import MemoryStoreError
 
@@ -175,6 +182,15 @@ def _verify_empty_v2_ledger_namespace_inventory(
         raise MemoryStoreError(
             "empty candidate EventLedger bootstrap requires exact-commit namespace inventory"
         )
+    request_budget = GitHubGetRequestBudget(
+        limit=MAX_EMPTY_V2_NAMESPACE_INVENTORY_API_GETS,
+        purpose="empty V2 EventLedger namespace inventory API GETs",
+    )
+    tree_get_budget = GitTreeRequestBudget(
+        limit=MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS,
+        purpose="empty V2 EventLedger namespace inventory Tree GETs",
+        parent=request_budget,
+    )
 
     expected_node_paths = {
         event_ledger_node_path(tree.root.sha256)
@@ -196,9 +212,15 @@ def _verify_empty_v2_ledger_namespace_inventory(
         (PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX, set()),
     )
     for prefix, expected_paths in namespaces:
-        observed_paths: list[str] = []
+        observed_paths: set[str] = set()
         try:
-            for entry in iter_entries(head, prefix):
+            entries = iter_entries(
+                head,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            for entry in entries:
                 entry_commit = getattr(entry, "commit_sha", None)
                 path = getattr(entry, "path", None)
                 if (
@@ -209,16 +231,16 @@ def _verify_empty_v2_ledger_namespace_inventory(
                     or path in observed_paths
                 ):
                     raise ValueError("namespace entry is not bound to the exact commit/path")
-                observed_paths.append(path)
+                observed_paths.add(path)
                 # The exact expected set is tiny. Stop after the first extra
-                # entry instead of walking an unbounded orphan namespace.
+                # entry rather than walking an unbounded orphan namespace.
                 if len(observed_paths) > len(expected_paths):
                     raise ValueError("empty EventLedger namespace contains extra files")
         except Exception:
             raise MemoryStoreError(
-                "empty candidate EventLedger bootstrap namespace inventory is invalid"
+                "empty candidate EventLedger bootstrap namespace inventory is invalid or exceeded its shared GET budget"
             ) from None
-        if set(observed_paths) != expected_paths:
+        if observed_paths != expected_paths:
             raise MemoryStoreError(
                 "empty candidate EventLedger bootstrap namespace contains missing or orphaned files"
             )
