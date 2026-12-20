@@ -164,7 +164,7 @@ class GhCliAuditAttestationVerifier:
         subject_sha256 = hashlib.sha256(subject_bytes).hexdigest()
 
         with tempfile.TemporaryDirectory(prefix="sfra-audit-attestation-") as directory:
-            subject_path = Path(directory) / "audit-subject.json"
+            subject_path = Path(directory) / "catalogue-current.json"
             try:
                 subject_path.write_bytes(subject_bytes)
             except OSError:
@@ -287,8 +287,13 @@ class GhCliAuditAttestationVerifier:
                     "verified attestation must bind exactly one audit subject"
                 )
             subject = subjects[0]
+            subject_name = subject.get("name") if type(subject) is dict else None
             digest = subject.get("digest") if type(subject) is dict else None
             observed_sha256 = digest.get("sha256") if type(digest) is dict else None
+            if subject_name != "catalogue-current.json":
+                raise AuditAttestationError(
+                    "verified attestation names a different Catalogue subject"
+                )
             if observed_sha256 != subject_sha256:
                 raise AuditAttestationError(
                     "verified attestation subject does not match the exact audit bytes"
