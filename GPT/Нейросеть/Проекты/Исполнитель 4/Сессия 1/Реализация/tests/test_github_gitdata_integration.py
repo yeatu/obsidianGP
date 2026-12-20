@@ -477,6 +477,21 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     assert all(call[2] != "recursive=1" for call in tree_reads)
 
 
+def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    result = port.verify_catalogue_root_attestation(
+        object(),
+        request_budget=budget,
+    )
+
+    assert result is None
+    assert budget.used == 0
+    assert fake.calls == []
+
+
 def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(monkeypatch):
     # Existing sfra-memory commits are authored by github-actions[bot] and
     # GitHub's web-flow committer. Keep this exact verified identity pair;
