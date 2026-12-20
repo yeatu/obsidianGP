@@ -919,18 +919,38 @@ def _write_new_file_at(
             os.close(descriptor)
 
 
-def write_computation_artifact_to_inbox(
-    inbox_root: str | Path,
+def _verify_pinned_directory_path(path: Path, descriptor: int) -> None:
+    """Ensure a held root FD still names the directory reached by its public path."""
+    current_descriptor = -1
+    try:
+        current_descriptor = _open_pinned_directory_path(path)
+        opened = os.fstat(descriptor)
+        named = os.fstat(current_descriptor)
+        if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+            raise CaptureError("inbox root path changed while writing")
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox root path changed while writing") from None
+    finally:
+        if current_descriptor >= 0:
+            os.close(current_descriptor)
+
+
+def _append_computation_artifact_to_pinned_inbox(
+    root: Path,
+    root_descriptor: int,
+    requests_descriptor: int,
+    payloads_descriptor: int,
     request: Mapping[str, Any],
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
-    """Append a request and payload locally using pinned descriptor-relative writes."""
+    """Append one request/payload pair using descriptors pinned by the caller."""
     request_snapshot = _snapshot_write_request(request)
     report = preview_computation_artifact(request_snapshot, payload_bytes)
     request_id = report["request_id"]
     digest = report["payload"]["sha256"]
     payload_ref = request_snapshot["payload_ref"]
-    root = Path(inbox_root).expanduser()
     request_name = f"{request_id}.json"
     payload_name = f"{digest.split(':', 1)[1]}.bin"
     relative = Path(str(payload_ref.get("path", "")))
@@ -940,6 +960,36 @@ def write_computation_artifact_to_inbox(
     if len(request_bytes) > MAX_REQUEST_BYTES:
         raise CaptureError("write request exceeds the configured size limit")
 
+    _verify_pinned_directory_path(root, root_descriptor)
+    _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+    _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+    if _stat_regular_file_at(requests_descriptor, request_name) is not None:
+        raise CaptureError("request ID already exists; inbox is append-only")
+    existing_payload = _stat_regular_file_at(payloads_descriptor, payload_name)
+    if existing_payload is not None:
+        if _read_regular_file_at(
+            payloads_descriptor,
+            payload_name,
+            max_bytes=MAX_PAYLOAD_BYTES,
+        ) != payload_bytes:
+            raise CaptureError("existing content-addressed payload does not match")
+    else:
+        _write_new_file_at(payloads_descriptor, payload_name, payload_bytes)
+    _write_new_file_at(requests_descriptor, request_name, request_bytes)
+
+    _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+    _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+    _verify_pinned_directory_path(root, root_descriptor)
+    return root / "requests" / request_name, root / "payloads" / payload_name
+
+
+def write_computation_artifact_to_inbox(
+    inbox_root: str | Path,
+    request: Mapping[str, Any],
+    payload_bytes: bytes,
+) -> tuple[Path, Path]:
+    """Append a request and payload locally using pinned descriptor-relative writes."""
+    root = Path(inbox_root).expanduser()
     root_descriptor = _open_or_create_pinned_directory_path(root)
     requests_descriptor = -1
     payloads_descriptor = -1
@@ -952,36 +1002,14 @@ def write_computation_artifact_to_inbox(
             root_descriptor,
             "payloads",
         )
-        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
-        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
-
-        if _stat_regular_file_at(requests_descriptor, request_name) is not None:
-            raise CaptureError("request ID already exists; inbox is append-only")
-        existing_payload = _stat_regular_file_at(payloads_descriptor, payload_name)
-        if existing_payload is not None:
-            if _read_regular_file_at(
-                payloads_descriptor,
-                payload_name,
-                max_bytes=MAX_PAYLOAD_BYTES,
-            ) != payload_bytes:
-                raise CaptureError("existing content-addressed payload does not match")
-        else:
-            _write_new_file_at(payloads_descriptor, payload_name, payload_bytes)
-        _write_new_file_at(requests_descriptor, request_name, request_bytes)
-
-        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
-        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
-        current_root_descriptor = _open_pinned_directory_path(root)
-        try:
-            opened_root = os.fstat(root_descriptor)
-            current_root = os.fstat(current_root_descriptor)
-            if (opened_root.st_dev, opened_root.st_ino) != (
-                current_root.st_dev,
-                current_root.st_ino,
-            ):
-                raise CaptureError("inbox root path changed while writing")
-        finally:
-            os.close(current_root_descriptor)
+        return _append_computation_artifact_to_pinned_inbox(
+            root,
+            root_descriptor,
+            requests_descriptor,
+            payloads_descriptor,
+            request,
+            payload_bytes,
+        )
     except CaptureError:
         raise
     except OSError:
@@ -992,8 +1020,6 @@ def write_computation_artifact_to_inbox(
         if requests_descriptor >= 0:
             os.close(requests_descriptor)
         os.close(root_descriptor)
-
-    return root / "requests" / request_name, root / "payloads" / payload_name
 
 def build_e1_index_snapshot_request(
     *,
