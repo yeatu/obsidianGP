@@ -3276,7 +3276,8 @@ class MemoryStore:
             except CatalogueIndexError:
                 raise MemoryStoreError("v2 catalogue index failed lazy path-copy validation") from None
 
-            prior_event_key = event_id_key(event_id)
+            try:
+                prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
                     record_kind == "knowledge_record"
