@@ -110,7 +110,7 @@ def _relative_inbox_parts(path: Path, root: Path) -> tuple[str, ...]:
         or any(part in {"", ".", ".."} for part in parts)
         or (
             len(parts) == 2
-            and parts[0] not in {"requests", "payloads"}
+            and parts[0] not in {"requests", "payloads", "state"}
         )
     ):
         raise MemoryWriteRequestError("inbox input path is outside the v1 file layout")
