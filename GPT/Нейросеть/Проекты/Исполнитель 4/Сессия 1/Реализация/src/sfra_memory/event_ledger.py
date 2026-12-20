@@ -361,6 +361,9 @@ class EventLedgerIndexPair:
         commit_sha: str | None = None,
         root_sha: str | None = None,
     ) -> None:
+        trees = (ordered, event_ids, event_digests, payload_chunks)
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise EventLedgerIndexError("event ledger requires exact built-in B+ tree instances")
         if (
             ordered.kind != "ordered"
             or event_ids.kind != "mapping"
@@ -411,9 +414,12 @@ class EventLedgerIndexPair:
         self.root_sha = root_sha
 
     def _validate_snapshot_binding(self) -> None:
+        trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise EventLedgerIndexError("event ledger requires exact built-in B+ tree instances")
         try:
             _validate_tree_group_snapshot_binding(
-                (self.ordered, self.event_ids, self.event_digests, self.payload_chunks),
+                trees,
                 self.commit_sha,
                 label="event-ledger index group",
                 expected_path_config=(
