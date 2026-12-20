@@ -648,6 +648,8 @@ def event_record(
 class AtomicEventLedgerPort:
     """In-memory GitDataPort fake; each commit applies the complete update map once."""
 
+    network_backed = False
+
     def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
         self.head = initial_head
         self.snapshots = {initial_head: dict(initial_files)}
