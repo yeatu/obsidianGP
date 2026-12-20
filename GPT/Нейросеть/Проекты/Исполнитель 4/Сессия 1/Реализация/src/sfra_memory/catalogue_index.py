@@ -144,7 +144,6 @@ def _validate_tree_group_snapshot_binding(
         )
         or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
         or path_streaming
-        or path_streaming
     )
     if (tree_get_budget is None) != (request_budget is None):
         raise CatalogueIndexError(
