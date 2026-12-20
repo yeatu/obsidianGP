@@ -917,8 +917,8 @@ class GitHubGitDataPort:
         the exact commit tree. The returned bytes are checked against that Git
         object SHA and, when present, the tree entry's declared size.
         """
-        if request_budget is not None and not _safe_isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
         if not _safe_isinstance(entry, GitBlobEntry):
             raise TypeError("entry must be a GitBlobEntry returned by iter_file_entries")
         commit_sha = _builtin_text(entry.commit_sha, "entry commit SHA", maximum_length=40)
