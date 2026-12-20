@@ -22,6 +22,7 @@ from .catalogue_index import (
     GIT_SHA_RE,
     MAX_BLOB_BYTES,
     _normalize_commit_sha,
+    _validate_tree_group_snapshot_binding,
     NodeRef,
     PersistentBPlusTree,
     SHA256_REF_RE,
@@ -304,6 +305,16 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage memory commit SHA is invalid"
                 ) from None
+        try:
+            _validate_tree_group_snapshot_binding(
+                trees,
+                commit_sha,
+                label="facet-assignment lineage index group",
+            )
+        except CatalogueIndexError:
+            raise FacetAssignmentLineageError(
+                "lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
         if root_sha is not None:
             _require_sha256(root_sha, "lineage root digest")
         self.assignment_sequences = assignment_sequences
