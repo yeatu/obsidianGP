@@ -405,6 +405,18 @@ class EventLedgerIndexPair:
         self.commit_sha = commit_sha
         self.root_sha = root_sha
 
+    def _validate_snapshot_binding(self) -> None:
+        try:
+            _validate_tree_group_snapshot_binding(
+                (self.ordered, self.event_ids, self.event_digests, self.payload_chunks),
+                self.commit_sha,
+                label="event-ledger index group",
+            )
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+            ) from None
+
     @classmethod
     def from_root_descriptor(
         cls,
@@ -548,6 +560,7 @@ class EventLedgerIndexPair:
         return self.payload_chunks.root.count
 
     def verify_payload_chunk(self, namespace: str, digest: str) -> None:
+        self._validate_snapshot_binding()
         key = payload_chunk_key(namespace, digest)
         if self.payload_chunks.get(key) != digest:
             raise EventLedgerIndexError("payload chunk reference index does not match the manifest")
@@ -580,6 +593,7 @@ class EventLedgerIndexPair:
         chunk_refs: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Append one event and all newly referenced chunks as one four-root mutation."""
+        self._validate_snapshot_binding()
         id_key = event_id_key(event_id)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerIndexError("event payload digest must be a full SHA-256 reference")
@@ -684,6 +698,7 @@ class EventLedgerIndexPair:
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
         """Verify one event against ordered, ID and digest roots."""
+        self._validate_snapshot_binding()
         id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
         if self.ordered.get(sequence - 1) != event_sha256:
             raise EventLedgerIndexError("event sequence index does not match the streamed event")
@@ -701,17 +716,20 @@ class EventLedgerIndexPair:
         membership. Repeating an ordered point lookup here performs the same
         B+ descent and leaf validation a second time for every streamed event.
         """
+        self._validate_snapshot_binding()
         id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
         self._verify_event_mapping_roots(id_key, event_sha256, sequence)
 
     def page(self, start: int, limit: int) -> list[tuple[int, str]]:
         """Return a bounded sequence page using one-based ledger sequence numbers."""
+        self._validate_snapshot_binding()
         return [
             (sequence + 1, digest)
             for sequence, digest in self.ordered.page(start, limit)
         ]
 
     def _require_persisted_snapshot(self) -> None:
+        self._validate_snapshot_binding()
         if self.commit_sha is None or self.root_sha is None:
             raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
         if content_digest(self.root_descriptor()) != self.root_sha:
@@ -741,6 +759,7 @@ class EventLedgerIndexPair:
 
     def validate(self) -> int:
         """Verify tree structure and point-check sequence/digest correspondence."""
+        self._validate_snapshot_binding()
         counts = (
             self.ordered.validate().count,
             self.event_ids.validate().count,
@@ -776,6 +795,7 @@ class EventLedgerIndexPair:
 
     def root_descriptor(self) -> bytes:
         """Serialize the bounded root descriptor that a versioned ledger head references."""
+        self._validate_snapshot_binding()
         root = canonical_json_bytes(
             {
                 "event_count": self.event_count,
