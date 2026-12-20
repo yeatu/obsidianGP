@@ -439,10 +439,30 @@ def _snapshot_artifact_batch(
         raise CaptureError("artifact batch must contain between 1 and 100 items")
 
     snapshot = []
-    for item in artifacts:
+    for index, item in enumerate(artifacts):
         if len(snapshot) >= 100:
             raise CaptureError("artifact batch exceeds the configured item limit")
-        snapshot.append(item)
+        if type(item) is tuple:
+            if tuple.__len__(item) != 2:
+                raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+            request = tuple.__getitem__(item, 0)
+            payload = tuple.__getitem__(item, 1)
+        elif type(item) is list:
+            if list.__len__(item) != 2:
+                raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+            request = list.__getitem__(item, 0)
+            payload = list.__getitem__(item, 1)
+        else:
+            raise CaptureError(
+                f"artifact batch item {index} must be a built-in tuple or list"
+            )
+        # Detach each request before advancing the caller's iterator. A later
+        # __next__ callback must not be able to mutate an earlier yielded record
+        # or payload reference before preview validation sees it.
+        request_snapshot = _snapshot_write_request(request)
+        if type(payload) is not bytes:
+            raise CaptureError(f"artifact batch item {index} payload must be built-in bytes")
+        snapshot.append((request_snapshot, payload))
     if len(snapshot) != declared_length:
         raise CaptureError("artifact batch changed while it was being read")
     return tuple(snapshot)
