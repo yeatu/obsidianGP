@@ -17,8 +17,15 @@ from .canonical import CanonicalizationError, canonical_json_bytes, content_dige
 from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexPair,
+    PersistentCatalogueIndexReader,
     catalogue_index_node_path,
     MAX_PAGE_ENTRIES,
+)
+from .catalogue_trust import (
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+    read_exact_catalogue_sidecar_snapshot,
+    validate_verified_catalogue_root_attestation,
 )
 from .event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
@@ -1242,6 +1249,12 @@ class GitDataPort(Protocol):
         expected_parent_sha: str | None = None,
         request_budget: Any | None = None,
     ) -> bool: ...
+    def verify_catalogue_root_attestation(
+        self,
+        subject: ExactCatalogueSubject,
+        *,
+        request_budget: Any | None = None,
+    ) -> VerifiedCatalogueRootAttestation | None: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -1364,13 +1377,46 @@ class MemoryStore:
         event_pair: EventLedgerIndexPair,
         *,
         incoming_record_kind: str,
+        expected_attestation_predicate: Mapping[str, Any] | None = None,
+        pinned_lineage_snapshot: tuple[bytes | None, bytes | None] | None = None,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> FacetAssignmentLineageIndex | None:
-        """Open the exact-commit companion sidecar or bootstrap it for the first assignment."""
-        raw_head = self._read_exact_candidate_file(
-            head,
-            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-        )
+        """Open the exact-commit lineage sidecar, reusing any attested raw snapshot."""
+        if pinned_lineage_snapshot is None:
+            raw_head = self._read_exact_candidate_file(
+                head,
+                FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            )
+            root_bytes = None
+        else:
+            if (
+                type(pinned_lineage_snapshot) is not tuple
+                or len(pinned_lineage_snapshot) != 2
+                or any(
+                    value is not None and type(value) is not bytes
+                    for value in pinned_lineage_snapshot
+                )
+            ):
+                raise MemoryStoreError("pinned facet-assignment lineage snapshot is malformed")
+            raw_head, root_bytes = pinned_lineage_snapshot
+
         if raw_head is None:
+            if expected_attestation_predicate is not None:
+                expected_lineage_head = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_head_sha256"
+                )
+                expected_lineage_roots = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_root_sha256"
+                )
+                if (
+                    expected_lineage_head is not None
+                    or not isinstance(expected_lineage_roots, Mapping)
+                    or any(value is not None for value in expected_lineage_roots.values())
+                ):
+                    raise MemoryStoreError(
+                        "candidate Lineage HEAD is missing from the exact-root audit attestation"
+                    )
             if incoming_record_kind != "facet_assignment":
                 return None
             if self._candidate_event_history_has_facet_assignments(head, event_pair):
@@ -1388,27 +1434,69 @@ class MemoryStore:
             raise MemoryStoreError(
                 "facet-assignment lineage sidecar exists without a persisted EventLedger v2 root"
             )
+        if expected_attestation_predicate is not None and (
+            content_digest(raw_head)
+            != expected_attestation_predicate.get(
+                "facet_assignment_lineage_head_sha256"
+            )
+        ):
+            raise MemoryStoreError(
+                "candidate Lineage HEAD does not match the exact-root audit attestation"
+            )
         try:
             sidecar_head = validate_facet_assignment_lineage_head(
                 raw_head,
                 expected_event_count=event_pair.event_count,
                 expected_event_ledger_root_sha256=event_pair.root_sha,
             )
-            root_bytes = self._read_exact_candidate_file(
-                head,
-                sidecar_head["lineage_root_path"],
-            )
+            if pinned_lineage_snapshot is None:
+                root_bytes = self._read_exact_candidate_file(
+                    head,
+                    sidecar_head["lineage_root_path"],
+                )
             if (
-                not isinstance(root_bytes, bytes)
+                type(root_bytes) is not bytes
                 or content_digest(root_bytes) != sidecar_head["lineage_root_sha256"]
             ):
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            if expected_attestation_predicate is not None:
+                root_descriptor = self._json_object(
+                    root_bytes,
+                    "facet-assignment lineage root",
+                )
+                expected_roots = expected_attestation_predicate.get(
+                    "facet_assignment_lineage_root_sha256"
+                )
+                if not isinstance(expected_roots, Mapping):
+                    raise FacetAssignmentLineageError(
+                        "attested facet-assignment lineage roots are malformed"
+                    )
+                observed_roots: dict[str, Any] = {}
+                lineage_root_fields = {
+                    "assignment_event_sequence": "assignment_event_sequence_root",
+                    "assignment_id": "assignment_id_root",
+                    "reviewed_successor": "reviewed_successor_root",
+                    "cardinality_group": "cardinality_group_root",
+                }
+                for root_name, field_name in lineage_root_fields.items():
+                    root_ref = root_descriptor.get(field_name)
+                    if not isinstance(root_ref, Mapping):
+                        raise FacetAssignmentLineageError(
+                            "facet-assignment lineage root reference is malformed"
+                        )
+                    observed_roots[root_name] = root_ref.get("sha256")
+                if observed_roots != dict(expected_roots):
+                    raise MemoryStoreError(
+                        "candidate Lineage roots do not match the exact-root audit attestation"
+                    )
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
@@ -2752,6 +2840,22 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if (
+                callable(budgeted_reader)
+                and index_tree_get_budget is not None
+                and index_api_get_budget is not None
+            ):
+                return budgeted_reader(
+                    head,
+                    path,
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
+                )
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
                 return streaming_reader(head, path)
@@ -2930,7 +3034,169 @@ class MemoryStore:
             if type(sequence_now) is not int or sequence_now < 0:
                 raise MemoryStoreError("catalogue generation is invalid")
 
-            event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
+            indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+                raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
+
+            # Parse all four immutable root descriptors without opening a
+            # single B+ node. A mixed V2/V3 set is never an admissible graph.
+            root_metadata: dict[
+                str,
+                tuple[Mapping[str, Any], bytes, PersistentCatalogueIndexReader],
+            ] = {}
+            height_modes: set[bool] = set()
+            for family in sorted(family_names):
+                family_pointer = indexes.get(family)
+                if (
+                    not isinstance(family_pointer, Mapping)
+                    or set(family_pointer) != {"count", "path", "sha256"}
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer for {family} is malformed"
+                    )
+                family_digest = family_pointer.get("sha256")
+                family_count = family_pointer.get("count")
+                family_path = family_pointer.get("path")
+                if (
+                    type(family_digest) is not str
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", family_digest)
+                    or type(family_count) is not int
+                    or family_count < 0
+                    or family_path != (
+                        f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+                        f"{family_digest.split(':', 1)[1]}.json"
+                    )
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer for {family} is invalid"
+                    )
+                try:
+                    family_root_bytes = read_exact(head, family_path)
+                except Exception:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root descriptor for {family} could not be read within the shared GET budget"
+                    ) from None
+                if (
+                    type(family_root_bytes) is not bytes
+                    or content_digest(family_root_bytes) != family_digest
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue index root for {family} is missing or corrupt"
+                    )
+                try:
+                    family_reader = PersistentCatalogueIndexReader(
+                        self.port,
+                        head,
+                        family_root_bytes,
+                    )
+                except CatalogueIndexError:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root descriptor for {family} is malformed"
+                    ) from None
+                if family_reader.record_count != family_count:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer count for {family} does not match its descriptor"
+                    )
+                root_metadata[family] = (
+                    family_pointer,
+                    family_root_bytes,
+                    family_reader,
+                )
+                height_modes.add(family_reader.height_metadata_enabled)
+
+            if len(height_modes) != 1:
+                raise MemoryStoreError(
+                    "catalogue family roots mix legacy V2 and height-aware V3 index formats"
+                )
+
+            pointer, root_bytes, selected_root_reader = root_metadata[catalogue_key]
+            root_digest = pointer["sha256"]
+            root_count = pointer["count"]
+            root_path = pointer["path"]
+
+            catalogue_attestation_predicate: Mapping[str, Any] | None = None
+            pinned_sidecar_snapshot: tuple[
+                bytes,
+                bytes,
+                bytes | None,
+                bytes | None,
+            ] | None = None
+            if selected_root_reader.height_metadata_enabled:
+                verify_commit = getattr(
+                    self.port,
+                    "verify_trusted_memory_commit",
+                    None,
+                )
+                if not callable(verify_commit):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires verified memory-writer commit provenance"
+                    )
+                try:
+                    trusted_parent = verify_commit(
+                        head,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not verify the exact parent commit provenance"
+                    ) from None
+                if trusted_parent is not True:
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                    )
+                try:
+                    catalogue_subject = ExactCatalogueSubject.capture(
+                        head,
+                        catalogue_raw,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not capture an exact catalogue trust subject"
+                    ) from None
+                verify_catalogue_attestation = getattr(
+                    self.port,
+                    "verify_catalogue_root_attestation",
+                    None,
+                )
+                if not callable(verify_catalogue_attestation):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a verified exact-root Catalogue trust attestation"
+                    )
+                try:
+                    catalogue_attestation = verify_catalogue_attestation(
+                        catalogue_subject,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not verify the exact-root Catalogue trust attestation"
+                    ) from None
+                if not validate_verified_catalogue_root_attestation(
+                    catalogue_attestation,
+                    catalogue_subject,
+                ):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a sealed attestation for the exact parent commit and family roots"
+                    )
+                catalogue_attestation_predicate = catalogue_attestation.predicate
+                try:
+                    pinned_sidecar_snapshot = read_exact_catalogue_sidecar_snapshot(
+                        self.port,
+                        head,
+                        catalogue_attestation_predicate,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 EventLedger/Lineage sidecar bytes do not match the exact-root audit attestation"
+                    ) from None
+
+            event_ledger_head_raw = (
+                pinned_sidecar_snapshot[0]
+                if pinned_sidecar_snapshot is not None
+                else read_exact(head, EVENT_LEDGER_HEAD_PATH)
+            )
             if event_ledger_head_raw is None:
                 # The first candidate v2 append may bootstrap an empty four-root
                 # ledger in this same commit. A non-empty v1 ledger must never
@@ -3026,11 +3292,21 @@ class MemoryStore:
                 ):
                     raise MemoryStoreError("v2 event-ledger HEAD is malformed or diverges from catalogue generation")
 
-                root_bytes = read_exact(head, event_ledger_head["root_path"])
-                if root_bytes is None or content_digest(root_bytes) != root_sha:
+                event_root_bytes = (
+                    pinned_sidecar_snapshot[1]
+                    if pinned_sidecar_snapshot is not None
+                    else read_exact(head, event_ledger_head["root_path"])
+                )
+                if event_root_bytes is None or content_digest(event_root_bytes) != root_sha:
                     raise MemoryStoreError("v2 event-ledger root descriptor is missing or corrupt")
                 try:
-                    event_pair = EventLedgerIndexPair.from_root_descriptor(self.port, head, root_bytes)
+                    event_pair = EventLedgerIndexPair.from_root_descriptor(
+                        self.port,
+                        head,
+                        event_root_bytes,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
+                    )
                     if event_pair.event_count != event_count:
                         raise MemoryStoreError("v2 event-ledger root count disagrees with HEAD")
                     if empty_event_ledger:
@@ -3076,32 +3352,20 @@ class MemoryStore:
                 head,
                 event_pair,
                 incoming_record_kind=record_kind,
+                expected_attestation_predicate=catalogue_attestation_predicate,
+                pinned_lineage_snapshot=(
+                    None
+                    if pinned_sidecar_snapshot is None
+                    else (pinned_sidecar_snapshot[2], pinned_sidecar_snapshot[3])
+                ),
+                tree_get_budget=index_tree_get_budget,
+                request_budget=index_api_get_budget,
             )
 
-            indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
-                raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
-            pointer = indexes.get(catalogue_key)
-            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
-                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is malformed")
-            root_digest = pointer.get("sha256")
-            root_count = pointer.get("count")
-            root_path = pointer.get("path")
-            if (
-                not isinstance(root_digest, str)
-                or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_digest)
-                or type(root_count) is not int
-                or root_count < 0
-                or root_path != (
-                    f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
-                    f"{root_digest.split(':', 1)[1]}.json"
-                )
-            ):
-                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is invalid")
-            root_bytes = read_exact(head, root_path)
-            if root_bytes is None or content_digest(root_bytes) != root_digest:
-                raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
-
+            # All family roots, signer evidence and EventLedger/Lineage sidecar
+            # bytes were preflighted above. Only now may any lazy B+ reader be
+            # opened, and the selected immutable descriptor is the same one
+            # that participated in the signed root set.
             try:
                 index_pair = CatalogueIndexPair.from_root_descriptor(
                     self.port,
@@ -3113,29 +3377,13 @@ class MemoryStore:
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
-                if index_pair.ordered._height_metadata_enabled:
-                    verify_commit = getattr(
-                        self.port,
-                        "verify_trusted_memory_commit",
-                        None,
+                if (
+                    index_pair.ordered._height_metadata_enabled
+                    != selected_root_reader.height_metadata_enabled
+                ):
+                    raise MemoryStoreError(
+                        "catalogue root height metadata changed during preflight"
                     )
-                    if not callable(verify_commit):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires verified memory-writer commit provenance"
-                        )
-                    try:
-                        trusted_parent = verify_commit(
-                            head,
-                            request_budget=index_api_get_budget,
-                        )
-                    except Exception:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not verify the exact parent commit provenance"
-                        ) from None
-                    if trusted_parent is not True:
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a verified single-parent GitHub Actions commit"
-                        )
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
