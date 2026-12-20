@@ -1306,13 +1306,15 @@ class MemoryStore:
         record: dict[str, Any],
         *,
         validate_facet_semantics: bool = True,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> None:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        raw_schema = (
-            streaming_reader(head, path)
-            if callable(streaming_reader)
-            else self.port.read_file(head, path)
+        raw_schema = self._read_exact_candidate_file(
+            head,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
@@ -1324,7 +1326,12 @@ class MemoryStore:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
-            self._validate_facet_assignment(head, record)
+            self._validate_facet_assignment(
+                head,
+                record,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
 
     def _read_exact_candidate_file(
         self,
@@ -1339,10 +1346,15 @@ class MemoryStore:
             "read_file_streaming_with_budget",
             None,
         )
-        if tree_get_budget is not None:
-            if not callable(budgeted_reader):
+        if tree_get_budget is not None or request_budget is not None:
+            if (
+                type(tree_get_budget) is not GitTreeRequestBudget
+                or type(request_budget) is not GitHubGetRequestBudget
+                or tree_get_budget.parent is not request_budget
+                or not callable(budgeted_reader)
+            ):
                 raise MemoryStoreError(
-                    "budgeted candidate index reads require read_file_streaming_with_budget()"
+                    "budgeted candidate exact-path reads require an exact linked Tree/API budget pair and read_file_streaming_with_budget()"
                 )
             return budgeted_reader(
                 head,
@@ -1535,11 +1547,18 @@ class MemoryStore:
         digest: str,
         *,
         expected_assignment_id: str | None = None,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> dict[str, Any]:
         if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise MemoryStoreError("candidate assignment reference digest is invalid")
         path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
-        raw = self._read_exact_candidate_file(head, path)
+        raw = self._read_exact_candidate_file(
+            head,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if not isinstance(raw, bytes) or content_digest(raw) != digest:
             raise MemoryStoreError("candidate assignment object is missing or corrupt")
         assignment = self._json_object(raw, "candidate assignment object")
@@ -1555,6 +1574,8 @@ class MemoryStore:
             "facet-assignment.schema.json",
             assignment,
             validate_facet_semantics=False,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
         return assignment
 
@@ -1569,12 +1590,16 @@ class MemoryStore:
         actor_id: str,
         event_created_at: str,
         next_sequence: int,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> bool:
         """Validate one candidate assignment through bounded sidecar point reads, never a v1 list scan."""
         try:
             taxonomy = self._read_current_taxonomy(
                 head,
                 self._taxonomy_ref(catalogue),
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             validate_facet_assignment(
                 assignment,
@@ -1598,6 +1623,8 @@ class MemoryStore:
                     load_assignment=lambda digest: self._read_candidate_assignment_object(
                         head,
                         digest,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
                     ),
                 )
 
@@ -1612,6 +1639,8 @@ class MemoryStore:
                     head,
                     predecessor_ref.assignment_sha256,
                     expected_assignment_id=predecessor_id,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
                 if lineage.get_reviewed_successor_reference(predecessor_id) is not None:
                     raise FacetValidationError(
@@ -1630,9 +1659,21 @@ class MemoryStore:
                 f"candidate facet assignment failed taxonomy, cardinality or review validation: {type(exc).__name__}"
             ) from None
 
-    def _validate_facet_assignment(self, head: str, record: dict[str, Any]) -> None:
+    def _validate_facet_assignment(
+        self,
+        head: str,
+        record: dict[str, Any],
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
+    ) -> None:
         catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
-        catalogue_raw = self.port.read_file(head, catalogue_path)
+        catalogue_raw = self._read_exact_candidate_file(
+            head,
+            catalogue_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if catalogue_raw is None:
             raise MemorySchemaError("facet assignment cannot resolve the memory catalogue")
         catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -1647,7 +1688,12 @@ class MemoryStore:
         taxonomy_path = taxonomy_ref.get("path")
         if not isinstance(taxonomy_path, str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
             raise MemorySchemaError("catalogue taxonomy path is outside the taxonomy root")
-        taxonomy_raw = self.port.read_file(head, taxonomy_path)
+        taxonomy_raw = self._read_exact_candidate_file(
+            head,
+            taxonomy_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if taxonomy_raw is None:
             raise MemorySchemaError("current taxonomy object is missing")
         expected_hash = taxonomy_ref.get("sha256")
@@ -1671,7 +1717,12 @@ class MemoryStore:
             object_path = (
                 f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
             )
-            raw_assignment = self.port.read_file(head, object_path)
+            raw_assignment = self._read_exact_candidate_file(
+                head,
+                object_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
             if raw_assignment is None:
                 raise MemorySchemaError("catalogue facet assignment object is missing")
             existing = self._json_object(raw_assignment, "existing facet assignment")
@@ -1694,9 +1745,21 @@ class MemoryStore:
 
 
 
-    def _validate_taxonomy_snapshot(self, head: str, taxonomy: dict[str, Any]) -> None:
+    def _validate_taxonomy_snapshot(
+        self,
+        head: str,
+        taxonomy: dict[str, Any],
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
+    ) -> None:
         schema_path = f"{MEMORY_ROOT}schemas/facet-taxonomy.schema.json"
-        raw_schema = self._read_exact_candidate_file(head, schema_path)
+        raw_schema = self._read_exact_candidate_file(
+            head,
+            schema_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if raw_schema is None:
             raise MemorySchemaError("required facet taxonomy schema is missing")
         schema = self._json_object(raw_schema, "facet taxonomy schema")
@@ -1740,9 +1803,17 @@ class MemoryStore:
         self,
         head: str,
         taxonomy_ref: Mapping[str, Any],
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> dict[str, Any]:
         path = taxonomy_ref["path"]
-        raw = self._read_exact_candidate_file(head, path)
+        raw = self._read_exact_candidate_file(
+            head,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if raw is None:
             raise MemoryStoreError("current taxonomy snapshot is missing")
         expected_digest = taxonomy_ref.get("sha256")
@@ -1755,7 +1826,12 @@ class MemoryStore:
             or taxonomy.get("status") != taxonomy_ref.get("status")
         ):
             raise MemoryStoreError("current taxonomy snapshot identity differs from the catalogue")
-        self._validate_taxonomy_snapshot(head, taxonomy)
+        self._validate_taxonomy_snapshot(
+            head,
+            taxonomy,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         return taxonomy
 
     def _replay_taxonomy_event(
@@ -3052,6 +3128,8 @@ class MemoryStore:
                 schema_name,
                 supplied,
                 validate_facet_semantics=(record_kind != "facet_assignment"),
+                tree_get_budget=index_tree_get_budget,
+                request_budget=index_api_get_budget,
             )
             for extra_path, extra_payload in extra_objects.items():
                 observed_extra = read_exact(head, extra_path)
@@ -3548,6 +3626,8 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=created_at,
                     next_sequence=sequence,
+                    tree_get_budget=index_tree_get_budget,
+                    request_budget=index_api_get_budget,
                 )
             previous_event_sha = event_pair.ordered.get(event_pair.event_count - 1) if event_pair.event_count else None
             event = {
