@@ -32,6 +32,47 @@ def _artifact(request_id: str, component: str, kind: str, payload: bytes):
     return request, payload
 
 
+@pytest.mark.parametrize(
+    "field",
+    ["query", "source_commit_sha", "request_prefix", "created_at"],
+)
+def test_build_capture_from_producers_rejects_hostile_string_subclasses_before_filesystem(
+    tmp_path,
+    monkeypatch,
+    field,
+):
+    from pathlib import Path
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-controlled strip must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    def unexpected_filesystem_access(_self):
+        raise AssertionError("scalar input validation must precede filesystem access")
+
+    monkeypatch.setattr(Path, "is_symlink", unexpected_filesystem_access)
+    kwargs = {
+        "query": "ordinary query",
+        "source_commit_sha": "a" * 40,
+        "request_prefix": "capture",
+        "created_at": "2026-12-20T12:00:00Z",
+    }
+    kwargs[field] = HostileString(kwargs[field])
+
+    with pytest.raises(CaptureError):
+        build_capture_from_producers(
+            e1_state_dir=tmp_path / "e1-state",
+            e2_source_database=tmp_path / "e2.sqlite3",
+            **kwargs,
+        )
+
+
 def test_stage_and_submit_are_separate_local_append_only_steps(tmp_path):
     artifacts = [
         _artifact("bundle-e1", "E1", "snapshot_manifest", b'{"fixture":"e1"}'),
