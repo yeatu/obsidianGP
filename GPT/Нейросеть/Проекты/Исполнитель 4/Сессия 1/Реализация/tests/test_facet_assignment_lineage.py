@@ -602,3 +602,105 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
         )
 
     assert requests == []
+
+
+def test_lineage_reader_normalizes_hostile_commit_sha_before_port_callbacks() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+    index = make_index()
+    assignment_id = sha(b"lineage-commit-sha-assignment-id")
+    event_digest = sha(b"lineage-commit-sha-event")
+    assignment_digest = sha(b"lineage-commit-sha-assignment")
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_digest,
+        assignment_sha256=assignment_digest,
+        assignment_id=assignment_id,
+    )
+    port = MemoryPort()
+    root_bytes, _root_sha = persist(index, port)
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        HostileCommitSHA(COMMIT),
+        root_bytes,
+    )
+
+    assert type(reopened.commit_sha) is str
+    assert reopened.commit_sha == COMMIT
+    assert reopened.verify_assignment_event(
+        sequence=1,
+        event_sha256=event_digest,
+        assignment_sha256=assignment_digest,
+        assignment_id=assignment_id,
+    ).assignment_sha256 == assignment_digest
+
+
+def test_lineage_constructor_detaches_optional_commit_sha_subclass() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+    index = make_index()
+    detached = FacetAssignmentLineageIndex(
+        index.assignment_sequences,
+        index.assignment_ids,
+        index.reviewed_successors,
+        index.cardinality_groups,
+        commit_sha=HostileCommitSHA(COMMIT),
+    )
+
+    assert type(detached.commit_sha) is str
+    assert detached.commit_sha == COMMIT
+
+
+def test_lineage_reader_rejects_oversized_commit_before_root_or_port_access() -> None:
+    class OversizedCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+    callbacks = []
+
+    class Port:
+        @property
+        def network_backed(self):
+            callbacks.append("network_backed")
+            raise AssertionError("invalid commit must be rejected before port inspection")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage memory commit SHA is invalid",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            Port(),
+            OversizedCommitSHA("d" * 4_000_000),
+            b"{}",
+        )
+
+    assert callbacks == []
