@@ -11,7 +11,9 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import stat
 import tempfile
 from typing import Any, Mapping, Sequence
 
@@ -33,10 +35,12 @@ from .capture import (
     _append_computation_artifact_to_pinned_inbox,
     _open_or_create_pinned_directory_path,
     _open_or_create_pinned_child_directory,
+    _pinned_directory_flags,
     _read_regular_file_at,
     _stat_regular_file_at,
     _verify_pinned_child_directory,
     _verify_pinned_directory_path,
+    _write_new_file_at,
     _snapshot_write_request,
 )
 from .write_request import (
@@ -245,7 +249,7 @@ def stage_capture_bundle(
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
     preview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Atomically stage validated requests, payloads and a manifest to a new directory."""
+    """Atomically stage a validated bundle through one pinned temporary root."""
     artifacts = _snapshot_artifact_batch(artifacts)
     computed_preview = preview_computation_artifact_batch(artifacts)
     if preview is not None:
@@ -257,7 +261,9 @@ def stage_capture_bundle(
                 label="batch preview",
             )
         except CaptureError:
-            raise CaptureError("supplied batch preview does not match the bounded batch preview contract") from None
+            raise CaptureError(
+                "supplied batch preview does not match the bounded batch preview contract"
+            ) from None
         if preview_snapshot.get("format") != "sfra.memory.capture-preview-batch.v1":
             raise CaptureError("a valid batch preview report is required")
         try:
@@ -267,7 +273,8 @@ def stage_capture_bundle(
         if supplied_preview_bytes != canonical_json_bytes(computed_preview):
             raise CaptureError("supplied batch preview does not match the validated artifacts")
     preview = computed_preview
-    root = Path(bundle_root).expanduser()
+
+    root = Path(bundle_root).expanduser().absolute()
     _check_no_symlink_components(root)
     if root.exists() or root.is_symlink():
         raise CaptureError("bundle output directory already exists")
@@ -276,17 +283,95 @@ def stage_capture_bundle(
     if root.parent.is_symlink() or not root.parent.is_dir():
         raise CaptureError("bundle parent directory is unsafe")
 
-    temporary_root = Path(tempfile.mkdtemp(prefix=".sfra-capture-bundle-", dir=root.parent))
+    parent_descriptor = -1
+    temporary_descriptor = -1
+    requests_descriptor = -1
+    payloads_descriptor = -1
+    temporary_name: str | None = None
+    temporary_root: Path | None = None
+    entries: list[dict[str, str]] = []
+    manifest_bytes = b""
     try:
-        entries: list[dict[str, str]] = []
+        # Keep the output parent pinned from temporary-directory creation
+        # through the final descriptor-relative rename.
+        parent_descriptor = _open_pinned_directory(root.parent)
+        parent_opened = os.fstat(parent_descriptor)
+        parent_check = _open_pinned_directory(root.parent)
+        try:
+            parent_named = os.fstat(parent_check)
+        finally:
+            os.close(parent_check)
+        if (
+            (parent_opened.st_dev, parent_opened.st_ino)
+            != (parent_named.st_dev, parent_named.st_ino)
+        ):
+            raise CaptureError("bundle parent directory changed while staging")
+
+        # Create the private temporary root relative to the pinned parent.
+        for _attempt in range(128):
+            candidate_name = f".sfra-capture-bundle-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate_name, 0o700, dir_fd=parent_descriptor)
+                temporary_name = candidate_name
+                break
+            except FileExistsError:
+                continue
+        if temporary_name is None:
+            raise CaptureError("could not allocate a unique temporary bundle directory")
+        temporary_root = root.parent / temporary_name
+        temporary_descriptor = os.open(
+            temporary_name,
+            _pinned_directory_flags(),
+            dir_fd=parent_descriptor,
+        )
+        opened = os.fstat(temporary_descriptor)
+        named = os.stat(
+            temporary_name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named.st_mode)
+            or stat.S_ISLNK(named.st_mode)
+            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+        ):
+            raise CaptureError("temporary capture bundle directory changed or is unsafe")
+
+        requests_descriptor = _open_or_create_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+        )
+        payloads_descriptor = _open_or_create_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_pinned_directory_path(temporary_root, temporary_descriptor)
+
         for request, payload in artifacts:
-            request_path, payload_path = write_computation_artifact_to_inbox(
-                temporary_root, request, payload
+            request_path, payload_path = _append_computation_artifact_to_pinned_inbox(
+                temporary_root,
+                temporary_descriptor,
+                requests_descriptor,
+                payloads_descriptor,
+                request,
+                payload,
             )
             entries.append({
                 "request_file": request_path.relative_to(temporary_root).as_posix(),
                 "payload_file": payload_path.relative_to(temporary_root).as_posix(),
             })
+
         manifest = {
             "format": _MANIFEST_FORMAT,
             "schema_version": 1,
@@ -294,14 +379,78 @@ def stage_capture_bundle(
         }
         manifest_bytes = canonical_json_bytes(manifest) + b"\n"
         preview_bytes = canonical_json_bytes(dict(preview)) + b"\n"
-        _write_new_file(temporary_root / "capture-manifest.json", manifest_bytes)
-        _write_new_file(temporary_root / "preview.json", preview_bytes)
-        if root.exists() or root.is_symlink():
+
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_pinned_directory_path(temporary_root, temporary_descriptor)
+        _write_new_file_at(temporary_descriptor, "capture-manifest.json", manifest_bytes)
+        _write_new_file_at(temporary_descriptor, "preview.json", preview_bytes)
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_pinned_directory_path(temporary_root, temporary_descriptor)
+
+        # Revalidate the public parent path and final name immediately before
+        # atomically publishing the complete, already-fsynced temporary tree.
+        parent_check = _open_pinned_directory(root.parent)
+        try:
+            named_parent = os.fstat(parent_check)
+            if (
+                (parent_opened.st_dev, parent_opened.st_ino)
+                != (named_parent.st_dev, named_parent.st_ino)
+            ):
+                raise CaptureError("bundle parent directory changed while staging")
+        finally:
+            os.close(parent_check)
+        try:
+            os.stat(root.name, dir_fd=parent_descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
             raise CaptureError("bundle output directory appeared during staging")
-        os.rename(temporary_root, root)
+
+        os.rename(
+            temporary_name,
+            root.name,
+            src_dir_fd=parent_descriptor,
+            dst_dir_fd=parent_descriptor,
+        )
+        _verify_pinned_directory_path(root, temporary_descriptor)
+        final_named = os.stat(root.name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(final_named.st_mode)
+            or stat.S_ISLNK(final_named.st_mode)
+            or (opened.st_dev, opened.st_ino) != (final_named.st_dev, final_named.st_ino)
+        ):
+            raise CaptureError("published capture bundle root does not match its pinned directory")
     except Exception:
-        shutil.rmtree(temporary_root, ignore_errors=True)
+        if temporary_root is not None:
+            shutil.rmtree(temporary_root, ignore_errors=True)
         raise
+    finally:
+        if payloads_descriptor >= 0:
+            os.close(payloads_descriptor)
+        if requests_descriptor >= 0:
+            os.close(requests_descriptor)
+        if temporary_descriptor >= 0:
+            os.close(temporary_descriptor)
+        if parent_descriptor >= 0:
+            os.close(parent_descriptor)
 
     return {
         "format": "sfra.memory.capture-bundle-stage.v1",
