@@ -1411,3 +1411,42 @@ def test_historical_tree_walk_rejects_root_only_node_reused_as_child(
             )
     finally:
         connection.close()
+
+def test_historical_tree_walk_accepts_legacy_v2_fanout_two_unary_internal_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = [
+        f"sha256:{number:064x}"
+        for number in range(5)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=2,
+        height_metadata_enabled=False,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert root_node["format"] == "sfra.memory.catalogue-index-node.v2"
+    assert root_node["schema_version"] == 2
+    assert "height" not in root_node
+    assert len(root_node["children"]) == 2
+
+    internal_nodes = [
+        json.loads(raw)
+        for raw in tree.nodes.values()
+        if json.loads(raw).get("leaf") is False
+    ]
+    assert any(len(node["children"]) == 1 for node in internal_nodes)
+    assert all(
+        node["format"] == "sfra.memory.catalogue-index-node.v2"
+        and node["schema_version"] == 2
+        and "height" not in node
+        for node in internal_nodes
+    )
+
+    # Legacy v2's fanout-two writer could produce a one-child non-root internal
+    # node. The exact-commit Historical Index Auditor must continue to accept
+    # that valid shape while recomputing actual depth without height claims.
+    _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
