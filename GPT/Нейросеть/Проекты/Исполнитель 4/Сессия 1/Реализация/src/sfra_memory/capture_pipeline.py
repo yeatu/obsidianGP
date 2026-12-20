@@ -47,7 +47,8 @@ _MANIFEST_FORMAT = "sfra.memory.capture-preview-manifest.v1"
 def _created_at(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str) or len(value) > 64:
+    # Reject subclasses before measuring or invoking caller-overridden methods.
+    if type(value) is not str or str.__len__(value) > 64:
         raise CaptureError("created_at must be a bounded ISO 8601 string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
