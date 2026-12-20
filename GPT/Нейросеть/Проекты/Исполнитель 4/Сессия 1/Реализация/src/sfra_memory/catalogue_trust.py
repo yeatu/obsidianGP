@@ -2621,6 +2621,16 @@ def _verify_facet_assignment_lineage_index_append_delta(
         raise CatalogueTrustError("Lineage append changed its configured B+ tree geometry")
 
     assignment_id = payload_record.get("assignment_id")
+    event_target = child_event.get("target")
+    if (
+        type(event_target) is not dict
+        or set(event_target) != {"target_id", "target_type"}
+        or event_target.get("target_type") != "facet_assignment"
+        or event_target.get("target_id") != assignment_id
+    ):
+        raise CatalogueTrustError(
+            "facet-assignment EventLedger target does not bind the exact logical assignment ID"
+        )
     try:
         derived_assignment_id = logical_record_id(payload_record, "assignment_id")
     except Exception:
