@@ -991,6 +991,27 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
         build(created_at=HostileString("2026-12-20T12:00:00Z"))
 
 
+def test_local_staging_writer_keeps_state_directory_read_only(tmp_path) -> None:
+    import sfra_memory.capture as capture_module
+
+    root_descriptor = os.open(
+        tmp_path,
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+    )
+    try:
+        with pytest.raises(CaptureError, match="child directory name is invalid"):
+            capture_module._open_or_create_pinned_child_directory(
+                root_descriptor,
+                "state",
+            )
+    finally:
+        os.close(root_descriptor)
+
+    # Rejection occurs before mkdir/open, so the read-only E1 state namespace
+    # is not created or modified by the local artifact staging path.
+    assert not (tmp_path / "state").exists()
+
+
 def test_bundle_loader_rejects_manifest_paths_outside_typed_layout_before_file_reads(
     tmp_path,
     monkeypatch,
