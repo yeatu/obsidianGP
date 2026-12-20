@@ -286,7 +286,7 @@ class VerifiedArtifactAttestation:
 class ArtifactAttestationVerifier(Protocol):
     def verify(
         self,
-        bundle: bytes,
+        bundle: bytes | None,
         *,
         subject_bytes: bytes,
         policy: TrustedSignerPolicy,
@@ -426,12 +426,14 @@ class GhAttestationVerifier:
 
     def verify(
         self,
-        bundle: bytes,
+        bundle: bytes | None,
         *,
         subject_bytes: bytes,
         policy: TrustedSignerPolicy,
     ) -> VerifiedArtifactAttestation:
-        if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
+        if bundle is not None and (
+            type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+        ):
             raise CatalogueTrustError("attestation bundle is empty or exceeds its byte limit")
         if (
             type(subject_bytes) is not bytes
@@ -445,9 +447,7 @@ class GhAttestationVerifier:
 
         with TemporaryDirectory(prefix="sfra-catalogue-attestation-") as directory:
             subject_path = Path(directory) / "current.json"
-            bundle_path = Path(directory) / "attestation.jsonl"
             subject_path.write_bytes(subject_bytes)
-            bundle_path.write_bytes(bundle)
             command = [
                 "gh",
                 "attestation",
@@ -462,11 +462,17 @@ class GhAttestationVerifier:
                 "--signer-digest",
                 policy.signer_digest,
                 "--deny-self-hosted-runners",
-                "--bundle",
-                str(bundle_path),
-                "--format",
-                "json",
             ]
+            if bundle is None:
+                # Online lookup binds the attestation to the repository's
+                # current numeric identity, not only the name in an offline
+                # certificate.
+                command.extend(["--limit", str(MAX_VERIFICATION_RESULTS)])
+            else:
+                bundle_path = Path(directory) / "attestation.jsonl"
+                bundle_path.write_bytes(bundle)
+                command.extend(["--bundle", str(bundle_path)])
+            command.extend(["--format", "json"])
             returncode, stdout = _run_bounded_attestation_verifier(
                 command,
                 popen_factory=self._popen_factory,
@@ -522,9 +528,21 @@ class GhAttestationVerifier:
                 predicate = statement.get("predicate")
                 if type(predicate) is not dict:
                     continue
+                if bundle is None:
+                    attestation_bundle = item.get("attestation")
+                    if type(attestation_bundle) is not dict:
+                        continue
+                    try:
+                        verified_bundle_sha256 = content_digest(
+                            canonical_json_bytes(attestation_bundle)
+                        )
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                else:
+                    verified_bundle_sha256 = content_digest(bundle)
                 matches.append(
                     VerifiedArtifactAttestation(
-                        bundle_sha256=content_digest(bundle),
+                        bundle_sha256=verified_bundle_sha256,
                         subject_name=subject.get("name"),
                         subject_sha256=digest["sha256"],
                         predicate_type=statement.get("predicateType"),
@@ -854,14 +872,16 @@ def _validate_predicate(
 
 
 def verify_catalogue_root_attestation(
-    bundle: bytes,
+    bundle: bytes | None,
     subject: ExactCatalogueSubject,
     *,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
 ) -> VerifiedCatalogueRootAttestation:
     """Verify cryptographic signer identity and all user-controlled predicate fields."""
-    if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
+    if bundle is not None and (
+        type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES
+    ):
         raise CatalogueTrustError("attestation bundle is missing or exceeds its byte limit")
     subject = _validated_catalogue_subject(subject)
     try:
@@ -887,7 +907,12 @@ def verify_catalogue_root_attestation(
         or verified.predicate_type != policy.predicate_type
         or verified.subject_name != subject.subject_name
         or verified.subject_sha256 != subject.subject_sha256
-        or verified.bundle_sha256 != content_digest(bundle)
+        or (
+            bundle is not None
+            and verified.bundle_sha256 != content_digest(bundle)
+        )
+        or type(verified.bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(verified.bundle_sha256) is None
     ):
         raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
 
