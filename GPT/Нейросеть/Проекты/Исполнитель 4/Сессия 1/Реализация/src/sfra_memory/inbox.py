@@ -221,14 +221,14 @@ def _read_bounded_rejection_text(
         opened = os.fstat(descriptor)
         if (
             not stat.S_ISREG(opened.st_mode)
-            or metadata_signature(opened) != expected_file_signature
+            or (opened.st_dev, opened.st_ino, opened.st_mode)
+            != expected_file_signature[:3]
         ):
             raise InboxPlanError("rejection record changed during bounded read")
-        if opened.st_size <= 0 or opened.st_size > _MAX_REJECTION_BYTES:
-            raise InboxPlanError(
-                "rejection record size is outside the configured limit"
-            )
 
+        # Do not trust stat-derived size for the read bound. Metadata can be
+        # stale or race with a concurrent in-place write; the byte loop below
+        # is the authoritative cap and reads at most limit + 1 bytes.
         try:
             named = os.stat(
                 file_name,
@@ -241,14 +241,7 @@ def _read_bounded_rejection_text(
             stat.S_ISLNK(named.st_mode)
             or not stat.S_ISREG(named.st_mode)
             or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
-            or metadata_signature(named) != expected_file_signature
         ):
-            raise InboxPlanError("rejection record changed during bounded read")
-        if named.st_size <= 0 or named.st_size > _MAX_REJECTION_BYTES:
-            raise InboxPlanError(
-                "rejection record size is outside the configured limit"
-            )
-        if named.st_size != opened.st_size:
             raise InboxPlanError("rejection record changed during bounded read")
 
         raw = bytearray()
@@ -285,11 +278,17 @@ def _read_bounded_rejection_text(
                 "rejection record or inbox root changed during bounded read"
             ) from None
         if (
-            metadata_signature(opened_after) != metadata_signature(opened)
+            not stat.S_ISREG(opened_after.st_mode)
+            or stat.S_ISLNK(opened_after.st_mode)
+            or metadata_signature(opened_after) != expected_file_signature
+            or metadata_signature(named_after) != expected_file_signature
+            or metadata_signature(opened_after) != metadata_signature(opened)
             or metadata_signature(named_after) != metadata_signature(opened)
-            or not stat.S_ISREG(named_after.st_mode)
-            or stat.S_ISLNK(named_after.st_mode)
-            or not stat.S_ISDIR(parent_named_after.st_mode)
+            or len(raw) != opened_after.st_size
+        ):
+            raise InboxPlanError("rejection record changed during bounded read")
+        if (
+            not stat.S_ISDIR(parent_named_after.st_mode)
             or stat.S_ISLNK(parent_named_after.st_mode)
             or (parent_named_after.st_dev, parent_named_after.st_ino)
             != expected_rejections_identity
@@ -300,7 +299,6 @@ def _read_bounded_rejection_text(
             or not stat.S_ISDIR(root_named_after.st_mode)
             or (root_named_after.st_dev, root_named_after.st_ino)
             != expected_root_identity
-            or len(raw) != opened.st_size
         ):
             raise InboxPlanError(
                 "rejection record or inbox root changed during bounded read"
