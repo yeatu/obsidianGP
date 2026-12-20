@@ -2985,3 +2985,40 @@ def test_verified_attestation_validates_and_retains_one_detached_predicate_snaps
         verified.predicate["historical_index_counts"]["node_file_count"] = 1
     with pytest.raises(AttributeError):
         verified.predicate["completed_phases"].append("mutable")
+
+
+def test_event_ledger_delta_proves_root_split_for_all_event_indexes():
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=2)
+
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    for root_name in ("ordered_root", "event_id_index_root", "event_digest_root"):
+        parent_ref = parent_root[root_name]
+        child_ref = child_root[root_name]
+        parent_node_path = event_ledger_node_path(parent_ref["sha256"])
+        child_node_path = event_ledger_node_path(child_ref["sha256"])
+        parent_node = json.loads(
+            port.snapshots[fixture["parent_sha"]][parent_node_path].decode("utf-8")
+        )
+        child_node = json.loads(
+            port.snapshots[fixture["child_sha"]][child_node_path].decode("utf-8")
+        )
+        assert parent_node["leaf"] is True
+        assert child_node["leaf"] is False
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["node_reads"] < 100
+    assert proof["unchanged_sibling_refs"] == 0
