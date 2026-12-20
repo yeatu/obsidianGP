@@ -41,6 +41,7 @@ from .catalogue_index import (
     PersistentBPlusTree,
     PersistentCatalogueIndexReader,
     INDEX_NODE_PATH_PREFIX,
+    LEGACY_INDEX_NODE_PATH_PREFIX,
     MAX_INDEX_TREE_HEIGHT,
     catalogue_index_node_path,
 )
@@ -4118,6 +4119,113 @@ def build_successor_predicate(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
+
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError(
+            "successor Catalogue object/root verification requires exact Git tree deltas"
+        )
+
+    def require_exact_tree_delta(
+        prefix: str,
+        expected: dict[str, str],
+        label: str,
+        *,
+        limit: int = MAX_CHANGED_NODE_PATHS,
+    ) -> None:
+        try:
+            changed = compare_trees(
+                parent_subject.memory_commit_sha,
+                subject.memory_commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                max_changed_paths=limit,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                f"exact {label} Git tree delta could not be enumerated"
+            ) from None
+        if type(changed) is not dict or changed != expected:
+            raise CatalogueTrustError(
+                f"exact {label} Git tree delta contains an unexpected addition, modification or deletion"
+            )
+
+    child_indexes = child_current.get("catalogue_indexes")
+    if type(child_indexes) is not dict:
+        raise CatalogueTrustError("child Catalogue root pointer map is malformed")
+    child_selected_pointer = child_indexes.get(family)
+    if type(child_selected_pointer) is not dict:
+        raise CatalogueTrustError("child selected Catalogue root pointer is malformed")
+    child_catalogue_root_path = child_selected_pointer.get("path")
+    if (
+        type(child_catalogue_root_path) is not str
+        or not child_catalogue_root_path.startswith(CATALOGUE_ROOT_PATH_PREFIX)
+    ):
+        raise CatalogueTrustError("child selected Catalogue root path is invalid")
+    require_exact_tree_delta(
+        CATALOGUE_ROOT_PATH_PREFIX,
+        {child_catalogue_root_path: "added"},
+        "Catalogue root descriptor",
+        limit=MAX_CHANGED_NODE_PATHS,
+    )
+    require_exact_tree_delta(
+        INDEX_NODE_PATH_PREFIX,
+        {path: "added" for path in proof.added_node_paths},
+        "Catalogue V3 index-node",
+        limit=MAX_CHANGED_NODE_PATHS,
+    )
+    require_exact_tree_delta(
+        LEGACY_INDEX_NODE_PATH_PREFIX,
+        {},
+        "legacy Catalogue index-node",
+        limit=MAX_CHANGED_NODE_PATHS,
+    )
+
+    inserted_object_digest = _require_sha256(
+        proof.inserted_digest,
+        "successor Catalogue object digest",
+    )
+    catalogue_object_path = (
+        "memory/v1/objects/sha256/"
+        f"{inserted_object_digest.split(':', 1)[1]}.json"
+    )
+    child_catalogue_object_raw = _read_exact_commit_file(
+        port,
+        subject.memory_commit_sha,
+        catalogue_object_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(child_catalogue_object_raw) is not bytes
+        or content_digest(child_catalogue_object_raw) != inserted_object_digest
+    ):
+        raise CatalogueTrustError(
+            "successor Catalogue object is missing or corrupt at its exact child commit"
+        )
+    parent_catalogue_object_raw = _read_exact_commit_file(
+        port,
+        parent_subject.memory_commit_sha,
+        catalogue_object_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if parent_catalogue_object_raw is None:
+        expected_catalogue_object_delta = {catalogue_object_path: "added"}
+    elif parent_catalogue_object_raw == child_catalogue_object_raw:
+        expected_catalogue_object_delta = {}
+    else:
+        raise CatalogueTrustError(
+            "content-addressed Catalogue object changed immutable bytes"
+        )
+    require_exact_tree_delta(
+        "memory/v1/objects/sha256/",
+        expected_catalogue_object_delta,
+        "Catalogue immutable-object",
+        limit=MAX_CHANGED_NODE_PATHS,
+    )
+
     if (
         type(parent_attestation) is not VerifiedCatalogueRootAttestation
         or type(parent_attestation.subject) is not ExactCatalogueSubject
