@@ -12,6 +12,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.catalogue_trust import (
     AUDITOR_PROTOCOL_VERSION,
     PREDICATE_FORMAT,
+    TRUST_REQUIRED_AUDIT_PHASES,
     VerifiedCatalogueRootAttestation,
 )
 from sfra_memory.catalogue_index import (
@@ -272,21 +273,37 @@ def install_synthetic_catalogue_root_attestation(monkeypatch, port):
         predicate = MappingProxyType({
             "format": PREDICATE_FORMAT,
             "schema_version": 1,
-            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
             "attestation_kind": "bootstrap",
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "repository": "yeatu/obsidianGP",
             "memory_commit_sha": subject.memory_commit_sha,
             "catalogue_current_sha256": subject.catalogue_current_sha256,
             "catalogue_family_root_sha256": dict(subject.family_root_sha256),
             "audit_profile_sha256": content_digest(b"synthetic exact-root audit profile"),
             "audit_report_sha256": content_digest(b"synthetic historical audit report"),
             "audit_snapshot_sha256": content_digest(b"synthetic exact snapshot"),
+            "completed_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
+            "required_phases": list(TRUST_REQUIRED_AUDIT_PHASES),
             "historical_index_audit_sha256": content_digest(b"synthetic complete historical audit"),
+            "historical_index_counts": {
+                "root_descriptor_count": 4,
+                "catalogue_root_descriptor_count": 4,
+                "event_ledger_root_descriptor_count": 0,
+                "facet_lineage_root_descriptor_count": 0,
+                "node_file_count": 0,
+                "reachable_node_count": 0,
+                "orphan_node_count": 0,
+                "node_total_bytes": 0,
+                "tree_get_attempts": 0,
+                "api_get_attempts": 0,
+            },
         })
+        bundle_sha256 = content_digest(b"synthetic verified attestation bundle")
         return VerifiedCatalogueRootAttestation(
             subject=subject,
             predicate=predicate,
-            bundle_sha256=content_digest(b"synthetic verified attestation bundle"),
-            bootstrap_bundle_sha256=content_digest(b"synthetic bootstrap attestation bundle"),
+            bundle_sha256=bundle_sha256,
+            bootstrap_bundle_sha256=bundle_sha256,
         )
 
     monkeypatch.setattr(port, "verify_catalogue_root_attestation", verify)
