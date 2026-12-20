@@ -6,6 +6,7 @@ import pytest
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexPair,
     event_id_key,
     event_ledger_node_path,
     event_ledger_root_path,
@@ -259,6 +260,88 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
         expected_media_type="application/vnd.sfra.interaction-entries+json",
     )
     return record, additional
+
+
+def test_v3_writer_rejects_event_ledger_pair_subclasses_at_construction():
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    pair = writer._pair
+
+    class ForgedEventLedgerPair(EventLedgerIndexPair):
+        pass
+
+    forged = ForgedEventLedgerPair(
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+        commit_sha=HEAD_1,
+        root_sha=pair.root_sha,
+    )
+
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="exact built-in EventLedger index pair",
+    ):
+        EventLedgerV3IndexWriter(forged)
+
+
+def test_v3_writer_revalidates_mutated_pair_snapshot_before_direct_reads():
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    pair = writer._pair
+    pair.ordered = object()
+
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="not bound to one exact built-in EventLedger snapshot",
+    ):
+        writer.location_descriptor_sha256(
+            "interactions",
+            content_digest(b"synthetic payload chunk"),
+        )
+
+
+def test_v3_writer_rejects_pair_substitution_after_construction():
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    pair = writer._pair
+
+    class ForgedEventLedgerPair(EventLedgerIndexPair):
+        pass
+
+    writer._pair = ForgedEventLedgerPair(
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+        commit_sha=HEAD_1,
+        root_sha=pair.root_sha,
+    )
+
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="exact built-in EventLedger index pair",
+    ):
+        _ = writer.event_count
 
 
 def test_v3_writer_tail_digest_accessor_remains_a_property():
