@@ -890,6 +890,88 @@ def test_gitdata_exact_path_reader_rejects_unlinked_api_budget_before_http(monke
     assert fake.calls == []
 
 
+@pytest.mark.parametrize(
+    ("budget_kind", "field", "replacement"),
+    [
+        ("api", "limit", 1000000),
+        ("api", "used", 0),
+        ("api", "purpose", "unlimited API budget"),
+        ("api", "parent", None),
+        ("api", "_limit", 1000000),
+        ("api", "_used", 0),
+        ("api", "_purpose", "unlimited API budget"),
+        ("api", "_parent", None),
+        ("tree", "limit", 1000000),
+        ("tree", "used", 0),
+        ("tree", "purpose", "unlimited Tree budget"),
+        ("tree", "parent", None),
+        ("tree", "_limit", 1000000),
+        ("tree", "_used", 0),
+        ("tree", "_purpose", "unlimited Tree budget"),
+        ("tree", "_parent", None),
+    ],
+)
+def test_gitdata_request_budget_configuration_and_usage_are_read_only(
+    budget_kind,
+    field,
+    replacement,
+):
+    api_budget = GitHubGetRequestBudget(limit=2, purpose="invocation")
+    tree_budget = GitTreeRequestBudget(
+        limit=1,
+        purpose="one tree walk",
+        parent=api_budget,
+    )
+    budget = api_budget if budget_kind == "api" else tree_budget
+    original = {
+        "limit": budget.limit,
+        "used": budget.used,
+        "purpose": budget.purpose,
+        "parent": budget.parent,
+    }
+
+    with pytest.raises(AttributeError, match="configuration and usage are read-only"):
+        setattr(budget, field, replacement)
+    with pytest.raises(AttributeError, match="configuration and usage are read-only"):
+        delattr(budget, field)
+
+    assert {
+        "limit": budget.limit,
+        "used": budget.used,
+        "purpose": budget.purpose,
+        "parent": budget.parent,
+    } == original
+
+    tree_budget.consume()
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+    with pytest.raises(GitDataError, match="one tree walk exceeded its 1-request"):
+        tree_budget.consume()
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
+
+
+def test_gitdata_nested_request_budget_counters_only_advance_through_consume():
+    api_budget = GitHubGetRequestBudget(limit=3, used=1)
+    invocation_tree_budget = GitTreeRequestBudget(
+        limit=2,
+        purpose="invocation tree ceiling",
+        parent=api_budget,
+    )
+    walk_budget = invocation_tree_budget.child(1, purpose="single walk")
+
+    walk_budget.consume()
+    assert walk_budget.used == 1
+    assert invocation_tree_budget.used == 1
+    assert api_budget.used == 2
+
+    with pytest.raises(GitDataError, match="single walk exceeded its 1-request"):
+        walk_budget.consume()
+    assert walk_budget.used == 1
+    assert invocation_tree_budget.used == 1
+    assert api_budget.used == 2
+
+
 def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch):
     import sfra_memory.github_gitdata as module
 
