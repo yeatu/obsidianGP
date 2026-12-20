@@ -2463,7 +2463,7 @@ def _verify_event_ledger_index_append_delta(
     expected_payload_count = old_payload_tree.root.count + len(payload_insertions)
     if new_payload_tree.root.count != expected_payload_count:
         raise CatalogueTrustError(
-            "successor payload map count does not equal the exact event-manifest insertion set"
+            "successor payload chunks map count does not equal the exact event-manifest insertion set"
         )
 
     try:
