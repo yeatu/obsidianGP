@@ -309,7 +309,7 @@ def _remove_pinned_directory_entry(
             child_descriptor,
             depth=depth + 1,
         )
-    except OSError:
+    except (OSError, TypeError):
         return
     finally:
         if child_descriptor >= 0:
@@ -354,7 +354,7 @@ def _clear_pinned_directory_contents(
                     entry.name,
                     depth=depth,
                 )
-    except OSError:
+    except (OSError, TypeError):
         # Cleanup must not mask the original staging failure. Anything that
         # could not be safely opened remains in the temporary directory.
         return
