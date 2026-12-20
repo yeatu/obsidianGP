@@ -1663,20 +1663,32 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
             target_type="interaction",
         )
 
-    # The next attempt must present an independently verified attestation
-    # bound to the exact child commit. Parent signature/provenance alone is not
-    # a substitute, and no index-node namespace is read before that decision.
+    # Counters are cumulative across both appends. Record the first append's
+    # completed reads, then assert the second attempt adds no node reads before
+    # the exact-child attestation and reads only the four Catalogue descriptors.
+    first_append_node_reads = len(port.index_node_reads)
+    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
+    first_append_read_count = len(port.read_paths)
     assert observed_subjects == [HEAD_1, first.commit_sha]
     assert port.catalogue_root_attestation_reads[-1][0].memory_commit_sha == first.commit_sha
     assert port.head == first.commit_sha
     assert port.commits == 1
     assert port.trusted_commit_publications == 1
-    assert port.catalogue_root_node_reads_before_attestation == [0, 0]
-    assert port.all_index_node_reads_before_attestation == [0, 0]
-    assert port.catalogue_root_descriptors_before_attestation == [4, 4]
-    second_paths = port.read_paths_before_attestation[1]
+    assert port.catalogue_root_node_reads_before_attestation == [0, first_append_node_reads]
+    assert port.all_index_node_reads_before_attestation == [0, first_append_node_reads]
+    assert port.catalogue_root_descriptors_before_attestation == [
+        4,
+        first_append_root_descriptors + 4,
+    ]
+    second_paths = port.read_paths_before_attestation[1][first_append_read_count:]
     assert EVENT_LEDGER_HEAD_PATH not in second_paths
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in second_paths
+    index_node_prefixes = (
+        INDEX_NODE_PATH_PREFIX,
+        EVENT_LEDGER_NODE_PATH_PREFIX,
+        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    )
+    assert not any(path.startswith(index_node_prefixes) for path in second_paths)
 
 
 def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads() -> None:
