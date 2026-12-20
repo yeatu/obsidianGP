@@ -48,6 +48,8 @@ from .catalogue_index import (
 from .event_ledger import (
     EVENT_LEDGER_FORMAT,
     EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexError,
+    _validated_event_record,
     event_id_key,
     event_ledger_root_path,
     event_record_path,
@@ -1650,28 +1652,103 @@ def _load_exact_lineage_head(
     ):
         raise CatalogueTrustError("exact facet-assignment lineage root is missing or corrupt")
     root = _strict_json_object(root_raw, "exact facet-assignment lineage root descriptor")
+    required = {
+        "assignment_event_count",
+        "last_assignment_event_sequence",
+        "assignment_event_sequence_key",
+        "assignment_event_sequence_root",
+        "assignment_id_count",
+        "assignment_id_key",
+        "assignment_id_root",
+        "cardinality_group_count",
+        "cardinality_group_key",
+        "cardinality_group_root",
+        "fanout",
+        "format",
+        "leaf_capacity",
+        "reference_path",
+        "reviewed_successor_count",
+        "reviewed_successor_key",
+        "reviewed_successor_root",
+        "schema_version",
+    }
     if (
-        root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
+        set(root) != required
+        or root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
         or type(root.get("schema_version")) is not int
         or root["schema_version"] != 1
+        or root.get("assignment_event_sequence_key")
+        != "sha256(domain-separated-assignment-event-sequence-v1)"
+        or root.get("assignment_id_key")
+        != "sha256(domain-separated-assignment-id-v1)"
+        or root.get("reviewed_successor_key")
+        != "sha256(domain-separated-assignment-predecessor-id-v1)"
+        or root.get("cardinality_group_key")
+        != "sha256(domain-separated-target-type-target-id-facet-id-v1)"
+        or root.get("reference_path")
+        != "sha256-content-addressed-lineage-reference-v1"
         or type(root.get("assignment_event_count")) is not int
         or root["assignment_event_count"] != head["assignment_event_count"]
+        or type(root.get("last_assignment_event_sequence")) not in (int, type(None))
+        or type(root.get("leaf_capacity")) is not int
+        or root["leaf_capacity"] < 2
+        or type(root.get("fanout")) is not int
+        or root["fanout"] < 2
     ):
         raise CatalogueTrustError("exact facet-assignment lineage root does not match its HEAD")
-    required_root_fields = (
-        "assignment_event_sequence_root",
-        "assignment_id_root",
-        "reviewed_successor_root",
-        "cardinality_group_root",
+    count_fields = (
+        "assignment_id_count",
+        "reviewed_successor_count",
+        "cardinality_group_count",
     )
-    for field in required_root_fields:
+    if any(type(root.get(field)) is not int or root[field] < 0 for field in count_fields):
+        raise CatalogueTrustError("exact facet-assignment lineage root counts are malformed")
+    if max(root[field] for field in count_fields) > root["assignment_event_count"]:
+        raise CatalogueTrustError("exact facet-assignment lineage root counts exceed its event count")
+    assignment_count = root["assignment_event_count"]
+    last_sequence = root["last_assignment_event_sequence"]
+    if (
+        (assignment_count == 0 and last_sequence is not None)
+        or (
+            assignment_count > 0
+            and (
+                type(last_sequence) is not int
+                or last_sequence < assignment_count
+                or last_sequence > head["event_count"]
+            )
+        )
+    ):
+        raise CatalogueTrustError("exact facet-assignment lineage root sequence tail is malformed")
+    reference_fields = (
+        ("assignment_event_sequence_root", assignment_count),
+        ("assignment_id_root", root["assignment_id_count"]),
+        ("reviewed_successor_root", root["reviewed_successor_count"]),
+        ("cardinality_group_root", root["cardinality_group_count"]),
+    )
+    for field, expected_count in reference_fields:
         node_ref = root.get(field)
         if (
             type(node_ref) is not dict
+            or set(node_ref) != {"count", "max", "min", "sha256"}
             or type(node_ref.get("sha256")) is not str
             or _SHA256_RE.fullmatch(node_ref["sha256"]) is None
+            or type(node_ref.get("count")) is not int
+            or node_ref["count"] != expected_count
         ):
             raise CatalogueTrustError("exact facet-assignment lineage root references are malformed")
+        minimum = node_ref.get("min")
+        maximum = node_ref.get("max")
+        if expected_count == 0:
+            if (minimum, maximum) != ("", ""):
+                raise CatalogueTrustError("empty facet-assignment lineage root range is malformed")
+        elif (
+            type(minimum) is not str
+            or type(maximum) is not str
+            or _SHA256_RE.fullmatch(minimum) is None
+            or _SHA256_RE.fullmatch(maximum) is None
+            or minimum > maximum
+        ):
+            raise CatalogueTrustError("facet-assignment lineage root key range is malformed")
     return head, raw, head["lineage_root_sha256"]
 
 
@@ -1728,8 +1805,18 @@ def _verify_successor_event_ledger_transition(
             or type(catalogue_event_head.get("sequence")) is not int
             or catalogue_event_head["sequence"] != head["event_count"]
             or catalogue_event_head["event_sha256"] != head["event_sha256"]
-            or event_id_key(catalogue_event_head["event_id"]) != head["event_id_key"]
+            or type(catalogue_event_head.get("event_id")) is not str
         ):
+            raise CatalogueTrustError(
+                "exact Catalogue event head disagrees with its EventLedger HEAD"
+            )
+        try:
+            observed_event_id_key = event_id_key(catalogue_event_head["event_id"])
+        except Exception:
+            raise CatalogueTrustError(
+                "exact Catalogue event head contains a malformed event ID"
+            ) from None
+        if observed_event_id_key != head["event_id_key"]:
             raise CatalogueTrustError(
                 "exact Catalogue event head disagrees with its EventLedger HEAD"
             )
@@ -1749,23 +1836,31 @@ def _verify_successor_event_ledger_transition(
         or content_digest(child_event_raw) != child_head["event_sha256"]
     ):
         raise CatalogueTrustError("successor EventLedger tail event is missing or corrupt")
-    child_event = _strict_json_object(child_event_raw, "successor EventLedger tail event")
+    try:
+        child_event = _validated_event_record(child_event_raw)
+    except EventLedgerIndexError:
+        raise CatalogueTrustError("successor EventLedger tail event envelope is malformed") from None
     metadata = child_event.get("metadata")
     record_kind = metadata.get("record_kind") if type(metadata) is dict else None
+    event_types_by_record_kind = {
+        "knowledge_record": {"knowledge_record_added"},
+        "interaction_record": {"interaction_record_added", "decision_recorded"},
+        "computation_artifact": {"computation_artifact_added"},
+        "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
+    }
+    try:
+        observed_event_id_key = event_id_key(child_event["event_id"])
+    except Exception:
+        raise CatalogueTrustError("successor EventLedger tail event ID is malformed") from None
     if (
-        type(child_event.get("event_id")) is not str
-        or event_id_key(child_event["event_id"]) != child_head["event_id_key"]
+        observed_event_id_key != child_head["event_id_key"]
         or type(child_event.get("sequence")) is not int
         or child_event["sequence"] != child_head["event_count"]
         or child_event.get("previous_event_sha256")
         != child_head.get("previous_event_sha256")
         or type(record_kind) is not str
-        or record_kind not in {
-            "knowledge_record",
-            "interaction_record",
-            "computation_artifact",
-            "facet_assignment",
-        }
+        or record_kind not in event_types_by_record_kind
+        or child_event.get("event_type") not in event_types_by_record_kind.get(record_kind, set())
         or type(child_current.get("event_head")) is not dict
         or child_current["event_head"].get("event_id") != child_event["event_id"]
     ):
@@ -1785,6 +1880,12 @@ def _verify_successor_event_ledger_transition(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
+    if record_kind != "facet_assignment" and (
+        (parent_lineage is None) != (child_lineage is None)
+    ):
+        raise CatalogueTrustError(
+            "successor changed facet-assignment lineage sidecar presence without an assignment event"
+        )
     parent_assignment_count = (
         0 if parent_lineage is None else parent_lineage["assignment_event_count"]
     )
