@@ -278,7 +278,7 @@ def make_tree_diff_port(monkeypatch):
     child_sha256 = "9" * 40
     shared_shard = "a" * 40
     old_shard = "b" * 40
-    new_shard = "c" * 40
+    new_shard = "1" * 40
 
     def tree_entry(name, sha):
         return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
