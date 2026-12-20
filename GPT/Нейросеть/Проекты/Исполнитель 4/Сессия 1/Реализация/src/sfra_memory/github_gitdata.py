@@ -18,6 +18,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+
+def _safe_isinstance(value: Any, expected_type: type) -> bool:
+    """Check caller-controlled values without reading their __class__ attribute."""
+    return issubclass(type(value), expected_type)
+
+
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -359,10 +365,10 @@ class GitHubGitDataPort:
         one exact parent. The independent Historical Index Auditor still
         recomputes every stored height from the immutable graph.
         """
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if not _safe_isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
         if expected_parent_sha is not None and (
-            not isinstance(expected_parent_sha, str)
+            not _safe_isinstance(expected_parent_sha, str)
             or not _SHA_RE.fullmatch(expected_parent_sha)
         ):
             raise ValueError("expected_parent_sha must be a full Git SHA")

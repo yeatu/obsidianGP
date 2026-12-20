@@ -342,6 +342,25 @@ def test_gitdata_rejects_untrusted_memory_commit_provenance(monkeypatch, overrid
     assert port.verify_trusted_memory_commit(fake.branch_head) is False
 
 
+def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monkeypatch):
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                raise AssertionError("commit identity validation must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port.verify_trusted_memory_commit(HostileScalar())
+
+    assert not any(
+        method == "GET" and "/commits/" in route
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
