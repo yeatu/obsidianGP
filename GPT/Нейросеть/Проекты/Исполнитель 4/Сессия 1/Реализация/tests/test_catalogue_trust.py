@@ -1011,7 +1011,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         fanout=3,
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
-    _policy, _bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
+    policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
     child_root, changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
     )
@@ -1045,9 +1045,12 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=5)
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
 
-    with pytest.raises(CatalogueTrustError, match="bundle is missing"):
+    # The successor API accepts raw, independently verifiable parent evidence
+    # and has no proof parameter. A public dataclass instance must never act as
+    # a capability, even when every visible field looks plausible.
+    with pytest.raises(TypeError, match="unexpected keyword argument 'proof'"):
         build_successor_predicate(
-            parent_attestation,
+            parent_bundle,
             parent_subject,
             child_subject,
             port=port,
@@ -1060,8 +1063,9 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
             audit_profile=child_audit_profile,
             audit_report=child_audit_report,
             historical_index_result=child_historical_audit,
-            policy=_policy,
+            policy=policy,
             verifier=verifier,
+            proof=forged_proof,
         )
 
 
