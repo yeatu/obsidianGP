@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
 from .audit_contract import SUPPORTED_AUDIT_PHASES
-from .canonical import canonical_json_bytes, content_digest
+from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import (
     CatalogueIndexError,
     NodeRef,
@@ -62,7 +62,28 @@ from .event_ledger import (
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_FORMAT,
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX,
+    FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+    FacetAssignmentLineageError,
+    FacetAssignmentLineageIndex,
+    FacetAssignmentLineageReference,
+    cardinality_group_key_for_assignment,
+    facet_assignment_cardinality_group_key,
+    facet_assignment_id_key,
+    facet_assignment_lineage_node_path,
+    facet_assignment_lineage_reference_path,
+    facet_assignment_lineage_root_path,
+    facet_assignment_predecessor_key,
+    facet_assignment_sequence_key,
+    validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
+)
+from .facet_engine import (
+    FacetValidationError,
+    validate_assignment_review_transition,
+    validate_facet_assignment,
+    validate_taxonomy,
 )
 
 MEMORY_CATALOGUE_PATH = "memory/v1/catalogue/current.json"
@@ -2261,6 +2282,10 @@ def _verify_event_ledger_index_append_delta(
             "content-addressed EventLedger payload object changed immutable bytes"
         )
     exact_namespace_delta(EVENT_OBJECT_PATH_PREFIX, expected_payload_object_delta)
+    payload_record = _strict_json_object(
+        payload_object_raw,
+        "exact successor EventLedger payload object",
+    )
     for namespace in ("interactions", "artifacts"):
         exact_namespace_delta(f"memory/v1/{namespace}/chunks/", set())
 
@@ -2281,6 +2306,7 @@ def _verify_event_ledger_index_append_delta(
             item["unchanged_sibling_refs"] for item in tree_proofs.values()
         ),
         "tree_proofs": tree_proofs,
+        "payload_record": payload_record,
     }
 
 
@@ -2294,6 +2320,7 @@ def _load_exact_lineage_head(
 ) -> tuple[
     dict[str, Any] | None,
     bytes | None,
+    bytes | None,
     str | None,
     dict[str, str | None],
 ]:
@@ -2305,7 +2332,7 @@ def _load_exact_lineage_head(
         request_budget=request_budget,
     )
     if raw is None:
-        return None, None, None, {
+        return None, None, None, None, {
             "assignment_event_sequence": None,
             "assignment_id": None,
             "reviewed_successor": None,
@@ -2437,7 +2464,7 @@ def _load_exact_lineage_head(
         "reviewed_successor": root["reviewed_successor_root"]["sha256"],
         "cardinality_group": root["cardinality_group_root"]["sha256"],
     }
-    return head, raw, head["lineage_root_sha256"], root_digests
+    return head, raw, root_raw, head["lineage_root_sha256"], root_digests
 
 
 def _verify_successor_event_ledger_transition(
