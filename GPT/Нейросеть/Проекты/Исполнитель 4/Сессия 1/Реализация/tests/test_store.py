@@ -9,8 +9,11 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.catalogue_audit_attestation import (
     CATALOGUE_AUDIT_PREDICATE_FORMAT,
     CATALOGUE_AUDIT_PREDICATE_TYPE,
+    CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES,
+    CATALOGUE_AUDIT_PROFILE_SHA256,
     CatalogueAuditAttestationError,
     VerifiedCatalogueAuditAttestation,
+    load_catalogue_audit_profile,
     build_catalogue_audit_subject,
     validate_verified_catalogue_audit_attestation,
 )
@@ -1298,6 +1301,33 @@ def test_v3_store_refuses_a_missing_exact_root_audit_attestation_before_commit()
         (None, "a" * 40),
     ],
 )
+
+def test_catalogue_audit_profile_is_loaded_from_immutable_canonical_bytes() -> None:
+    first = load_catalogue_audit_profile()
+    assert first["resource_limits"] == {
+        "api_gets": 800,
+        "tree_gets": 4096,
+        "pending_nodes": 8192,
+        "blob_bytes": 512 * 1024,
+    }
+    assert len(first["required_checks"]) == 11
+
+    # A caller may customize its local execution copy, but this must not alter
+    # the fixed policy used by later loads or the digest bound into subjects.
+    first["required_checks"].clear()
+    first["resource_limits"]["api_gets"] = 1
+
+    second = load_catalogue_audit_profile()
+    assert len(second["required_checks"]) == 11
+    assert second["resource_limits"]["api_gets"] == 800
+    assert canonical_json_bytes(second) == CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES
+    assert content_digest(CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES) == (
+        CATALOGUE_AUDIT_PROFILE_SHA256
+    )
+    with pytest.raises(TypeError):
+        CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES[0] = 0  # type: ignore[index]
+
+
 def test_catalogue_audit_subject_rejects_malformed_repository_and_commit_identity(
     repository,
     commit_sha: str,
