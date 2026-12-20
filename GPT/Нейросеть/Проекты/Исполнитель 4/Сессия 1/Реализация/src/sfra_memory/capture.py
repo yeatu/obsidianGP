@@ -219,10 +219,8 @@ def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
             raise CaptureError(f"producer.{field} must be a bounded non-empty string")
     schema = result.get("schema_version")
     if schema is not None and (
-        isinstance(schema, bool)
-        or not isinstance(schema, (str, int))
+        type(schema) not in {str, int}
         or (type(schema) is str and str.__len__(schema) > 128)
-        or (isinstance(schema, str) and type(schema) is not str)
     ):
         raise CaptureError("producer.schema_version must be a bounded string or integer")
     config_hash = result.get("configuration_sha256")
