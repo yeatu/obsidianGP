@@ -265,6 +265,31 @@ class GhCliAuditAttestationVerifier:
                     "GitHub attestation verification result is missing verification evidence"
                 )
 
+            statement = verification.get("statement")
+            if type(statement) is not dict:
+                raise AuditAttestationError(
+                    "GitHub attestation verification is missing its in-toto statement"
+                )
+            if statement.get("predicateType") != AUDIT_ATTESTATION_PREDICATE_TYPE:
+                continue
+
+            subjects = statement.get("subject")
+            if type(subjects) is not list or len(subjects) != 1:
+                continue
+            subject = subjects[0]
+            subject_name = subject.get("name") if type(subject) is dict else None
+            digest = subject.get("digest") if type(subject) is dict else None
+            observed_sha256 = digest.get("sha256") if type(digest) is dict else None
+            if (
+                subject_name != "catalogue-current.json"
+                or observed_sha256 != subject_sha256
+            ):
+                # A catalogue descriptor can be byte-identical across several
+                # commits. GitHub may return attestations for each such run;
+                # ignore stale subjects/predicates and select the exact commit
+                # identity instead of letting an older valid attestation mask it.
+                continue
+
             signature = verification.get("signature")
             certificate = signature.get("certificate") if type(signature) is dict else None
             timestamps = verification.get("verifiedTimestamps")
@@ -281,33 +306,6 @@ class GhCliAuditAttestationVerifier:
                     "verified attestation is missing trusted verification timestamps"
                 )
 
-            statement = verification.get("statement")
-            if type(statement) is not dict:
-                raise AuditAttestationError(
-                    "verified attestation is missing its in-toto statement"
-                )
-            if statement.get("predicateType") != AUDIT_ATTESTATION_PREDICATE_TYPE:
-                raise AuditAttestationError(
-                    "verified attestation has an unexpected predicate type"
-                )
-            subjects = statement.get("subject")
-            if type(subjects) is not list or len(subjects) != 1:
-                raise AuditAttestationError(
-                    "verified attestation must bind exactly one audit subject"
-                )
-            subject = subjects[0]
-            subject_name = subject.get("name") if type(subject) is dict else None
-            digest = subject.get("digest") if type(subject) is dict else None
-            observed_sha256 = digest.get("sha256") if type(digest) is dict else None
-            if subject_name != "catalogue-current.json":
-                raise AuditAttestationError(
-                    "verified attestation names a different Catalogue subject"
-                )
-            if observed_sha256 != subject_sha256:
-                raise AuditAttestationError(
-                    "verified attestation subject does not match the exact audit bytes"
-                )
-
             predicate = statement.get("predicate")
             if type(predicate) is not dict:
                 raise AuditAttestationError(
@@ -320,14 +318,15 @@ class GhCliAuditAttestationVerifier:
                     "verified attestation predicate is not canonicalizable"
                 ) from None
             if predicate_json != expected_predicate_json:
-                raise AuditAttestationError(
-                    "verified attestation predicate does not match the independently computed audit identity"
-                )
+                # The exact subject can have older, independently verified
+                # audit statements. Only the predicate for the requested
+                # repository + commit + root/report identity is acceptable.
+                continue
             matching_results += 1
 
         if matching_results == 0:
             raise AuditAttestationError(
-                "no verified attestation matches the exact audit subject"
+                "no verified attestation matches the exact Catalogue subject and audit identity"
             )
 
         return VerifiedAuditAttestation(
