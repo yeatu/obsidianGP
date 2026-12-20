@@ -983,3 +983,71 @@ def test_artifact_batch_detaches_each_request_before_later_sequence_callbacks() 
     assert request["record"]["capture_marker"] == "after"
     assert snapshot[0][0]["record"]["capture_marker"] == "before"
     assert snapshot[0][0] is not request
+
+
+
+def test_e2_retrieval_report_is_detached_before_mapping_get_callbacks() -> None:
+    report_data = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {
+            "results": [{
+                "node_id": "node-original",
+                "content_hash": "sha256:" + "a" * 64,
+            }],
+        },
+    }
+
+    class HostileReport(dict):
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run after JSON snapshot")
+
+    report = HostileReport(report_data)
+    request = build_e2_retrieval_result_request(
+        request_id="capture-e2-detached-report",
+        search_report=report,
+        source_binding=_source_binding(),
+        producer_version="0.1.0",
+    )
+
+    assert request["record"]["node_refs"] == [{
+        "node_id": "node-original",
+        "content_hash": "sha256:" + "a" * 64,
+        "role": "retrieved",
+    }]
+    assert request["payload_ref"]["sha256"] == content_digest(
+        canonical_json_bytes(report_data)
+    )
+
+
+def test_b1_validator_cannot_mutate_the_snapshot_used_for_references_and_payload() -> None:
+    context_pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [{
+            "node_id": "node-before-validation",
+            "content_hash": "sha256:" + "b" * 64,
+        }],
+        "Deferred": [],
+        "Known": [],
+        "Version Changes": [],
+    }
+    expected_payload = canonical_json_bytes(context_pack)
+
+    def mutating_validator(value):
+        value["Included"][0]["node_id"] = "node-after-validation"
+
+    request = build_b1_context_pack_request(
+        request_id="capture-b1-detached-validator",
+        context_pack=context_pack,
+        source_binding=_source_binding(),
+        producer_version="1.0.0",
+        validate_context_pack=mutating_validator,
+    )
+
+    assert context_pack["Included"][0]["node_id"] == "node-before-validation"
+    assert request["record"]["node_refs"] == [{
+        "node_id": "node-before-validation",
+        "content_hash": "sha256:" + "b" * 64,
+        "role": "included",
+    }]
+    assert request["payload_ref"]["sha256"] == content_digest(expected_payload)
