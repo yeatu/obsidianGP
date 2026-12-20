@@ -9,7 +9,9 @@ import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
+    CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    PersistentBPlusTree,
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
@@ -37,6 +39,22 @@ from sfra_memory.github_gitdata import (
 )
 from sfra_memory.store import MemoryStore
 from sfra_memory.reader import MemoryReadError, MemoryReader
+
+
+def _build_legacy_v2_catalogue_indexes():
+    """Build empty legacy Catalogue V2 roots for GitData writer integration tests."""
+    ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        (),
+        height_metadata_enabled=False,
+    )
+    membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        (),
+        height_metadata_enabled=False,
+    )
+    pair = CatalogueIndexPair(ordered, membership)
+    return ordered, membership, pair.root_descriptor()
 
 
 class FakeResponse:
@@ -1540,7 +1558,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         }),
     }
     for family in families:
-        ordered, membership, root_bytes = build_catalogue_indexes([])
+        ordered, membership, root_bytes = _build_legacy_v2_catalogue_indexes()
         for tree in (ordered, membership):
             for digest, raw in tree.nodes.items():
                 seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
@@ -1776,7 +1794,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         "facet_assignments",
         "computation_artifacts",
     ):
-        ordered, membership, root_bytes = build_catalogue_indexes([])
+        ordered, membership, root_bytes = _build_legacy_v2_catalogue_indexes()
         for tree in (ordered, membership):
             for digest, raw in tree.nodes.items():
                 seed_updates[INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json"] = raw
