@@ -607,3 +607,30 @@ def test_artifact_batch_preview_rejects_sequence_length_change():
 
     with pytest.raises(CaptureError, match="changed while it was being read"):
         capture_module.preview_computation_artifact_batch(ChangingSequence())
+
+
+
+def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp_path):
+    import sfra_memory.capture as capture_module
+
+    payload = b'{"fixture":"bounded"}'
+    request = build_computation_artifact_request(
+        request_id="capture-existing-oversized-payload",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+    inbox = tmp_path / "inbox"
+    payload_dir = inbox / "payloads"
+    payload_dir.mkdir(parents=True)
+    digest = request["payload_ref"]["sha256"].split(":", 1)[1]
+    existing = payload_dir / f"{digest}.bin"
+    with existing.open("wb") as handle:
+        handle.truncate(capture_module.MAX_PAYLOAD_BYTES + 1)
+
+    with pytest.raises(CaptureError, match="unreadable or oversized"):
+        capture_module.write_computation_artifact_to_inbox(inbox, request, payload)
+
+    assert not (inbox / "requests" / "capture-existing-oversized-payload.json").exists()
