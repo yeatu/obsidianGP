@@ -130,8 +130,13 @@ def build_capture_from_producers(
             raise CaptureError("E2 one-shot search did not pass its integrity check")
         if not e2_snapshot_path.is_file():
             raise CaptureError("E2 did not produce its requested temporary index snapshot")
-        e2_snapshot_bytes = e2_snapshot_path.read_bytes()
-        if not e2_snapshot_bytes or len(e2_snapshot_bytes) > MAX_PAYLOAD_BYTES:
+        try:
+            e2_snapshot_bytes = _read_regular_file(
+                e2_snapshot_path, Path(temporary), max_bytes=MAX_PAYLOAD_BYTES
+            )
+        except MemoryWriteRequestError:
+            raise CaptureError("E2 snapshot could not be read safely or exceeds the configured payload limit") from None
+        if not e2_snapshot_bytes:
             raise CaptureError("E2 snapshot size is outside the configured payload limit")
 
         e2_version = package_version("sfra-search")
