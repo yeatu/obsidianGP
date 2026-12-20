@@ -1601,6 +1601,62 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         event_record_bytes=child_event_bytes,
     )
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject, port=port)
+
+    mismatched_parent_predicate = dict(parent_attestation.predicate)
+    mismatched_parent_predicate["event_root_sha256"] = digest_number(777001)
+    mismatched_parent_bundle = verifier.sign(
+        parent_subject.current_bytes,
+        parent_policy,
+        mismatched_parent_predicate,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="parent audit attestation EventLedger/lineage snapshot is not bound",
+    ):
+        build_successor_predicate(
+            mismatched_parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=child_audit_report,
+            historical_index_result=child_historical_audit,
+            policy=parent_policy,
+            verifier=verifier,
+        )
+
+    mismatched_child_report = dict(child_audit_report)
+    mismatched_child_snapshot = dict(mismatched_child_report["snapshot"])
+    mismatched_child_snapshot["event_root_sha256"] = digest_number(777002)
+    mismatched_child_report["snapshot"] = mismatched_child_snapshot
+    with pytest.raises(
+        CatalogueTrustError,
+        match="child audit report EventLedger/lineage snapshot is not bound",
+    ):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=child_audit_profile,
+            audit_report=mismatched_child_report,
+            historical_index_result=child_historical_audit,
+            policy=parent_policy,
+            verifier=verifier,
+        )
+
     successor_predicate = build_successor_predicate(
         parent_bundle,
         parent_subject,
