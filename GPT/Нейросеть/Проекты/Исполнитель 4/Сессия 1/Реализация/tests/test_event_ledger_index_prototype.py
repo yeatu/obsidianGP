@@ -33,6 +33,7 @@ from sfra_memory.catalogue_index import (
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MEMORY_BRANCH,
@@ -7209,3 +7210,76 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     assert read_summary["all_exact_commit"] is True
     assert read_summary["first_event"] is True
     assert read_summary["last_event"] is True
+
+
+def test_reused_payload_chunk_reads_use_the_shared_tree_and_api_budgets() -> None:
+    record, chunk_path, chunk_bytes = interaction_chunk_record(77)
+    part_digest = record["transcript_payload"]["parts"][0]["sha256"]
+    pair, _root_bytes = build_event_ledger_indexes([])
+    assert pair.payload_chunks.insert(
+        payload_chunk_key("interactions", part_digest),
+        part_digest,
+    )
+    root_bytes = pair.root_descriptor()
+    files = persist_all_nodes(pair)
+    files[chunk_path] = chunk_bytes
+    commit_sha = "e" * 40
+
+    class BudgetedPort:
+        def __init__(self) -> None:
+            self.budgeted_reads: list[tuple[str, str]] = []
+            self.unbudgeted_reads: list[tuple[str, str]] = []
+
+        def read_file_streaming_with_budget(
+            self,
+            received_commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget: GitTreeRequestBudget,
+            request_budget: GitHubGetRequestBudget | None = None,
+        ) -> bytes | None:
+            assert request_budget is api_budget
+            self.budgeted_reads.append((received_commit_sha, path))
+            tree_get_budget.consume()
+            return files.get(path)
+
+        def read_file_streaming(
+            self,
+            received_commit_sha: str,
+            path: str,
+        ) -> bytes | None:
+            self.unbudgeted_reads.append((received_commit_sha, path))
+            return files.get(path)
+
+    api_budget = GitHubGetRequestBudget(
+        limit=16,
+        purpose="synthetic reused EventLedger payload reads",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=16,
+        purpose="synthetic EventLedger B+ and payload reads",
+        parent=api_budget,
+    )
+    port = BudgetedPort()
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        commit_sha,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    refs = event_ledger_module._prepare_payload_chunk_refs(
+        record,
+        record_kind="interaction_record",
+        pair=loaded,
+        expected_head_sha=commit_sha,
+        additional_blobs={},
+    )
+
+    assert refs == [("interactions", part_digest)]
+    assert port.budgeted_reads.count((commit_sha, chunk_path)) == 1
+    assert port.unbudgeted_reads == []
+    assert tree_budget.used == api_budget.used
+    assert tree_budget.used == len(port.budgeted_reads)
+
