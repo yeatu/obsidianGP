@@ -4290,3 +4290,24 @@ def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -
 
     assert port.read_order == []
 
+
+def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budget_reader() -> None:
+    class BranchBudgetOnlyPort(FakeGitDataPort):
+        def branch_head_with_budget(self, branch: str, *, request_budget):
+            raise AssertionError("branch-budget-only adapter must fail before branch reads")
+
+    port = BranchBudgetOnlyPort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="8" * 40,
+            child_commit_sha="9" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(10),
+        )
+    assert port.read_order == []
