@@ -70,7 +70,7 @@ class CaptureError(ValueError):
 def _timestamp(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str) or len(value) > 64:
+    if type(value) is not str or len(value) > 64:
         raise CaptureError("created_at must be a bounded ISO 8601 string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -79,6 +79,49 @@ def _timestamp(value: str | None) -> str:
     if parsed.tzinfo is None:
         raise CaptureError("created_at must include a timezone")
     return value
+
+
+def _bounded_json_snapshot(
+    value: Any,
+    *,
+    label: str,
+    maximum_bytes: int,
+) -> tuple[Any, bytes]:
+    """Copy untrusted JSON under item/depth/byte bounds before encoding it."""
+    if type(maximum_bytes) is not int or maximum_bytes < 1:
+        raise CaptureError(f"{label} byte limit must be a positive integer")
+    try:
+        # Store owns the shared iterative JSON snapshot contract. Import lazily:
+        # Store does not depend on Capture, and producer-only use need not load
+        # the full writer stack until an untrusted nested JSON value is present.
+        from .store import _copy_bounded_json_value
+
+        normalized = _copy_bounded_json_value(
+            value,
+            label=label,
+            maximum_bytes=maximum_bytes,
+        )
+        encoded = canonical_json_bytes(normalized)
+        if len(encoded) > maximum_bytes:
+            raise CaptureError(
+                f"{label} exceeds the configured JSON byte limit"
+            )
+        snapshot = json.loads(encoded.decode("utf-8", errors="strict"))
+    except CaptureError:
+        raise
+    except ValueError as exc:
+        if "configured JSON UTF-8 byte limit" in str(exc):
+            raise CaptureError(
+                f"{label} exceeds the configured JSON byte limit"
+            ) from None
+        raise CaptureError(
+            f"{label} cannot be snapshotted as bounded JSON"
+        ) from None
+    except Exception:
+        raise CaptureError(
+            f"{label} cannot be snapshotted as bounded JSON"
+        ) from None
+    return snapshot, encoded
 
 
 def _snapshot_mapping_fields(
@@ -103,22 +146,15 @@ def _snapshot_mapping_fields(
                 raise CaptureError(f"{label} fields do not match the v1 contract")
             item = value[key]
             if key in snapshot_fields:
-                # Deep-copy nested JSON values before asking the outer Mapping
-                # for its next field. A later __getitem__ callback must not be
-                # able to mutate an earlier record/payload_ref by alias.
-                try:
-                    encoded = canonical_json_bytes(item)
-                    if len(encoded) > MAX_REQUEST_BYTES:
-                        raise CaptureError(
-                            f"{label}.{key} exceeds the configured request byte limit"
-                        )
-                    item = json.loads(encoded.decode("utf-8", errors="strict"))
-                except CaptureError:
-                    raise
-                except Exception:
-                    raise CaptureError(
-                        f"{label}.{key} cannot be snapshotted as bounded JSON"
-                    ) from None
+                # Detach nested JSON values before asking the outer Mapping for
+                # its next field. The shared iterative copier applies depth,
+                # item and byte preflight, then verifies builtin descendants
+                # after any custom Mapping callbacks have completed.
+                item, _encoded = _bounded_json_snapshot(
+                    item,
+                    label=f"{label}.{key}",
+                    maximum_bytes=MAX_REQUEST_BYTES,
+                )
             result[key] = item
     except CaptureError:
         raise
@@ -135,7 +171,7 @@ def _snapshot_write_request(value: Mapping[str, Any]) -> dict[str, Any]:
         allowed_fields=_WRITE_REQUEST_FIELDS,
         required_fields=_WRITE_REQUEST_REQUIRED_FIELDS,
         label="request",
-        snapshot_fields=frozenset({"record", "payload_ref"}),
+        snapshot_fields=frozenset({"record", "payload_ref", "taxonomy_action"}),
     )
 
 
@@ -147,15 +183,11 @@ def _snapshot_json_mapping(
     """Capture a bounded JSON Mapping before any later caller callbacks."""
     if not isinstance(value, Mapping):
         raise CaptureError(f"{label} must be a mapping")
-    try:
-        encoded = canonical_json_bytes(value)
-        if len(encoded) > MAX_PAYLOAD_BYTES:
-            raise CaptureError(f"{label} exceeds the configured payload byte limit")
-        snapshot = json.loads(encoded.decode("utf-8", errors="strict"))
-    except CaptureError:
-        raise
-    except Exception:
-        raise CaptureError(f"{label} cannot be snapshotted as bounded JSON") from None
+    snapshot, encoded = _bounded_json_snapshot(
+        value,
+        label=label,
+        maximum_bytes=MAX_PAYLOAD_BYTES,
+    )
     if type(snapshot) is not dict:
         raise CaptureError(f"{label} must be a JSON object")
     return snapshot, encoded
@@ -170,18 +202,23 @@ def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
         label="source_binding",
     )
     if (
-        not isinstance(result["repository"], str)
+        type(result["repository"]) is not str
         or not result["repository"].strip()
         or len(result["repository"]) > 256
     ):
         raise CaptureError("source_binding.repository must be a bounded non-empty string")
-    if result["branch"] != "main" or result["scope"] != "ГП/":
+    if (
+        type(result["branch"]) is not str
+        or result["branch"] != "main"
+        or type(result["scope"]) is not str
+        or result["scope"] != "ГП/"
+    ):
         raise CaptureError("computation artifacts must bind to main:ГП/")
-    if not isinstance(result["commit_sha"], str) or not _COMMIT_RE.fullmatch(result["commit_sha"]):
+    if type(result["commit_sha"]) is not str or not _COMMIT_RE.fullmatch(result["commit_sha"]):
         raise CaptureError("source_binding.commit_sha must be a 40-character Git SHA")
     for field in ("source_inventory_sha256", "snapshot_id"):
         item = result.get(field)
-        if item is not None and (not isinstance(item, str) or not _SHA256_RE.fullmatch(item)):
+        if item is not None and (type(item) is not str or not _SHA256_RE.fullmatch(item)):
             raise CaptureError(f"source_binding.{field} must be null or a SHA-256 digest")
     return result
 
@@ -196,20 +233,19 @@ def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     for field in ("component", "version"):
         if (
-            not isinstance(result[field], str)
+            type(result[field]) is not str
             or not result[field].strip()
             or len(result[field]) > 128
         ):
             raise CaptureError(f"producer.{field} must be a bounded non-empty string")
     schema = result.get("schema_version")
     if schema is not None and (
-        isinstance(schema, bool)
-        or not isinstance(schema, (str, int))
-        or (isinstance(schema, str) and len(schema) > 128)
+        type(schema) not in (str, int)
+        or (type(schema) is str and len(schema) > 128)
     ):
         raise CaptureError("producer.schema_version must be a bounded string or integer")
     config_hash = result.get("configuration_sha256")
-    if config_hash is not None and (not isinstance(config_hash, str) or not _SHA256_RE.fullmatch(config_hash)):
+    if config_hash is not None and (type(config_hash) is not str or not _SHA256_RE.fullmatch(config_hash)):
         raise CaptureError("producer.configuration_sha256 must be a SHA-256 digest")
     return result
 
@@ -245,15 +281,15 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
         digest = item_fields["content_hash"]
         role = item_fields.get("role")
         if (
-            not isinstance(node_id, str)
+            type(node_id) is not str
             or not node_id.strip()
             or len(node_id) > _MAX_NODE_ID_CHARS
         ):
             raise CaptureError("node_ref.node_id must be a bounded non-empty string")
-        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        if type(digest) is not str or not _SHA256_RE.fullmatch(digest):
             raise CaptureError("node_ref.content_hash must be a SHA-256 digest")
         if role is not None and (
-            not isinstance(role, str)
+            type(role) is not str
             or not role.strip()
             or len(role) > _MAX_REFERENCE_ROLE_CHARS
         ):
@@ -278,7 +314,7 @@ def _digest_refs(values: Sequence[str], label: str) -> list[str]:
         visited += 1
         if visited > _MAX_CAPTURE_REFERENCE_ITEMS:
             raise CaptureError(f"{label} exceeds the configured reference item limit")
-        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        if type(value) is not str or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
         if value in seen:
             continue
@@ -302,19 +338,19 @@ def build_computation_artifact_request(
 ) -> dict[str, Any]:
     """Build an immutable write request and content-addressed payload reference."""
     if (
-        not isinstance(request_id, str)
+        type(request_id) is not str
         or len(request_id) > 128
         or not _REQUEST_ID_RE.fullmatch(request_id)
     ):
         raise CaptureError("request_id is invalid")
-    if not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS:
+    if type(artifact_kind) is not str or artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
     if (
-        not isinstance(media_type, str)
+        type(media_type) is not str
         or len(media_type) > 128
         or not _MEDIA_TYPE_RE.fullmatch(media_type)
     ):
@@ -367,7 +403,7 @@ def preview_computation_artifact(
     It includes exact content digests and the source binding so the operator can
     verify what would be submitted before choosing a separate append operation.
     """
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -393,14 +429,14 @@ def preview_computation_artifact(
     binding = _source_binding(record.get("source_binding"))
     producer = _producer(record.get("producer"))
     artifact_kind = record.get("artifact_kind")
-    if not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS:
+    if type(artifact_kind) is not str or artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
     payload_meta = record.get("payload")
     if not isinstance(payload_meta, Mapping):
         raise CaptureError("artifact payload metadata is invalid")
     media_type = payload_meta.get("media_type")
     if (
-        not isinstance(media_type, str)
+        type(media_type) is not str
         or not _MEDIA_TYPE_RE.fullmatch(media_type)
         or payload_ref.get("media_type") != media_type
     ):
@@ -969,10 +1005,10 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 source repository differs from main source binding")
     vault_ref = manifest.get("vault_ref", manifest.get("source_branch"))
     vault_commit = manifest.get("vault_commit_sha", manifest.get("source_commit"))
-    if not isinstance(vault_ref, str) or not vault_ref:
+    if type(vault_ref) is not str or not vault_ref:
         raise CaptureError("E1 manifest has no vault_ref")
     if (
-        not isinstance(vault_commit, str)
+        type(vault_commit) is not str
         or len(vault_commit) not in {40, 64}
         or any(char not in "0123456789abcdef" for char in vault_commit.lower())
     ):
@@ -995,9 +1031,9 @@ def build_e1_index_snapshot_request(
     payload = buffer.getvalue()
     version = manifest.get("indexer_version")
     schema_version = manifest.get("format_version")
-    if not isinstance(version, str) or not version:
+    if type(version) is not str or not version:
         raise CaptureError("E1 manifest has no indexer_version")
-    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+    if type(schema_version) is not int:
         raise CaptureError("E1 manifest format_version is invalid")
     request = build_computation_artifact_request(
         request_id=request_id,
