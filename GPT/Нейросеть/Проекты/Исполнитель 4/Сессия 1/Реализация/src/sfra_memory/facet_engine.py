@@ -182,11 +182,17 @@ def _validate_taxonomy_and_build_index(
         if not isinstance(cardinality, str) or cardinality not in {"one", "many"}:
             raise FacetValidationError(f"facet {facet_id} has invalid cardinality")
         applies_to = facet.get("applies_to")
-        if (
-            not isinstance(applies_to, list)
-            or not applies_to
-            or any(not isinstance(scope, str) or not scope for scope in applies_to)
-        ):
+        if not isinstance(applies_to, list) or not applies_to:
+            raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
+        # This is the common validator used by query, assignment and full
+        # continuity/activation snapshots. Keep the applies_to contract aligned
+        # with the query projection so the larger full-snapshot budget cannot
+        # bypass the facet-specific structural limit.
+        if len(applies_to) > _MAX_FACET_APPLIES_TO_SCOPES:
+            raise FacetValidationError(
+                f"facet {facet_id} applies_to exceeds the configured item-count limit"
+            )
+        if any(not isinstance(scope, str) or not scope for scope in applies_to):
             raise FacetValidationError(f"facet {facet_id} has no valid applies_to scopes")
         values = facet.get("values")
         if not isinstance(values, list):

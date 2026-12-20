@@ -4366,3 +4366,44 @@ def test_assignment_taxonomy_lineage_preflights_current_digest_before_mapping_ca
     assert callback_count == 0
 
 
+def test_taxonomy_continuity_enforces_applies_to_scope_limit() -> None:
+    from sfra_memory.facet_engine import (
+        FacetValidationError,
+        validate_facet_taxonomy_continuity,
+    )
+
+    previous = taxonomy(status="active")
+    previous["facets"][0]["applies_to"] = [
+        f"scope-{index}"
+        for index in range(129)
+    ]
+    previous_sha = taxonomy_digest(previous)
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": previous_sha,
+        },
+    }
+    current_sha = taxonomy_digest(current)
+
+    # Full continuity snapshots have a larger generic array ceiling than the
+    # query projection. The common taxonomy validator must still enforce the
+    # specific applies_to contract for lineage and activation paths.
+    with pytest.raises(
+        FacetValidationError,
+        match="applies_to exceeds the configured item-count limit",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
