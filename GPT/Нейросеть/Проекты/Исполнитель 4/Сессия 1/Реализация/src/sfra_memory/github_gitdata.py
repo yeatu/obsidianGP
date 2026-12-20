@@ -1064,10 +1064,16 @@ class GitHubGitDataPort:
             return content
         return None
 
-    def _temporary_branch_head(self, branch: str) -> str:
+    def _temporary_branch_head(
+        self,
+        branch: str,
+        *,
+        request_budget: GitHubGetRequestBudget,
+    ) -> str:
         ref = self._request(
             "GET",
             f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}",
+            request_budget=request_budget,
         )
         sha = ref.get("object", {}).get("sha")
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
@@ -1140,28 +1146,20 @@ class GitHubGitDataPort:
                   }
                 }
             """
-            try:
-                result = self._graphql_request(
-                    mutation,
-                    {
-                        "input": {
-                            "branch": {
-                                "repositoryNameWithOwner": self.repository,
-                                "branchName": staging_branch,
-                            },
-                            "expectedHeadOid": expected_head,
-                            "message": commit_message,
-                            "fileChanges": {"additions": additions},
-                        }
-                    },
-                )
-            except GitDataError:
-                # The GraphQL expectedHeadOid compare-and-swap is authoritative.
-                # If the production ref moved concurrently, surface the same retryable
-                # conflict used by the normal writer loop.
-                if self.branch_head() != expected_head:
-                    raise BranchConflict("memory branch changed during signed commit construction") from None
-                raise
+            result = self._graphql_request(
+                mutation,
+                {
+                    "input": {
+                        "branch": {
+                            "repositoryNameWithOwner": self.repository,
+                            "refName": staging_branch,
+                        },
+                        "expectedHeadOid": expected_head,
+                        "message": commit_message,
+                        "fileChanges": {"additions": additions},
+                    }
+                },
+            )
 
             mutation_result = result.get("createCommitOnBranch")
             if not _safe_isinstance(mutation_result, dict):
@@ -1182,7 +1180,10 @@ class GitHubGitDataPort:
             ):
                 raise GitDataError("GitHub GraphQL returned an invalid signed commit reference")
 
-            if self._temporary_branch_head(staging_branch) != commit_sha:
+            if self._temporary_branch_head(
+                staging_branch,
+                request_budget=request_budget,
+            ) != commit_sha:
                 raise GitDataError("temporary signed memory branch changed unexpectedly")
             if not self.verify_trusted_memory_commit(
                 commit_sha,
@@ -1201,10 +1202,17 @@ class GitHubGitDataPort:
                     f"{self._repo_api}/git/refs/heads/{quote(MEMORY_BRANCH, safe='')}",
                     {"sha": commit_sha, "force": False},
                 )
+            except BranchConflict:
+                raise
             except GitDataError:
                 # A timeout may happen after GitHub has accepted the fast-forward.
                 # Resolve that ambiguous response without replaying the write.
-                if self.branch_head() != commit_sha:
+                current = self._request(
+                    "GET",
+                    f"{self._repo_api}/git/ref/heads/{quote(MEMORY_BRANCH, safe='')}",
+                    request_budget=request_budget,
+                )
+                if current.get("object", {}).get("sha") != commit_sha:
                     raise
             return commit_sha
         finally:
