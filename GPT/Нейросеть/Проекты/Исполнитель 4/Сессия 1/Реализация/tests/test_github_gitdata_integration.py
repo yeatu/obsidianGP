@@ -137,8 +137,8 @@ class FakeGitHubApi:
                     "id": commit.get("author_id", 41898282),
                 },
                 "committer": {
-                    "login": commit.get("committer_login", "web-flow"),
-                    "id": commit.get("committer_id", 19864447),
+                    "login": commit.get("committer_login", "github-actions[bot]"),
+                    "id": commit.get("committer_id", 41898282),
                 },
                 "commit": {
                     "author": {
@@ -149,8 +149,11 @@ class FakeGitHubApi:
                         ),
                     },
                     "committer": {
-                        "name": commit.get("committer_name", "GitHub"),
-                        "email": commit.get("committer_email", "noreply@github.com"),
+                        "name": commit.get("committer_name", "github-actions[bot]"),
+                        "email": commit.get(
+                            "committer_email",
+                            "41898282+github-actions[bot]@users.noreply.github.com",
+                        ),
                     },
                     "verification": {
                         "verified": verified,
@@ -207,6 +210,9 @@ class FakeGitHubApi:
 
         if method == "POST" and route.endswith("/git/commits"):
             payload = json.loads(request.data)
+            # Omit explicit author/committer/signature fields so GitHub applies
+            # the authenticated Actions bot identity and signs the commit.
+            assert set(payload) == {"message", "tree", "parents"}
             assert len(payload["parents"]) == 1
             parent = payload["parents"][0]
             commit_sha = self._sha()
@@ -320,6 +326,10 @@ def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(mon
         {"committer_login": "yeatu"},
         {"committer_id": 80479754},
         {"committer_email": "owner@example.com"},
+        {"committer_login": "web-flow"},
+        {"committer_id": 19864447},
+        {"committer_email": "noreply@github.com"},
+        {"committer_name": "GitHub"},
         {"parent": None},
         {"parent": "not-a-full-sha"},
         {"reported_sha": "2" * 40},
