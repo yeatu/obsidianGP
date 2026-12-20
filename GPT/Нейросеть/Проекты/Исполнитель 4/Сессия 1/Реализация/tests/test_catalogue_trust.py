@@ -25,6 +25,20 @@ from sfra_memory.catalogue_index import (
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    build_event_ledger_indexes,
+    event_id_key,
+    event_ledger_node_path,
+    event_ledger_root_path,
+    event_record_path,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_root_path,
+)
 from sfra_memory.catalogue_trust import (
     ATTESTATION_VERIFY_TIMEOUT_SECONDS,
     MAX_ATTESTATION_BYTES,
@@ -432,12 +446,48 @@ def append_pair(
     return child_root_bytes, changed
 
 
+def make_synthetic_event(
+    event_id: str,
+    *,
+    record_kind: str = "interaction_record",
+    sequence: int = 1,
+    previous_event_sha256: str | None = None,
+):
+    event_type = {
+        "knowledge_record": "knowledge_record_added",
+        "interaction_record": "interaction_record_added",
+        "computation_artifact": "computation_artifact_added",
+        "facet_assignment": "facet_assignment_proposed",
+    }[record_kind]
+    event = {
+        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
+        "created_at": "2026-12-20T12:00:00Z",
+        "event_id": event_id,
+        "event_type": event_type,
+        "format": "sfra.memory.event.v1",
+        "metadata": {"record_kind": record_kind},
+        "payload_sha256": content_digest(b"synthetic event payload " + str(sequence).encode("ascii")),
+        "previous_event_sha256": previous_event_sha256,
+        "schema_version": 1,
+        "sequence": sequence,
+        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+    }
+    raw = canonical_json_bytes(event)
+    return raw, {
+        "event_id": event_id,
+        "event_sha256": content_digest(raw),
+        "sequence": sequence,
+    }
+
+
 def store_catalogue_subject(
     port: FakeGitDataPort,
     subject: ExactCatalogueSubject,
     root_bytes_by_family: dict[str, bytes],
+    *,
+    event_record_bytes: bytes | tuple[bytes, ...] | None = None,
 ) -> None:
-    """Materialize exact Catalogue/current and family-root blobs in a fake commit."""
+    """Materialize exact Catalogue and EventLedger roots in a fake commit."""
     files = port.snapshots[subject.memory_commit_sha]
     current = json.loads(subject.current_bytes)
     files["memory/v1/catalogue/current.json"] = subject.current_bytes
@@ -447,6 +497,66 @@ def store_catalogue_subject(
         pointer = current["catalogue_indexes"][family]
         assert content_digest(root_bytes) == pointer["sha256"]
         files[pointer["path"]] = root_bytes
+
+    generation = current["generation"]
+    if generation == 0:
+        assert current.get("event_head") is None
+        assert event_record_bytes is None
+        event_records: tuple[bytes, ...] = ()
+        events = []
+    else:
+        if type(event_record_bytes) is bytes:
+            event_records = (event_record_bytes,)
+        else:
+            assert type(event_record_bytes) is tuple
+            event_records = event_record_bytes
+        assert len(event_records) == generation
+        events = []
+        previous_event_sha = None
+        for expected_sequence, raw in enumerate(event_records, start=1):
+            event = json.loads(raw.decode("utf-8"))
+            assert event["sequence"] == expected_sequence
+            assert event["previous_event_sha256"] == previous_event_sha
+            event_sha = content_digest(raw)
+            events.append((event["event_id"], event_sha))
+            files[event_record_path(event_sha)] = raw
+            previous_event_sha = event_sha
+        catalogue_head = current["event_head"]
+        assert type(catalogue_head) is dict
+        assert catalogue_head["sequence"] == generation
+        assert catalogue_head["event_id"] == event["event_id"]
+        assert catalogue_head["event_sha256"] == previous_event_sha
+
+    pair, event_root_bytes = build_event_ledger_indexes(
+        events,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    for node_digest, node_bytes in pair.created_nodes.items():
+        files[event_ledger_node_path(node_digest)] = node_bytes
+    event_root_sha = content_digest(event_root_bytes)
+    event_root_path = event_ledger_root_path(event_root_sha)
+    files[event_root_path] = event_root_bytes
+    if generation:
+        event_id_digest = event_id_key(event["event_id"])
+        event_sha = content_digest(event_records[-1])
+        previous_event_sha = json.loads(event_records[-1].decode("utf-8"))["previous_event_sha256"]
+    else:
+        event_id_digest = None
+        event_sha = None
+        previous_event_sha = None
+    files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": generation,
+        "event_id_key": event_id_digest,
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": previous_event_sha,
+        "root_path": event_root_path,
+        "root_sha256": event_root_sha,
+        "schema_version": 2,
+        "sequence": generation,
+    })
+
 
 
 def make_bootstrap(
@@ -1440,19 +1550,21 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
     )
+    child_event_bytes, child_event_head = make_synthetic_event("synthetic-event-33")
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
         selected_count=33,
         generation=1,
-        event_head={
-            "event_id": "synthetic-event-33",
-            "event_sha256": digest_number(33033),
-            "sequence": 1,
-        },
+        event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
     )
-    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
     successor_predicate = build_successor_predicate(
         parent_bundle,
@@ -1505,6 +1617,178 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     assert successor.predicate["historical_index_audit_sha256"] != parent_attestation.predicate["historical_index_audit_sha256"]
 
 
+def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "d" * 40
+    child_sha = "e" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+    )
+    parent_event_bytes, parent_event_head = make_synthetic_event(
+        "synthetic-parent-event",
+        sequence=1,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=4,
+        generation=1,
+        event_head=parent_event_head,
+        updated_at="2026-12-20T11:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        parent_subject,
+        {"knowledge_records": parent_root},
+        event_record_bytes=parent_event_bytes,
+    )
+    policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_event_bytes, child_event_head = make_synthetic_event(
+        "synthetic-broken-chain-event",
+        sequence=2,
+        previous_event_sha256=parent_event_head["event_sha256"],
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=5,
+        generation=2,
+        event_head=child_event_head,
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=(parent_event_bytes, child_event_bytes),
+    )
+    child_head = json.loads(port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH])
+    child_head["previous_event_sha256"] = digest_number(777777)
+    port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+    profile, report, historical = make_audit_evidence(child_subject)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="does not extend the exact parent event hash-chain tail",
+    ):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=profile,
+            audit_report=report,
+            historical_index_result=historical,
+            policy=policy,
+            verifier=verifier,
+        )
+
+def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_event():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "a" * 40
+    child_sha = "b" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+    )
+    parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+    )
+
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_event_bytes, child_event_head = make_synthetic_event(
+        "synthetic-non-assignment-event",
+        record_kind="interaction_record",
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=5,
+        generation=1,
+        event_head=child_event_head,
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
+
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=2,
+        fanout=3,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    child_event_head_raw = json.loads(
+        port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH]
+    )
+    port.snapshots[child_sha][facet_assignment_lineage_root_path(lineage_root_sha)] = (
+        lineage_root_bytes
+    )
+    port.snapshots[child_sha][FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+        build_facet_assignment_lineage_head(
+            event_count=1,
+            event_ledger_root_sha256=child_event_head_raw["root_sha256"],
+            lineage_root_bytes=lineage_root_bytes,
+        )
+    )
+    profile, report, historical = make_audit_evidence(child_subject)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="sidecar presence without an assignment event",
+    ):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=profile,
+            audit_report=report,
+            historical_index_result=historical,
+            policy=policy,
+            verifier=verifier,
+        )
+
 def test_successor_refuses_parent_audit_as_child_evidence():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
@@ -1525,19 +1809,21 @@ def test_successor_refuses_parent_audit_as_child_evidence():
     child_root, _changed = append_pair(
         port, parent_sha, child_sha, parent_root, digest_number(999)
     )
+    child_event_bytes, child_event_head = make_synthetic_event("synthetic-event-5")
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
         selected_count=5,
         generation=1,
-        event_head={
-            "event_id": "synthetic-event-5",
-            "event_sha256": digest_number(5005),
-            "sequence": 1,
-        },
+        event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
     )
-    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
 
     with pytest.raises(CatalogueTrustError, match="not bound to the exact catalogue subject"):
         build_successor_predicate(
@@ -1664,16 +1950,13 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
         leaf_capacity=2,
         fanout=3,
     )[2]
+    child_event_bytes, child_event_head = make_synthetic_event("synthetic-event-17")
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
         selected_count=17,
         generation=1,
-        event_head={
-            "event_id": "synthetic-event-17",
-            "event_sha256": digest_number(17017),
-            "sequence": 1,
-        },
+        event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
         root_overrides={"facet_assignments": forged_other_root},
     )
@@ -1684,6 +1967,7 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
             "knowledge_records": child_root,
             "facet_assignments": forged_other_root,
         },
+        event_record_bytes=child_event_bytes,
     )
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
 
@@ -1739,16 +2023,13 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
         parent_root,
         digest_number(999),
     )
+    child_event_bytes, child_event_head = make_synthetic_event("synthetic-event-17")
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
         selected_count=17,
         generation=1,
-        event_head={
-            "event_id": "synthetic-event-17",
-            "event_sha256": digest_number(17017),
-            "sequence": 1,
-        },
+        event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
         taxonomy_override={
             "taxonomy_id": "sfra.core",
@@ -1758,7 +2039,12 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
             "status": "active",
         },
     )
-    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
 
     with pytest.raises(
@@ -1815,19 +2101,21 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
     )
+    child_event_bytes, child_event_head = make_synthetic_event("synthetic-event-17")
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
         selected_count=17,
         generation=1,
-        event_head={
-            "event_id": "synthetic-event-17",
-            "event_sha256": digest_number(17017),
-            "sequence": 1,
-        },
+        event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
     )
-    store_catalogue_subject(port, child_subject, {"knowledge_records": child_root})
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
     child_audit_profile, child_audit_report, child_historical_audit = make_audit_evidence(child_subject)
     predicate = build_successor_predicate(
         parent_bundle,
