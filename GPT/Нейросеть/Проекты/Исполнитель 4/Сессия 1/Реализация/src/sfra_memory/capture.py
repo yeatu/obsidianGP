@@ -92,7 +92,9 @@ def _snapshot_mapping_fields(
         for key in value:
             if len(result) >= len(allowed_fields):
                 raise CaptureError(f"{label} fields exceed the bounded contract")
-            if not isinstance(key, str) or key not in allowed_fields or key in result:
+            # JSON object keys are exact builtin strings. Reject subclasses
+            # before set membership or Mapping lookup can invoke caller hooks.
+            if type(key) is not str or key not in allowed_fields or key in result:
                 raise CaptureError(f"{label} fields do not match the v1 contract")
             result[key] = value[key]
     except CaptureError:
@@ -437,12 +439,20 @@ def preview_computation_artifact_batch(
     total_payload_bytes = 0
     counts: dict[str, int] = {}
     for index, item in enumerate(artifacts):
-        if (
-            not isinstance(item, (tuple, list))
-            or len(item) != 2
-        ):
-            raise CaptureError(f"artifact batch item {index} must contain a request and payload")
-        request, payload = item
+        if type(item) is tuple:
+            if tuple.__len__(item) != 2:
+                raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+            request = tuple.__getitem__(item, 0)
+            payload = tuple.__getitem__(item, 1)
+        elif type(item) is list:
+            if list.__len__(item) != 2:
+                raise CaptureError(f"artifact batch item {index} must contain a request and payload")
+            request = list.__getitem__(item, 0)
+            payload = list.__getitem__(item, 1)
+        else:
+            raise CaptureError(
+                f"artifact batch item {index} must be a built-in tuple or list"
+            )
         report = preview_computation_artifact(request, payload)
         request_id = report["request_id"]
         if request_id in request_ids:
