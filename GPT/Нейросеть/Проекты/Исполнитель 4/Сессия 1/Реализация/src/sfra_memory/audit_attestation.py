@@ -183,6 +183,7 @@ class GhCliAuditAttestationVerifier:
                 self.signer_workflow,
                 "--signer-digest",
                 self.signer_digest,
+                "--deny-self-hosted-runners",
                 "--predicate-type",
                 AUDIT_ATTESTATION_PREDICATE_TYPE,
                 "--format",
@@ -377,17 +378,27 @@ def build_exact_root_attestation_material(
     if (
         type(catalogue) is not dict
         or canonical_catalogue_bytes != catalogue_descriptor_bytes
-        or catalogue.get("format") != "sfra.memory.catalogue.v2"
-        or type(catalogue.get("schema_version")) is not int
-        or catalogue.get("schema_version") != 2
-        or catalogue.get("branch") != "sfra-memory"
-        or catalogue.get("root") != "memory/v1"
-        or type(catalogue.get("generation")) is not int
-        or catalogue.get("generation") < 0
     ):
         raise AuditAttestationError(
-            "catalogue descriptor is not an exact canonical candidate-v2 root"
+            "catalogue descriptor is not strict canonical UTF-8 JSON"
         )
+    try:
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator, FormatChecker
+
+        schema_path = files("sfra_memory").joinpath(
+            "schemas/catalogue-v2.schema.json"
+        )
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+        Draft202012Validator(
+            schema,
+            format_checker=FormatChecker(),
+        ).validate(catalogue)
+    except Exception:
+        raise AuditAttestationError(
+            "catalogue descriptor does not satisfy the canonical candidate-v2 schema"
+        ) from None
 
     try:
         report_bytes = serialize_audit_report(audit_report)
