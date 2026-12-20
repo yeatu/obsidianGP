@@ -36,7 +36,7 @@ from .capture import (
     preview_computation_artifact,
     preview_computation_artifact_batch,
 )
-from .canonical import logical_record_id
+from .canonical import content_digest, logical_record_id
 from .facet_engine import (
     FacetValidationError,
     validate_assignment_review_transition,
@@ -1523,6 +1523,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             from .capture import _check_no_symlink_components
 
+            output_dir = Path(args.evidence_dir).expanduser().absolute()
+            _check_no_symlink_components(output_dir)
+            if (
+                not output_dir.parent.exists()
+                or not output_dir.parent.is_dir()
+                or output_dir.parent.is_symlink()
+                or output_dir.exists()
+                or output_dir.is_symlink()
+            ):
+                raise ValueError("evidence output directory or parent is unsafe or already exists")
             port = GitHubGitDataPort(args.repository, token)
             evidence = build_exact_catalogue_bootstrap_audit_evidence(
                 port,
@@ -1531,11 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_event_api_gets=args.max_event_api_gets,
                 max_historical_api_gets=args.max_historical_api_gets,
             )
-            output_dir = Path(args.evidence_dir).expanduser().absolute()
-            _check_no_symlink_components(output_dir)
-            if output_dir.exists() or output_dir.is_symlink():
-                raise ValueError("evidence output directory must not already exist")
-            output_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+            output_dir.mkdir(parents=False, exist_ok=False, mode=0o700)
             _check_no_symlink_components(output_dir)
             files = {
                 "current.json": evidence.subject.current_bytes,
@@ -1570,10 +1576,7 @@ def main(argv: list[str] | None = None) -> int:
             "audit_profile_sha256": evidence.audit_profile.sha256,
             "audit_report_sha256": evidence.audit_report_sha256,
             "historical_index_audit_sha256": evidence.historical_index_audit_sha256,
-            "predicate_sha256": __import__(
-                "sfra_memory.canonical",
-                fromlist=["content_digest"],
-            ).content_digest(evidence.predicate_bytes),
+            "predicate_sha256": content_digest(evidence.predicate_bytes),
             "evidence_directory": str(output_dir),
             "files": sorted(files),
             "signing_performed": False,
