@@ -1290,3 +1290,56 @@ def test_bundle_loader_limits_payload_fstat_to_declared_size_before_body_read(
     # never materialized even though the per-file and aggregate caps are larger.
     assert payload_body_reads == []
 
+
+
+def test_bundle_loader_rejects_conflicting_sizes_for_shared_payload_before_any_payload_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "shared-payload-conflicting-sizes"
+    shared_payload = b'{"same":true}'
+    artifacts = [
+        _artifact("shared-payload-first", "E1", "snapshot_manifest", shared_payload),
+        _artifact("shared-payload-second", "E2", "retrieval_result", shared_payload),
+    ]
+    capture_pipeline.stage_capture_bundle(bundle, artifacts)
+
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["artifacts"][0]["payload_file"] == manifest["artifacts"][1]["payload_file"]
+
+    second_request_path = bundle / manifest["artifacts"][1]["request_file"]
+    second_request = json.loads(second_request_path.read_text(encoding="utf-8"))
+    second_request["payload_ref"]["byte_size"] += 1
+    second_request_path.write_text(
+        json.dumps(second_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    request_reads: list[str] = []
+    payload_reads: list[str] = []
+
+    def recording_reader(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("requests/"):
+            request_reads.append(relative)
+        elif relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(
+        CaptureError,
+        match="conflicting declared byte sizes",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert request_reads == [
+        "requests/shared-payload-first.json",
+        "requests/shared-payload-second.json",
+    ]
+    assert payload_reads == []
