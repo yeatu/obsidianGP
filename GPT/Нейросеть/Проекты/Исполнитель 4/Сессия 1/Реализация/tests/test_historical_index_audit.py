@@ -1119,7 +1119,8 @@ def _new_historical_walk_connection() -> sqlite3.Connection:
             descriptor BLOB NOT NULL,
             state INTEGER NOT NULL,
             subtree_height INTEGER,
-            internal_child_count INTEGER,
+            node_is_leaf INTEGER NOT NULL,
+            node_arity INTEGER NOT NULL,
             PRIMARY KEY(namespace, kind, digest)
         ) WITHOUT ROWID
         """
@@ -1328,7 +1329,8 @@ def test_historical_walk_rejects_child_blob_with_forged_height() -> None:
             descriptor BLOB NOT NULL,
             state INTEGER NOT NULL,
             subtree_height INTEGER,
-            internal_child_count INTEGER,
+            node_is_leaf INTEGER NOT NULL,
+            node_arity INTEGER NOT NULL,
             PRIMARY KEY(namespace, kind, digest)
         ) WITHOUT ROWID
         """
@@ -1400,7 +1402,7 @@ def test_historical_tree_walk_rejects_root_only_node_reused_as_child(
 
         with pytest.raises(
             HistoricalIndexAuditError,
-            match="underfull in retained child context",
+            match="occupancy is invalid in retained-root context",
         ):
             _run_historical_tree_walk(
                 second,
