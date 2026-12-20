@@ -237,8 +237,17 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
         def __getattr__(self, name):
             return getattr(self._value, name)
 
+    target_metadata = original_lstat()
+    target_identity = (target_metadata.st_dev, target_metadata.st_ino)
+
     def stale_fstat(descriptor):
-        return StaleSmallStat(original_fstat(descriptor))
+        observed = original_fstat(descriptor)
+        # Directory descriptors participate in the inbox inventory snapshot
+        # and must retain their real size/mtime/ctime metadata. Simulate stale
+        # size only for the rejection file whose bounded read is under test.
+        if (observed.st_dev, observed.st_ino) == target_identity:
+            return StaleSmallStat(observed)
+        return observed
 
     original_lstat_for = type(path).lstat
 
@@ -565,6 +574,197 @@ def test_tree_inventory_is_anchored_when_root_path_is_swapped_and_restored(
     assert restored is True
     assert (root / "requests" / "linked.json").is_symlink()
     assert (outside / "requests" / "linked.json").is_file()
+
+
+
+
+
+@pytest.mark.parametrize(
+    "directory_name",
+    ["root", "requests", "payloads", "rejections"],
+)
+def test_inbox_plan_rejects_directory_entry_added_after_inventory(
+    tmp_path,
+    monkeypatch,
+    directory_name: str,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["keep"])
+    (root / "rejections").mkdir()
+    directory = root if directory_name == "root" else root / directory_name
+    metadata = os.stat(directory, follow_symlinks=False)
+    target_identity = (metadata.st_dev, metadata.st_ino)
+    original_scandir = inbox_module.os.scandir
+    injected = False
+
+    class AddEntryAfterScan:
+        def __init__(self, descriptor: int) -> None:
+            self.iterator = original_scandir(descriptor)
+
+        def __enter__(self):
+            self.iterator.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            nonlocal injected
+            try:
+                return self.iterator.__exit__(*args)
+            finally:
+                if not injected:
+                    (directory / "late-unexpected-entry.txt").write_text(
+                        "added after inventory",
+                        encoding="utf-8",
+                    )
+                    injected = True
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.iterator)
+
+    def scandir_after_mutation(path):
+        if type(path) is int:
+            opened = os.fstat(path)
+            if (opened.st_dev, opened.st_ino) == target_identity and not injected:
+                return AddEntryAfterScan(path)
+        return original_scandir(path)
+
+    monkeypatch.setattr(inbox_module.os, "scandir", scandir_after_mutation)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="changed during plan construction",
+    ):
+        build_inbox_plan(root)
+
+    assert injected is True
+    assert (directory / "late-unexpected-entry.txt").is_file()
+
+
+
+
+def test_inbox_plan_rechecks_directory_after_file_identity_validation(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["keep"])
+    requests_directory = root / "requests"
+    requests_metadata = os.stat(requests_directory, follow_symlinks=False)
+    requests_identity = (requests_metadata.st_dev, requests_metadata.st_ino)
+    original_stat = inbox_module.os.stat
+    request_file_stats = 0
+    injected = False
+
+    def add_entry_after_final_file_stat(path, *args, **kwargs):
+        nonlocal request_file_stats, injected
+        result = original_stat(path, *args, **kwargs)
+        directory_descriptor = kwargs.get("dir_fd")
+        if (
+            path == "keep.json"
+            and directory_descriptor is not None
+            and not injected
+        ):
+            parent = os.fstat(directory_descriptor)
+            if (parent.st_dev, parent.st_ino) == requests_identity:
+                request_file_stats += 1
+                # This is the final per-file identity recheck, after the
+                # first directory-signature pass has already completed.
+                # Inject immediately after its stat result so only the final
+                # post-file directory-signature pass can detect the addition.
+                if request_file_stats == 1:
+                    (requests_directory / "late-unexpected-entry.txt").write_text(
+                        "added during file identity validation",
+                        encoding="utf-8",
+                    )
+                    injected = True
+        return result
+
+    monkeypatch.setattr(inbox_module.os, "stat", add_entry_after_final_file_stat)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="directory changed during plan construction",
+    ):
+        build_inbox_plan(root)
+
+    assert request_file_stats == 1
+    assert injected is True
+    assert (requests_directory / "late-unexpected-entry.txt").is_file()
+
+
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_error"),
+    [
+        ("root", "inbox root changed during plan construction"),
+        ("payloads", "inbox directory changed during plan construction"),
+    ],
+)
+def test_inbox_plan_rechecks_early_directories_after_later_directory_validation(
+    tmp_path,
+    monkeypatch,
+    target: str,
+    expected_error: str,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["keep"])
+    (root / "rejections").mkdir()
+    root_metadata = os.stat(root, follow_symlinks=False)
+    root_identity = (root_metadata.st_dev, root_metadata.st_ino)
+    original_stat = inbox_module.os.stat
+    rejection_directory_stats = 0
+    injected = False
+
+    def mutate_earlier_directory_during_later_check(path, *args, **kwargs):
+        nonlocal rejection_directory_stats, injected
+        result = original_stat(path, *args, **kwargs)
+        directory_descriptor = kwargs.get("dir_fd")
+        if (
+            path == "rejections"
+            and directory_descriptor is not None
+            and not injected
+        ):
+            parent = os.fstat(directory_descriptor)
+            if (parent.st_dev, parent.st_ino) == root_identity:
+                rejection_directory_stats += 1
+                # The first two calls belong to the initial tree inventory
+                # (root-entry metadata and opened-child binding). The third
+                # call is the first final sweep, after "payloads" was checked.
+                # Mutate the root or that earlier child while "rejections"
+                # is being checked; the second sweep must detect it.
+                if rejection_directory_stats == 3:
+                    location = root if target == "root" else root / "payloads"
+                    (location / "late-unexpected-entry.txt").write_text(
+                        "added during final sibling validation",
+                        encoding="utf-8",
+                    )
+                    injected = True
+        return result
+
+    monkeypatch.setattr(
+        inbox_module.os,
+        "stat",
+        mutate_earlier_directory_during_later_check,
+    )
+
+    with pytest.raises(InboxPlanError, match=expected_error):
+        build_inbox_plan(root)
+
+    assert rejection_directory_stats == 3
+    assert injected is True
+    late_entry = root / "late-unexpected-entry.txt" if target == "root" else (
+        root / "payloads" / "late-unexpected-entry.txt"
+    )
+    assert late_entry.is_file()
 
 
 def test_rejection_file_replacement_after_inventory_is_rejected(
