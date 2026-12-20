@@ -324,16 +324,20 @@ def _load_capture_bundle(
         for item in manifest["artifacts"]:
             if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
                 raise CaptureError("capture bundle manifest entry is malformed")
-            for field in ("request_file", "payload_file"):
-                value = item[field]
-                path = Path(value) if isinstance(value, str) else Path("")
-                if (
-                    not isinstance(value, str)
-                    or not value
-                    or path.is_absolute()
-                    or any(part in {"", ".", ".."} for part in path.parts)
-                ):
-                    raise CaptureError("capture bundle manifest contains an unsafe path")
+            request_file = item["request_file"]
+            payload_file = item["payload_file"]
+            if (
+                type(request_file) is not str
+                or re.fullmatch(
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    request_file,
+                ) is None
+                or type(payload_file) is not str
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
+            ):
+                raise CaptureError(
+                    "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
+                )
             request_raw = _read_regular_file(
                 root / item["request_file"],
                 root,
@@ -353,6 +357,18 @@ def _load_capture_bundle(
                 parent_signatures=parent_signatures,
             )
             request = _parse_json_object(request_raw, "write request")
+            request_id = request.get("request_id")
+            payload_ref = request.get("payload_ref")
+            if (
+                type(request_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
+                or request_file != f"requests/{request_id}.json"
+                or not isinstance(payload_ref, Mapping)
+                or payload_file != payload_ref.get("path")
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths do not match request identity and payload reference"
+                )
             artifacts.append((request, payload))
         preview = preview_computation_artifact_batch(artifacts)
         _verify_pinned_read_directories(
