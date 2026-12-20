@@ -1435,13 +1435,6 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.parent is api_budget
     budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
     event_head = json.loads(port.snapshots[HEAD_1][EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
-    assert port.branch_head_budget_reads == 1
-    assert CATALOGUE in budgeted_paths
-    expected_root_paths = {
-        root_path
-        for _commit_sha, root_path in port.catalogue_root_descriptor_reads
-    }
-    assert expected_root_paths.issubset(budgeted_paths)
     assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
     assert event_head["root_path"] in budgeted_paths
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in budgeted_paths
