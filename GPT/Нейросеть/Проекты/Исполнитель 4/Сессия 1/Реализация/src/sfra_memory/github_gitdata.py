@@ -773,6 +773,194 @@ class GitHubGitDataPort:
 
         return dict(sorted(changes.items()))
 
+    def compare_commit_tree_paths(
+        self,
+        parent_commit_sha: str,
+        child_commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+        max_compared_trees: int = MAX_COMMIT_TREE_DIFF_TREES,
+        max_changed_paths: int = MAX_COMMIT_TREE_DIFF_PATHS,
+    ) -> dict[str, str]:
+        """Return the exact bounded file delta beneath one memory/v1 directory.
+
+        Immutable Git tree SHAs are compared recursively; equal subtrees are
+        skipped without fetching their children. Added or removed directories
+        are expanded only to report their leaf files. The method never uses a
+        recursive Tree API response.
+
+        The intended use is a small append commit whose changed namespace is
+        bounded by the path-copy write set. A broad diff, truncated tree,
+        invalid tree entry or exhausted API/Tree budget fails closed.
+        """
+        for value, label in (
+            (parent_commit_sha, "parent commit SHA"),
+            (child_commit_sha, "child commit SHA"),
+        ):
+            if type(value) is not str or not _SHA_RE.fullmatch(value):
+                raise ValueError(f"{label} must be a full Git SHA")
+        if (
+            type(prefix) is not str
+            or not prefix.startswith(MEMORY_ROOT)
+            or prefix.startswith("/")
+            or "\\" in prefix
+            or "\x00" in prefix
+            or prefix.endswith("//")
+            or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
+        ):
+            raise ValueError("tree-diff prefix is outside the safe memory/v1 namespace")
+        if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
+            raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
+        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if type(max_compared_trees) is not int or not 1 <= max_compared_trees <= MAX_COMMIT_TREE_DIFF_TREES:
+            raise ValueError("tree-diff comparison count is outside its configured bound")
+        if type(max_changed_paths) is not int or not 1 <= max_changed_paths <= MAX_COMMIT_TREE_DIFF_PATHS:
+            raise ValueError("tree-diff changed-path count is outside its configured bound")
+
+        normalized_prefix = prefix.rstrip("/")
+        prefix_parts = normalized_prefix.split("/")
+
+        def subtree_for(commit_sha: str) -> str | None:
+            current_tree_sha = self._commit_tree_sha(
+                commit_sha,
+                request_budget=request_budget,
+            )
+            for part in prefix_parts:
+                entries = self._tree_entries(
+                    current_tree_sha,
+                    tree_get_budget=tree_get_budget,
+                )
+                match = next(
+                    (item for item in entries if item.get("path") == part),
+                    None,
+                )
+                if match is None:
+                    return None
+                if (
+                    match.get("type") != "tree"
+                    or match.get("mode") != "040000"
+                    or type(match.get("sha")) is not str
+                    or not _SHA_RE.fullmatch(match["sha"])
+                ):
+                    raise GitDataError("tree-diff prefix does not resolve to a directory")
+                current_tree_sha = match["sha"]
+            return current_tree_sha
+
+        parent_tree_sha = subtree_for(parent_commit_sha)
+        child_tree_sha = subtree_for(child_commit_sha)
+        if parent_tree_sha is None and child_tree_sha is None:
+            return {}
+
+        changes: dict[str, str] = {}
+        pending: list[tuple[str, str | None, str | None]] = [
+            (normalized_prefix, parent_tree_sha, child_tree_sha)
+        ]
+        compared_trees = 0
+
+        while pending:
+            if len(pending) > MAX_PENDING_TREE_NODES:
+                raise GitDataError("tree-diff traversal exceeded its pending-directory bound")
+            directory_path, old_tree_sha, new_tree_sha = pending.pop()
+            if old_tree_sha == new_tree_sha:
+                continue
+
+            old_entries = (
+                self._tree_entries(old_tree_sha, tree_get_budget=tree_get_budget)
+                if old_tree_sha is not None
+                else []
+            )
+            new_entries = (
+                self._tree_entries(new_tree_sha, tree_get_budget=tree_get_budget)
+                if new_tree_sha is not None
+                else []
+            )
+            compared_trees += 1
+            if compared_trees > max_compared_trees:
+                raise GitDataError("tree-diff traversal exceeded its compared-directory bound")
+
+            old_by_name = {item["path"]: item for item in old_entries}
+            new_by_name = {item["path"]: item for item in new_entries}
+            for name in sorted(set(old_by_name) | set(new_by_name)):
+                old_item = old_by_name.get(name)
+                new_item = new_by_name.get(name)
+                path = f"{directory_path}/{name}"
+
+                if old_item is not None and new_item is not None:
+                    old_type = old_item.get("type")
+                    new_type = new_item.get("type")
+                    if old_type == "tree" and new_type == "tree":
+                        old_sha = old_item.get("sha")
+                        new_sha = new_item.get("sha")
+                        if (
+                            type(old_sha) is not str
+                            or not _SHA_RE.fullmatch(old_sha)
+                            or type(new_sha) is not str
+                            or not _SHA_RE.fullmatch(new_sha)
+                            or old_item.get("mode") != "040000"
+                            or new_item.get("mode") != "040000"
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid directory entry")
+                        if old_sha != new_sha:
+                            pending.append((path, old_sha, new_sha))
+                        continue
+                    if old_type == "blob" and new_type == "blob":
+                        old_sha = old_item.get("sha")
+                        new_sha = new_item.get("sha")
+                        if (
+                            type(old_sha) is not str
+                            or not _SHA_RE.fullmatch(old_sha)
+                            or type(new_sha) is not str
+                            or not _SHA_RE.fullmatch(new_sha)
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid blob entry")
+                        old_mode = old_item.get("mode")
+                        new_mode = new_item.get("mode")
+                        if old_mode not in {"100644", "100755"} or new_mode not in {"100644", "100755"}:
+                            changes[path] = "type_changed"
+                        elif old_sha != new_sha or old_mode != new_mode:
+                            changes[path] = "modified"
+                        continue
+                    changes[path] = "type_changed"
+                else:
+                    item = old_item if old_item is not None else new_item
+                    if item is None:
+                        continue
+                    item_type = item.get("type")
+                    item_sha = item.get("sha")
+                    if item_type == "tree":
+                        if (
+                            type(item_sha) is not str
+                            or not _SHA_RE.fullmatch(item_sha)
+                            or item.get("mode") != "040000"
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid added/removed directory")
+                        pending.append((
+                            path,
+                            item_sha if old_item is not None else None,
+                            item_sha if new_item is not None else None,
+                        ))
+                    elif item_type == "blob":
+                        if (
+                            type(item_sha) is not str
+                            or not _SHA_RE.fullmatch(item_sha)
+                        ):
+                            raise GitDataError("tree-diff encountered an invalid added/removed blob")
+                        mode = item.get("mode")
+                        if mode not in {"100644", "100755"}:
+                            changes[path] = "type_changed"
+                        else:
+                            changes[path] = "removed" if old_item is not None else "added"
+                    else:
+                        changes[path] = "type_changed"
+
+                if len(changes) > max_changed_paths:
+                    raise GitDataError("tree-diff traversal exceeded its changed-path bound")
+
+        return dict(sorted(changes.items()))
+
     def _blob_entry_signature(
         self,
         commit_sha: str,
