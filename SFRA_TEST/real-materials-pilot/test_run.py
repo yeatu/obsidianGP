@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ _RUNNER_NAMESPACE = runpy.run_path(str(_RUNNER))
 extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
+format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
@@ -1370,3 +1372,35 @@ def test_find_candidate_fails_closed_when_expected_heading_is_not_retrieved() ->
             "Хогвартс/Состояние учеников.md",
             expected_heading="7. Что установлено и что ещё требует решения",
         )
+
+
+
+@pytest.mark.parametrize(
+    ("exception_type", "expected_code"),
+    [
+        (PilotFailure, "PILOT_VALIDATION_FAILED"),
+        (sqlite3.IntegrityError, "DATABASE_ERROR"),
+        (OSError, "FILESYSTEM_ERROR"),
+        (AttributeError, "INVALID_RUNTIME_INPUT"),
+        (KeyError, "INVALID_RUNTIME_INPUT"),
+        (TypeError, "INVALID_RUNTIME_INPUT"),
+        (ValueError, "INVALID_RUNTIME_INPUT"),
+        (RuntimeError, "UNEXPECTED_RUNTIME_ERROR"),
+    ],
+)
+def test_failure_report_never_serializes_exception_or_cause_details(
+    exception_type, expected_code
+) -> None:
+    source_marker = "SOURCE_SECRET_MARKER_DO_NOT_LOG"
+    cause_marker = "SOURCE_CAUSE_MARKER_DO_NOT_LOG"
+    error = exception_type(source_marker)
+    error.__cause__ = RuntimeError(cause_marker)
+
+    report = format_failure_report(error)
+
+    assert source_marker not in report
+    assert cause_marker not in report
+    assert json.loads(report) == {
+        "status": "failed",
+        "error_code": expected_code,
+    }
