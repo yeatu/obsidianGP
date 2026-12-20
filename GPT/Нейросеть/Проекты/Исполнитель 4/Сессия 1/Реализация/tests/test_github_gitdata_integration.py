@@ -2,12 +2,19 @@ import base64
 import hashlib
 import io
 import json
+from types import MappingProxyType
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+)
 from sfra_memory.catalogue_index import (
     INDEX_NODE_PATH_PREFIX,
     build_catalogue_indexes,
@@ -256,6 +263,34 @@ def make_port(monkeypatch, fake):
         api_url="https://api.github.com",
         timeout=1.0,
     )
+
+
+def install_synthetic_catalogue_root_attestation(monkeypatch, port):
+    """Stand in for the separately verified signer at the synthetic Store boundary."""
+    def verify(subject, *, request_budget=None):
+        if request_budget is not None:
+            request_budget.consume()
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "attestation_kind": "bootstrap",
+            "memory_commit_sha": subject.memory_commit_sha,
+            "catalogue_current_sha256": subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+            "audit_profile_sha256": content_digest(b"synthetic exact-root audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic historical audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic exact snapshot"),
+            "historical_index_audit_sha256": content_digest(b"synthetic complete historical audit"),
+        })
+        return VerifiedCatalogueRootAttestation(
+            subject=subject,
+            predicate=predicate,
+            bundle_sha256=content_digest(b"synthetic verified attestation bundle"),
+            bootstrap_bundle_sha256=content_digest(b"synthetic bootstrap attestation bundle"),
+        )
+
+    monkeypatch.setattr(port, "verify_catalogue_root_attestation", verify)
 
 
 def make_tree_diff_port(monkeypatch):
@@ -1760,6 +1795,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         message="Synthetic v2 catalogue and empty legacy event-head fixture",
         branch=MEMORY_BRANCH,
     )
+    install_synthetic_catalogue_root_attestation(monkeypatch, port)
 
     # The complete Store -> catalogue indexes -> four event roots -> chunk
     # references -> commit read-back -> audit path must not build a global
@@ -1996,6 +2032,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
         branch=MEMORY_BRANCH,
     )
+    install_synthetic_catalogue_root_attestation(monkeypatch, port)
 
     monkeypatch.setattr(
         port,
