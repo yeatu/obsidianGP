@@ -316,10 +316,26 @@ class TrustedSignerPolicy:
             or not re.fullmatch(r"[1-9][0-9]{0,19}", self.repository_owner_id)
         ):
             raise CatalogueTrustError("trusted signer repository-owner ID must be a positive decimal identifier")
-        if type(self.signer_workflow) is not str or not self.signer_workflow.startswith(
-            self.repository + "/"
+        workflow_path, separator, workflow_ref = (
+            self.signer_workflow.partition("@")
+            if type(self.signer_workflow) is str
+            else ("", "", "")
+        )
+        workflow_parts = workflow_path.split("/")
+        if (
+            not separator
+            or workflow_ref != "refs/heads/main"
+            or not workflow_path.startswith(self.repository + "/.github/workflows/")
+            or any(part in {"", ".", ".."} for part in workflow_parts)
+            or "@" in workflow_path
+            or chr(92) in workflow_path
+            or any(character.isspace() for character in workflow_path)
+            or any(ord(character) < 33 or ord(character) == 127 for character in workflow_path)
+            or not workflow_path.endswith((".yml", ".yaml"))
         ):
-            raise CatalogueTrustError("trusted signer workflow must be pinned to the repository")
+            raise CatalogueTrustError(
+                "trusted signer workflow must pin an exact repository workflow path and refs/heads/main"
+            )
         if type(self.signer_digest) is not str or not _GIT_SHA_RE.fullmatch(
             self.signer_digest
         ):
@@ -579,6 +595,13 @@ class GhAttestationVerifier:
                 raise CatalogueTrustError(
                     "GitHub attestation verifier returned an unexpected or oversized result list"
                 )
+            if (
+                bundle is None
+                and len(results) >= MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+            ):
+                raise CatalogueTrustError(
+                    "GitHub attestation lookup reached its bounded result ceiling; exact uniqueness cannot be established"
+                )
 
             matches: list[VerifiedArtifactAttestation] = []
             for item in results:
@@ -608,6 +631,10 @@ class GhAttestationVerifier:
                     continue
                 repository_id = certificate.get("sourceRepositoryIdentifier")
                 repository_owner_id = certificate.get("sourceRepositoryOwnerIdentifier")
+                signer_san = certificate.get("subjectAlternativeName")
+                expected_signer_san = f"https://github.com/{policy.signer_workflow}"
+                if type(signer_san) is not str or signer_san != expected_signer_san:
+                    continue
                 if (
                     type(repository_id) is not str
                     or repository_id != policy.repository_id
@@ -1346,7 +1373,6 @@ def _validate_catalogue_transition_budgets(
             for marker in ("network_backed", "is_network_backed")
         )
         or callable(budgeted_reader)
-        or callable(getattr(port, "branch_head_with_budget", None))
     )
     if tree_get_budget is None and request_budget is None:
         if network_backed:
@@ -4291,8 +4317,11 @@ def _verify_successor_event_ledger_transition(
         or child_event.get("event_type") not in event_types_by_record_kind.get(record_kind, set())
         or type(child_current.get("event_head")) is not dict
         or child_current["event_head"].get("event_id") != child_event["event_id"]
+        or child_current.get("updated_at") != child_event.get("created_at")
     ):
-        raise CatalogueTrustError("successor tail event does not match its exact EventLedger and Catalogue heads")
+        raise CatalogueTrustError(
+            "successor tail event does not match its EventLedger event timestamp or exact Catalogue heads"
+        )
 
     event_index_delta = _verify_event_ledger_index_append_delta(
         port,
@@ -4454,6 +4483,7 @@ def build_successor_predicate(
     historical_index_result: Any,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
+    verified_parent_attestation: VerifiedCatalogueRootAttestation | None = None,
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
     max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
@@ -4461,33 +4491,44 @@ def build_successor_predicate(
     """Build a successor predicate from independently verified parent bytes.
 
     Both Catalogue subjects are reconstructed from their exact canonical bytes.
-    The parent attestation is verified here; a caller-created
-    `VerifiedCatalogueRootAttestation` object is never accepted as a capability.
-    The path-copy proof is also recomputed from the supplied exact graph inputs.
+    A preverified parent result is accepted only when it carries the module seal
+    and rebinds to these exact subject bytes; caller-created lookalikes fail.
+    The path-copy proof is recomputed from the supplied exact graph inputs.
     """
     _validate_catalogue_transition_budgets(
         port,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
-    if parent_bundle is None:
-        _charge_online_attestation_lookup(request_budget)
     parent_subject = _validated_catalogue_subject(parent_subject)
     subject = _validated_catalogue_subject(subject)
-    # A parent audit is not evidence about the child commit. Require the complete
-    # exact-child Auditor result before constructing any successor predicate.
+    if verified_parent_attestation is None:
+        if parent_bundle is None:
+            _charge_online_attestation_lookup(request_budget)
+        parent_attestation = verify_catalogue_root_attestation(
+            parent_bundle,
+            parent_subject,
+            policy=policy,
+            verifier=verifier,
+        )
+    else:
+        if parent_bundle is not None or not validate_verified_catalogue_root_attestation(
+            verified_parent_attestation,
+            parent_subject,
+        ):
+            raise CatalogueTrustError(
+                "preverified parent attestation is not a sealed exact-subject result"
+            )
+        parent_attestation = verified_parent_attestation
+    # Reject an untrusted parent before constructing child audit evidence. The
+    # builder may perform a full nine-phase scan, so parent trust must already
+    # be established before that potentially expensive work is accepted.
     child_audit_predicate = build_bootstrap_predicate(
         subject,
         expected_repository=policy.repository,
         audit_profile=audit_profile,
         audit_report=audit_report,
         historical_index_result=historical_index_result,
-    )
-    parent_attestation = verify_catalogue_root_attestation(
-        parent_bundle,
-        parent_subject,
-        policy=policy,
-        verifier=verifier,
     )
     # Reconstruct the exact catalogue descriptors and root blobs from their
     # immutable commits. The subject bytes alone do not prove that the caller
