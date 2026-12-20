@@ -27,7 +27,7 @@ import os
 import re
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
@@ -73,6 +73,8 @@ MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_VERIFICATION_RESULTS = 30
 MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS = 8
+_MAPPING_PROXY_TYPE = type(MappingProxyType({}))
+_VERIFIED_ROOT_ATTESTATION_SEAL = object()
 ATTESTATION_VERIFY_TIMEOUT_SECONDS = 120
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 MAX_CHANGED_NODE_PATHS = 1024
@@ -605,12 +607,79 @@ class GhAttestationVerifier:
             return matches[0]
 
 
+def _thaw_verified_json_value(value: Any) -> Any:
+    """Detach a recursively frozen JSON value without invoking user hooks."""
+    if type(value) is _MAPPING_PROXY_TYPE:
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate snapshot contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) is dict:
+        result = {}
+        for key, item in dict.items(value):
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate snapshot contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) is tuple:
+        return [_thaw_verified_json_value(item) for item in value]
+    if type(value) is list:
+        return [_thaw_verified_json_value(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
+def _freeze_verified_json_value(value: Any) -> Any:
+    """Freeze a detached JSON tree before exposing it as verified."""
+    if type(value) is dict:
+        return MappingProxyType({
+            key: _freeze_verified_json_value(item)
+            for key, item in dict.items(value)
+        })
+    if type(value) is list:
+        return tuple(_freeze_verified_json_value(item) for item in value)
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCatalogueRootAttestation:
     subject: ExactCatalogueSubject
     predicate: Mapping[str, Any]
     bundle_sha256: str
     bootstrap_bundle_sha256: str
+    _verification_seal: object | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        # MappingProxyType only freezes the outer map. Detach and deep-freeze
+        # every signed predicate value before Store can retain the result.
+        try:
+            detached = _thaw_verified_json_value(self.predicate)
+            if type(detached) is not dict:
+                raise CatalogueTrustError("verified predicate must be an object")
+            encoded = canonical_json_bytes(detached)
+            normalized = _strict_json_value(
+                encoded.decode("utf-8", errors="strict"),
+                "verified Catalogue predicate snapshot",
+            )
+            if type(normalized) is not dict:
+                raise CatalogueTrustError("verified predicate snapshot must be an object")
+            frozen = _freeze_verified_json_value(normalized)
+        except CatalogueTrustError:
+            raise
+        except Exception:
+            raise CatalogueTrustError(
+                "verified Catalogue predicate could not be detached and frozen"
+            ) from None
+        object.__setattr__(self, "predicate", frozen)
 
 
 def _historical_audit_payload(result: Any) -> dict[str, Any]:
@@ -994,6 +1063,128 @@ def _validate_predicate(
     return kind
 
 
+def validate_verified_catalogue_root_attestation(
+    value: object,
+    expected_subject: ExactCatalogueSubject,
+) -> bool:
+    """Rebind a cryptographically verified result to the exact Store subject.
+
+    The private seal proves this module's signer verifier produced the value.
+    The immutable predicate then binds the commit/current descriptor/four
+    family roots and includes the exact EventLedger/Lineage sidecar digests.
+    Store separately reads those sidecar bytes at the same commit and compares
+    them before opening any lazy node graph.
+    """
+    if (
+        type(value) is not VerifiedCatalogueRootAttestation
+        or value._verification_seal is not _VERIFIED_ROOT_ATTESTATION_SEAL
+        or type(value.predicate) is not _MAPPING_PROXY_TYPE
+    ):
+        return False
+    try:
+        expected = _validated_catalogue_subject(expected_subject)
+        observed = _validated_catalogue_subject(value.subject)
+        predicate = _thaw_verified_json_value(value.predicate)
+    except CatalogueTrustError:
+        return False
+    if type(predicate) is not dict:
+        return False
+    if (
+        observed.memory_commit_sha != expected.memory_commit_sha
+        or observed.catalogue_current_sha256 != expected.catalogue_current_sha256
+        or observed.current_bytes != expected.current_bytes
+        or dict(observed.family_root_sha256) != dict(expected.family_root_sha256)
+        or type(value.bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(value.bundle_sha256) is None
+        or type(value.bootstrap_bundle_sha256) is not str
+        or _SHA256_REF_RE.fullmatch(value.bootstrap_bundle_sha256) is None
+    ):
+        return False
+
+    kind = predicate.get("attestation_kind")
+    expected_keys = _BOOTSTRAP_KEYS if kind == "bootstrap" else (
+        _SUCCESSOR_KEYS if kind == "path_copy" else frozenset()
+    )
+    if not expected_keys or set(predicate) != expected_keys:
+        return False
+    if (
+        type(predicate.get("format")) is not str
+        or predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or type(predicate.get("auditor_protocol_version")) is not str
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(predicate.get("repository")) is not str
+        or predicate.get("memory_commit_sha") != expected.memory_commit_sha
+        or predicate.get("catalogue_current_sha256") != expected.catalogue_current_sha256
+        or predicate.get("catalogue_family_root_sha256") != dict(expected.family_root_sha256)
+    ):
+        return False
+
+    for field_name in (
+        "audit_profile_sha256",
+        "audit_report_sha256",
+        "audit_snapshot_sha256",
+        "event_head_sha256",
+        "event_root_sha256",
+        "historical_index_audit_sha256",
+    ):
+        digest = predicate.get(field_name)
+        if type(digest) is not str or _SHA256_REF_RE.fullmatch(digest) is None:
+            return False
+
+    lineage_head = predicate.get("facet_assignment_lineage_head_sha256")
+    if lineage_head is not None and (
+        type(lineage_head) is not str
+        or _SHA256_REF_RE.fullmatch(lineage_head) is None
+    ):
+        return False
+    lineage_roots = predicate.get("facet_assignment_lineage_root_sha256")
+    expected_lineage_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    if type(lineage_roots) is not dict or set(lineage_roots) != expected_lineage_roots:
+        return False
+    for digest in lineage_roots.values():
+        if digest is not None and (
+            type(digest) is not str or _SHA256_REF_RE.fullmatch(digest) is None
+        ):
+            return False
+    if (lineage_head is None) != all(digest is None for digest in lineage_roots.values()):
+        return False
+
+    if kind == "bootstrap":
+        if value.bootstrap_bundle_sha256 != value.bundle_sha256:
+            return False
+    else:
+        for field_name in (
+            "parent_attestation_bundle_sha256",
+            "bootstrap_attestation_bundle_sha256",
+            "path_copy_proof_sha256",
+            "path_copy_inserted_digest",
+            "event_ledger_transition_sha256",
+        ):
+            digest = predicate.get(field_name)
+            if type(digest) is not str or _SHA256_REF_RE.fullmatch(digest) is None:
+                return False
+        parent_commit = predicate.get("parent_memory_commit_sha")
+        family = predicate.get("path_copy_family")
+        if (
+            type(parent_commit) is not str
+            or _GIT_SHA_RE.fullmatch(parent_commit) is None
+            or parent_commit == expected.memory_commit_sha
+            or type(family) is not str
+            or family not in CATALOGUE_FAMILIES
+            or predicate.get("bootstrap_attestation_bundle_sha256")
+            != value.bootstrap_bundle_sha256
+        ):
+            return False
+    return True
+
+
 def verify_catalogue_root_attestation(
     bundle: bytes | None,
     subject: ExactCatalogueSubject,
@@ -1050,6 +1241,7 @@ def verify_catalogue_root_attestation(
         predicate=MappingProxyType(dict(verified.predicate)),
         bundle_sha256=verified.bundle_sha256,
         bootstrap_bundle_sha256=bootstrap_digest,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
 
 
@@ -1510,7 +1702,7 @@ def _load_exact_event_ledger_head(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
-) -> tuple[dict[str, Any], bytes]:
+) -> tuple[dict[str, Any], bytes, bytes]:
     raw = _read_exact_commit_file(
         port,
         commit_sha,
@@ -1589,7 +1781,7 @@ def _load_exact_event_ledger_head(
         or root["event_count"] != count
     ):
         raise CatalogueTrustError("exact EventLedger root descriptor does not match its HEAD")
-    return head, raw
+    return head, raw, root_raw
 
 
 def _load_exact_lineage_head(
@@ -1604,6 +1796,7 @@ def _load_exact_lineage_head(
     bytes | None,
     str | None,
     dict[str, str | None],
+    bytes | None,
 ]:
     raw = _read_exact_commit_file(
         port,
@@ -1618,7 +1811,7 @@ def _load_exact_lineage_head(
             "assignment_id": None,
             "reviewed_successor": None,
             "cardinality_group": None,
-        }
+        }, None
     try:
         head = validate_facet_assignment_lineage_head(
             raw,
@@ -1745,7 +1938,112 @@ def _load_exact_lineage_head(
         "reviewed_successor": root["reviewed_successor_root"]["sha256"],
         "cardinality_group": root["cardinality_group_root"]["sha256"],
     }
-    return head, raw, head["lineage_root_sha256"], root_digests
+    return head, raw, head["lineage_root_sha256"], root_digests, root_raw
+
+
+def read_exact_catalogue_sidecar_snapshot(
+    port: Any,
+    commit_sha: str,
+    attestation_predicate: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
+) -> tuple[bytes, bytes, bytes | None, bytes | None]:
+    """Read and bind EventLedger/Lineage sidecar roots before any lazy node read.
+
+    The return tuple contains exact immutable HEAD/root bytes in this order:
+    EventLedger HEAD, EventLedger root, Lineage HEAD (optional), Lineage root
+    (optional). Store reuses these bytes rather than resolving the same paths
+    again after it has started opening index nodes.
+    """
+    if not isinstance(attestation_predicate, Mapping):
+        raise CatalogueTrustError("verified Catalogue predicate is not a mapping")
+    expected_event_head = attestation_predicate.get("event_head_sha256")
+    expected_event_root = attestation_predicate.get("event_root_sha256")
+    expected_lineage_head = attestation_predicate.get(
+        "facet_assignment_lineage_head_sha256"
+    )
+    expected_lineage_roots = attestation_predicate.get(
+        "facet_assignment_lineage_root_sha256"
+    )
+    if (
+        type(expected_event_head) is not str
+        or _SHA256_REF_RE.fullmatch(expected_event_head) is None
+        or type(expected_event_root) is not str
+        or _SHA256_REF_RE.fullmatch(expected_event_root) is None
+        or (
+            expected_lineage_head is not None
+            and (
+                type(expected_lineage_head) is not str
+                or _SHA256_REF_RE.fullmatch(expected_lineage_head) is None
+            )
+        )
+        or not isinstance(expected_lineage_roots, Mapping)
+    ):
+        raise CatalogueTrustError("verified Catalogue predicate has malformed sidecar bindings")
+
+    event_head, event_head_raw, event_root_raw = _load_exact_event_ledger_head(
+        port,
+        commit_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        content_digest(event_head_raw) != expected_event_head
+        or event_head["root_sha256"] != expected_event_root
+        or content_digest(event_root_raw) != expected_event_root
+    ):
+        raise CatalogueTrustError(
+            "exact EventLedger HEAD/root bytes do not match the Catalogue attestation"
+        )
+
+    (
+        lineage_head,
+        lineage_head_raw,
+        lineage_root_sha256,
+        lineage_root_digests,
+        lineage_root_raw,
+    ) = _load_exact_lineage_head(
+        port,
+        commit_sha,
+        event_head,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    observed_lineage_head = (
+        None if lineage_head_raw is None else content_digest(lineage_head_raw)
+    )
+    if observed_lineage_head != expected_lineage_head:
+        raise CatalogueTrustError(
+            "exact Lineage HEAD bytes do not match the Catalogue attestation"
+        )
+    expected_roots = {
+        "assignment_event_sequence",
+        "assignment_id",
+        "reviewed_successor",
+        "cardinality_group",
+    }
+    try:
+        frozen_expected_roots = {
+            key: expected_lineage_roots[key]
+            for key in expected_roots
+        }
+        if set(expected_lineage_roots) != expected_roots:
+            raise ValueError("unexpected lineage root keys")
+    except Exception:
+        raise CatalogueTrustError(
+            "verified Catalogue predicate lineage root map is malformed"
+        ) from None
+    if frozen_expected_roots != lineage_root_digests:
+        raise CatalogueTrustError(
+            "exact Lineage root digests do not match the Catalogue attestation"
+        )
+    if (
+        (lineage_head_raw is None) != (lineage_root_raw is None)
+        or (lineage_head_raw is None) != (lineage_root_sha256 is None)
+    ):
+        raise CatalogueTrustError("exact Lineage HEAD/root snapshot is incomplete")
+    return event_head_raw, event_root_raw, lineage_head_raw, lineage_root_raw
 
 
 def _verify_successor_event_ledger_transition(
@@ -1759,13 +2057,13 @@ def _verify_successor_event_ledger_transition(
     request_budget: Any | None,
 ) -> dict[str, Any]:
     """Bind the child Store commit and both Auditor snapshots to exact index roots."""
-    parent_head, parent_head_raw = _load_exact_event_ledger_head(
+    parent_head, parent_head_raw, parent_event_root_raw = _load_exact_event_ledger_head(
         port,
         parent_commit_sha,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
-    child_head, child_head_raw = _load_exact_event_ledger_head(
+    child_head, child_head_raw, child_event_root_raw = _load_exact_event_ledger_head(
         port,
         child_commit_sha,
         tree_get_budget=tree_get_budget,
@@ -1866,6 +2164,7 @@ def _verify_successor_event_ledger_transition(
         parent_lineage_raw,
         parent_lineage_root_sha,
         parent_lineage_root_digests,
+        parent_lineage_root_raw,
     ) = _load_exact_lineage_head(
         port,
         parent_commit_sha,
@@ -1878,6 +2177,7 @@ def _verify_successor_event_ledger_transition(
         child_lineage_raw,
         child_lineage_root_sha,
         child_lineage_root_digests,
+        child_lineage_root_raw,
     ) = _load_exact_lineage_head(
         port,
         child_commit_sha,
@@ -2311,7 +2611,7 @@ def verify_successor_attestation(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
-    if dict(verified.predicate) != expected:
+    if _thaw_verified_json_value(verified.predicate) != expected:
         raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
     return VerifiedCatalogueRootAttestation(
         subject=verified.subject,
@@ -2322,4 +2622,5 @@ def verify_successor_attestation(
             if verified.predicate["attestation_kind"] == "path_copy"
             else verified.bundle_sha256
         ),
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
     )
