@@ -69,6 +69,22 @@ def test_comment_body_accepts_exact_60_kib_utf8_limit_and_rejects_overflow(monke
     assert len(calls) == 1
 
 
+def test_issue_number_rejects_unbounded_integer_before_rest_request():
+    instance = client()
+    calls = []
+    instance._request = lambda *args, **kwargs: calls.append(args)
+    huge_issue_number = 1 << (63 * 10_000)
+
+    with pytest.raises(ValueError, match="signed 64-bit range"):
+        instance.get_issue(huge_issue_number)
+    with pytest.raises(ValueError, match="signed 64-bit range"):
+        instance.list_comments(huge_issue_number)
+    with pytest.raises(ValueError, match="signed 64-bit range"):
+        instance.create_comment(huge_issue_number, "bounded comment")
+
+    assert calls == []
+
+
 @pytest.mark.parametrize("issue_number", [True, 0, -1, "9/labels"])
 def test_issue_number_is_rejected_before_rest_request(issue_number):
     instance = client()
