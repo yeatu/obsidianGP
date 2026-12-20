@@ -2621,6 +2621,67 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
     assert writer.root_sha256 is None
 
 
+
+@pytest.mark.parametrize(
+    "orphan_namespace",
+    [
+        "index_node",
+        "root_descriptor",
+        "event_record",
+        "event_payload_object",
+        "legacy_event",
+        "interaction_chunk",
+        "artifact_chunk",
+        "location_descriptor",
+    ],
+)
+def test_v3_writer_rejects_orphan_files_behind_an_empty_v2_ledger(
+    orphan_namespace: str,
+) -> None:
+    port = _candidate_port()
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+    orphan_bytes = canonical_json_bytes({"orphan_namespace": orphan_namespace})
+    orphan_sha = content_digest(orphan_bytes)
+    paths = {
+        "index_node": event_ledger_node_path(orphan_sha),
+        "root_descriptor": event_ledger_root_path(orphan_sha),
+        "event_record": event_record_path(orphan_sha),
+        "event_payload_object": event_payload_object_path(orphan_sha),
+        "legacy_event": "memory/v1/events/orphan.json",
+        "interaction_chunk": payload_chunk_path(
+            "interactions",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "artifact_chunk": payload_chunk_path(
+            "artifacts",
+            orphan_sha,
+            SHA256_PREFIX_2_V1,
+        ),
+        "location_descriptor": payload_chunk_location_object_path(orphan_sha),
+    }
+    port.snapshots[HEAD_1][paths[orphan_namespace]] = orphan_bytes
+    tree_budget, api_budget = _shared_get_budgets()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace",
+    ):
+        _load_v3_writer(
+            store,
+            HEAD_1,
+            catalogue,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
+
+
 def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
     port = _candidate_port()
     store = MemoryStore(port)
@@ -2667,3 +2728,98 @@ def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
             tree_get_budget=tree_budget,
             request_budget=api_budget,
         )
+
+
+def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_get_budget() -> None:
+    port = _candidate_port()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-shared-budget", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+    assert len(port.budgeted_branch_head_reads) == 1
+    assert len(port.budgeted_reads) == len(port.read_paths)
+    assert len(port.budgeted_tree_entry_scans) == 8
+    assert len(port.budgeted_tree_gets) > len(port.budgeted_tree_entry_scans)
+
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    scan_budgets = {id(item[2]): item[2] for item in port.budgeted_tree_entry_scans}
+    api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_entry_scans})
+    api_budgets.update({id(item[3]): item[3] for item in port.budgeted_tree_gets})
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.parent is api_budget
+    assert port.budgeted_branch_head_reads[0][1] is api_budget
+    assert all(
+        tree is tree_budget and api is api_budget
+        for _commit, _path, tree, api in port.budgeted_reads
+    )
+    assert all(
+        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
+    )
+    assert all(
+        (tree is tree_budget or tree.parent is tree_budget) and api is api_budget
+        for _commit, _directory, tree, api in port.budgeted_tree_gets
+    )
+    assert tree_budget.used == len(port.budgeted_tree_gets)
+    assert api_budget.used == 2 + len(port.budgeted_reads) + len(port.budgeted_tree_gets)
+    assert api_budget.used <= api_budget.limit
+    assert tree_budget.used <= tree_budget.limit
+
+    child_budgets = [budget for budget in scan_budgets.values() if budget is not tree_budget]
+    assert len(child_budgets) == 3
+    assert all(budget.parent is tree_budget and budget.used <= budget.limit for budget in child_budgets)
+
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
+    assert "memory/v1/catalogue/current.json" in budgeted_paths
+    assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
+    assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
+    assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
+
+
+def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branch_or_file_reads() -> None:
+    port = _candidate_port()
+    port.network_backed = True
+    port.read_file_streaming_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-budgeted-reader", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+def test_v3_store_rejects_budgeted_reader_without_budgeted_branch_head_before_io() -> None:
+    port = _candidate_port()
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate v3 writes require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-no-budgeted-branch-head", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
