@@ -568,7 +568,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 root_sha=content_digest(root_bytes),
             )
-    
+
         except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
                 f"persisted event-ledger root initialization failed: {exc}"
