@@ -66,6 +66,10 @@ from .payload_chunks import SHA256_PREFIX_2_V1
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
+# A single empty-ledger namespace walk must fail closed after 128 Tree GETs.
+# Each walk uses a child of the append-wide Tree budget, so this cap cannot be
+# bypassed by placing the eight namespace walks under separate counters.
+MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS = 128
 _FAMILY_NAMES = {
     "knowledge_records",
     "interaction_records",
@@ -283,10 +287,14 @@ def _verify_empty_v2_ledger_namespace_inventory(
         observed_paths: list[str] = []
         try:
             if tree_get_budget is not None:
+                namespace_tree_budget = tree_get_budget.child(
+                    MAX_EMPTY_V2_NAMESPACE_INVENTORY_TREE_GETS,
+                    purpose=f"empty V2 EventLedger namespace inventory: {prefix}",
+                )
                 entries = iter_entries(
                     head,
                     prefix,
-                    tree_get_budget=tree_get_budget,
+                    tree_get_budget=namespace_tree_budget,
                     request_budget=request_budget,
                 )
             else:
