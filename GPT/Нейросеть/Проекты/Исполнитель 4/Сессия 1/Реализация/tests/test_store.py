@@ -3759,6 +3759,13 @@ def _seed_empty_lineage_sidecar(port):
     )
 
 
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("event_head", "candidate EventLedger HEAD does not match"),
+        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
+    ],
+)
 def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
     mutation,
     expected_error,
@@ -3904,6 +3911,10 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
     assert port.trusted_commit_publications == 0
 
 
+@pytest.mark.parametrize(
+    "attestation_mode",
+    ["missing", "wrong_commit", "raw_result", "bootstrap_digest_mismatch", "unsealed_result"],
+)
 def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
     attestation_mode: str,
 ) -> None:
