@@ -890,6 +890,6 @@ def test_lineage_public_read_rejects_replaced_tree_object() -> None:
 
     with pytest.raises(
         FacetAssignmentLineageError,
-        match="exact built-in B\+ tree instances",
+        match=r"exact built-in B\+ tree instances",
     ):
         index.root_descriptor()
