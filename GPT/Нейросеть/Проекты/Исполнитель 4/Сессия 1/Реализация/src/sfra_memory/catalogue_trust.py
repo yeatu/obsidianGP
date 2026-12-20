@@ -51,6 +51,7 @@ CATALOGUE_ROOT_PATH_PREFIX = "memory/v1/catalogue/index-roots/"
 PREDICATE_TYPE = "https://yeatu.github.io/sfra/attestations/catalogue-root/v1"
 PREDICATE_FORMAT = "sfra.catalogue-root-trust.v1"
 AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v3"
+_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 MAX_VERIFICATION_OUTPUT_BYTES = 1 * 1024 * 1024
 MAX_VERIFICATION_RESULTS = 30
@@ -540,6 +541,7 @@ def _historical_audit_payload(result: Any) -> dict[str, Any]:
 def build_bootstrap_predicate(
     subject: ExactCatalogueSubject,
     *,
+    expected_repository: str,
     audit_profile: Any,
     audit_report: Mapping[str, Any],
     historical_index_result: Any,
@@ -557,6 +559,8 @@ def build_bootstrap_predicate(
     )
 
     subject = _validated_catalogue_subject(subject)
+    if type(expected_repository) is not str or _REPOSITORY_RE.fullmatch(expected_repository) is None:
+        raise CatalogueTrustError("bootstrap expected repository must be an owner/name pair")
     if type(audit_profile) is not AuditProfile:
         raise CatalogueTrustError(
             "bootstrap audit profile must be the exact AuditProfile type"
@@ -586,7 +590,8 @@ def build_bootstrap_predicate(
 
     snapshot = audit_report.get("snapshot")
     if type(snapshot) is not dict or (
-        snapshot.get("memory_commit_sha") != subject.memory_commit_sha
+        snapshot.get("repository") != expected_repository
+        or snapshot.get("memory_commit_sha") != subject.memory_commit_sha
         or snapshot.get("catalogue_descriptor_sha256") != subject.catalogue_current_sha256
         or snapshot.get("catalogue_family_root_sha256") != dict(subject.family_root_sha256)
     ):
@@ -612,6 +617,7 @@ def build_bootstrap_predicate(
         "schema_version": 1,
         "attestation_kind": "bootstrap",
         "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+        "repository": expected_repository,
         "memory_commit_sha": subject.memory_commit_sha,
         "catalogue_current_sha256": subject.catalogue_current_sha256,
         "catalogue_family_root_sha256": dict(subject.family_root_sha256),
@@ -641,6 +647,7 @@ _BOOTSTRAP_KEYS = frozenset({
     "schema_version",
     "attestation_kind",
     "auditor_protocol_version",
+    "repository",
     "memory_commit_sha",
     "catalogue_current_sha256",
     "catalogue_family_root_sha256",
@@ -680,6 +687,8 @@ def _validate_predicate(
         or type(predicate.get("schema_version")) is not int
         or predicate.get("schema_version") != 1
         or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(predicate.get("repository")) is not str
+        or predicate.get("repository") != policy.repository
         or predicate.get("memory_commit_sha") != subject.memory_commit_sha
         or predicate.get("catalogue_current_sha256") != subject.catalogue_current_sha256
         or predicate.get("catalogue_family_root_sha256") != dict(subject.family_root_sha256)
@@ -1235,6 +1244,7 @@ def build_successor_predicate(
     # exact-child Auditor result before constructing any successor predicate.
     child_audit_predicate = build_bootstrap_predicate(
         subject,
+        expected_repository=policy.repository,
         audit_profile=audit_profile,
         audit_report=audit_report,
         historical_index_result=historical_index_result,
@@ -1440,6 +1450,7 @@ def build_successor_predicate(
         "schema_version": 1,
         "attestation_kind": "path_copy",
         "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+        "repository": child_audit_predicate["repository"],
         "memory_commit_sha": subject.memory_commit_sha,
         "catalogue_current_sha256": subject.catalogue_current_sha256,
         "catalogue_family_root_sha256": dict(subject.family_root_sha256),
