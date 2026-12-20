@@ -40,6 +40,7 @@ from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
+    GitTreeRequestBudget,
 )
 from sfra_memory.catalogue_index import (
     CatalogueIndexPair,
@@ -1392,6 +1393,90 @@ def test_public_root_verifier_rederives_catalogue_subject_from_exact_bytes():
         )
 
 
+
+
+def test_catalogue_path_copy_rejects_overridable_budget_subclasses_before_reads():
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    class UnlimitedTreeBudget(GitTreeRequestBudget):
+        def consume(self) -> None:
+            return None
+
+    port = FakeGitDataPort()
+    parent_sha = "1" * 40
+    child_sha = "2" * 40
+    digest = digest_number(3)
+
+    api_subclass = UnlimitedApiBudget(limit=64, purpose="hostile API budget")
+    exact_tree_child = GitTreeRequestBudget(
+        limit=128,
+        purpose="exact child with hostile API parent",
+        parent=api_subclass,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="API budget must be an exact GitHubGetRequestBudget",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest,
+            tree_get_budget=exact_tree_child,
+            request_budget=api_subclass,
+        )
+
+    exact_api = GitHubGetRequestBudget(limit=64, purpose="exact API budget")
+    tree_subclass = UnlimitedTreeBudget(
+        limit=128,
+        purpose="hostile Tree budget",
+        parent=exact_api,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="Tree budget must be an exact child",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest,
+            tree_get_budget=tree_subclass,
+            request_budget=exact_api,
+        )
+
+    assert port.read_order == []
+
+
+def test_catalogue_path_copy_requires_shared_budgets_for_network_backed_ports():
+    class NetworkBackedFixturePort(FakeGitDataPort):
+        network_backed = True
+
+    port = NetworkBackedFixturePort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="3" * 40,
+            child_commit_sha="4" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(5),
+        )
+    assert port.read_order == []
+
+
 def test_path_copy_proof_handles_a_root_split_and_both_catalogue_indexes():
     port = FakeGitDataPort()
     parent_sha = "1" * 40
@@ -1604,6 +1689,27 @@ def test_path_copy_proof_rejects_node_modifications_and_deletions():
                 child_root_bytes=child_root,
                 inserted_digest=digest_number(999),
             )
+
+
+
+
+def test_online_parent_attestation_reserves_the_full_lookup_budget_before_verification():
+    from sfra_memory.catalogue_trust import _charge_online_attestation_lookup
+
+    sufficient = GitHubGetRequestBudget(
+        limit=MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+        purpose="online parent attestation fixture",
+    )
+    _charge_online_attestation_lookup(sufficient)
+    assert sufficient.used == MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+
+    insufficient = GitHubGetRequestBudget(
+        limit=MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS - 1,
+        purpose="insufficient online parent attestation fixture",
+    )
+    with pytest.raises(CatalogueTrustError, match="exceeds the remaining API GET budget"):
+        _charge_online_attestation_lookup(insufficient)
+    assert insufficient.used == 0
 
 
 def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
