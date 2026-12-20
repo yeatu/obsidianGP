@@ -12,7 +12,17 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .adapter import ImportValidationError, validate_manifest, validate_node
-from .normalize import Morphology, alias_key, build_fts_query, build_morph_fts_query, extract_numbers, tokenize, _non_numeric_query_tokens
+from .normalize import (
+    Morphology,
+    alias_key,
+    build_fts_query,
+    build_morph_fts_query,
+    extract_numbers,
+    tokenize,
+    validate_search_limit,
+    validate_search_request,
+    _non_numeric_query_tokens,
+)
 
 SCHEMA_VERSION = 2
 
@@ -906,6 +916,8 @@ class SFRAIndex:
         return ids, matches
 
     def search_entity(self, name: str, limit: int = 20) -> dict[str, Any]:
+        name = validate_search_request("", [name])[0]
+        limit = validate_search_limit(limit)
         conn = self._connect()
         try:
             entity_ids, resolutions = self._resolve_entity_names([name], conn)
@@ -958,12 +970,10 @@ class SFRAIndex:
             conn.close()
 
     def search(self, query: str, entities: Iterable[str] | None = None, limit: int = 20) -> dict[str, Any]:
-        entities = list(entities or [])
-        if not isinstance(query, str):
-            raise TypeError("query must be a string")
+        entities = validate_search_request(query, entities)
         if not query.strip() and not entities:
             raise ValueError("query or entities must be provided")
-        limit = max(1, min(int(limit), 500))
+        limit = validate_search_limit(limit)
         conn = self._connect()
         try:
             candidates: dict[int, dict[str, Any]] = {}
