@@ -3359,7 +3359,13 @@ class MemoryStore:
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+                catalogue_v3_parent_root_pointers = None
+                catalogue_v3_audit_anchor = None
+                catalogue_v3_needs_full_audit = False
                 if index_pair.ordered._height_metadata_enabled:
+                    catalogue_v3_parent_root_pointers = _catalogue_root_pointer_snapshot(
+                        catalogue
+                    )
                     verify_commit = getattr(
                         self.port,
                         "verify_trusted_memory_commit",
@@ -3370,10 +3376,47 @@ class MemoryStore:
                             "V3 catalogue append requires verified memory-writer commit provenance"
                         )
                     try:
-                        trusted_parent = verify_commit(
-                            head,
-                            request_budget=index_api_get_budget,
+                        attestation_reader = getattr(
+                            self.port,
+                            "read_file_streaming_with_budget",
+                            None,
                         )
+                        if (
+                            callable(attestation_reader)
+                            and index_api_get_budget is not None
+                            and index_tree_get_budget is not None
+                        ):
+                            attestation_raw = attestation_reader(
+                                head,
+                                CATALOGUE_V3_AUDIT_ATTESTATION_PATH,
+                                tree_get_budget=index_tree_get_budget,
+                                request_budget=index_api_get_budget,
+                            )
+                        else:
+                            attestation_raw = read_exact(
+                                head,
+                                CATALOGUE_V3_AUDIT_ATTESTATION_PATH,
+                            )
+                        attestation = (
+                            _validate_catalogue_v3_writer_attestation(
+                                attestation_raw,
+                                catalogue_raw=catalogue_raw,
+                                catalogue=catalogue,
+                            )
+                            if isinstance(attestation_raw, bytes)
+                            else None
+                        )
+                        if attestation is not None:
+                            trusted_parent = verify_commit(
+                                head,
+                                expected_parent_sha=attestation["parent_commit_sha"],
+                                request_budget=index_api_get_budget,
+                            )
+                        else:
+                            trusted_parent = verify_commit(
+                                head,
+                                request_budget=index_api_get_budget,
+                            )
                     except Exception:
                         raise MemoryStoreError(
                             "V3 catalogue append could not verify the exact parent commit provenance"
@@ -3382,6 +3425,15 @@ class MemoryStore:
                         raise MemoryStoreError(
                             "V3 catalogue append requires a verified single-parent GitHub Actions commit"
                         )
+                    if attestation is not None:
+                        catalogue_v3_audit_anchor = attestation["audit_anchor"]
+                    else:
+                        # An un-attested V3 root is not trusted merely because
+                        # its commit has a valid signature. Run the independent
+                        # exact-commit Historical Index Auditor once; the signed
+                        # child commit below carries its report and exact-root
+                        # binding forward for subsequent O(height) appends.
+                        catalogue_v3_needs_full_audit = True
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
@@ -3593,6 +3645,94 @@ class MemoryStore:
                     updates[node_path] = node_bytes
 
             require_trusted_memory_commit = index_pair.ordered._height_metadata_enabled
+            if require_trusted_memory_commit:
+                if catalogue_v3_parent_root_pointers is None:
+                    raise MemoryStoreError(
+                        "V3 catalogue append is missing its exact parent root snapshot"
+                    )
+                if catalogue_v3_needs_full_audit:
+                    try:
+                        from .historical_index_audit import audit_historical_index_nodes
+
+                        if (
+                            index_api_get_budget is not None
+                            and index_tree_get_budget is not None
+                        ):
+                            remaining_api_gets = (
+                                index_api_get_budget.limit - index_api_get_budget.used
+                            )
+                            remaining_tree_gets = (
+                                index_tree_get_budget.limit - index_tree_get_budget.used
+                            )
+                            # Keep one shared REST GET available for the
+                            # mandatory signature check on the new commit.
+                            audit_api_limit = remaining_api_gets - 1
+                            if audit_api_limit < 1 or remaining_tree_gets < 1:
+                                raise MemoryStoreError(
+                                    "V3 parent cannot be fully audited within the remaining shared GET budget"
+                                )
+                            prior_api_limit = index_api_get_budget.limit
+                            index_api_get_budget.limit -= 1
+                            try:
+                                audit_result = audit_historical_index_nodes(
+                                    self.port,
+                                    head,
+                                    max_api_gets=audit_api_limit,
+                                    max_tree_gets=remaining_tree_gets,
+                                    shared_api_get_budget=index_api_get_budget,
+                                    shared_tree_get_budget=index_tree_get_budget,
+                                )
+                            finally:
+                                index_api_get_budget.limit = prior_api_limit
+                        else:
+                            audit_result = audit_historical_index_nodes(
+                                self.port,
+                                head,
+                            )
+                        if (
+                            audit_result.commit_sha != head
+                            or audit_result.orphan_node_count != 0
+                        ):
+                            raise MemoryStoreError(
+                                "Historical Index Auditor did not attest the exact parent snapshot"
+                            )
+                        catalogue_v3_audit_anchor = _catalogue_v3_audit_anchor_from_result(
+                            audit_result,
+                            catalogue_sha256=content_digest(catalogue_raw),
+                            root_pointers=catalogue_v3_parent_root_pointers,
+                        )
+                    except MemoryStoreError:
+                        raise
+                    except Exception:
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a successful full exact-parent Historical Index Audit"
+                        ) from None
+                if catalogue_v3_audit_anchor is None:
+                    raise MemoryStoreError(
+                        "V3 catalogue append has no verified full-audit or inherited trust anchor"
+                    )
+                result_catalogue_raw = updates.get(catalogue_path)
+                if not isinstance(result_catalogue_raw, bytes):
+                    raise MemoryStoreError(
+                        "V3 catalogue append has no canonical result catalogue snapshot"
+                    )
+                result_catalogue = self._json_object(
+                    result_catalogue_raw,
+                    "result catalogue",
+                )
+                result_root_pointers = _catalogue_root_pointer_snapshot(
+                    result_catalogue
+                )
+                updates[CATALOGUE_V3_AUDIT_ATTESTATION_PATH] = (
+                    _build_catalogue_v3_writer_attestation(
+                        parent_commit_sha=head,
+                        parent_catalogue_raw=catalogue_raw,
+                        parent_root_pointers=catalogue_v3_parent_root_pointers,
+                        result_catalogue_raw=result_catalogue_raw,
+                        result_root_pointers=result_root_pointers,
+                        audit_anchor=catalogue_v3_audit_anchor,
+                    )
+                )
             try:
                 if require_trusted_memory_commit:
                     commit_sha = self.port.commit_files(
