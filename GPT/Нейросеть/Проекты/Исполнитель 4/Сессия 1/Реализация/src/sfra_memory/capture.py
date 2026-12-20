@@ -1264,6 +1264,12 @@ def build_e1_index_snapshot_request(
     )
     return request, payload
 def _validate_sqlite_snapshot(payload: bytes, required_tables: set[str]) -> None:
+    # This helper writes the payload to a temporary SQLite file. Enforce the
+    # public per-artifact bound before bytes methods or filesystem allocation.
+    if type(payload) is not bytes:
+        raise CaptureError("SQLite snapshot must be a built-in bytes value")
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise CaptureError("SQLite snapshot exceeds the configured payload byte limit")
     if not payload.startswith(b"SQLite format 3\x00"):
         raise CaptureError("SQLite snapshot has an invalid header")
     with tempfile.TemporaryDirectory(prefix="sfra-capture-sqlite-") as temp_dir:
