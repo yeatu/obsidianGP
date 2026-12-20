@@ -253,3 +253,25 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     # read, only seven bytes remain, so the 8-byte file is rejected by fstat.
     assert payload_read_limits == [16, 7]
 
+
+
+def test_bundle_loader_accepts_exact_aggregate_payload_limit(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("aggregate-bundle-boundary-a", "E1", "other", b"a" * 8),
+        _artifact("aggregate-bundle-boundary-b", "E2", "other", b"b" * 8),
+    ]
+    bundle = tmp_path / "aggregate-bundle-boundary"
+    stage_capture_bundle(bundle, artifacts)
+
+    monkeypatch.setattr(capture_pipeline, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 16)
+    loaded, preview = capture_pipeline._load_capture_bundle(bundle)
+
+    assert len(loaded) == 2
+    assert sum(len(payload) for _request, payload in loaded) == 16
+    assert preview["total_payload_bytes"] == 16
+
