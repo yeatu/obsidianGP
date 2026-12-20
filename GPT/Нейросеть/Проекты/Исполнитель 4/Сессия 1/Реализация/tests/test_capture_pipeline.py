@@ -221,3 +221,35 @@ def test_stage_rejects_unbounded_preview_mapping_before_creating_output_director
         stage_capture_bundle(output, artifacts, preview=UnboundedPreview())
     assert not output.exists()
     assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("aggregate-bundle-a", "E1", "other", b"a" * 9),
+        _artifact("aggregate-bundle-b", "E2", "other", b"b" * 8),
+    ]
+    bundle = tmp_path / "aggregate-bundle"
+    stage_capture_bundle(bundle, artifacts)
+
+    monkeypatch.setattr(capture_pipeline, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 16)
+    original_reader = capture_pipeline._read_regular_file
+    payload_read_limits = []
+
+    def recording_reader(path, root, *, max_bytes):
+        if path.suffix == ".bin":
+            payload_read_limits.append(max_bytes)
+        return original_reader(path, root, max_bytes=max_bytes)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    # First payload uses the full per-file allowance. Before the second body
+    # read, only seven bytes remain, so the 8-byte file is rejected by fstat.
+    assert payload_read_limits == [16, 7]
+
