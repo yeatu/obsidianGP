@@ -2684,7 +2684,7 @@ def test_verified_attestation_validates_and_retains_one_detached_predicate_snaps
     )
 
     assert observed_predicate
-    assert observed_predicate[0] is not verifier.counts_alias
+    assert observed_predicate[0]["historical_index_counts"] is not verifier.counts_alias
     assert verified.predicate["historical_index_counts"]["node_file_count"] == (
         predicate["historical_index_counts"]["node_file_count"]
     )
