@@ -614,3 +614,37 @@ def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> N
 
     assert branch_head_calls == []
     assert read_calls == []
+
+
+
+def test_network_backed_catalogue_page_reader_rejects_missing_budget_capability_before_reads() -> None:
+    class NetworkReaderPort(ReaderPort):
+        network_backed = True
+
+        def __init__(self, record):
+            super().__init__(record)
+            self.branch_head_calls = []
+            self.read_calls = []
+
+        def branch_head(self, branch=BRANCH):
+            self.branch_head_calls.append(branch)
+            return super().branch_head(branch)
+
+        def read_file(self, commit_sha, path):
+            self.read_calls.append((commit_sha, path))
+            return super().read_file(commit_sha, path)
+
+    port = NetworkReaderPort(sample_record())
+
+    with pytest.raises(
+        MemoryReadError,
+        match="network-backed Catalogue pages require read_file_streaming_with_budget",
+    ):
+        MemoryReader(port).read_catalogue_page(
+            "interaction_records",
+            limit=10,
+        )
+
+    assert port.branch_head_calls == []
+    assert port.read_calls == []
+
