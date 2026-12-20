@@ -1235,6 +1235,13 @@ class GitDataPort(Protocol):
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str: ...
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]: ...
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha: str,
+        *,
+        expected_parent_sha: str | None = None,
+        request_budget: Any | None = None,
+    ) -> bool: ...
     def commit_files(
         self,
         updates: Mapping[str, bytes],
@@ -1242,6 +1249,8 @@ class GitDataPort(Protocol):
         expected_head: str,
         message: str,
         branch: str = MEMORY_BRANCH,
+        require_trusted_memory_commit: bool = False,
+        request_budget: Any | None = None,
     ) -> str: ...
 
 
@@ -3104,6 +3113,29 @@ class MemoryStore:
                 )
                 if index_pair.ordered.root.count != root_count:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
+                if index_pair.ordered._height_metadata_enabled:
+                    verify_commit = getattr(
+                        self.port,
+                        "verify_trusted_memory_commit",
+                        None,
+                    )
+                    if not callable(verify_commit):
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires verified memory-writer commit provenance"
+                        )
+                    try:
+                        trusted_parent = verify_commit(
+                            head,
+                            request_budget=index_api_get_budget,
+                        )
+                    except Exception:
+                        raise MemoryStoreError(
+                            "V3 catalogue append could not verify the exact parent commit provenance"
+                        ) from None
+                    if trusted_parent is not True:
+                        raise MemoryStoreError(
+                            "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                        )
                 prior_event_key = event_id_key(event_id)
                 prior_event_sha = event_pair.event_ids.get(prior_event_key)
                 if (
@@ -3314,15 +3346,32 @@ class MemoryStore:
                         continue
                     updates[node_path] = node_bytes
 
+            require_trusted_memory_commit = index_pair.ordered._height_metadata_enabled
             try:
-                commit_sha = self.port.commit_files(
-                    updates,
-                    expected_head=head,
-                    message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
-                    branch=MEMORY_BRANCH,
-                )
+                if require_trusted_memory_commit:
+                    commit_sha = self.port.commit_files(
+                        updates,
+                        expected_head=head,
+                        message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
+                        branch=MEMORY_BRANCH,
+                        require_trusted_memory_commit=True,
+                        request_budget=index_api_get_budget,
+                    )
+                else:
+                    commit_sha = self.port.commit_files(
+                        updates,
+                        expected_head=head,
+                        message=f"SFRA memory v2: {record_kind} {computed_logical_id}",
+                        branch=MEMORY_BRANCH,
+                    )
             except BranchConflict:
                 continue
+            except Exception:
+                if require_trusted_memory_commit:
+                    raise MemoryStoreError(
+                        "V3 catalogue append refused an unverified writer commit before ref publication"
+                    ) from None
+                raise
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=commit_sha,
