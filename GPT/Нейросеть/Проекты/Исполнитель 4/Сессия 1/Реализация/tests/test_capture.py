@@ -1342,6 +1342,65 @@ def test_write_request_nested_record_is_bounded_before_canonical_materialization
 
 
 
+def test_write_request_snapshot_detaches_taxonomy_action_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    original_taxonomy_action = {
+        "action": "propose",
+        "nested": {"status": "before"},
+    }
+    original_payload_ref = {
+        "path": "payloads/" + "a" * 64 + ".bin",
+        "sha256": "sha256:" + "a" * 64,
+        "byte_size": 1,
+    }
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter((
+                "format",
+                "schema_version",
+                "request_id",
+                "record_kind",
+                "actor_type",
+                "actor_id",
+                "created_at",
+                "target_type",
+                "record",
+                "taxonomy_action",
+                "payload_ref",
+            ))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "record":
+                return {"format": "sfra.computation-artifact.v1", "schema_version": 1}
+            if key == "taxonomy_action":
+                return original_taxonomy_action
+            if key == "payload_ref":
+                original_taxonomy_action["nested"]["status"] = "after"
+                return original_payload_ref
+            scalar_values = {
+                "format": "sfra.memory.write-request.v1",
+                "schema_version": 1,
+                "request_id": "capture-taxonomy-callback",
+                "record_kind": "computation_artifact",
+                "actor_type": "assistant",
+                "actor_id": "assistant",
+                "created_at": "2026-12-20T12:00:00Z",
+                "target_type": "artifact",
+            }
+            return scalar_values[key]
+
+    snapshot = _snapshot_write_request(MutatingRequest())
+
+    assert original_taxonomy_action["nested"]["status"] == "after"
+    assert snapshot["taxonomy_action"]["nested"]["status"] == "before"
+    assert snapshot["taxonomy_action"] is not original_taxonomy_action
+
+
 def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
