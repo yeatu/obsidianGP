@@ -651,7 +651,6 @@ def build_bootstrap_predicate(
     from .audit_contract import (
         AuditProfile,
         serialize_audit_report,
-        validate_audit_report,
     )
 
     subject = _validated_catalogue_subject(subject)
@@ -662,29 +661,35 @@ def build_bootstrap_predicate(
             "bootstrap audit profile must be the exact AuditProfile type"
         )
     try:
-        validate_audit_report(audit_report)
+        # Serialize once through Audit Contract's bounded detached snapshot,
+        # then make every authorization decision from that exact byte string.
+        # Reading the original caller Mapping again (especially its .get())
+        # could return a different phase envelope than the report digest below.
         report_bytes = serialize_audit_report(audit_report)
+        report_snapshot = json.loads(report_bytes.decode("utf-8", errors="strict"))
+        if type(report_snapshot) is not dict:
+            raise ValueError("audit report snapshot is not an object")
     except Exception:
         raise CatalogueTrustError("bootstrap audit report is invalid or incomplete") from None
 
-    if getattr(audit_profile, "sha256", None) != audit_report.get("audit_profile_sha256"):
+    if audit_profile.sha256 != report_snapshot.get("audit_profile_sha256"):
         raise CatalogueTrustError("bootstrap audit profile digest does not match the report")
-    if type(getattr(audit_profile, "required_phases", None)) is not tuple:
+    if type(audit_profile.required_phases) is not tuple:
         raise CatalogueTrustError("bootstrap audit profile has an invalid phase list")
     required_phases = list(audit_profile.required_phases)
     if any(phase not in required_phases for phase in TRUST_REQUIRED_AUDIT_PHASES):
         raise CatalogueTrustError("bootstrap audit profile omits a trust-required full-scan phase")
-    coverage = audit_report.get("phase_coverage")
+    coverage = report_snapshot.get("phase_coverage")
     if (
         type(coverage) is not dict
         or coverage.get("required") != required_phases
         or coverage.get("completed") != required_phases
         or coverage.get("incomplete") != []
-        or audit_report.get("completion_status") != "complete"
+        or report_snapshot.get("completion_status") != "complete"
     ):
         raise CatalogueTrustError("bootstrap audit did not complete every required phase")
 
-    snapshot = audit_report.get("snapshot")
+    snapshot = report_snapshot.get("snapshot")
     if type(snapshot) is not dict or (
         snapshot.get("repository") != expected_repository
         or snapshot.get("memory_commit_sha") != subject.memory_commit_sha
