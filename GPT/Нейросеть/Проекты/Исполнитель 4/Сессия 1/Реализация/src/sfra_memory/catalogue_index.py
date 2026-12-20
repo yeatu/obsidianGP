@@ -83,6 +83,78 @@ def _normalize_commit_sha(value: object) -> str:
     return normalized
 
 
+def _validate_tree_group_snapshot_binding(
+    trees: tuple["PersistentBPlusTree", ...],
+    expected_commit_sha: object,
+    *,
+    label: str,
+) -> None:
+    """Require persisted companion B+ trees to share one exact read snapshot.
+
+    Index-pair constructors are public composition boundaries. A matching
+    pair-level SHA is insufficient when its lazy trees can still read from
+    different commits, ports, or independently replenished request budgets.
+    Pure in-memory draft trees have no read binding and remain valid.
+    """
+    if type(trees) is not tuple or not trees:
+        raise CatalogueIndexError(f"{label} tree group is invalid")
+    if any(type(tree) is not PersistentBPlusTree for tree in trees):
+        raise CatalogueIndexError(f"{label} contains an unsupported B+ tree")
+
+    persisted = tuple(tree for tree in trees if tree._read_port is not None)
+    if not persisted:
+        return
+    if len(persisted) != len(trees):
+        raise CatalogueIndexError(f"{label} mixes persisted and in-memory B+ trees")
+    if expected_commit_sha is None:
+        raise CatalogueIndexError(f"{label} has no exact memory commit binding")
+    expected = _normalize_commit_sha(expected_commit_sha)
+
+    first = trees[0]
+    path_prefix = first._read_node_path_prefix
+    path_sharded = first._read_node_path_sharded
+    path_streaming = first._read_path_streaming
+    if (
+        type(path_prefix) is not str
+        or type(path_sharded) is not bool
+        or type(path_streaming) is not bool
+    ):
+        raise CatalogueIndexError(f"{label} persisted path configuration is invalid")
+
+    tree_get_budget = first._read_tree_get_budget
+    request_budget = getattr(first, "_read_api_request_budget", None)
+    for tree in trees:
+        try:
+            tree_commit_sha = _normalize_commit_sha(tree._read_commit_sha)
+        except CatalogueIndexError:
+            raise CatalogueIndexError(
+                f"{label} tree is not bound to a valid exact memory commit"
+            ) from None
+        if tree_commit_sha != expected:
+            raise CatalogueIndexError(
+                f"{label} trees are not all bound to the exact expected memory commit"
+            )
+        if (
+            tree._read_port is not first._read_port
+            or tree._read_tree_get_budget is not tree_get_budget
+            or getattr(tree, "_read_api_request_budget", None) is not request_budget
+        ):
+            raise CatalogueIndexError(
+                f"{label} trees do not share one read port and aggregate request budgets"
+            )
+        if (
+            type(tree._read_node_path_prefix) is not str
+            or tree._read_node_path_prefix != path_prefix
+            or type(tree._read_node_path_sharded) is not bool
+            or tree._read_node_path_sharded is not path_sharded
+            or type(tree._read_path_streaming) is not bool
+            or tree._read_path_streaming is not path_streaming
+        ):
+            raise CatalogueIndexError(
+                f"{label} trees do not share one persisted path configuration"
+            )
+
+
 def _validate_ref(value: str) -> str:
     if not _safe_isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
