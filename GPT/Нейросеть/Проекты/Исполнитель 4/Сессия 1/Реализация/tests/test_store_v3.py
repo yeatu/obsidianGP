@@ -7,6 +7,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     event_id_key,
+    event_ledger_node_path,
     event_ledger_root_path,
     event_payload_object_path,
     event_record_path,
@@ -46,9 +47,29 @@ def _candidate_port(port=None):
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
 
-    def iter_file_entries(commit_sha, prefix, *, tree_get_budget=None):
-        # The candidate V3 Auditor requires immutable file-entry enumeration.
-        # This fake represents each entry at the requested exact snapshot.
+    candidate.namespace_inventory_calls = []
+    candidate.namespace_inventory_gets_per_namespace = 1
+
+    def iter_file_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        # The synthetic inventory models each requested prefix as one bounded
+        # Tree GET. All eight bootstrap namespaces must receive the same pair.
+        if (tree_get_budget is None) != (request_budget is None):
+            raise AssertionError("namespace inventory requires both GET budgets")
+        if tree_get_budget is not None:
+            if tree_get_budget.parent is not request_budget:
+                raise AssertionError("namespace inventory budgets are not linked")
+        candidate.namespace_inventory_calls.append(
+            (commit_sha, prefix, tree_get_budget, request_budget)
+        )
+        if tree_get_budget is not None:
+            for _ in range(candidate.namespace_inventory_gets_per_namespace):
+                tree_get_budget.consume()
         for path in candidate.iter_paths(commit_sha, prefix):
             raw = candidate.read_file(commit_sha, path)
             if raw is None:
@@ -2426,6 +2447,18 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
     assert writer.event_count == 0
     assert writer.payload_chunk_count == 0
     assert writer.root_sha256 is None
+    assert len(port.namespace_inventory_calls) == 8
+    inventory_calls = port.namespace_inventory_calls
+    assert {call[0] for call in inventory_calls} == {HEAD_1}
+    tree_budgets = {id(call[2]) for call in inventory_calls}
+    api_budgets = {id(call[3]) for call in inventory_calls}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = inventory_calls[0][2]
+    api_budget = inventory_calls[0][3]
+    assert tree_budget.parent is api_budget
+    assert tree_budget.used == 8
+    assert api_budget.used == 8
 
 
 def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
