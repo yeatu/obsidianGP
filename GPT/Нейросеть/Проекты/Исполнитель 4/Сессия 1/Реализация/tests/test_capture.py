@@ -1222,3 +1222,266 @@ def test_capture_inbox_write_uses_pinned_child_descriptor_during_symlink_swap(
             swapped_path.unlink()
         if parked.exists() and not swapped_path.exists():
             parked.rename(swapped_path)
+
+
+def test_e1_snapshot_rejects_state_directory_replacement_between_file_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    database = b"synthetic-database-bytes"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+
+    original_reader = capture_module._read_regular_file
+    verifier_calls: list[Path] = []
+    parked = root / "state-original"
+    replacement = root / "replacement"
+    replacement.mkdir()
+    (replacement / "manifest.json").write_bytes(manifest_bytes)
+    (replacement / "structure.sqlite3").write_bytes(b"attacker-database")
+    swapped = False
+
+    def replace_state_after_manifest(path, read_root, **kwargs):
+        nonlocal swapped
+        result = original_reader(path, read_root, **kwargs)
+        if path.name == "manifest.json" and not swapped:
+            state.rename(parked)
+            replacement.rename(state)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(capture_module, "_read_regular_file", replace_state_after_manifest)
+    try:
+        with pytest.raises(CaptureError, match="changed"):
+            build_e1_index_snapshot_request(
+                request_id="capture-e1-pinned-state",
+                state_dir=root,
+                source_binding=_source_binding(),
+                verify_state=lambda verifier_root: verifier_calls.append(Path(verifier_root)) or manifest,
+            )
+    finally:
+        if swapped:
+            if state.exists():
+                state.rename(replacement)
+            if parked.exists():
+                parked.rename(state)
+            if replacement.exists():
+                import shutil
+                shutil.rmtree(replacement)
+
+    assert swapped is True
+    assert verifier_calls == []
+
+
+def test_e1_verifier_receives_detached_exact_manifest_and_database_snapshot(tmp_path) -> None:
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    database = b"synthetic-e1-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+    observed: list[Path] = []
+
+    def verifier(snapshot_root):
+        snapshot_root = Path(snapshot_root)
+        observed.append(snapshot_root)
+        assert snapshot_root != root
+        assert (snapshot_root / "state" / "manifest.json").read_bytes() == manifest_bytes
+        assert (snapshot_root / "state" / "structure.sqlite3").read_bytes() == database
+        return json.loads((snapshot_root / "state" / "manifest.json").read_bytes())
+
+    request, payload = build_e1_index_snapshot_request(
+        request_id="capture-e1-detached-verifier",
+        state_dir=root,
+        source_binding=_source_binding(),
+        verify_state=verifier,
+    )
+
+    assert len(observed) == 1
+    assert request["record"]["artifact_kind"] == "e1_index_snapshot"
+    assert payload
+
+
+def test_artifact_batch_detaches_earlier_nested_dict_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    first_payload = b'{"batch":"first"}'
+    second_payload = b'{"batch":"second"}'
+    first = build_computation_artifact_request(
+        request_id="batch-mapping-cross-mutation-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=first_payload,
+        media_type="application/json",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id="batch-mapping-cross-mutation-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=second_payload,
+        media_type="application/json",
+    )
+    first["record"]["producer"]["version"] = "before"
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("request snapshot must not trust caller Mapping.__len__")
+
+        def __getitem__(self, key):
+            first["record"]["producer"]["version"] = "after"
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, first_payload),
+        (MutatingRequest(), second_payload),
+    ])
+
+    assert first["record"]["producer"]["version"] == "after"
+    assert snapshot[0][0]["record"]["producer"]["version"] == "before"
+    assert snapshot[0][0] is not first
+
+
+def test_artifact_batch_detaches_earlier_nested_list_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    first_payload = b'{"batch":"first-list"}'
+    second_payload = b'{"batch":"second-list"}'
+    first = build_computation_artifact_request(
+        request_id="batch-list-cross-mutation-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=first_payload,
+        media_type="application/json",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id="batch-list-cross-mutation-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=second_payload,
+        media_type="application/json",
+    )
+    first["record"]["facet_assignments"] = ["sha256:" + "a" * 64]
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("request snapshot must not trust caller Mapping.__len__")
+
+        def __getitem__(self, key):
+            first["record"]["facet_assignments"][0] = "sha256:" + "b" * 64
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, first_payload),
+        (MutatingRequest(), second_payload),
+    ])
+
+    assert first["record"]["facet_assignments"] == ["sha256:" + "b" * 64]
+    assert snapshot[0][0]["record"]["facet_assignments"] == [
+        "sha256:" + "a" * 64
+    ]
+    assert snapshot[0][0] is not first
+
+
+def test_write_request_nested_record_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    payload = b'{"bounded":"fixture"}'
+    request = build_computation_artifact_request(
+        request_id="capture-nested-bound-before-encode",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+    request["record"]["untrusted_large_value"] = "x" * (capture_module.MAX_REQUEST_BYTES + 128)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized nested request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._snapshot_write_request(request)
+
+
+def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized nested payload must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON UTF-8 byte limit"):
+        capture_module._snapshot_json_mapping(
+            {"nested": {"content": "x" * 128}},
+            label="bounded nested payload",
+        )
+
+
+def test_json_mapping_snapshot_rejects_custom_callback_mutating_prior_builtin_descendant() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    earlier = {"state": "before"}
+
+    class MutatingMapping(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            raise AssertionError("bounded copier must not trust custom Mapping.__len__")
+
+        def __getitem__(self, _key):
+            earlier["state"] = "after"
+            return "callback"
+
+    supplied = {
+        "a_builtin_descendant": earlier,
+        "z_custom_callback": MutatingMapping(),
+    }
+    with pytest.raises(CaptureError, match="cannot be snapshotted as bounded JSON"):
+        capture_module._snapshot_json_mapping(
+            supplied,
+            label="nested mutation fixture",
+        )
+
+    assert earlier == {"state": "after"}
