@@ -641,6 +641,55 @@ def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp
 
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("database", "elsewhere/structure.sqlite3"),
+        ("database_sha256", 17),
+        ("source_repository", 17),
+        ("vault_ref", 17),
+        ("vault_commit_sha", 17),
+        ("indexer_version", 17),
+        ("format_version", True),
+        ("format_version", "1"),
+    ],
+)
+def test_e1_snapshot_rejects_invalid_manifest_scalars_before_verifier(
+    tmp_path,
+    field,
+    value,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"synthetic-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest[field] = value
+    (state / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True),
+        encoding="utf-8",
+    )
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_calls = []
+
+    with pytest.raises(CaptureError):
+        build_e1_index_snapshot_request(
+            request_id=f"capture-e1-invalid-{field}",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(root) or manifest,
+        )
+
+    assert verifier_calls == []
+
+
 def test_e1_snapshot_rejects_duplicate_manifest_keys_before_verifier(tmp_path) -> None:
     state = tmp_path / "state"
     state.mkdir()
