@@ -634,3 +634,57 @@ def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp
         capture_module.write_computation_artifact_to_inbox(inbox, request, payload)
 
     assert not (inbox / "requests" / "capture-existing-oversized-payload.json").exists()
+
+
+
+def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
+    import sfra_memory.capture as capture_module
+
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest_path = state / "manifest.json"
+    with manifest_path.open("wb") as handle:
+        handle.truncate(capture_module.MAX_REQUEST_BYTES + 1)
+    (state / "structure.sqlite3").write_bytes(b"synthetic-database")
+    verifier_calls = []
+
+    with pytest.raises(CaptureError, match="unreadable or oversized"):
+        capture_module.build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(root),
+        )
+
+    assert verifier_calls == []
+
+
+def test_e1_snapshot_rejects_oversized_database_before_verifier_or_full_read(tmp_path):
+    import sfra_memory.capture as capture_module
+
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": "sha256:" + "0" * 64,
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    (state / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    database_path = state / "structure.sqlite3"
+    with database_path.open("wb") as handle:
+        handle.truncate(capture_module.MAX_PAYLOAD_BYTES + 1)
+    verifier_calls = []
+
+    with pytest.raises(CaptureError, match="unreadable or oversized"):
+        capture_module.build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-database",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(root),
+        )
+
+    assert verifier_calls == []
