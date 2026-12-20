@@ -2550,7 +2550,10 @@ def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_rea
         tree_budget = UnlimitedTreeBudget(limit=64, parent=api_budget)
     elif budget_factory == "api_subclass":
         api_budget = UnlimitedApiBudget(limit=64)
-        tree_budget = GitTreeRequestBudget(limit=64, parent=api_budget)
+        tree_budget = GitTreeRequestBudget(limit=64)
+        # Bypass the constructor guard deliberately so the persisted factory,
+        # not only the budget constructor, must reject this hostile parent.
+        tree_budget.parent = api_budget
     elif budget_factory == "missing_api":
         api_budget = None
         tree_budget = GitTreeRequestBudget(limit=64)
@@ -2596,7 +2599,7 @@ def test_persisted_bplus_rejects_unlinked_or_overridable_budgets_before_root_rea
 def test_persisted_bplus_rejects_unbudgeted_network_capable_port_before_root_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
     budgeted_reads = []
 
     def read_budgeted(exact_commit, exact_path, *, tree_get_budget, request_budget=None):
