@@ -324,6 +324,8 @@ def test_source_path_rejects_non_posix_or_traversal(index):
         "trailing.md ",
         "folder/" + chr(1) + "note.md",
         "folder/" + chr(127) + "note.md",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
     ],
 )
 def test_source_path_rejects_drive_prefix_edge_whitespace_and_control_characters(index, bad_path):
