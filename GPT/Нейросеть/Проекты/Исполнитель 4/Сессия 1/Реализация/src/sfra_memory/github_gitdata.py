@@ -691,9 +691,11 @@ class GitHubGitDataPort:
         ):
             if type(value) is not str or not _SHA_RE.fullmatch(value):
                 raise ValueError(f"{label} must be a full Git SHA")
-        if (
-            type(prefix) is not str
-            or not prefix.startswith(MEMORY_ROOT)
+        if type(prefix) is not str:
+            raise ValueError("tree-diff prefix must be an exact built-in string")
+        repository_root_scope = prefix == "."
+        if not repository_root_scope and (
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
@@ -710,8 +712,8 @@ class GitHubGitDataPort:
         if type(max_changed_paths) is not int or not 1 <= max_changed_paths <= MAX_COMMIT_TREE_DIFF_PATHS:
             raise ValueError("tree-diff changed-path count is outside its configured bound")
 
-        normalized_prefix = prefix.rstrip("/")
-        prefix_parts = normalized_prefix.split("/")
+        normalized_prefix = "" if repository_root_scope else prefix.rstrip("/")
+        prefix_parts = [] if repository_root_scope else normalized_prefix.split("/")
 
         def subtree_for(commit_sha: str) -> str | None:
             current_tree_sha = self._commit_tree_sha(
@@ -788,7 +790,7 @@ class GitHubGitDataPort:
             for name in sorted(set(old_by_name) | set(new_by_name)):
                 old_item = old_by_name.get(name)
                 new_item = new_by_name.get(name)
-                path = f"{directory_path}/{name}"
+                path = f"{directory_path}/{name}" if directory_path else name
 
                 if old_item is not None and new_item is not None:
                     old_type = old_item.get("type")
