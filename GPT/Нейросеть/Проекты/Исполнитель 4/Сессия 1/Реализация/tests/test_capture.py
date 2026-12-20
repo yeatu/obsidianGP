@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sqlite3
 from pathlib import Path
 from zipfile import ZipFile
@@ -1165,3 +1166,59 @@ def test_artifact_batch_accepts_exact_aggregate_payload_limit(monkeypatch) -> No
     assert preview["artifact_count"] == 2
     assert preview["total_payload_bytes"] == 16
 
+
+
+
+@pytest.mark.parametrize("swapped_directory", ["requests", "payloads"])
+def test_capture_inbox_write_uses_pinned_child_descriptor_during_symlink_swap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    swapped_directory: str,
+) -> None:
+    payload = b'{"content":"pinned write regression"}'
+    request = build_computation_artifact_request(
+        request_id=f"pinned-write-{swapped_directory}",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "capture-test", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+    inbox = tmp_path / "inbox"
+    (inbox / "requests").mkdir(parents=True)
+    (inbox / "payloads").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parked = inbox / f"{swapped_directory}-parked"
+    target_name = (
+        f"{request['request_id']}.json"
+        if swapped_directory == "requests"
+        else request["payload_ref"]["path"].split("/", 1)[1]
+    )
+
+    original_open = os.open
+    swapped = False
+
+    def swapping_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if not swapped and file == target_name and dir_fd is not None:
+            (inbox / swapped_directory).rename(parked)
+            (inbox / swapped_directory).symlink_to(
+                outside,
+                target_is_directory=True,
+            )
+            swapped = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(capture_module.os, "open", swapping_open)
+    try:
+        with pytest.raises(CaptureError, match="directory entry changed during write"):
+            write_computation_artifact_to_inbox(inbox, request, payload)
+        assert swapped is True
+        assert list(outside.iterdir()) == []
+    finally:
+        swapped_path = inbox / swapped_directory
+        if swapped_path.is_symlink():
+            swapped_path.unlink()
+        if parked.exists() and not swapped_path.exists():
+            parked.rename(swapped_path)
