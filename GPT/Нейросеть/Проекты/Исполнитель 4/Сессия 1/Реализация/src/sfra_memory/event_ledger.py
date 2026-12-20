@@ -1717,7 +1717,12 @@ def audit_event_ledger_stream(
     max_phase_items_per_invocation: int | None = None,
     max_api_gets: int = DEFAULT_EVENT_LEDGER_AUDIT_API_GETS,
 ) -> EventLedgerStreamAuditResult:
-    """Audit every indexed event at one exact commit without materializing the ledger.
+    """Audit indexed events and inventory at one exact commit.
+
+    When `include_historical_index_reachability` is enabled, the canonical
+    profile includes that external phase but this function deliberately leaves
+    it incomplete. A separate Historical Index Auditor must complete it against
+    the same exact commit before a full bootstrap report can be assembled.
 
     The audit retains one bounded page, one event and one payload object at a
     time. It verifies event bytes/digests, strict event envelopes, contiguous
