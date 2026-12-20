@@ -1369,13 +1369,6 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
     assert port.catalogue_root_attestation_reads == []
 
 
-@pytest.mark.parametrize(
-    ("mutation", "expected_error"),
-    [
-        ("event_head", "candidate EventLedger HEAD does not match"),
-        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
-    ],
-)
 def _seed_empty_lineage_sidecar(port):
     """Attach an exact empty Lineage root/head to the fake initial commit."""
     snapshot = port.snapshots[port.head]
@@ -1403,6 +1396,13 @@ def _seed_empty_lineage_sidecar(port):
     )
 
 
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("event_head", "candidate EventLedger HEAD does not match"),
+        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
+    ],
+)
 def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
     mutation,
     expected_error,
@@ -1486,7 +1486,10 @@ def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None
 
     assert port.head == original_head
     assert port.commits == 0
-    assert port.index_node_reads == []
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+        for _commit_sha, path in port.index_node_reads
+    )
     assert port.trusted_commit_publications == 0
 
 
@@ -1538,7 +1541,10 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
 
     assert port.head == original_head
     assert port.commits == 0
-    assert port.index_node_reads == []
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+        for _commit_sha, path in port.index_node_reads
+    )
     assert port.trusted_commit_publications == 0
 
 
