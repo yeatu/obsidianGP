@@ -548,12 +548,66 @@ class GhAttestationVerifier:
                 )
             return matches[0]
 
+def _thaw_verified_json_value(value: Any) -> Any:
+    """Detach immutable verified JSON into fresh builtin dictionaries/lists."""
+    if type(value) in (dict, _MAPPING_PROXY_TYPE):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise CatalogueTrustError("verified predicate contains a non-string key")
+            result[key] = _thaw_verified_json_value(item)
+        return result
+    if type(value) in (list, tuple):
+        return [_thaw_verified_json_value(item) for item in value]
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate contains a non-JSON value")
+
+
+def _freeze_verified_json_value(value: Any) -> Any:
+    """Recursively freeze one detached JSON tree before exposing it as trusted."""
+    if type(value) is dict:
+        return MappingProxyType({
+            key: _freeze_verified_json_value(item)
+            for key, item in value.items()
+        })
+    if type(value) is list:
+        return tuple(_freeze_verified_json_value(item) for item in value)
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise CatalogueTrustError("verified predicate snapshot contains a non-JSON value")
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCatalogueRootAttestation:
     subject: ExactCatalogueSubject
     predicate: Mapping[str, Any]
     bundle_sha256: str
     bootstrap_bundle_sha256: str
+
+    def __post_init__(self) -> None:
+        # A MappingProxyType only freezes its outer mapping. Detach first, then
+        # freeze every nested object so verifier-owned aliases cannot mutate a
+        # predicate after signature validation and before Store admission.
+        try:
+            detached = _thaw_verified_json_value(self.predicate)
+            if type(detached) is not dict:
+                raise CatalogueTrustError("verified predicate must be a JSON object")
+            encoded = canonical_json_bytes(detached)
+            normalized = _strict_json_value(
+                encoded.decode("utf-8", errors="strict"),
+                "verified Catalogue predicate snapshot",
+            )
+            if type(normalized) is not dict:
+                raise CatalogueTrustError("verified predicate snapshot must be a JSON object")
+            frozen = _freeze_verified_json_value(normalized)
+        except CatalogueTrustError:
+            raise
+        except Exception:
+            raise CatalogueTrustError(
+                "verified Catalogue predicate could not be detached and frozen"
+            ) from None
+        object.__setattr__(self, "predicate", frozen)
 
 
 def validate_verified_catalogue_root_attestation(
@@ -590,8 +644,11 @@ def validate_verified_catalogue_root_attestation(
         or not _SHA256_REF_RE.fullmatch(value.bootstrap_bundle_sha256)
     ):
         return False
-    predicate = dict(value.predicate)
-    if any(type(key) is not str for key in predicate):
+    try:
+        predicate = _thaw_verified_json_value(value.predicate)
+    except CatalogueTrustError:
+        return False
+    if type(predicate) is not dict or any(type(key) is not str for key in predicate):
         return False
     family_roots = predicate.get("catalogue_family_root_sha256")
     if type(family_roots) is not dict:
@@ -1571,7 +1628,7 @@ def build_successor_predicate(
         or type(subject) is not ExactCatalogueSubject
     ):
         raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
-    parent_predicate = dict(parent_attestation.predicate)
+    parent_predicate = _thaw_verified_json_value(parent_attestation.predicate)
     parent_roots = dict(parent_attestation.subject.family_root_sha256)
     child_roots = dict(subject.family_root_sha256)
     if (
@@ -1751,7 +1808,7 @@ def verify_successor_attestation(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
-    if dict(verified.predicate) != expected:
+    if _thaw_verified_json_value(verified.predicate) != expected:
         raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
     return VerifiedCatalogueRootAttestation(
         subject=verified.subject,
