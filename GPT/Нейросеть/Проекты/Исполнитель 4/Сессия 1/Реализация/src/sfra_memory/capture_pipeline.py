@@ -655,6 +655,7 @@ def _load_capture_bundle(
         if (
             set(manifest) != {"format", "schema_version", "artifacts"}
             or manifest.get("format") != _MANIFEST_FORMAT
+            or type(manifest.get("schema_version")) is not int
             or manifest.get("schema_version") != 1
             or not isinstance(manifest.get("artifacts"), list)
             or not 1 <= len(manifest["artifacts"]) <= 100
@@ -775,7 +776,11 @@ def _load_capture_bundle(
                 payload = _read_regular_file(
                     root / payload_file,
                     root,
-                    max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                    max_bytes=min(
+                        MAX_PAYLOAD_BYTES,
+                        remaining_payload_bytes,
+                        payload_byte_size,
+                    ),
                     root_descriptor=root_descriptor,
                     expected_root_signature=root_signature,
                     parent_descriptors=parent_descriptors,
