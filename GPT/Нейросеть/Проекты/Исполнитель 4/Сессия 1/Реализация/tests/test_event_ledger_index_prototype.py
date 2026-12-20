@@ -7386,3 +7386,73 @@ def test_event_ledger_empty_bootstrap_rejects_hostile_commit_before_port_callbac
 
     assert callbacks == []
 
+
+def test_event_ledger_constructor_rejects_mixed_persisted_commit_bindings() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    parent = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    other = EventLedgerIndexPair.from_root_descriptor(port, "b" * 40, descriptor)
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        EventLedgerIndexPair(
+            parent.ordered,
+            other.event_ids,
+            parent.event_digests,
+            parent.payload_chunks,
+            commit_sha="a" * 40,
+            root_sha=parent.root_sha,
+        )
+
+
+def test_event_ledger_prepare_revalidates_mutated_tree_snapshot_before_port_reads() -> None:
+    rows = [(synthetic_id(1), event_sha(1))]
+    source_pair, descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    pair.event_ids._read_commit_sha = "b" * 40
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="a" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+        )
+
+    assert port.calls == []
+
+
+def test_event_ledger_prepare_revalidates_mutated_lineage_tree_snapshot() -> None:
+    lineage = FacetAssignmentLineageIndex.create_empty(commit_sha="a" * 40)
+    lineage.assignment_ids._read_port = LedgerPort({})
+    lineage.assignment_ids._read_commit_sha = "b" * 40
+    pair, _descriptor = build_event_ledger_indexes([])
+    pair.commit_sha = "a" * 40
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="lineage indexes are not pinned to one exact shared memory snapshot",
+    ):
+        prepare_event_ledger_commit(
+            pair,
+            expected_head_sha="a" * 40,
+            event_bytes=b"{}",
+            payload_object_bytes=b"{}",
+            facet_assignment_lineage=lineage,
+        )
