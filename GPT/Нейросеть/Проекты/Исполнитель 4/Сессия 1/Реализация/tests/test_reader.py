@@ -569,6 +569,43 @@ def test_catalogue_page_rejects_oversized_text_before_adapter_access(field: str)
     assert branch_head_calls == []
     assert read_calls == []
 
+def test_reader_rejects_hostile_non_string_class_without_adapter_access() -> None:
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                raise AssertionError("Reader validation must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    port = ReaderPort(sample_record())
+    branch_head_calls = []
+    read_calls = []
+    original_read = port.read_file
+
+    def tracked_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        return HEAD
+
+    def tracked_read_file(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.branch_head = tracked_branch_head
+    port.read_file = tracked_read_file
+    reader = MemoryReader(port)
+
+    with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+        reader.list_interactions(commit_sha=HostileScalar())
+
+    with pytest.raises(MemoryReadError, match="catalogue page family or cursor is invalid"):
+        reader.read_catalogue_page(HostileScalar(), limit=5)
+
+    with pytest.raises(MemoryReadError, match="catalogue page family or cursor is invalid"):
+        reader.read_catalogue_page("knowledge_records", limit=5, cursor=HostileScalar())
+
+    assert branch_head_calls == []
+    assert read_calls == []
+
+
 def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> None:
     import tracemalloc
 
