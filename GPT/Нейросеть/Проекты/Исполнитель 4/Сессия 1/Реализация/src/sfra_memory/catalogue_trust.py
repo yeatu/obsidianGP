@@ -544,8 +544,6 @@ class GhAttestationVerifier:
                     "GitHub attestation verifier did not return one unambiguous exact subject"
                 )
             return matches[0]
-eturn matches[0]
-
 
 @dataclass(frozen=True, slots=True)
 class VerifiedCatalogueRootAttestation:
