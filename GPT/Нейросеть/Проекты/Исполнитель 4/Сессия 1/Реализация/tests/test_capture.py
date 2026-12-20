@@ -24,6 +24,7 @@ from sfra_memory.capture import (
     _snapshot_artifact_batch,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+import sfra_memory.capture as capture_module
 
 
 def _source_binding(**extra):
@@ -1084,3 +1085,47 @@ def test_b1_validator_cannot_mutate_source_binding_or_interaction_refs() -> None
     assert interaction_refs == [original_digest, injected_digest]
     assert request["record"]["source_binding"]["repository"] == "yeatu/obsidianGP"
     assert request["record"]["interaction_refs"] == [original_digest]
+
+
+def test_artifact_batch_rejects_aggregate_payload_before_preview(monkeypatch) -> None:
+    monkeypatch.setattr(capture_module, "MAX_CAPTURE_BATCH_PAYLOAD_BYTES", 16)
+    payload_a = b"a" * 9
+    payload_b = b"b" * 8
+    artifacts = [
+        (
+            build_computation_artifact_request(
+                request_id="aggregate-batch-a",
+                artifact_kind="other",
+                source_binding=_source_binding(),
+                producer={"component": "fixture", "version": "1"},
+                payload_bytes=payload_a,
+                media_type="application/octet-stream",
+            ),
+            payload_a,
+        ),
+        (
+            build_computation_artifact_request(
+                request_id="aggregate-batch-b",
+                artifact_kind="other",
+                source_binding=_source_binding(),
+                producer={"component": "fixture", "version": "1"},
+                payload_bytes=payload_b,
+                media_type="application/octet-stream",
+            ),
+            payload_b,
+        ),
+    ]
+
+    preview_calls = []
+    original_preview = capture_module.preview_computation_artifact
+
+    def unexpected_preview(*args, **kwargs):
+        preview_calls.append(True)
+        return original_preview(*args, **kwargs)
+
+    monkeypatch.setattr(capture_module, "preview_computation_artifact", unexpected_preview)
+    with pytest.raises(CaptureError, match="aggregate payload byte limit"):
+        capture_module.preview_computation_artifact_batch(artifacts)
+
+    assert preview_calls == []
+
