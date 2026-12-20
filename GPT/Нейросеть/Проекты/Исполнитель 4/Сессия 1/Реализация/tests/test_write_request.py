@@ -862,3 +862,75 @@ def test_write_request_rejects_root_directory_replacement_after_open(
     assert swapped is True
     assert store.calls == []
 
+
+def test_write_request_rejects_payload_directory_symlink_swap_before_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.write_request as write_request_module
+
+    entries = [{"entry_id": "turn-1", "content": "synthetic payload"}]
+    payload = json.dumps(entries, separators=(",", ":")).encode()
+    digest = content_digest(payload)
+    request = {
+        "format": "sfra.memory.write-request.v1",
+        "schema_version": 1,
+        "request_id": "pinned-payload-1",
+        "record_kind": "interaction_record",
+        "actor_type": "user",
+        "actor_id": "yeatu",
+        "created_at": "2026-12-09T12:00:00Z",
+        "target_type": "interaction",
+        "record": {
+            "created_at": "2026-12-09T12:00:00Z",
+            "entries": [],
+        },
+        "payload_ref": {
+            "path": f"payloads/{digest.split(':', 1)[1]}.bin",
+            "sha256": digest,
+            "byte_size": len(payload),
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+        },
+    }
+    root, path = make_request(tmp_path, request)
+    payloads_directory = root / "payloads"
+    payloads_directory.mkdir()
+    payload_file = payloads_directory / f"{digest.split(':', 1)[1]}.bin"
+    payload_file.write_bytes(payload)
+
+    outside = tmp_path / "outside-payloads"
+    outside.mkdir()
+    (outside / payload_file.name).write_bytes(payload)
+    parked_directory = root / "payloads-original"
+    original_open = os.open
+    swapped = False
+
+    def swap_payloads_for_symlink(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if file == "payloads" and dir_fd is not None and not swapped:
+            payloads_directory.rename(parked_directory)
+            payloads_directory.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_payloads_for_symlink)
+    store = FakeStore()
+    try:
+        with pytest.raises(MemoryWriteRequestError, match="safely|changed"):
+            process_write_request(
+                path,
+                inbox_root=root,
+                store=store,
+                authenticated_actor="yeatu",
+            )
+    finally:
+        if payloads_directory.is_symlink():
+            payloads_directory.unlink()
+        if parked_directory.exists():
+            parked_directory.rename(payloads_directory)
+
+    assert swapped is True
+    assert store.calls == []
+    assert (outside / payload_file.name).read_bytes() == payload
+
