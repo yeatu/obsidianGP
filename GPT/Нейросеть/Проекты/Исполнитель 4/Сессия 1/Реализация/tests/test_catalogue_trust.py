@@ -46,6 +46,60 @@ from sfra_memory.catalogue_trust import (
 )
 
 
+class _TrackedVerifierStream:
+    def __init__(self, value: bytes) -> None:
+        self.value = value
+        self.offset = 0
+        self.requested_sizes: list[int] = []
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self.requested_sizes.append(size)
+        if size < 0:
+            size = len(self.value) - self.offset
+        result = self.value[self.offset:self.offset + size]
+        self.offset += len(result)
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeVerifierProcess:
+    def __init__(
+        self,
+        stdout: bytes,
+        *,
+        returncode: int = 0,
+        timeout_once: bool = False,
+    ) -> None:
+        self.stdout = _TrackedVerifierStream(stdout)
+        self.returncode = returncode
+        self.timeout_once = timeout_once
+        self.wait_timeouts: list[int | None] = []
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        self.wait_timeouts.append(timeout)
+        if timeout is not None and self.timeout_once:
+            self.timeout_once = False
+            raise subprocess.TimeoutExpired("gh attestation verify", timeout)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, object]]] | None = None):
+    def factory(command, **kwargs):
+        if calls is not None:
+            calls.append((command, kwargs))
+        assert kwargs.get("stdout") is subprocess.PIPE
+        assert kwargs.get("stderr") is subprocess.DEVNULL
+        assert kwargs.get("bufsize") == 0
+        return process
+    return factory
+
 def digest_number(value: int) -> str:
     return "sha256:" + f"{value:064x}"
 
@@ -679,19 +733,20 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
         }
     }]
     calls = []
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
 
-    def runner(command, *, capture_output, text, check, timeout):
-        calls.append(command)
-        assert capture_output is True and text is True and check is False
-        assert timeout == ATTESTATION_VERIFY_TIMEOUT_SECONDS
-        return SimpleNamespace(returncode=0, stdout=json.dumps(output))
-
-    verified = GhAttestationVerifier(runner=runner).verify(
+    verified = GhAttestationVerifier(
+        popen_factory=_fake_verifier_factory(process, calls)
+    ).verify(
         bundle,
         subject_bytes=subject.current_bytes,
         policy=policy,
     )
-    command = calls[0]
+    command, kwargs = calls[0]
+    assert kwargs["stdout"] is subprocess.PIPE
+    assert kwargs["stderr"] is subprocess.DEVNULL
+    assert process.wait_timeouts == [ATTESTATION_VERIFY_TIMEOUT_SECONDS]
+    assert process.stdout.closed is True
     assert command[0:3] == ["gh", "attestation", "verify"]
     assert command[command.index("--repo") + 1] == policy.repository
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
@@ -743,137 +798,120 @@ def test_gh_attestation_verifier_rejects_same_name_repository_with_different_sta
             "verifiedTimestamps": [{"kind": "rekor"}],
         }
     }]
-
-    def runner(_command, *, capture_output, text, check, timeout):
-        assert timeout == ATTESTATION_VERIFY_TIMEOUT_SECONDS
-        return SimpleNamespace(returncode=0, stdout=json.dumps(output))
+    process = _FakeVerifierProcess(json.dumps(output).encode("utf-8"))
 
     with pytest.raises(CatalogueTrustError, match="unambiguous exact subject"):
-        GhAttestationVerifier(runner=runner).verify(
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process)
+        ).verify(
             b'{"synthetic":"bundle"}',
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
-
-
 def test_gh_attestation_verifier_fails_closed_when_github_cli_rejects_bundle():
     subject = make_subject("8" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
-
-    def runner(_command, **_kwargs):
-        return SimpleNamespace(returncode=1, stdout="")
+    process = _FakeVerifierProcess(b"", returncode=1)
 
     with pytest.raises(CatalogueTrustError, match="signature or signer"):
-        GhAttestationVerifier(runner=runner).verify(
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process)
+        ).verify(
             b"bad bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
-
-
 def test_gh_attestation_verifier_rejects_oversized_subject_before_runner() -> None:
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
     policy = make_policy(profile.sha256)
     runner_calls = []
 
-    def runner(*_args, **_kwargs):
+    def popen_factory(*_args, **_kwargs):
         runner_calls.append(True)
         raise AssertionError("runner must not execute for oversized subject")
 
     with pytest.raises(CatalogueTrustError, match="subject is empty or exceeds"):
-        GhAttestationVerifier(runner=runner).verify(
+        GhAttestationVerifier(popen_factory=popen_factory).verify(
             b"synthetic bundle",
             subject_bytes=b" " * (MAX_ATTESTATION_BYTES + 1),
             policy=policy,
         )
 
     assert runner_calls == []
-
-
 def test_gh_attestation_verifier_bounds_stdout_by_utf8_bytes_and_rejects_duplicate_keys() -> None:
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
     policy = make_policy(profile.sha256)
     subject = make_subject("9" * 40)
 
-    class OutputRunner:
-        def __init__(self, stdout: str):
-            self.stdout = stdout
-            self.kwargs = None
-
-        def __call__(self, _command, **kwargs):
-            self.kwargs = kwargs
-            return SimpleNamespace(returncode=0, stdout=self.stdout)
-
-    # Character count is below the cap while UTF-8 output bytes exceed it.
-    oversized_utf8 = OutputRunner("é" * (MAX_VERIFICATION_OUTPUT_BYTES // 2 + 1))
-    with pytest.raises(CatalogueTrustError, match="output exceeds its byte limit"):
-        GhAttestationVerifier(runner=oversized_utf8).verify(
+    oversized_utf8 = _FakeVerifierProcess(
+        ("é" * (MAX_VERIFICATION_OUTPUT_BYTES // 2 + 1)).encode("utf-8")
+    )
+    with pytest.raises(CatalogueTrustError, match="streaming byte limit"):
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(oversized_utf8)
+        ).verify(
             b"synthetic bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
-    assert oversized_utf8.kwargs["timeout"] == ATTESTATION_VERIFY_TIMEOUT_SECONDS
+    assert oversized_utf8.stdout.offset == MAX_VERIFICATION_OUTPUT_BYTES + 1
+    assert oversized_utf8.killed is True
 
-    duplicate_keys = OutputRunner(
-        '[{"verificationResult":{},"verificationResult":{}}]'
+    duplicate_keys = _FakeVerifierProcess(
+        b'[{"verificationResult":{},"verificationResult":{}}]'
     )
     with pytest.raises(CatalogueTrustError, match="duplicate keys"):
-        GhAttestationVerifier(runner=duplicate_keys).verify(
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(duplicate_keys)
+        ).verify(
             b"synthetic bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
 
-    non_finite = OutputRunner("[NaN]")
+    non_finite = _FakeVerifierProcess(b"[NaN]")
     with pytest.raises(CatalogueTrustError, match="duplicate keys/non-finite values"):
-        GhAttestationVerifier(runner=non_finite).verify(
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(non_finite)
+        ).verify(
             b"synthetic bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
-
-
 def test_gh_attestation_verifier_normalizes_subprocess_timeout() -> None:
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
     policy = make_policy(profile.sha256)
     subject = make_subject("a" * 40)
-
-    def timeout_runner(_command, **kwargs):
-        assert kwargs["timeout"] == ATTESTATION_VERIFY_TIMEOUT_SECONDS
-        raise subprocess.TimeoutExpired(
-            "gh attestation verify",
-            ATTESTATION_VERIFY_TIMEOUT_SECONDS,
-        )
+    process = _FakeVerifierProcess(b"", timeout_once=True)
 
     with pytest.raises(CatalogueTrustError, match="timed out"):
-        GhAttestationVerifier(runner=timeout_runner).verify(
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process)
+        ).verify(
             b"synthetic bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
 
-
+    assert process.killed is True
+    assert process.wait_timeouts == [ATTESTATION_VERIFY_TIMEOUT_SECONDS, None]
 def test_gh_attestation_verifier_rejects_excessive_result_count() -> None:
     profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
     policy = make_policy(profile.sha256)
     subject = make_subject("b" * 40)
-
-    def many_results_runner(_command, **kwargs):
-        assert kwargs["timeout"] == ATTESTATION_VERIFY_TIMEOUT_SECONDS
-        return SimpleNamespace(
-            returncode=0,
-            stdout=json.dumps([{}] * (MAX_VERIFICATION_RESULTS + 1)),
-        )
+    process = _FakeVerifierProcess(
+        json.dumps([{}] * (MAX_VERIFICATION_RESULTS + 1)).encode("utf-8")
+    )
 
     with pytest.raises(CatalogueTrustError, match="oversized result list"):
-        GhAttestationVerifier(runner=many_results_runner).verify(
+        GhAttestationVerifier(
+            popen_factory=_fake_verifier_factory(process)
+        ).verify(
             b"synthetic bundle",
             subject_bytes=subject.current_bytes,
             policy=policy,
         )
-
-
 def test_public_root_verifier_rejects_mutable_backing_for_subject_roots():
     verifier = FakeAttestationVerifier()
     subject = make_subject("8" * 40)
