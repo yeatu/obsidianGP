@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import runpy
+from types import SimpleNamespace
 
 
 _RUNNER = Path(__file__).with_name("run.py")
@@ -1228,3 +1229,434 @@ def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
     with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
         _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
 
+
+
+def test_find_candidate_selects_expected_heading_and_content_within_expected_path() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    unrelated = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        raw_text="Социальные последствия испытания.",
+    )
+    expected = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("7. Что установлено и что ещё требует решения",),
+        raw_text="Сохраняются ли приобретённые привычки и практические навыки.",
+    )
+    result = SimpleNamespace(
+        batch=SimpleNamespace(candidates=[unrelated, expected])
+    )
+
+    selected, count = find(
+        result,
+        "Хогвартс/Состояние учеников.md",
+        expected_heading="7. Что установлено и что ещё требует решения",
+        expected_content_terms=("приобретённые привычки", "практические навыки"),
+    )
+
+    assert selected is expected
+    assert count == 2
+
+
+def test_find_candidate_rejects_same_path_when_expected_heading_is_absent() -> None:
+    find = _RUNNER_NAMESPACE["find_candidate"]
+    unrelated = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        raw_text="Сохраняются ли приобретённые привычки.",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[unrelated]))
+
+    with pytest.raises(PilotFailure, match="expected path and heading not retrieved"):
+        find(
+            result,
+            "Хогвартс/Состояние учеников.md",
+            expected_heading="7. Что установлено и что ещё требует решения",
+        )
+
+
+def test_require_target_in_search_pack_binds_exact_node_id_not_only_source_path() -> None:
+    require = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    sibling = {
+        "node_id": "sibling-node",
+        "source_path": "Хогвартс/Состояние учеников.md",
+    }
+
+    with pytest.raises(PilotFailure, match="selected Node ID is not included"):
+        require(
+            "student-memory-case",
+            "expected-node",
+            "Хогвартс/Состояние учеников.md",
+            [sibling],
+            [sibling],
+            "included",
+        )
+
+
+def test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = (
+        "#### 7.1. Alpha\n- first task\n"
+        "#### 7.2. Beta\n- second task\n"
+    )
+    candidate = SimpleNamespace(
+        node_id="register-node",
+        heading_path=(heading,),
+        raw_text=raw_text,
+    )
+    included = [{
+        "node_id": "register-node",
+        "source_path": "Хоггвартс/Устройство Хогвартса.md",
+        "heading_path": [heading],
+        "raw_text": raw_text,
+    }]
+    projected = [{
+        "node_id": "register-node",
+        "source_path": "Хоггвартс/Устройство Хогвартса.md",
+        "heading_path": [heading],
+        "raw_text": raw_text,
+    }]
+
+    result = require(
+        "synthetic-register",
+        candidate,
+        included,
+        projected,
+        expected_heading=heading,
+        expected_bullet_count=2,
+        expected_subheadings=("7.1. Alpha", "7.2. Beta"),
+        expected_content_terms=("first task", "second task"),
+        expected_bullets=("- first task", "- second task"),
+    )
+
+    assert result == {
+        "heading_path": [heading],
+        "task_bullet_count": 2,
+        "subheadings": ["7.1. Alpha", "7.2. Beta"],
+        "exact_task_bullets_verified": True,
+        "content_terms": ["first task", "second task"],
+    }
+
+
+@pytest.mark.parametrize(
+    "missing_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_requires_actual_markdown_subheadings(
+    missing_layer: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    actual_heading = "#### 7.1. Alpha\n- first task\n"
+    prose_mention = "The text mentions 7.1. Alpha, but it is not a heading.\n- first task\n"
+    candidate_text = prose_mention if missing_layer == "SearchVault result" else actual_heading
+    b1_text = prose_mention if missing_layer == "B1 Context Pack" else actual_heading
+    w1_text = prose_mention if missing_layer == "W1 search projection" else actual_heading
+    candidate = SimpleNamespace(
+        node_id="register-node",
+        heading_path=(heading,),
+        raw_text=candidate_text,
+    )
+    included = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": b1_text,
+    }]
+    projected = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": w1_text,
+    }]
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "synthetic-register",
+            candidate,
+            included,
+            projected,
+            expected_bullet_count=1,
+            expected_subheadings=("7.1. Alpha",),
+        )
+
+    assert (
+        missing_layer + " omitted expected Markdown subheading 7.1. Alpha"
+        in str(error.value)
+    )
+
+
+@pytest.mark.parametrize(
+    "mismatch_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_rejects_replaced_task_bullet_even_when_count_matches(
+    mismatch_layer: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    complete_text = "#### 7.1. Alpha\n- first task\n- second task\n"
+    replaced_text = "#### 7.1. Alpha\n- first task\n- unrelated replacement\n"
+    candidate_text = replaced_text if mismatch_layer == "SearchVault result" else complete_text
+    b1_text = replaced_text if mismatch_layer == "B1 Context Pack" else complete_text
+    w1_text = replaced_text if mismatch_layer == "W1 search projection" else complete_text
+    candidate = SimpleNamespace(
+        node_id="register-node",
+        heading_path=(heading,),
+        raw_text=candidate_text,
+    )
+    included = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": b1_text,
+    }]
+    projected = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": w1_text,
+    }]
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "synthetic-register",
+            candidate,
+            included,
+            projected,
+            expected_bullet_count=2,
+            expected_subheadings=("7.1. Alpha",),
+            expected_bullets=("- first task", "- second task"),
+        )
+
+    assert (
+        mismatch_layer
+        + " task bullet inventory does not match the exact expected list"
+        in str(error.value)
+    )
+
+
+def test_require_expected_search_content_rejects_truncated_w1_task_register() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    full_text = "#### 7.1. Alpha\n- first task\n#### 7.2. Beta\n- second task\n"
+    candidate = SimpleNamespace(
+        node_id="register-node",
+        heading_path=(heading,),
+        raw_text=full_text,
+    )
+    included = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": full_text,
+    }]
+    projected = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": "#### 7.1. Alpha\n- first task\n",
+    }]
+
+    with pytest.raises(PilotFailure, match="W1 search projection expected 2 task bullets, got 1"):
+        require(
+            "synthetic-register",
+            candidate,
+            included,
+            projected,
+            expected_heading=heading,
+            expected_bullet_count=2,
+            expected_subheadings=("7.1. Alpha", "7.2. Beta"),
+        )
+
+
+def test_require_expected_search_content_rejects_semantic_content_in_sibling_node() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    source_text = (
+        "Сохраняются ли приобретённые привычки и практические навыки; "
+        "какой объём учебных знаний остаётся доступен; "
+        "нормально ли запоминаются события после пробуждения."
+    )
+    candidate = SimpleNamespace(
+        node_id="student-memory-node",
+        heading_path=(heading,),
+        raw_text=source_text,
+    )
+    sibling_text = "Приобретённые привычки и практические навыки обсуждаются в другой части."
+    included = [{
+        "node_id": "student-memory-node",
+        "heading_path": [heading],
+        "raw_text": source_text,
+    }]
+    projected = [{
+        "node_id": "sibling-node",
+        "heading_path": [heading],
+        "raw_text": sibling_text,
+    }]
+
+    with pytest.raises(PilotFailure, match="exact selected Node ID is missing from B1 or W1"):
+        require(
+            "student-memory-case",
+            candidate,
+            included,
+            projected,
+            expected_heading=heading,
+            expected_content_terms=("приобретённые привычки", "после пробуждения"),
+        )
+
+
+def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    source_text = "Приобретённые привычки и практические навыки после пробуждения."
+    candidate = SimpleNamespace(
+        node_id="student-memory-node",
+        heading_path=(heading,),
+        raw_text=source_text,
+    )
+    included = [{
+        "node_id": "student-memory-node",
+        "heading_path": [heading],
+        "raw_text": "Unrelated content without expected terms.",
+    }]
+    projected = [{
+        "node_id": "student-memory-node",
+        "heading_path": [heading],
+        "raw_text": source_text,
+    }]
+
+    with pytest.raises(PilotFailure, match="B1 Context Pack omitted expected content term"):
+        require(
+            "student-memory-case",
+            candidate,
+            included,
+            projected,
+            expected_heading=heading,
+            expected_content_terms=("приобретённые привычки",),
+        )
+
+
+def test_build_search_vault_payload_preserves_typed_filters_and_budget() -> None:
+    build_payload = _RUNNER_NAMESPACE["build_search_vault_payload"]
+    excluded_paths = [
+        "Хоггвартс/Устройство Хогвартса.md",
+        "разобрать/Не использовать.md",
+    ]
+    markers = ["- [ ] ", "- [x] ", "TODO:", "FIXME:"]
+    spec = {
+        "label": "structured-marker-test",
+        "query": "Search prose does not encode structured filters",
+        "search_budget_tokens": 4500,
+        "excluded_paths": excluded_paths,
+        "literal_line_markers": markers,
+    }
+
+    payload = build_payload(spec)
+
+    assert payload["query"] == spec["query"]
+    assert payload["excluded_paths"] == excluded_paths
+    assert payload["literal_line_markers"] == markers
+    assert payload["budget_tokens"] == 4500
+    assert "excluded_paths" not in payload["query"]
+    assert "literal_line_markers" not in payload["query"]
+
+
+def test_structured_search_filter_projection_accepts_only_allowed_marker_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    package = ModuleType("sfra_context_builder")
+    package.__path__ = []
+    validation = ModuleType("sfra_context_builder.validation")
+    validation.has_literal_task_marker = lambda raw_text, markers: any(
+        line.startswith(marker)
+        for line in raw_text.splitlines()
+        for marker in markers
+    )
+    monkeypatch.setitem(sys.modules, "sfra_context_builder", package)
+    monkeypatch.setitem(sys.modules, "sfra_context_builder.validation", validation)
+
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    excluded = ("Хоггвартс/Устройство Хогвартса.md",)
+    markers = ("- [ ] ", "- [x] ", "TODO:")
+    items = [
+        SimpleNamespace(
+            source_path="Проекты/Задачи.md",
+            raw_text="## План\n- [ ] Первая задача\n",
+        ),
+        {
+            "source_path": "Работа/Очередь.md",
+            "raw_text": "TODO: проверить интеграцию\n",
+        },
+    ]
+
+    assert verify(
+        "synthetic",
+        items,
+        excluded_paths=excluded,
+        literal_line_markers=markers,
+    ) == 2
+    assert verify(
+        "empty",
+        [],
+        excluded_paths=excluded,
+        literal_line_markers=markers,
+    ) == 0
+
+
+@pytest.mark.parametrize(
+    ("items", "excluded_paths", "markers", "expected"),
+    [
+        (
+            [{"source_path": "Хоггвартс/Устройство Хогвартса.md", "raw_text": "- [ ] task"}],
+            ("Хоггвартс/Устройство Хогвартса.md",),
+            ("- [ ] ",),
+            "explicitly excluded path",
+        ),
+        (
+            [{"source_path": "Проекты/Задачи.md", "raw_text": "- обычный пункт"}],
+            (),
+            ("- [ ] ", "TODO:"),
+            "does not contain any requested literal task marker",
+        ),
+        (
+            [{"source_path": "../outside.md", "raw_text": "- [ ] task"}],
+            (),
+            ("- [ ] ",),
+            "no canonical source path",
+        ),
+        (
+            [{"source_path": "C:/outside.md", "raw_text": "- [ ] task"}],
+            (),
+            ("- [ ] ",),
+            "no canonical source path",
+        ),
+    ],
+)
+def test_structured_search_filter_projection_rejects_false_positives(
+    monkeypatch: pytest.MonkeyPatch,
+    items,
+    excluded_paths,
+    markers,
+    expected,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    package = ModuleType("sfra_context_builder")
+    package.__path__ = []
+    validation = ModuleType("sfra_context_builder.validation")
+    validation.has_literal_task_marker = lambda raw_text, allowed: any(
+        line.startswith(marker)
+        for line in raw_text.splitlines()
+        for marker in allowed
+    )
+    monkeypatch.setitem(sys.modules, "sfra_context_builder", package)
+    monkeypatch.setitem(sys.modules, "sfra_context_builder.validation", validation)
+
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match=expected):
+        verify(
+            "synthetic",
+            items,
+            excluded_paths=excluded_paths,
+            literal_line_markers=markers,
+        )
