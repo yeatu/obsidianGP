@@ -1700,7 +1700,7 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     api_budget = next(iter(api_budgets.values()))
-    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert api_budget.used == len(port.budgeted_branch_head_reads) + len(port.budgeted_reads) + len(port.commit_request_budgets)
     assert port.trusted_commit_publications == 1
 
 
