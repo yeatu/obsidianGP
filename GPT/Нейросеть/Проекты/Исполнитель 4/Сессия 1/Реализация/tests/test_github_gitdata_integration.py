@@ -405,7 +405,8 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
     port = TreeDeltaPort()
 
     with pytest.raises(GitDataError, match="pending-directory bound"):
-        port.compare_commit_tree_paths(
+        module.GitHubGitDataPort.compare_commit_tree_paths(
+            port,
             parent_commit,
             child_commit,
             prefix,
