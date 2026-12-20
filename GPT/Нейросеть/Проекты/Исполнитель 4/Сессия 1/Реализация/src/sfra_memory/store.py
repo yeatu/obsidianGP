@@ -3098,11 +3098,6 @@ class MemoryStore:
             ] = {}
             height_modes: set[bool] = set()
             catalogue_attestation_predicate: Mapping[str, Any] | None = None
-            budgeted_root_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
             for family in sorted(family_names):
                 family_pointer = indexes.get(family)
                 if (
@@ -3129,19 +3124,8 @@ class MemoryStore:
                         f"v2 catalogue root pointer for {family} is invalid"
                     )
                 try:
-                    if (
-                        callable(budgeted_root_reader)
-                        and index_tree_get_budget is not None
-                    ):
-                        family_root_bytes = budgeted_root_reader(
-                            head,
-                            family_path,
-                            tree_get_budget=index_tree_get_budget,
-                            request_budget=index_api_get_budget,
-                        )
-                    else:
-                        family_root_bytes = read_exact(head, family_path)
-                except Exception:
+                    family_root_bytes = read_index_exact(head, family_path)
+                except MemoryStoreError:
                     raise MemoryStoreError(
                         f"v2 catalogue root descriptor for {family} exceeded the shared index GET budget or could not be read"
                     ) from None
