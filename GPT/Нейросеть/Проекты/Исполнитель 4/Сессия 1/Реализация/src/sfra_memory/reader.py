@@ -35,7 +35,14 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+)
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
@@ -69,6 +76,11 @@ _MAX_INTERACTION_RECORDS = 1000
 _MAX_KNOWLEDGE_RECORDS = 1000
 _MAX_FACET_ASSIGNMENTS = 5000
 _MAX_COMPUTATION_ARTIFACTS = 5000
+# A single catalogue page is capped at 256 records and a 64-edge B+ descent.
+# These shared ceilings include the family root descriptor, every B+ node,
+# exact-path Tree reads, blob GETs and bounded retries for one page invocation.
+MAX_CATALOGUE_PAGE_TREE_GETS = 1024
+MAX_CATALOGUE_PAGE_API_GETS = 4096
 _ARTIFACT_KINDS = frozenset({
     "e1_index_snapshot",
     "e2_search_index",
@@ -683,11 +695,48 @@ class MemoryReader:
                 )
             ):
                 raise MemoryReadError("v2 catalogue family root identity/path/count is invalid")
-            root_bytes = self._read_exact_file(head, root_path)
-            if root_bytes is None or content_digest(root_bytes) != root_digest:
-                raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            tree_get_budget = None
+            request_budget = None
+            if callable(budgeted_reader):
+                request_budget = GitHubGetRequestBudget(
+                    limit=MAX_CATALOGUE_PAGE_API_GETS,
+                    purpose="Catalogue page GitHub GETs",
+                )
+                tree_get_budget = GitTreeRequestBudget(
+                    limit=MAX_CATALOGUE_PAGE_TREE_GETS,
+                    purpose="Catalogue page exact-path Tree GETs",
+                    parent=request_budget,
+                )
+
+            def read_index_file(path: str) -> bytes | None:
+                if callable(budgeted_reader):
+                    return budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
+                    )
+                # Non-network in-memory adapters may expose only the minimal
+                # GitDataPort protocol. The production GitHub adapter supports
+                # the budgeted capability and always takes the bounded branch.
+                return self._read_exact_file(head, path)
+
             try:
-                index_reader = PersistentCatalogueIndexReader(self.port, head, root_bytes)
+                root_bytes = read_index_file(root_path)
+                if root_bytes is None or content_digest(root_bytes) != root_digest:
+                    raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
+                index_reader = PersistentCatalogueIndexReader(
+                    self.port,
+                    head,
+                    root_bytes,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")
                 if cursor is None:
@@ -702,8 +751,10 @@ class MemoryReader:
                     page = index_reader.page_from_cursor(cursor, limit)
                     items = page["items"]
                     next_cursor = page["next_cursor"]
-            except CatalogueIndexError:
-                raise MemoryReadError("v2 catalogue page failed index integrity or cursor validation") from None
+            except (CatalogueIndexError, GitDataError):
+                raise MemoryReadError(
+                    "v2 catalogue page failed index integrity, cursor validation or bounded GET budget checks"
+                ) from None
             if any(not isinstance(item, tuple) or len(item) != 2 for item in items):
                 raise MemoryReadError("v2 catalogue page returned malformed sequence entries")
             if any(
