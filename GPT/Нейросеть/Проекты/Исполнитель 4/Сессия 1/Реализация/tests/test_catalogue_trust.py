@@ -1920,3 +1920,194 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
             policy=policy,
             verifier=verifier,
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value_updates"),
+    [
+        ("root_descriptor_count", {"root_descriptor_count": 11}),
+        ("catalogue_root_descriptor_count", {"catalogue_root_descriptor_count": 3}),
+        ("root_descriptor_count", {"root_descriptor_count": 1_000_001}),
+        ("node_total_bytes", {"node_total_bytes": 16 * 1024 * 1024 * 1024 + 1}),
+        (
+            "node_file_count",
+            {"node_file_count": 5_000_001, "reachable_node_count": 5_000_001},
+        ),
+        ("tree_get_attempts", {"tree_get_attempts": 4097}),
+        ("api_get_attempts", {"api_get_attempts": 801}),
+        ("api_get_attempts", {"api_get_attempts": 18}),
+    ],
+)
+def test_signed_bootstrap_attestation_rejects_inconsistent_or_unbounded_historical_counts(
+    field: str,
+    value_updates: dict[str, int],
+) -> None:
+    subject = make_subject("8" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(subject, verifier)
+    forged_predicate = dict(predicate)
+    forged_counts = dict(forged_predicate["historical_index_counts"])
+    forged_counts.update(value_updates)
+    forged_predicate["historical_index_counts"] = forged_counts
+    forged_bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        forged_predicate,
+    )
+
+    with pytest.raises(CatalogueTrustError, match="attestation predicate"):
+        verify_catalogue_root_attestation(
+            forged_bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
+@pytest.mark.parametrize("phase_mutation", ["duplicate", "unsupported"])
+
+
+@pytest.mark.parametrize("phase_mutation", ["duplicate", "unsupported"])
+def test_signed_bootstrap_attestation_rejects_duplicate_or_unsupported_phases(
+    phase_mutation: str,
+) -> None:
+    subject = make_subject("4" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(subject, verifier)
+    forged_predicate = dict(predicate)
+    phases = list(forged_predicate["required_phases"])
+    if phase_mutation == "duplicate":
+        phases.append(phases[0])
+    else:
+        phases.append("unrecognized-audit-phase")
+    forged_predicate["required_phases"] = phases
+    forged_predicate["completed_phases"] = list(phases)
+    forged_bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        forged_predicate,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="complete phase coverage",
+    ):
+        verify_catalogue_root_attestation(
+            forged_bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
+def test_catalogue_root_attestation_rejects_subclassed_verifier_results() -> None:
+    subject = make_subject("7" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    bundle = FakeAttestationVerifier().sign(
+        subject.current_bytes,
+        policy,
+        predicate,
+    )
+
+    class SubclassedResult(VerifiedArtifactAttestation):
+        pass
+
+    class SubclassingVerifier:
+        def verify(self, received_bundle, *, subject_bytes, policy):
+            result = FakeAttestationVerifier().verify(
+                received_bundle,
+                subject_bytes=subject_bytes,
+                policy=policy,
+            )
+            return SubclassedResult(
+                bundle_sha256=result.bundle_sha256,
+                subject_name=result.subject_name,
+                subject_sha256=result.subject_sha256,
+                predicate_type=result.predicate_type,
+                predicate=result.predicate,
+                signer_repository=result.signer_repository,
+                signer_repository_id=result.signer_repository_id,
+                signer_repository_owner_id=result.signer_repository_owner_id,
+                signer_workflow=result.signer_workflow,
+                signer_digest=result.signer_digest,
+                signature_verified=result.signature_verified,
+                transparency_verified=result.transparency_verified,
+            )
+
+    with pytest.raises(CatalogueTrustError, match="untrusted result type"):
+        verify_catalogue_root_attestation(
+            bundle,
+            subject,
+            policy=policy,
+            verifier=SubclassingVerifier(),
+        )
+
+
+def test_verified_catalogue_attestation_detaches_and_deep_freezes_nested_predicate() -> None:
+    subject = make_subject("6" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository=policy.repository,
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+    bundle = FakeAttestationVerifier().sign(
+        subject.current_bytes,
+        policy,
+        predicate,
+    )
+
+    class AliasingVerifier:
+        counts_alias = None
+        phases_alias = None
+        roots_alias = None
+
+        def verify(self, received_bundle, *, subject_bytes, policy):
+            result = FakeAttestationVerifier().verify(
+                received_bundle,
+                subject_bytes=subject_bytes,
+                policy=policy,
+            )
+            self.counts_alias = result.predicate["historical_index_counts"]
+            self.phases_alias = result.predicate["completed_phases"]
+            self.roots_alias = result.predicate["catalogue_family_root_sha256"]
+            return result
+
+    verifier = AliasingVerifier()
+    verified = verify_catalogue_root_attestation(
+        bundle,
+        subject,
+        policy=policy,
+        verifier=verifier,
+    )
+    original_node_count = verified.predicate["historical_index_counts"]["node_file_count"]
+    original_phase_count = len(verified.predicate["completed_phases"])
+    original_root = verified.predicate["catalogue_family_root_sha256"]["knowledge_records"]
+
+    # Mutating references retained by the verifier after it returned must not
+    # affect the signed/validated object exposed to Store admission.
+    verifier.counts_alias["node_file_count"] = 999_999
+    verifier.phases_alias.append("unverified-extra-phase")
+    verifier.roots_alias["knowledge_records"] = content_digest(b"forged root")
+
+    assert verified.predicate["historical_index_counts"]["node_file_count"] == original_node_count
+    assert len(verified.predicate["completed_phases"]) == original_phase_count
+    assert verified.predicate["catalogue_family_root_sha256"]["knowledge_records"] == original_root
+
+    with pytest.raises(TypeError):
+        verified.predicate["historical_index_counts"]["node_file_count"] = 0
+    with pytest.raises(TypeError):
+        verified.predicate["catalogue_family_root_sha256"]["knowledge_records"] = content_digest(b"changed")
+    with pytest.raises(AttributeError):
+        verified.predicate["completed_phases"].append("mutable-list")
