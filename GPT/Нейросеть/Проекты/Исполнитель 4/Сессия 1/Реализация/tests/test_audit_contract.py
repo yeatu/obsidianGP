@@ -1870,3 +1870,22 @@ def test_serialize_audit_report_detaches_coverage_lists_before_later_mapping_cal
     assert backing["completed"] == []
     assert decoded["phase_coverage"]["completed"] == expected_completed
     assert decoded["phase_coverage"]["incomplete"] == expected_incomplete
+
+def test_audit_contract_mapping_type_check_does_not_read_hostile_instance_class() -> None:
+    from sfra_memory import audit_contract
+
+    callbacks: list[str] = []
+
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                callbacks.append(name)
+                raise AssertionError("audit contract must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    with pytest.raises(Exception) as exc_info:
+        audit_contract._copy_digest_map(HostileScalar(), field="event_ledger")
+
+    assert callbacks == []
+    assert not isinstance(exc_info.value, AssertionError)
+

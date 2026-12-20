@@ -79,6 +79,11 @@ _EVENT_LEDGER_AUDITOR_CONTRACT = "sfra.memory.event-ledger-stream-audit.v1"
 _EVENT_LEDGER_TRAVERSAL_CONTRACT = "sfra.memory.event-ledger-bplus-cursor.gitdata-iter-paths-dfs-nonlexical.v1"
 
 
+
+def _safe_isinstance(value: object, expected_type: type | tuple[type, ...]) -> bool:
+    """Check caller-controlled values without consulting a spoofed __class__."""
+    return issubclass(type(value), expected_type)
+
 class AuditContractError(ValueError):
     """An audit profile, snapshot, or report violates its versioned contract."""
 
@@ -104,7 +109,7 @@ def _copy_digest_map(
     label: str,
     required_when_present: bool,
 ) -> dict[str, str | None]:
-    if not isinstance(value, Mapping):
+    if not _safe_isinstance(value, Mapping):
         raise AuditContractError(f"{label} must contain exactly: {', '.join(keys)}")
 
     def validate_key(key: object) -> None:
@@ -126,7 +131,7 @@ def _copy_digest_map(
         for key in keys:
             raw_values[key] = (
                 dict.__getitem__(value, key)
-                if isinstance(value, dict)
+                if _safe_isinstance(value, dict)
                 else value[key]
             )
         final_keys = _bounded_mapping_keys(
@@ -141,7 +146,7 @@ def _copy_digest_map(
         for key, original in raw_values.items():
             current = (
                 dict.__getitem__(value, key)
-                if isinstance(value, dict)
+                if _safe_isinstance(value, dict)
                 else value[key]
             )
             if current is not original:
@@ -450,7 +455,7 @@ def _bounded_mapping_keys(
     keys: list[str] = []
     seen: set[str] = set()
 
-    if isinstance(value, dict):
+    if _safe_isinstance(value, dict):
         expected_size = dict.__len__(value)
         if expected_size > maximum_items:
             raise AuditContractError(
@@ -524,13 +529,13 @@ def _snapshot_phase_metric_mapping(
     _builtin_snapshots: list[tuple[dict[str, int], dict[str, int]]] | None = None,
 ) -> dict[str, int]:
     label = f"phase_counts.{phase}"
-    if not isinstance(raw_counts, Mapping):
+    if not _safe_isinstance(raw_counts, Mapping):
         raise AuditContractError(f"{label} must be a mapping")
 
     def validate_key(key: object) -> None:
         _validate_audit_metric_key(key, label=label)
 
-    if isinstance(raw_counts, dict):
+    if _safe_isinstance(raw_counts, dict):
         expected_size = dict.__len__(raw_counts)
         if expected_size > MAX_AUDIT_METRICS_PER_PHASE:
             raise AuditContractError(
@@ -626,7 +631,7 @@ def _snapshot_audit_phase_counts(
         for phase in keys:
             raw_by_phase[phase] = (
                 dict.__getitem__(phase_counts, phase)
-                if isinstance(phase_counts, dict)
+                if _safe_isinstance(phase_counts, dict)
                 else phase_counts[phase]
             )
     except AuditContractError:
@@ -668,7 +673,7 @@ def _snapshot_audit_phase_counts(
     # Nested metric callbacks may mutate the outer envelope. One final bounded
     # key/value check detects this without reading the same mapping three times.
     try:
-        if isinstance(phase_counts, dict):
+        if _safe_isinstance(phase_counts, dict):
             if dict.__len__(phase_counts) != len(keys):
                 raise AuditContractError("phase_counts changed during snapshot")
             final_keys = list(dict.keys(phase_counts))
@@ -688,7 +693,7 @@ def _snapshot_audit_phase_counts(
         for phase, original in raw_by_phase.items():
             current = (
                 dict.__getitem__(phase_counts, phase)
-                if isinstance(phase_counts, dict)
+                if _safe_isinstance(phase_counts, dict)
                 else phase_counts[phase]
             )
             if current is not original:
@@ -714,12 +719,12 @@ def build_audit_report(
     zero is retained as zero; uncompleted or unrequested phases serialize as
     None so an omitted scan cannot be mistaken for an empty scan.
     """
-    if not isinstance(profile, AuditProfile):
+    if not _safe_isinstance(profile, AuditProfile):
         raise AuditContractError("profile must be an AuditProfile")
-    if not isinstance(snapshot, AuditSnapshot):
+    if not _safe_isinstance(snapshot, AuditSnapshot):
         raise AuditContractError("snapshot must be an AuditSnapshot")
     _validate_profile_snapshot_binding(profile, snapshot)
-    if not isinstance(completed_phases, Sequence) or isinstance(
+    if not _safe_isinstance(completed_phases, Sequence) or _safe_isinstance(
         completed_phases, (str, bytes, bytearray)
     ):
         raise AuditContractError("completed_phases must be an ordered sequence")
@@ -762,7 +767,7 @@ def build_audit_report(
 
     if phase_counts is None:
         phase_counts = {}
-    if not isinstance(phase_counts, Mapping):
+    if not _safe_isinstance(phase_counts, Mapping):
         raise AuditContractError("phase_counts must be a mapping")
     normalized_counts = _snapshot_audit_phase_counts(
         phase_counts,
@@ -804,7 +809,7 @@ def _snapshot_report_phase_counters(
     completed: tuple[str, ...],
 ) -> dict[str, dict[str, int] | None]:
     """Validate a fixed-size phase-counter envelope before reading metric maps."""
-    if not isinstance(counters, Mapping):
+    if not _safe_isinstance(counters, Mapping):
         raise AuditContractError(
             "report phase_counters must name every supported phase"
         )
@@ -833,7 +838,7 @@ def _snapshot_report_phase_counters(
         for phase in keys:
             raw_values[phase] = (
                 dict.__getitem__(counters, phase)
-                if isinstance(counters, dict)
+                if _safe_isinstance(counters, dict)
                 else counters[phase]
             )
     except AuditContractError:
@@ -857,7 +862,7 @@ def _snapshot_report_phase_counters(
                 )
             normalized[phase] = None
             continue
-        if not isinstance(values, Mapping):
+        if not _safe_isinstance(values, Mapping):
             raise AuditContractError(
                 f"report phase_counters.{phase} must be a metric mapping for a completed phase"
             )
@@ -889,7 +894,7 @@ def _snapshot_report_phase_counters(
     # Revalidate its bounded key inventory once, then re-read only completed
     # phase values (the ones containing nested mappings that ran callbacks).
     try:
-        if isinstance(counters, dict):
+        if _safe_isinstance(counters, dict):
             if dict.__len__(counters) != len(SUPPORTED_AUDIT_PHASES):
                 raise AuditContractError(
                     "report phase_counters changed during snapshot"
@@ -914,7 +919,7 @@ def _snapshot_report_phase_counters(
         for phase in SUPPORTED_AUDIT_PHASES:
             current = (
                 dict.__getitem__(counters, phase)
-                if isinstance(counters, dict)
+                if _safe_isinstance(counters, dict)
                 else counters[phase]
             )
             if current is not raw_values[phase]:
@@ -937,7 +942,7 @@ def _snapshot_fixed_audit_mapping(
     non_mapping_message: str | None = None,
 ) -> dict[str, Any]:
     """Copy one small fixed-schema Mapping without trusting its len/items/get."""
-    if not isinstance(value, Mapping):
+    if not _safe_isinstance(value, Mapping):
         raise AuditContractError(
             non_mapping_message or f"{label} must be a mapping"
         )
@@ -948,7 +953,7 @@ def _snapshot_fixed_audit_mapping(
     # Builtin dict length is trustworthy and constant-time. Preserve the
     # public strict-schema error for a wrong-sized builtin object instead of
     # surfacing the generic enumeration ceiling used for arbitrary Mappings.
-    if isinstance(value, dict):
+    if _safe_isinstance(value, dict):
         expected_lengths = {len(key_set) for key_set in allowed_key_sets}
         if dict.__len__(value) not in expected_lengths:
             raise AuditContractError(invalid_message)
@@ -1018,7 +1023,7 @@ def _snapshot_fixed_audit_mapping(
         for key in keys:
             original = (
                 dict.__getitem__(value, key)
-                if isinstance(value, dict)
+                if _safe_isinstance(value, dict)
                 else value[key]
             )
             original_values[key] = original
@@ -1034,7 +1039,7 @@ def _snapshot_fixed_audit_mapping(
         for key, original in original_values.items():
             current = (
                 dict.__getitem__(value, key)
-                if isinstance(value, dict)
+                if _safe_isinstance(value, dict)
                 else value[key]
             )
             if current is not original:
