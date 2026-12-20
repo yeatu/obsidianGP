@@ -41,7 +41,10 @@ _MAX_CATALOGUE_BYTES = 512 * 1024
 
 # This profile is intentionally fixed. A change to the complete-audit
 # requirements or the resource envelope must create a new profile digest.
-CATALOGUE_AUDIT_PROFILE = {
+# Canonical bytes are the sole authority for the fixed audit profile. Keeping a
+# mutable nested dict here would let callers alter the executable profile after
+# its digest was computed, then accidentally sign the stale digest.
+CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES = canonical_json_bytes({
     "format": CATALOGUE_AUDIT_PROFILE_FORMAT,
     "schema_version": 1,
     "auditor_contract": CATALOGUE_AUDIT_CONTRACT,
@@ -64,10 +67,29 @@ CATALOGUE_AUDIT_PROFILE = {
         "pending_nodes": 8192,
         "blob_bytes": _MAX_CATALOGUE_BYTES,
     },
-}
+})
 CATALOGUE_AUDIT_PROFILE_SHA256 = content_digest(
-    canonical_json_bytes(CATALOGUE_AUDIT_PROFILE)
+    CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES
 )
+
+
+def load_catalogue_audit_profile() -> dict[str, Any]:
+    """Return a fresh executable profile decoded from the immutable canonical bytes.
+
+    Callers never receive a reference to shared mutable policy state. The
+    exported canonical bytes and digest remain the sole trust-boundary identity.
+    """
+    try:
+        value = json.loads(CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES)
+    except (TypeError, ValueError, RecursionError):
+        raise CatalogueAuditAttestationError(
+            "fixed Catalogue audit profile bytes are invalid"
+        ) from None
+    if type(value) is not dict:
+        raise CatalogueAuditAttestationError(
+            "fixed Catalogue audit profile must decode to an object"
+        )
+    return value
 
 
 class CatalogueAuditAttestationError(ValueError):
