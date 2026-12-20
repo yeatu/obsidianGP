@@ -856,6 +856,28 @@ def build_b1_context_pack_request(
 
     # The producer validator is caller-controlled. Give it a second detached
     # copy so it cannot mutate the snapshot later used for node refs and payload.
+    # Snapshot all other caller-owned inputs before invoking the producer
+    # callback. The validator may close over and mutate these objects even
+    # though it receives a separate Context Pack copy.
+    binding_value, _binding_bytes = _snapshot_json_mapping(
+        source_binding,
+        label="B1 source binding",
+    )
+    binding_snapshot = _source_binding(binding_value)
+    producer_snapshot = _producer({
+        "component": "B1",
+        "version": producer_version,
+        "schema_version": "sfra.context_pack.v1",
+    })
+    interaction_reference_snapshot = _digest_refs(
+        interaction_refs,
+        "interaction_refs",
+    )
+    interaction_reference_snapshot = json.loads(
+        canonical_json_bytes(interaction_reference_snapshot).decode("utf-8")
+    )
+    timestamp_snapshot = _timestamp(created_at)
+
     try:
         validate_context_pack(json.loads(payload.decode("utf-8", errors="strict")))
     except Exception as exc:
@@ -880,11 +902,11 @@ def build_b1_context_pack_request(
     return build_computation_artifact_request(
         request_id=request_id,
         artifact_kind="b1_context_pack",
-        source_binding=source_binding,
-        producer={"component": "B1", "version": producer_version, "schema_version": "sfra.context_pack.v1"},
+        source_binding=binding_snapshot,
+        producer=producer_snapshot,
         payload_bytes=payload,
         media_type="application/json",
         node_refs=refs,
-        interaction_refs=interaction_refs,
-        created_at=created_at,
+        interaction_refs=interaction_reference_snapshot,
+        created_at=timestamp_snapshot,
     )
