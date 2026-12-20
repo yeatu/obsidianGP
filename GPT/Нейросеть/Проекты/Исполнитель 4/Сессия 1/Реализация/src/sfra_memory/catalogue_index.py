@@ -88,6 +88,7 @@ def _validate_tree_group_snapshot_binding(
     expected_commit_sha: object,
     *,
     label: str,
+    expected_path_config: tuple[str, bool, bool] | None = None,
 ) -> None:
     """Require persisted companion B+ trees to share one exact read snapshot.
 
@@ -120,6 +121,12 @@ def _validate_tree_group_snapshot_binding(
         or type(path_streaming) is not bool
     ):
         raise CatalogueIndexError(f"{label} persisted path configuration is invalid")
+    if expected_path_config is not None and (
+        type(expected_path_config) is not tuple
+        or len(expected_path_config) != 3
+        or expected_path_config != (path_prefix, path_sharded, path_streaming)
+    ):
+        raise CatalogueIndexError(f"{label} persisted path configuration is not canonical")
 
     tree_get_budget = first._read_tree_get_budget
     request_budget = getattr(first, "_read_api_request_budget", None)
