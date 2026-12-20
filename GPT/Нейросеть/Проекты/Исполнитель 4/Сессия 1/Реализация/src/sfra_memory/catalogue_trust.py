@@ -127,6 +127,16 @@ TRUST_REQUIRED_AUDIT_PHASES = (
     "historical_node_reachability",
 )
 
+TRUST_SUCCESSOR_DELTA_AUDIT_PHASES = (
+    "parent_full_inventory_receipt",
+    "exact_child_commit",
+    "catalogue_append_delta",
+    "event_ledger_append_delta",
+    "lineage_append_delta",
+    "global_memory_tree_delta",
+)
+
+
 
 class CatalogueTrustError(RuntimeError):
     """An exact-root attestation or bounded transition proof is invalid."""
@@ -1021,6 +1031,7 @@ def build_bootstrap_predicate(
         "format": PREDICATE_FORMAT,
         "schema_version": 1,
         "attestation_kind": "bootstrap",
+        "audit_mode": "full_exact_commit",
         "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
         "repository": expected_repository,
         "memory_commit_sha": subject.memory_commit_sha,
@@ -1059,6 +1070,7 @@ _BOOTSTRAP_KEYS = frozenset({
     "format",
     "schema_version",
     "attestation_kind",
+    "audit_mode",
     "auditor_protocol_version",
     "repository",
     "memory_commit_sha",
@@ -1100,11 +1112,23 @@ def _validate_predicate(
     )
     if not expected_keys or set(predicate) != expected_keys:
         raise CatalogueTrustError("attestation predicate format or field set is unsupported")
+    audit_mode = predicate.get("audit_mode")
     if (
         predicate.get("format") != PREDICATE_FORMAT
         or type(predicate.get("schema_version")) is not int
         or predicate.get("schema_version") != 1
         or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or (
+            kind == "bootstrap"
+            and audit_mode != "full_exact_commit"
+        )
+        or (
+            kind == "path_copy"
+            and audit_mode not in {
+                "full_exact_commit",
+                "parent_full_plus_child_delta",
+            }
+        )
         or type(predicate.get("repository")) is not str
         or predicate.get("repository") != policy.repository
         or predicate.get("memory_commit_sha") != subject.memory_commit_sha
@@ -1151,18 +1175,31 @@ def _validate_predicate(
     )
     required = predicate.get("required_phases")
     completed = predicate.get("completed_phases")
-    if (
-        type(required) is not list
-        or not required
-        or len(required) > len(SUPPORTED_AUDIT_PHASES)
-        or any(type(item) is not str for item in required)
-        or len(set(required)) != len(required)
-        or any(phase not in SUPPORTED_AUDIT_PHASES for phase in required)
-        or type(completed) is not list
-        or completed != required
-        or any(phase not in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
-    ):
-        raise CatalogueTrustError("attestation predicate does not prove complete phase coverage")
+    phases_shape_valid = (
+        type(required) is list
+        and bool(required)
+        and len(required) <= len(SUPPORTED_AUDIT_PHASES)
+        and all(type(item) is str for item in required)
+        and len(set(required)) == len(required)
+        and all(phase in SUPPORTED_AUDIT_PHASES for phase in required)
+        and type(completed) is list
+        and completed == required
+    )
+    if audit_mode == "full_exact_commit":
+        phases_valid = (
+            phases_shape_valid
+            and all(phase in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
+        )
+    else:
+        phases_valid = (
+            kind == "path_copy"
+            and phases_shape_valid
+            and required == list(TRUST_SUCCESSOR_DELTA_AUDIT_PHASES)
+        )
+    if not phases_valid:
+        raise CatalogueTrustError(
+            "attestation predicate does not prove its declared full or successor-delta phase coverage"
+        )
     counts = predicate.get("historical_index_counts")
     if type(counts) is not dict or set(counts) != {
         "root_descriptor_count",
