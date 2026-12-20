@@ -1452,7 +1452,7 @@ def test_historical_tree_walk_accepts_legacy_v2_fanout_two_unary_internal_nodes(
 
 
 def test_strict_json_object_normalizes_excessive_json_nesting() -> None:
-    raw = b'{"nested":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}"
+    raw = b'{"nested":' + b"[" * 20_000 + b"0" + b"]" * 20_000 + b"}"
 
     with pytest.raises(
         HistoricalIndexAuditError,
