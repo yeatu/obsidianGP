@@ -55,37 +55,42 @@ def validate_source_path(value: Any) -> str:
 
 
 def validate_node(node: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(node, dict):
-        raise ImportValidationError("Each JSONL row must be an object")
+    # The adapter is also a public Python API, not only a JSONL decoder.
+    # Reject dict/list/scalar subclasses before invoking their overridden
+    # containment, lookup, iteration, strip or comparison methods.
+    if type(node) is not dict:
+        raise ImportValidationError("Each JSONL row must be a built-in object")
     required = ("node_id", "source_path", "node_type", "heading_path", "line_start", "line_end", "content_hash", "raw_text")
     missing = [key for key in required if key not in node]
     if missing:
         raise ImportValidationError(f"Missing required fields: {', '.join(missing)}")
 
     node_id = node["node_id"]
-    if not isinstance(node_id, str) or not node_id.strip():
-        raise ImportValidationError("node_id must be a non-empty string")
+    if type(node_id) is not str or not node_id.strip():
+        raise ImportValidationError("node_id must be a non-empty built-in string")
     if node_id != node_id.strip():
         raise ImportValidationError("node_id must not contain leading or trailing whitespace")
     source_path = validate_source_path(node["source_path"])
     node_type = node["node_type"]
-    if not isinstance(node_type, str) or not node_type.strip():
-        raise ImportValidationError("node_type must be a non-empty string")
+    if type(node_type) is not str or not node_type.strip():
+        raise ImportValidationError("node_type must be a non-empty built-in string")
     parent = node.get("parent_node_id")
-    if parent is not None and (not isinstance(parent, str) or not parent.strip()):
-        raise ImportValidationError("parent_node_id must be null or a non-empty string")
+    if parent is not None and (type(parent) is not str or not parent.strip()):
+        raise ImportValidationError("parent_node_id must be null or a non-empty built-in string")
     heading_path = node["heading_path"]
-    if not isinstance(heading_path, list) or any(not isinstance(x, str) for x in heading_path):
-        raise ImportValidationError("heading_path must be an array of strings")
+    if type(heading_path) is not list or any(type(x) is not str for x in heading_path):
+        raise ImportValidationError("heading_path must be a built-in array of built-in strings")
     raw_text = node["raw_text"]
-    if not isinstance(raw_text, str):
-        raise ImportValidationError("raw_text must be a string")
+    if type(raw_text) is not str:
+        raise ImportValidationError("raw_text must be a built-in string")
+    if "document_title" in node and type(node["document_title"]) is not str:
+        raise ImportValidationError("document_title must be a built-in string when supplied")
     line_start = node["line_start"]
     line_end = node["line_end"]
-    if isinstance(line_start, bool) or not isinstance(line_start, int) or line_start < 1:
-        raise ImportValidationError("line_start must be a positive 1-based integer")
-    if isinstance(line_end, bool) or not isinstance(line_end, int) or line_end < 0:
-        raise ImportValidationError("line_end must be a non-negative 1-based line boundary")
+    if type(line_start) is not int or line_start < 1:
+        raise ImportValidationError("line_start must be a positive built-in 1-based integer")
+    if type(line_end) is not int or line_end < 0:
+        raise ImportValidationError("line_end must be a non-negative built-in 1-based line boundary")
     # Empty source spans have no inclusive line. E1 represents them as
     # line_end == line_start - 1 (for an empty file root: 1, 0).
     # Preserve this exact producer coordinate; do not invent a fake line.
@@ -94,15 +99,15 @@ def validate_node(node: dict[str, Any]) -> dict[str, Any]:
             "line_end may precede line_start only for an empty source span"
         )
     content_hash = node["content_hash"]
-    if not isinstance(content_hash, str) or not HASH_RE.fullmatch(content_hash):
-        raise ImportValidationError("content_hash must use sha256:<64 lowercase hex characters>")
+    if type(content_hash) is not str or not HASH_RE.fullmatch(content_hash):
+        raise ImportValidationError("content_hash must be a built-in sha256 string")
     actual_hash = calculate_content_hash(raw_text)
     if content_hash != actual_hash:
         raise ImportValidationError("content_hash mismatch: expected SHA-256 of exact raw_text UTF-8 bytes")
 
     document_hash = node.get("document_hash")
-    if document_hash is not None and (not isinstance(document_hash, str) or not HASH_RE.fullmatch(document_hash)):
-        raise ImportValidationError("document_hash must be null or sha256:<64 lowercase hex characters>")
+    if document_hash is not None and (type(document_hash) is not str or not HASH_RE.fullmatch(document_hash)):
+        raise ImportValidationError("document_hash must be null or a built-in sha256 string")
 
     # Return a normalized copy, retaining unknown extension fields for forward compatibility.
     clean = dict(node)
@@ -116,27 +121,31 @@ def validate_node(node: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_manifest(manifest: dict[str, Any] | None) -> dict[str, Any]:
-    manifest = manifest or {"schema": "sfra-node-batch/v1", "mode": "delta"}
-    if not isinstance(manifest, dict):
-        raise ImportValidationError("manifest must be an object")
+    if manifest is None:
+        manifest = {"schema": "sfra-node-batch/v1", "mode": "delta"}
+    if type(manifest) is not dict:
+        raise ImportValidationError("manifest must be a built-in object")
     schema = manifest.get("schema", "sfra-node-batch/v1")
-    if schema != "sfra-node-batch/v1":
-        raise ImportValidationError(f"Unsupported manifest schema: {schema}")
+    if type(schema) is not str or schema != "sfra-node-batch/v1":
+        raise ImportValidationError("Unsupported manifest schema")
     mode = manifest.get("mode", "delta")
-    if mode not in ("delta", "replace_documents", "full_snapshot"):
-        raise ImportValidationError(f"Unsupported import mode: {mode}")
+    if type(mode) is not str or mode not in ("delta", "replace_documents", "full_snapshot"):
+        raise ImportValidationError("Unsupported import mode")
     result = dict(manifest)
     result["schema"] = schema
     result["mode"] = mode
     paths_key = "managed_source_paths" if mode == "full_snapshot" else "replace_source_paths"
     paths = result.get(paths_key, [])
-    if not isinstance(paths, list):
-        raise ImportValidationError(f"{paths_key} must be an array")
+    if type(paths) is not list:
+        raise ImportValidationError(f"{paths_key} must be a built-in array")
     result[paths_key] = [validate_source_path(p) for p in paths]
     deleted = result.get("deleted_node_ids", [])
-    if not isinstance(deleted, list) or any(not isinstance(x, str) or not x.strip() for x in deleted):
-        raise ImportValidationError("deleted_node_ids must be an array of non-empty strings")
-    result["deleted_node_ids"] = deleted
+    if (
+        type(deleted) is not list
+        or any(type(x) is not str or not x.strip() for x in deleted)
+    ):
+        raise ImportValidationError("deleted_node_ids must be a built-in array of built-in non-empty strings")
+    result["deleted_node_ids"] = list(deleted)
     return result
 
 
