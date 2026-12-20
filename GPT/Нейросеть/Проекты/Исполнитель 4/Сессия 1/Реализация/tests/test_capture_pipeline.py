@@ -700,3 +700,52 @@ def test_submit_bundle_rejects_symlink_inserted_during_pinned_root_creation(
     assert not (outside / "new").exists()
     assert not (outside / "requests").exists()
     assert not (outside / "payloads").exists()
+
+
+
+def test_submit_bundle_rejects_root_replacement_after_preflight_before_first_write(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-root-swap"
+    stage_capture_bundle(
+        bundle,
+        [
+            _artifact("root-swap-first", "E1", "other", b'{"item":1}'),
+            _artifact("root-swap-second", "E2", "other", b'{"item":2}'),
+        ],
+    )
+    inbox = tmp_path / "inbox-root-swap"
+    parked = tmp_path / "inbox-root-swap-original"
+
+    original_verify = capture_pipeline._verify_pinned_directory_path
+    calls = 0
+
+    def replace_root_after_preflight(path, descriptor):
+        nonlocal calls
+        original_verify(path, descriptor)
+        calls += 1
+        if calls == 2:
+            # First call pins the newly opened root. The second runs after the
+            # complete replay/conflict preflight and immediately before writes.
+            path.rename(parked)
+            path.mkdir()
+            (path / "requests").mkdir()
+            (path / "payloads").mkdir()
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_verify_pinned_directory_path",
+        replace_root_after_preflight,
+    )
+
+    with pytest.raises(CaptureError, match="root path changed while writing"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert calls == 2
+    assert list((parked / "requests").iterdir()) == []
+    assert list((parked / "payloads").iterdir()) == []
+    assert list((inbox / "requests").iterdir()) == []
+    assert list((inbox / "payloads").iterdir()) == []
