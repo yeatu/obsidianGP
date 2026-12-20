@@ -509,6 +509,8 @@ def make_synthetic_event(
     sequence: int = 1,
     previous_event_sha256: str | None = None,
     payload_bytes: bytes | None = None,
+    actor_type: str | None = None,
+    actor_id: str | None = None,
 ):
     payload_raw = (
         payload_bytes
@@ -521,9 +523,35 @@ def make_synthetic_event(
         "computation_artifact": "computation_artifact_added",
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
+    payload_record = None
+    if payload_bytes is not None:
+        try:
+            payload_record = json.loads(payload_raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("synthetic event payload bytes must be UTF-8 JSON") from None
+    if record_kind == "facet_assignment" and type(payload_record) is dict:
+        assignment_state = payload_record.get("state")
+        if assignment_state in {"confirmed", "rejected", "disputed"}:
+            event_type = "facet_assignment_reviewed"
+        target = {
+            "target_id": payload_record.get("assignment_id"),
+            "target_type": "facet_assignment",
+        }
+        created_at = payload_record.get("created_at", "2026-12-20T12:00:00Z")
+    else:
+        target = {"target_id": "synthetic-target", "target_type": "interaction"}
+        created_at = (
+            payload_record.get("created_at", "2026-12-20T12:00:00Z")
+            if type(payload_record) is dict
+            else "2026-12-20T12:00:00Z"
+        )
+    if actor_type is None:
+        actor_type = "assistant"
+    if actor_id is None:
+        actor_id = "synthetic-runner"
     event = {
-        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
-        "created_at": "2026-12-20T12:00:00Z",
+        "actor": {"actor_id": actor_id, "actor_type": actor_type},
+        "created_at": created_at,
         "event_id": event_id,
         "event_type": event_type,
         "format": "sfra.memory.event.v1",
@@ -532,7 +560,7 @@ def make_synthetic_event(
         "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
         "sequence": sequence,
-        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+        "target": target,
     }
     raw = canonical_json_bytes(event)
     return raw, {
@@ -3343,7 +3371,12 @@ def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object()
         )
 
 
-def make_lineage_index_append_delta_fixture(port: FakeGitDataPort):
+def make_lineage_index_append_delta_fixture(
+    port: FakeGitDataPort,
+    *,
+    reviewed_successor: bool = False,
+    reviewer_mismatch: bool = False,
+):
     parent_sha = "7" * 40
     child_sha = "8" * 40
     taxonomy = {
@@ -3500,12 +3533,38 @@ def make_lineage_index_append_delta_fixture(port: FakeGitDataPort):
     port.commit_parents[parent_sha] = None
 
     child_record, child_payload_raw = make_assignment(3)
+    predecessor_assignment_id = None
+    child_actor_type = "assistant"
+    child_actor_id = "synthetic-runner"
+    if reviewed_successor:
+        predecessor = parent_records[0]
+        child_record["target"] = dict(predecessor["target"])
+        child_record["taxonomy"] = dict(predecessor["taxonomy"])
+        child_record["facet_id"] = predecessor["facet_id"]
+        child_record["value"] = predecessor["value"]
+        child_record["state"] = "rejected"
+        child_record["origin"] = "reviewer"
+        child_record["supersedes"] = predecessor["assignment_id"]
+        child_record["created_at"] = "2026-12-20T12:30:00Z"
+        child_record["review"] = {
+            "reviewer": "someone-else" if reviewer_mismatch else "synthetic-reviewer",
+            "reviewed_at": child_record["created_at"],
+            "outcome": "rejected",
+        }
+        child_record["assignment_id"] = "placeholder"
+        child_record["assignment_id"] = logical_record_id(child_record, "assignment_id")
+        child_payload_raw = canonical_json_bytes(child_record)
+        predecessor_assignment_id = predecessor["assignment_id"]
+        child_actor_type = "user"
+        child_actor_id = "synthetic-reviewer"
     child_event_raw, child_event_head = make_synthetic_event(
         "synthetic-lineage-child-3",
         record_kind="facet_assignment",
         sequence=3,
         previous_event_sha256=content_digest(parent_event_records[-1]),
         payload_bytes=child_payload_raw,
+        actor_type=child_actor_type,
+        actor_id=child_actor_id,
     )
     child_event = json.loads(child_event_raw.decode("utf-8"))
     event_pair = EventLedgerIndexPair.from_root_descriptor(
@@ -3555,6 +3614,7 @@ def make_lineage_index_append_delta_fixture(port: FakeGitDataPort):
         event_sha256=child_event_head["event_sha256"],
         assignment_sha256=child_event["payload_sha256"],
         assignment_id=child_record["assignment_id"],
+        predecessor_assignment_id=predecessor_assignment_id,
         cardinality_group_key=group_key,
     )
     child_lineage_root_bytes = child_lineage.root_descriptor()
@@ -3615,6 +3675,66 @@ def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
     assert proof["tree_proofs"]["reviewed_successor"]["old_root_sha256"] == (
         proof["tree_proofs"]["reviewed_successor"]["new_root_sha256"]
     )
+
+
+
+def test_lineage_append_delta_proves_one_exact_reviewed_successor_edge() -> None:
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(
+        port,
+        reviewed_successor=True,
+    )
+
+    proof = trust_module._verify_facet_assignment_lineage_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_lineage_root_bytes"],
+        fixture["child_lineage_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        fixture["child_payload_record"],
+        fixture["parent_current"],
+        parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+        child_lineage_head_raw=fixture["child_lineage_head_raw"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    reviewed = proof["tree_proofs"]["reviewed_successor"]
+    assert reviewed["old_count"] == 0
+    assert reviewed["new_count"] == 1
+    assert reviewed["old_root_sha256"] != reviewed["new_root_sha256"]
+    assert reviewed["new_height"] == 0
+
+
+def test_lineage_append_delta_rejects_review_successor_with_mismatched_reviewer() -> None:
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(
+        port,
+        reviewed_successor=True,
+        reviewer_mismatch=True,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="reviewed facet assignment does not validly supersede its exact predecessor",
+    ):
+        trust_module._verify_facet_assignment_lineage_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_lineage_root_bytes"],
+            fixture["child_lineage_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            fixture["child_payload_record"],
+            fixture["parent_current"],
+            parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+            child_lineage_head_raw=fixture["child_lineage_head_raw"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
 
 
 def test_lineage_append_delta_rejects_unreferenced_added_node_blob():
