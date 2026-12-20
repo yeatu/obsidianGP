@@ -161,6 +161,29 @@ class ExactCatalogueSubject:
         return self.catalogue_current_sha256.split(":", 1)[1]
 
 
+def _validated_catalogue_subject(value: object) -> ExactCatalogueSubject:
+    """Re-derive subject identity; frozen dataclasses are still caller-constructible."""
+    if type(value) is not ExactCatalogueSubject:
+        raise CatalogueTrustError("catalogue subject must be an exact captured subject")
+    if type(value.current_bytes) is not bytes:
+        raise CatalogueTrustError("catalogue subject bytes are not an immutable byte snapshot")
+    try:
+        captured = ExactCatalogueSubject.capture(
+            value.memory_commit_sha,
+            value.current_bytes,
+        )
+        supplied_roots = dict(value.family_root_sha256)
+    except Exception:
+        raise CatalogueTrustError("catalogue subject identity could not be re-derived") from None
+    if (
+        type(value.catalogue_current_sha256) is not str
+        or value.catalogue_current_sha256 != captured.catalogue_current_sha256
+        or supplied_roots != dict(captured.family_root_sha256)
+    ):
+        raise CatalogueTrustError("catalogue subject fields are not derived from its exact bytes")
+    return captured
+
+
 @dataclass(frozen=True, slots=True)
 class TrustedSignerPolicy:
     """Pinned identity of the reusable workflow allowed to sign trust receipts."""
@@ -385,6 +408,7 @@ def build_bootstrap_predicate(
     """
     from .audit_contract import serialize_audit_report, validate_audit_report
 
+    subject = _validated_catalogue_subject(subject)
     try:
         validate_audit_report(audit_report)
         report_bytes = serialize_audit_report(audit_report)
@@ -578,6 +602,7 @@ def verify_catalogue_root_attestation(
     """Verify cryptographic signer identity and all user-controlled predicate fields."""
     if type(bundle) is not bytes or not bundle or len(bundle) > MAX_ATTESTATION_BYTES:
         raise CatalogueTrustError("attestation bundle is missing or exceeds its byte limit")
+    subject = _validated_catalogue_subject(subject)
     try:
         verified = verifier.verify(
             bundle,
@@ -963,7 +988,8 @@ def verify_catalogue_pair_path_copy(
 
 
 def build_successor_predicate(
-    parent_attestation: VerifiedCatalogueRootAttestation,
+    parent_bundle: bytes,
+    parent_subject: ExactCatalogueSubject,
     subject: ExactCatalogueSubject,
     *,
     port: Any,
@@ -976,15 +1002,27 @@ def build_successor_predicate(
     changed_node_paths: Mapping[str, str],
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
+    policy: TrustedSignerPolicy,
+    verifier: ArtifactAttestationVerifier,
+    tree_get_budget: Any | None = None,
+    request_budget: Any | None = None,
     max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
 ) -> dict[str, Any]:
-    """Build a successor predicate only after recomputing its exact path-copy proof.
+    """Build a successor predicate from independently verified parent bytes.
 
-    A `CataloguePathCopyProof` is an ordinary Python dataclass, not an
-    unforgeable capability. Therefore this public trust boundary accepts the
-    exact roots, complete commit-tree delta and bounded read port, then runs the
-    verifier itself. It never accepts a caller-supplied proof object.
+    Both Catalogue subjects are reconstructed from their exact canonical bytes.
+    The parent attestation is verified here; a caller-created
+    `VerifiedCatalogueRootAttestation` object is never accepted as a capability.
+    The path-copy proof is also recomputed from the supplied exact graph inputs.
     """
+    parent_subject = _validated_catalogue_subject(parent_subject)
+    subject = _validated_catalogue_subject(subject)
+    parent_attestation = verify_catalogue_root_attestation(
+        parent_bundle,
+        parent_subject,
+        policy=policy,
+        verifier=verifier,
+    )
     proof = verify_catalogue_pair_path_copy(
         port,
         family=family,
@@ -1139,7 +1177,8 @@ def verify_successor_attestation(
     bundle: bytes,
     subject: ExactCatalogueSubject,
     *,
-    parent_attestation: VerifiedCatalogueRootAttestation,
+    parent_bundle: bytes,
+    parent_subject: ExactCatalogueSubject,
     port: Any,
     family: str,
     parent_commit_sha: str,
@@ -1161,7 +1200,8 @@ def verify_successor_attestation(
         verifier=verifier,
     )
     expected = build_successor_predicate(
-        parent_attestation,
+        parent_bundle,
+        parent_subject,
         subject,
         port=port,
         family=family,
@@ -1171,6 +1211,8 @@ def verify_successor_attestation(
         child_root_bytes=child_root_bytes,
         inserted_digest=inserted_digest,
         changed_node_paths=changed_node_paths,
+        policy=policy,
+        verifier=verifier,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
         max_node_reads=max_node_reads,
@@ -1181,5 +1223,9 @@ def verify_successor_attestation(
         subject=verified.subject,
         predicate=verified.predicate,
         bundle_sha256=verified.bundle_sha256,
-        bootstrap_bundle_sha256=parent_attestation.bootstrap_bundle_sha256,
+        bootstrap_bundle_sha256=(
+            verified.predicate["bootstrap_attestation_bundle_sha256"]
+            if verified.predicate["attestation_kind"] == "path_copy"
+            else verified.bundle_sha256
+        ),
     )
