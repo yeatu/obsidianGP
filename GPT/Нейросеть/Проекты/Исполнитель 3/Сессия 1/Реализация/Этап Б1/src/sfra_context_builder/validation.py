@@ -79,24 +79,70 @@ def _hash(value: Any, name: str, *, nullable: bool = False) -> str | None:
     return value.lower()
 
 
+MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES = 4096
+
+
 def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
-    paths = _string_tuple(value, name)
-    if len(paths) > MAX_EXCLUDED_SOURCE_PATHS or len(set(paths)) != len(paths):
-        raise ContractValidationError(f"{name} exceeds its bound or contains duplicates")
-    for index, path in enumerate(paths):
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ContractValidationError(f"{name} must be an array of strings")
+
+    normalized: list[str] = []
+    for index, item in enumerate(value):
+        if index >= MAX_EXCLUDED_SOURCE_PATHS:
+            raise ContractValidationError(f"{name} exceeds its bound")
+        if not isinstance(item, str):
+            raise ContractValidationError(f"{name}[{index}] must be a string")
+
+        # Inspect the underlying string size before copying a subclass or
+        # invoking any caller-defined string methods.
+        item_length = str.__len__(item)
+        if item_length == 0:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+        if item_length > MAX_EXCLUDED_SOURCE_PATH_LENGTH:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+        path = str.__str__(item)
+        if type(path) is not str:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+        try:
+            path_bytes = path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            ) from None
+        if len(path_bytes) > MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES:
+            raise ContractValidationError(
+                f"{name}[{index}] must be a canonical relative POSIX source path"
+            )
+
         parts = path.split("/")
         if (
-            len(path) > MAX_EXCLUDED_SOURCE_PATH_LENGTH
-            or path != path.strip()
+            path != path.strip()
             or path.startswith("/")
-            or path[:2].endswith(":")
+            or (
+                len(path) >= 2
+                and path[1] == ":"
+                and ("A" <= path[0] <= "Z" or "a" <= path[0] <= "z")
+            )
             or chr(92) in path
             or any(part in {"", ".", ".."} for part in parts)
-            or any(ord(char) < 32 or ord(char) == 127 for char in path)
+            or any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in path)
         ):
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
             )
+        normalized.append(path)
+
+    paths = tuple(normalized)
+    if len(set(paths)) != len(paths):
+        raise ContractValidationError(f"{name} exceeds its bound or contains duplicates")
     return paths
 
 
