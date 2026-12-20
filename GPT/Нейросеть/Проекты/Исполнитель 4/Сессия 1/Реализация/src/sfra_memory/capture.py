@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sqlite3
 import tempfile
 from typing import Any
@@ -576,12 +577,270 @@ def _write_new_file(path: Path, content: bytes) -> None:
         raise
 
 
+def _pinned_directory_flags() -> int:
+    required = (os.open, os.stat, os.mkdir, os.unlink)
+    supported = getattr(os, "supports_dir_fd", set())
+    if (
+        any(function not in supported for function in required)
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        raise CaptureError("safe descriptor-relative inbox writes are unavailable")
+    return (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+
+
+def _open_pinned_directory_path(path: Path) -> int:
+    """Open every existing path component without following a symlink."""
+    absolute = path.absolute()
+    if not absolute.is_absolute() or not absolute.parts:
+        raise CaptureError("inbox root path is invalid")
+    flags = _pinned_directory_flags()
+    descriptor = -1
+    try:
+        descriptor = os.open(absolute.anchor or os.path.sep, flags)
+        for part in absolute.parts[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            try:
+                opened = os.fstat(child)
+                named = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+                if (
+                    not stat.S_ISDIR(opened.st_mode)
+                    or not stat.S_ISDIR(named.st_mode)
+                    or stat.S_ISLNK(named.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+                ):
+                    raise CaptureError("inbox directory changed or contains a symlink")
+            except Exception:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+        result = descriptor
+        descriptor = -1
+        return result
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox directory could not be opened safely") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _open_or_create_pinned_child_directory(parent_descriptor: int, name: str) -> int:
+    if type(name) is not str or name not in {"requests", "payloads"}:
+        raise CaptureError("inbox child directory name is invalid")
+    try:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_descriptor)
+        except FileExistsError:
+            pass
+        descriptor = os.open(name, _pinned_directory_flags(), dir_fd=parent_descriptor)
+        opened = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named.st_mode)
+            or stat.S_ISLNK(named.st_mode)
+            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+        ):
+            os.close(descriptor)
+            raise CaptureError("inbox child directory changed or contains a symlink")
+        return descriptor
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox child directory could not be created or opened safely") from None
+
+
+def _verify_pinned_child_directory(
+    parent_descriptor: int,
+    name: str,
+    child_descriptor: int,
+) -> None:
+    try:
+        opened = os.fstat(child_descriptor)
+        named = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+    except OSError:
+        raise CaptureError("inbox directory entry changed during write") from None
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or stat.S_ISLNK(named.st_mode)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise CaptureError("inbox directory entry changed during write")
+
+
+def _stat_regular_file_at(parent_descriptor: int, name: str) -> os.stat_result | None:
+    try:
+        named = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise CaptureError("inbox file metadata could not be read safely") from None
+    if stat.S_ISLNK(named.st_mode) or not stat.S_ISREG(named.st_mode):
+        raise CaptureError("inbox file path is not a regular non-symlink file")
+    return named
+
+
+def _read_regular_file_at(
+    parent_descriptor: int,
+    name: str,
+    *,
+    max_bytes: int,
+) -> bytes:
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=parent_descriptor,
+        )
+        before = os.fstat(descriptor)
+        named_before = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or not stat.S_ISREG(named_before.st_mode)
+            or stat.S_ISLNK(named_before.st_mode)
+            or (before.st_dev, before.st_ino) != (named_before.st_dev, named_before.st_ino)
+            or before.st_size <= 0
+            or before.st_size > max_bytes
+        ):
+            raise CaptureError("inbox file is unstable or outside its configured size limit")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(descriptor, min(64 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise CaptureError("inbox file exceeds its configured size limit")
+        after = os.fstat(descriptor)
+        named_after = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            total <= 0
+            or total != after.st_size
+            or (
+                before.st_dev,
+                before.st_ino,
+                before.st_size,
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            )
+            != (
+                after.st_dev,
+                after.st_ino,
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            )
+            or (before.st_dev, before.st_ino) != (named_after.st_dev, named_after.st_ino)
+        ):
+            raise CaptureError("inbox file changed while it was being read")
+        return b"".join(chunks)
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox file could not be read safely") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _write_new_file_at(
+    parent_descriptor: int,
+    name: str,
+    content: bytes,
+) -> None:
+    if (
+        type(name) is not str
+        or not name
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or type(content) is not bytes
+    ):
+        raise CaptureError("inbox file write arguments are invalid")
+    descriptor = -1
+    created_identity: tuple[int, int] | None = None
+    completed = False
+    try:
+        descriptor = os.open(
+            name,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=parent_descriptor,
+        )
+        before = os.fstat(descriptor)
+        named_before = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or not stat.S_ISREG(named_before.st_mode)
+            or stat.S_ISLNK(named_before.st_mode)
+            or (before.st_dev, before.st_ino) != (named_before.st_dev, named_before.st_ino)
+            or before.st_size != 0
+        ):
+            raise CaptureError("new inbox file is not a stable regular file")
+        created_identity = (before.st_dev, before.st_ino)
+        view = memoryview(content)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise CaptureError("inbox file write made no forward progress")
+            view = view[written:]
+        os.fsync(descriptor)
+        after = os.fstat(descriptor)
+        named_after = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            after.st_dev != before.st_dev
+            or after.st_ino != before.st_ino
+            or after.st_size != len(content)
+            or named_after.st_dev != before.st_dev
+            or named_after.st_ino != before.st_ino
+            or not stat.S_ISREG(named_after.st_mode)
+        ):
+            raise CaptureError("inbox file changed while it was being written")
+        completed = True
+    except FileExistsError:
+        raise CaptureError("inbox file already exists") from None
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox file could not be created safely") from None
+    finally:
+        if descriptor >= 0:
+            if not completed and created_identity is not None:
+                try:
+                    current = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino) == created_identity:
+                        os.unlink(name, dir_fd=parent_descriptor)
+                except OSError:
+                    pass
+            os.close(descriptor)
+
+
 def write_computation_artifact_to_inbox(
     inbox_root: str | Path,
     request: Mapping[str, Any],
     payload_bytes: bytes,
 ) -> tuple[Path, Path]:
-    """Append a request and payload locally; never overwrite an existing request."""
+    """Append a request and payload locally using pinned descriptor-relative writes."""
     request_snapshot = _snapshot_write_request(request)
     report = preview_computation_artifact(request_snapshot, payload_bytes)
     request_id = report["request_id"]
@@ -592,39 +851,70 @@ def write_computation_artifact_to_inbox(
     root.mkdir(parents=True, exist_ok=True)
     if root.is_symlink() or not root.is_dir():
         raise CaptureError("inbox root is unsafe")
-    requests_dir = root / "requests"
-    payloads_dir = root / "payloads"
-    requests_dir.mkdir(exist_ok=True)
-    payloads_dir.mkdir(exist_ok=True)
-    for directory in (root, requests_dir, payloads_dir):
-        _check_no_symlink_components(directory)
-        if directory.is_symlink() or not directory.is_dir():
-            raise CaptureError("inbox directory is unsafe")
 
-    request_path = requests_dir / f"{request_id}.json"
-    payload_path = payloads_dir / f"{digest.split(':', 1)[1]}.bin"
-    if request_path.exists() or request_path.is_symlink():
-        raise CaptureError("request ID already exists; inbox is append-only")
+    request_name = f"{request_id}.json"
+    payload_name = f"{digest.split(':', 1)[1]}.bin"
     relative = Path(str(payload_ref.get("path", "")))
-    if relative.is_absolute() or relative.parts != ("payloads", payload_path.name):
+    if relative.is_absolute() or relative.parts != ("payloads", payload_name):
         raise CaptureError("payload path is outside the content-addressed inbox layout")
-    if payload_path.exists() or payload_path.is_symlink():
-        try:
-            existing_payload = _read_regular_file(
-                payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
-            )
-        except MemoryWriteRequestError:
-            raise CaptureError("existing content-addressed payload is unreadable or oversized") from None
-        if existing_payload != payload_bytes:
-            raise CaptureError("existing content-addressed payload does not match")
-    else:
-        _write_new_file(payload_path, payload_bytes)
     request_bytes = canonical_json_bytes(request_snapshot) + b"\n"
     if len(request_bytes) > MAX_REQUEST_BYTES:
         raise CaptureError("write request exceeds the configured size limit")
-    _write_new_file(request_path, request_bytes)
-    return request_path, payload_path
 
+    root_descriptor = _open_pinned_directory_path(root)
+    requests_descriptor = -1
+    payloads_descriptor = -1
+    try:
+        requests_descriptor = _open_or_create_pinned_child_directory(
+            root_descriptor,
+            "requests",
+        )
+        payloads_descriptor = _open_or_create_pinned_child_directory(
+            root_descriptor,
+            "payloads",
+        )
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+
+        if _stat_regular_file_at(requests_descriptor, request_name) is not None:
+            raise CaptureError("request ID already exists; inbox is append-only")
+        existing_payload = _stat_regular_file_at(payloads_descriptor, payload_name)
+        if existing_payload is not None:
+            if _read_regular_file_at(
+                payloads_descriptor,
+                payload_name,
+                max_bytes=MAX_PAYLOAD_BYTES,
+            ) != payload_bytes:
+                raise CaptureError("existing content-addressed payload does not match")
+        else:
+            _write_new_file_at(payloads_descriptor, payload_name, payload_bytes)
+        _write_new_file_at(requests_descriptor, request_name, request_bytes)
+
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        current_root_descriptor = _open_pinned_directory_path(root)
+        try:
+            opened_root = os.fstat(root_descriptor)
+            current_root = os.fstat(current_root_descriptor)
+            if (opened_root.st_dev, opened_root.st_ino) != (
+                current_root.st_dev,
+                current_root.st_ino,
+            ):
+                raise CaptureError("inbox root path changed while writing")
+        finally:
+            os.close(current_root_descriptor)
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("inbox files could not be written safely") from None
+    finally:
+        if payloads_descriptor >= 0:
+            os.close(payloads_descriptor)
+        if requests_descriptor >= 0:
+            os.close(requests_descriptor)
+        os.close(root_descriptor)
+
+    return root / "requests" / request_name, root / "payloads" / payload_name
 
 def build_e1_index_snapshot_request(
     *,
