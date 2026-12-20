@@ -6,6 +6,13 @@ import pytest
 import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_audit_attestation import (
+    CATALOGUE_AUDIT_PREDICATE_FORMAT,
+    CATALOGUE_AUDIT_PREDICATE_TYPE,
+    VerifiedCatalogueAuditAttestation,
+    build_catalogue_audit_subject,
+    validate_verified_catalogue_audit_attestation,
+)
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -49,6 +56,7 @@ HEAD_1 = "0" * 40
 
 class FakeGitDataPort:
     def __init__(self):
+        self.repository = "yeatu/obsidianGP"
         self.head = HEAD_1
         self.snapshots = {
             HEAD_1: {
@@ -153,6 +161,8 @@ class FakeGitDataPort:
         self.budgeted_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
+        self.trusted_catalogue_audit_attestation = True
+        self.catalogue_audit_attestation_checks = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -170,6 +180,37 @@ class FakeGitDataPort:
         if request_budget is not None:
             request_budget.consume()
         return self.trusted_memory_commit
+
+    def verify_catalogue_root_audit_attestation(
+        self,
+        subject_bytes,
+        *,
+        request_budget=None,
+    ):
+        self.catalogue_audit_attestation_checks.append(
+            (bytes(subject_bytes), request_budget)
+        )
+        if request_budget is not None:
+            request_budget.consume()
+        if self.trusted_catalogue_audit_attestation is not True:
+            return None
+        subject = json.loads(subject_bytes.decode("utf-8"))
+        predicate = {
+            "format": CATALOGUE_AUDIT_PREDICATE_FORMAT,
+            "schema_version": 1,
+            "audit_complete": True,
+            "auditor_contract": subject["auditor_contract"],
+            "memory_commit_sha": subject["memory_commit_sha"],
+            "catalogue_sha256": subject["catalogue_sha256"],
+            "catalogue_family_root_sha256": subject["catalogue_family_root_sha256"],
+            "audit_profile_sha256": subject["audit_profile_sha256"],
+            "audit_result_sha256": content_digest(b"complete synthetic historical-index audit"),
+        }
+        return VerifiedCatalogueAuditAttestation(
+            subject_sha256=content_digest(subject_bytes),
+            predicate_type=CATALOGUE_AUDIT_PREDICATE_TYPE,
+            predicate=predicate,
+        )
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
