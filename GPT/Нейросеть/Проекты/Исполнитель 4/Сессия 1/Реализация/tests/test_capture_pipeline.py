@@ -148,3 +148,46 @@ def test_stage_rejects_incomplete_preview_before_creating_output_directory(tmp_p
         )
     assert not output.exists()
     assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+
+def test_submit_rejects_oversized_existing_request_before_read_or_append(tmp_path):
+    artifacts = [
+        _artifact("bundle-oversized-request", "E2", "retrieval_result", b'{"fixture":"safe"}'),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    inbox = tmp_path / "inbox"
+    requests = inbox / "requests"
+    requests.mkdir(parents=True)
+    (requests / "bundle-oversized-request.json").write_bytes(
+        b"x" * (512 * 1024 + 1)
+    )
+
+    with pytest.raises(CaptureError, match="unreadable or oversized request"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert not list((inbox / "payloads").glob("*.bin"))
+
+
+def test_submit_rejects_oversized_existing_payload_before_append(tmp_path):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifacts = [
+        _artifact("bundle-oversized-payload", "E2", "retrieval_result", b'{"fixture":"safe"}'),
+    ]
+    bundle = tmp_path / "bundle"
+    stage_capture_bundle(bundle, artifacts)
+    request = artifacts[0][0]
+    digest = request["payload_ref"]["sha256"].split(":", 1)[1]
+    inbox = tmp_path / "inbox"
+    payloads = inbox / "payloads"
+    payloads.mkdir(parents=True)
+    oversized_payload = payloads / f"{digest}.bin"
+    with oversized_payload.open("wb") as handle:
+        handle.truncate(capture_pipeline.MAX_PAYLOAD_BYTES + 1)
+
+    with pytest.raises(CaptureError, match="unreadable or oversized content-addressed payload"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert not (inbox / "requests" / "bundle-oversized-payload.json").exists()
