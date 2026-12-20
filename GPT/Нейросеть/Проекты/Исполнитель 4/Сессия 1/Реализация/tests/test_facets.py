@@ -4164,6 +4164,8 @@ def test_query_taxonomy_uses_detached_values_after_custom_mapping_callbacks() ->
     assert result == [candidate]
     assert changed is True
     assert reads == {
+        "format": 1,
+        "schema_version": 1,
         "taxonomy_id": 1,
         "version": 1,
         "status": 1,
@@ -4395,7 +4397,7 @@ def test_taxonomy_continuity_enforces_applies_to_scope_limit() -> None:
     # specific applies_to contract for lineage and activation paths.
     with pytest.raises(
         FacetValidationError,
-        match="applies_to exceeds the configured item-count limit",
+        match="applies_to exceeds the configured applies_to scope-count limit",
     ):
         validate_facet_taxonomy_continuity(
             previous,
