@@ -1923,10 +1923,30 @@ def test_persisted_root_split_stops_at_absolute_height_scan_node_bound(
         3,
     )
     values = [digest_for(number) for number in range(1_024)]
-    port, old_ordered, old_membership, old_root = make_persisted_index_port(
-        values,
+    # Build a deterministic full legacy-v2 root: 64 full leaves, eight full
+    # internal children, and a full eight-child root. Appending one more key
+    # must split the root and therefore run the bounded legacy height scan.
+    old_ordered = PersistentBPlusTree.bulk_load(
+        "ordered",
+        ((sequence, digest) for sequence, digest in enumerate(values)),
+        leaf_capacity=16,
+        fanout=8,
         height_metadata_enabled=False,
     )
+    old_membership = PersistentBPlusTree.bulk_load(
+        "membership",
+        ((digest, digest) for digest in sorted(values)),
+        leaf_capacity=16,
+        fanout=8,
+        height_metadata_enabled=False,
+    )
+    old_root = CatalogueIndexPair(old_ordered, old_membership).root_descriptor()
+    files = {
+        INDEX_NODE_PATH_PREFIX + digest.split(":", 1)[1] + ".json": raw
+        for tree in (old_ordered, old_membership)
+        for digest, raw in tree.nodes.items()
+    }
+    port = InMemoryPinnedReadPort(files)
     pair = CatalogueIndexPair.from_root_descriptor(port, "d" * 40, old_root)
     port.calls.clear()
 
