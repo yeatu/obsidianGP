@@ -387,14 +387,15 @@ def test_rejection_parent_directory_symlink_swap_is_rejected_before_file_open(
     observed: list[tuple[str, bool]] = []
 
     def swap_parent_before_open(file, flags, mode=0o777, *, dir_fd=None):
-        path_value = Path(file) if isinstance(file, (str, Path)) else None
-        if dir_fd is None and path_value == parent:
+        # The reader now pins inbox_root first and opens "rejections"
+        # relative to that descriptor. Swap precisely that relative child.
+        if dir_fd is not None and file == "rejections":
             parent.rename(parked_parent)
             parent.symlink_to(outside, target_is_directory=True)
             observed.append(("parent", bool(flags & getattr(os, "O_NOFOLLOW", 0))))
-            return original_open(file, flags, mode)
+            return original_open(file, flags, mode, dir_fd=dir_fd)
         if dir_fd is not None:
-            observed.append(("relative-file", False))
+            observed.append(("unexpected-relative-child", False))
             return original_open(file, flags, mode, dir_fd=dir_fd)
         return original_open(file, flags, mode)
 
