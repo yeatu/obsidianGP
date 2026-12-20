@@ -110,3 +110,41 @@ def test_capture_pipeline_rejects_overlong_timestamp_before_source_path_checks(t
             request_prefix="capture-prefix",
             created_at="2026-12-20T00:00:00." + "1" * 80 + "Z",
         )
+
+
+
+def test_stage_rejects_mismatched_preview_before_creating_output_directory(tmp_path):
+    artifacts = [
+        _artifact("bundle-preview-check", "E2", "retrieval_result", b'{"fixture":"preview"}'),
+    ]
+    supplied_preview = {
+        "format": "sfra.memory.capture-preview-batch.v1",
+        "artifact_count": 1,
+        "total_payload_bytes": 1,
+        "artifact_kind_counts": {"retrieval_result": 1},
+        "batch_sha256": "sha256:" + "0" * 64,
+        "artifacts": [],
+        "write_performed": False,
+        "inbox_modified": False,
+        "network_accessed": False,
+    }
+    output = tmp_path / "must-not-exist"
+    with pytest.raises(CaptureError, match="does not match"):
+        stage_capture_bundle(output, artifacts, preview=supplied_preview)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_stage_rejects_incomplete_preview_before_creating_output_directory(tmp_path):
+    artifacts = [
+        _artifact("bundle-preview-incomplete", "E2", "retrieval_result", b'{"fixture":"preview"}'),
+    ]
+    output = tmp_path / "must-not-exist"
+    with pytest.raises(CaptureError, match="does not match|canonical JSON"):
+        stage_capture_bundle(
+            output,
+            artifacts,
+            preview={"format": "sfra.memory.capture-preview-batch.v1"},
+        )
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
