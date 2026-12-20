@@ -796,6 +796,39 @@ def test_signed_bootstrap_attestation_rejects_inconsistent_or_unbounded_historic
         )
 
 
+@pytest.mark.parametrize("phase_mutation", ["duplicate", "unsupported"])
+def test_signed_bootstrap_attestation_rejects_duplicate_or_unsupported_phases(
+    phase_mutation: str,
+) -> None:
+    subject = make_subject("4" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(subject, verifier)
+    forged_predicate = dict(predicate)
+    phases = list(forged_predicate["required_phases"])
+    if phase_mutation == "duplicate":
+        phases.append(phases[0])
+    else:
+        phases.append("unrecognized-audit-phase")
+    forged_predicate["required_phases"] = phases
+    forged_predicate["completed_phases"] = list(phases)
+    forged_bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        forged_predicate,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="complete phase coverage",
+    ):
+        verify_catalogue_root_attestation(
+            forged_bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
 def test_catalogue_root_attestation_rejects_subclassed_verifier_results() -> None:
     subject = make_subject("7" * 40)
     profile, report, historical = make_audit_evidence(subject)
