@@ -2625,3 +2625,77 @@ def test_gitdata_exact_tree_index_snapshots_commit_before_cache_lookup(monkeypat
 
     assert port._tree_index(HostileString(fake.branch_head)) == {}
     assert seen == [fake.branch_head]
+
+
+def test_gitdata_prefix_iterator_snapshots_hostile_prefix_and_commit_sha(monkeypatch):
+    class HostileString(str):
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def endswith(self, *_args):
+            raise AssertionError("caller-defined endswith must not run")
+
+        def rstrip(self, *_args):
+            raise AssertionError("caller-defined rstrip must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        __hash__ = str.__hash__
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    seen = []
+
+    def commit_tree(commit_sha):
+        assert type(commit_sha) is str
+        seen.append(commit_sha)
+        return fake.initial_tree
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree)
+    monkeypatch.setattr(port, "_tree_entries", lambda _tree_sha, **_kwargs: [])
+
+    assert list(
+        port.iter_file_entries(
+            HostileString(fake.branch_head),
+            HostileString("memory/v1/"),
+        )
+    ) == []
+    assert seen == [fake.branch_head]
+
+
+def test_gitdata_commit_snapshots_branch_head_message_and_update_paths(monkeypatch):
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined equality must not run")
+
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        __hash__ = str.__hash__
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    content = b'{"fixture":true}'
+    result = port.commit_files(
+        {
+            HostileString("memory/v1/objects/fixture.json"): content,
+        },
+        expected_head=HostileString(fake.branch_head),
+        message=HostileString("synthetic hostile-string boundary test"),
+        branch=HostileString(MEMORY_BRANCH),
+    )
+
+    assert result == fake.branch_head
+    assert fake.trees[fake.initial_tree] == {
+        "memory/v1/objects/fixture.json": next(iter(fake.trees[fake.initial_tree].values()))
+    }
