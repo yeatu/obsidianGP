@@ -68,15 +68,6 @@ def _digest(data: bytes) -> str:
     return content_digest(data)
 
 
-def _snapshot_blob_bytes(value: Any, label: str) -> bytes:
-    """Copy a caller/read-port bytes value through builtin descriptors only."""
-    if not isinstance(value, bytes) or bytes.__len__(value) > MAX_BLOB_BYTES:
-        raise CatalogueIndexError(f"{label} is not bytes or exceeds the Git blob size limit")
-    # bytes.__bytes__ returns an exact builtin bytes object without invoking a
-    # bytes subclass's __bytes__, __len__, __bool__, or decode overrides.
-    return bytes.__bytes__(value)
-
-
 def _validate_ref(value: str) -> str:
     if not isinstance(value, str) or str.__len__(value) != 71:
         raise CatalogueIndexError("catalogue entry must be a full sha256:<64-hex> reference")
