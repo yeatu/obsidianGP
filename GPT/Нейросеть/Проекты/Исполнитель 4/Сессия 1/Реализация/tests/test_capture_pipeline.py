@@ -31,6 +31,20 @@ def _artifact(request_id: str, component: str, kind: str, payload: bytes):
     return request, payload
 
 
+def test_pipeline_timestamp_rejects_str_subclasses_before_custom_hooks() -> None:
+    from sfra_memory import capture_pipeline
+
+    class HostileTimestamp(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined replace must not run")
+
+    with pytest.raises(CaptureError, match="bounded ISO 8601"):
+        capture_pipeline._created_at(HostileTimestamp("2026-12-20T12:00:00Z"))
+
+
 def test_stage_and_submit_are_separate_local_append_only_steps(tmp_path):
     artifacts = [
         _artifact("bundle-e1", "E1", "snapshot_manifest", b'{"fixture":"e1"}'),
