@@ -104,6 +104,35 @@ def sha256_text(value: str) -> str:
     return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def validate_canonical_source_path(relative_path: str) -> bytes:
+    """Validate a source-relative POSIX path before any source file read."""
+    if type(relative_path) is not str:
+        raise PilotFailure("source path is not a canonical relative POSIX path")
+    try:
+        relative_path_bytes = relative_path.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise PilotFailure("source path is not valid UTF-8") from None
+    if (
+        len(relative_path) > _MAX_SOURCE_PATH_BYTES
+        or len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES
+    ):
+        raise PilotFailure("source path exceeds the configured byte limit")
+    path_parts = relative_path.split("/")
+    if (
+        relative_path != relative_path.strip()
+        or relative_path.startswith("/")
+        or chr(92) in relative_path
+        or relative_path[:2].endswith(":")
+        or any(part in {"", ".", ".."} for part in path_parts)
+        or any(
+            0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F
+            for char in relative_path
+        )
+    ):
+        raise PilotFailure("source path is not a canonical relative POSIX path")
+    return relative_path_bytes
+
+
 def list_markdown_files(vault_root: Path) -> list[Path]:
     """Enumerate Markdown files without following symlinks or special files."""
     if ".." in vault_root.parts:
@@ -152,6 +181,7 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
                         pending.append(path)
                     elif entry.is_file(follow_symlinks=False):
                         if path.suffix.lower() == ".md":
+                            validate_canonical_source_path(relative)
                             info = entry.stat(follow_symlinks=False)
                             if info.st_size > _MAX_MARKDOWN_DOCUMENT_BYTES:
                                 raise PilotFailure(
@@ -307,7 +337,11 @@ def verify_source_node_identity_inventory(database_path, vault_root, markdown_fi
         connection.execute("PRAGMA query_only = ON")
         verified_nodes = 0
         for source_file in markdown_files:
-            relative_path = source_file.relative_to(vault_root).as_posix()
+            try:
+                relative_path = source_file.relative_to(vault_root).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                raise PilotFailure("source Markdown path is outside the pinned root") from None
+            validate_canonical_source_path(relative_path)
             markdown_text = read_vault_markdown_file(vault_root, relative_path)
             if not isinstance(markdown_text, str):
                 raise PilotFailure("Markdown reader returned a non-text document")
@@ -1595,22 +1629,7 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     disambiguated_nodes = 0
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
-        try:
-            relative_path_bytes = relative_path.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
-            raise PilotFailure("source path is not valid UTF-8") from None
-        if len(relative_path) > _MAX_SOURCE_PATH_BYTES or len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES:
-            raise PilotFailure("source path exceeds the configured byte limit")
-        path_parts = relative_path.split("/")
-        if (
-            relative_path != relative_path.strip()
-            or relative_path.startswith("/")
-            or chr(92) in relative_path
-            or relative_path[:2].endswith(":")
-            or any(part in {"", ".", ".."} for part in path_parts)
-            or any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in relative_path)
-        ):
-            raise PilotFailure("source path is not a canonical relative POSIX path")
+        relative_path_bytes = validate_canonical_source_path(relative_path)
         markdown_text = read_vault_markdown_file(vault_root, relative_path)
         if not isinstance(markdown_text, str):
             raise PilotFailure("Markdown reader returned a non-text document")
