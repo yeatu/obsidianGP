@@ -1248,6 +1248,47 @@ class CataloguePathCopyProof:
     proof_sha256: str
 
 
+def _validate_catalogue_transition_budgets(
+    port: Any,
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> None:
+    """Require exact, shared GET budgets whenever a transition can reach GitHub."""
+    from .github_gitdata import (
+        GitHubGetRequestBudget,
+        GitHubGitDataPort,
+        GitTreeRequestBudget,
+    )
+
+    network_backed = isinstance(port, GitHubGitDataPort) or any(
+        getattr(port, marker, False) is True
+        for marker in ("network_backed", "is_network_backed")
+    )
+    if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+        raise CatalogueTrustError("Catalogue transition API budget must be an exact GitHubGetRequestBudget")
+    if tree_get_budget is not None and (
+        type(tree_get_budget) is not GitTreeRequestBudget
+        or request_budget is None
+        or tree_get_budget.parent is not request_budget
+    ):
+        raise CatalogueTrustError("Catalogue transition Tree budget must be an exact child of its API budget")
+    if network_backed and (request_budget is None or tree_get_budget is None):
+        raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
+
+
+def _charge_online_attestation_lookup(request_budget: Any | None) -> None:
+    """Reserve the maximum bounded GH attestation lookup cost in the invocation budget."""
+    from .github_gitdata import GitHubGetRequestBudget
+
+    if type(request_budget) is not GitHubGetRequestBudget:
+        raise CatalogueTrustError("online parent attestation lookup requires an exact API GET budget")
+    if request_budget.limit - request_budget.used < MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS:
+        raise CatalogueTrustError("online attestation lookup exceeds the remaining API GET budget")
+    for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+        request_budget.consume()
+
+
 class _CountingReadPort:
     def __init__(
         self,
@@ -1316,6 +1357,11 @@ def verify_catalogue_pair_path_copy(
     parent_sha = _require_git_sha(parent_commit_sha, "parent commit")
     child_sha = _require_git_sha(child_commit_sha, "child commit")
     digest = _require_sha256(inserted_digest, "inserted object digest")
+    _validate_catalogue_transition_budgets(
+        port,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     if type(max_node_reads) is not int or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
         raise CatalogueTrustError("path-copy node-read ceiling is invalid")
     verify_commit = getattr(port, "verify_trusted_memory_commit", None)
@@ -2115,6 +2161,13 @@ def build_successor_predicate(
     `VerifiedCatalogueRootAttestation` object is never accepted as a capability.
     The path-copy proof is also recomputed from the supplied exact graph inputs.
     """
+    _validate_catalogue_transition_budgets(
+        port,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if parent_bundle is None:
+        _charge_online_attestation_lookup(request_budget)
     parent_subject = _validated_catalogue_subject(parent_subject)
     subject = _validated_catalogue_subject(subject)
     # A parent audit is not evidence about the child commit. Require the complete
@@ -2400,6 +2453,13 @@ def verify_successor_attestation(
     request_budget: Any | None = None,
     max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
 ) -> VerifiedCatalogueRootAttestation:
+    _validate_catalogue_transition_budgets(
+        port,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if bundle is None:
+        _charge_online_attestation_lookup(request_budget)
     verified = verify_catalogue_root_attestation(
         bundle,
         subject,
