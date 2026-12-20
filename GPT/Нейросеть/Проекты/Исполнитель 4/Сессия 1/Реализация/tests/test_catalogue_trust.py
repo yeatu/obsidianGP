@@ -825,6 +825,43 @@ def test_bootstrap_predicate_refuses_orphan_or_wrong_commit_historical_audit(ove
         )
 
 
+def test_bootstrap_predicate_signs_exact_historical_namespace_node_counts() -> None:
+    subject = make_subject("3" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    predicate = build_bootstrap_predicate(
+        subject,
+        expected_repository="yeatu/obsidianGP",
+        audit_profile=profile,
+        audit_report=report,
+        historical_index_result=historical,
+    )
+
+    namespace_counts = dict(historical.namespace_node_counts)
+    assert predicate["historical_index_counts"]["namespace_node_counts"] == namespace_counts
+    assert sum(namespace_counts.values()) == predicate["historical_index_counts"]["node_file_count"]
+
+    for malformed in (
+        {"catalogue": 1, "event_ledger": 1},
+        {"catalogue": -1, "event_ledger": 1, "facet_lineage": 1},
+        {"catalogue": 1, "event_ledger": 1, "facet_lineage": 1, "extra": 0},
+        {"catalogue": 1, "event_ledger": 1, "facet_lineage": "1"},
+    ):
+        changed = dict(predicate)
+        counts = dict(predicate["historical_index_counts"])
+        counts["namespace_node_counts"] = malformed
+        changed["historical_index_counts"] = counts
+        verifier = FakeAttestationVerifier()
+        policy = make_policy(profile.sha256)
+        bundle = verifier.sign(subject.current_bytes, policy, changed)
+        with pytest.raises(CatalogueTrustError, match="namespace node counts"):
+            verify_catalogue_root_attestation(
+                bundle,
+                subject,
+                policy=policy,
+                verifier=verifier,
+            )
+
+
 def test_bootstrap_predicate_rejects_duck_typed_historical_audit_results() -> None:
     subject = make_subject("4" * 40)
     profile, report, historical = make_audit_evidence(subject)
