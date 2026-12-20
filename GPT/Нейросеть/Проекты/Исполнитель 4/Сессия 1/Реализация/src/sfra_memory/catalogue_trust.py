@@ -52,6 +52,7 @@ PREDICATE_TYPE = "https://yeatu.github.io/sfra/attestations/catalogue-root/v1"
 PREDICATE_FORMAT = "sfra.catalogue-root-trust.v1"
 AUDITOR_PROTOCOL_VERSION = "sfra-historical-index-auditor.v3"
 MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
+_MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 MAX_CHANGED_NODE_PATHS = 1024
 MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS = 768
 
@@ -167,12 +168,18 @@ def _validated_catalogue_subject(value: object) -> ExactCatalogueSubject:
         raise CatalogueTrustError("catalogue subject must be an exact captured subject")
     if type(value.current_bytes) is not bytes:
         raise CatalogueTrustError("catalogue subject bytes are not an immutable byte snapshot")
+    if type(value.family_root_sha256) is not _MAPPING_PROXY_TYPE:
+        raise CatalogueTrustError("catalogue subject roots are not an immutable captured mapping")
     try:
+        supplied_roots: dict[str, str] = {}
+        for key, digest in value.family_root_sha256.items():
+            if type(key) is not str or type(digest) is not str:
+                raise TypeError("catalogue subject root mapping contains non-plain values")
+            supplied_roots[key] = digest
         captured = ExactCatalogueSubject.capture(
             value.memory_commit_sha,
             value.current_bytes,
         )
-        supplied_roots = dict(value.family_root_sha256)
     except Exception:
         raise CatalogueTrustError("catalogue subject identity could not be re-derived") from None
     if (
