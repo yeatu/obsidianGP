@@ -2087,8 +2087,32 @@ def test_structured_filter_projection_rejects_ascii_control_path_characters(path
 
 
 @pytest.mark.parametrize(
+    "path",
+    [
+        "folder/" + chr(0x80) + "note.md",
+        "folder/" + chr(0x85) + "note.md",
+        "folder/" + chr(0x9F) + "note.md",
+        "x" * 4097,
+        "é" * 2049,
+        "folder/" + chr(0xD800) + "note.md",
+    ],
+)
+def test_structured_filter_projection_rejects_c1_controls_and_unencodable_or_oversized_paths(
+    path: str,
+) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match="canonical source path"):
+        verify(
+            "invalid-path",
+            [{"source_path": path, "raw_text": "- [ ] task"}],
+            literal_line_markers=("- [ ] ",),
+        )
+
+
+@pytest.mark.parametrize(
     "separator",
     [chr(0x2028), chr(0x2029), chr(0x85), chr(0x0B), chr(0x0C)],
+
 )
 def test_markdown_heading_and_bullet_scanners_reject_non_markdown_line_separators(
     separator: str,
