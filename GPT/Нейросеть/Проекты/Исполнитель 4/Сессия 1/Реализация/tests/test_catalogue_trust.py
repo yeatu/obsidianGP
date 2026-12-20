@@ -191,6 +191,8 @@ class FakeAttestationVerifier:
     ) -> bytes:
         signer = {
             "repository": policy.repository,
+            "repository_id": policy.repository_id,
+            "repository_owner_id": policy.repository_owner_id,
             "workflow": policy.signer_workflow,
             "digest": policy.signer_digest,
         }
@@ -240,6 +242,8 @@ class FakeAttestationVerifier:
             predicate_type=payload["predicate_type"],
             predicate=payload["predicate"],
             signer_repository=signer["repository"],
+            signer_repository_id=signer["repository_id"],
+            signer_repository_owner_id=signer["repository_owner_id"],
             signer_workflow=signer["workflow"],
             signer_digest=signer["digest"],
             signature_verified=payload["signature_verified"],
@@ -250,6 +254,8 @@ class FakeAttestationVerifier:
 def make_policy(profile_sha256: str) -> TrustedSignerPolicy:
     return TrustedSignerPolicy(
         repository="yeatu/obsidianGP",
+        repository_id="1366399016",
+        repository_owner_id="80479754",
         signer_workflow=(
             "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
         ),
@@ -543,7 +549,11 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
                 "predicateType": policy.predicate_type,
                 "predicate": {"synthetic": True},
             },
-            "signature": {"certificate": {"subjectAlternativeName": "test"}},
+            "signature": {"certificate": {
+                "subjectAlternativeName": "test",
+                "sourceRepositoryIdentifier": policy.repository_id,
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
             "verifiedTimestamps": [{"kind": "rekor"}],
         }
     }]
@@ -565,8 +575,45 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
     assert command[command.index("--signer-digest") + 1] == policy.signer_digest
     assert command[command.index("--predicate-type") + 1] == policy.predicate_type
+    assert "--deny-self-hosted-runners" in command
+    assert verified.signer_repository_id == policy.repository_id
+    assert verified.signer_repository_owner_id == policy.repository_owner_id
     assert verified.signature_verified is True
     assert verified.transparency_verified is True
+
+
+def test_gh_attestation_verifier_rejects_same_name_repository_with_different_stable_id():
+    subject = make_subject("8" * 40)
+    profile, _report, _historical = make_audit_evidence(subject)
+    policy = make_policy(profile.sha256)
+    output = [{
+        "verificationResult": {
+            "statement": {
+                "subject": [{
+                    "name": "current.json",
+                    "digest": {"sha256": subject.subject_sha256},
+                }],
+                "predicateType": policy.predicate_type,
+                "predicate": {"synthetic": True},
+            },
+            "signature": {"certificate": {
+                "subjectAlternativeName": "same repository name",
+                "sourceRepositoryIdentifier": "999999999",
+                "sourceRepositoryOwnerIdentifier": policy.repository_owner_id,
+            }},
+            "verifiedTimestamps": [{"kind": "rekor"}],
+        }
+    }]
+
+    def runner(_command, *, capture_output, text, check):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(output))
+
+    with pytest.raises(CatalogueTrustError, match="unambiguous exact subject"):
+        GhAttestationVerifier(runner=runner).verify(
+            b'{"synthetic":"bundle"}',
+            subject_bytes=subject.current_bytes,
+            policy=policy,
+        )
 
 
 def test_gh_attestation_verifier_fails_closed_when_github_cli_rejects_bundle():
