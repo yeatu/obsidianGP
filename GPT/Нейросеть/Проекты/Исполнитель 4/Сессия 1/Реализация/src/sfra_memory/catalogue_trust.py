@@ -1149,10 +1149,10 @@ def _validate_predicate(
             "bootstrap attestation bundle digest",
         )
         _require_sha256(predicate.get("path_copy_proof_sha256"), "path-copy proof digest")
-    _require_sha256(
-        predicate.get("event_ledger_transition_sha256"),
-        "EventLedger transition proof digest",
-    )
+        _require_sha256(
+            predicate.get("event_ledger_transition_sha256"),
+            "EventLedger transition proof digest",
+        )
         family = predicate.get("path_copy_family")
         if type(family) is not str or family not in CATALOGUE_FAMILIES:
             raise CatalogueTrustError("path-copy predicate family is invalid")
