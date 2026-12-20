@@ -526,8 +526,8 @@ def make_synthetic_event(
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
     if payload_object_bytes is None:
-        payload_object_bytes = (
-            b"synthetic event payload " + str(sequence).encode("ascii")
+        payload_object_bytes = canonical_json_bytes(
+            {"fixture": "synthetic-event-payload", "sequence": sequence}
         )
     target = {"target_id": "synthetic-target", "target_type": "interaction"}
     if record_kind == "facet_assignment":
@@ -616,9 +616,11 @@ def store_catalogue_subject(
             files[event_record_path(event_sha)] = raw
             payload_raw = supplied_payload
             if payload_raw is None:
-                payload_raw = (
-                    b"synthetic event payload "
-                    + str(expected_sequence).encode("ascii")
+                payload_raw = canonical_json_bytes(
+                    {
+                        "fixture": "synthetic-event-payload",
+                        "sequence": expected_sequence,
+                    }
                 )
             assert content_digest(payload_raw) == event["payload_sha256"]
             files[event_payload_object_path(event["payload_sha256"])] = payload_raw
@@ -2555,9 +2557,11 @@ def make_event_ledger_append_delta_fixture(
         event = json.loads(raw.decode("utf-8"))
         event_sha = content_digest(raw)
         parent_files[event_record_path(event_sha)] = raw
-        payload_raw = (
-            b"synthetic event payload "
-            + str(event["sequence"]).encode("ascii")
+        payload_raw = canonical_json_bytes(
+            {
+                "fixture": "synthetic-event-payload",
+                "sequence": event["sequence"],
+            }
         )
         assert content_digest(payload_raw) == event["payload_sha256"]
         parent_files[event_payload_object_path(event["payload_sha256"])] = payload_raw
@@ -2608,9 +2612,11 @@ def make_event_ledger_append_delta_fixture(
         child_files[event_ledger_node_path(digest)] = raw
     child_files[child_root_path] = child_root_bytes
     child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
-    child_payload_raw = (
-        b"synthetic event payload "
-        + str(child_event["sequence"]).encode("ascii")
+    child_payload_raw = canonical_json_bytes(
+        {
+            "fixture": "synthetic-event-payload",
+            "sequence": child_event["sequence"],
+        }
     )
     assert content_digest(child_payload_raw) == child_event["payload_sha256"]
     child_files[event_payload_object_path(child_event["payload_sha256"])] = child_payload_raw
