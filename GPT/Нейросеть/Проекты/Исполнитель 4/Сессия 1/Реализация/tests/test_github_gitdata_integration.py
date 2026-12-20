@@ -342,25 +342,6 @@ def test_gitdata_rejects_untrusted_memory_commit_provenance(monkeypatch, overrid
     assert port.verify_trusted_memory_commit(fake.branch_head) is False
 
 
-def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monkeypatch):
-    class HostileScalar:
-        def __getattribute__(self, name):
-            if name == "__class__":
-                raise AssertionError("commit identity validation must not inspect caller __class__")
-            return object.__getattribute__(self, name)
-
-    fake = FakeGitHubApi()
-    port = make_port(monkeypatch, fake)
-
-    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
-        port.verify_trusted_memory_commit(HostileScalar())
-
-    assert not any(
-        method == "GET" and "/commits/" in route
-        for method, route, *_ in fake.calls
-    )
-
-
 def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -1991,6 +1972,61 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
         ),
     )
 
+    import sfra_memory.reader as reader_module
+
+    budgeted_reads = []
+    original_budgeted_reader = port.read_file_streaming_with_budget
+
+    def track_budgeted_read(
+        observed_commit,
+        observed_path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        budgeted_reads.append((
+            observed_commit,
+            observed_path,
+            tree_get_budget,
+            request_budget,
+        ))
+        return original_budgeted_reader(
+            observed_commit,
+            observed_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    monkeypatch.setattr(port, "read_file_streaming_with_budget", track_budgeted_read)
+
+    original_tree = fake.commits[commit_sha]["tree"]
+    node_blob_shas = {
+        blob_sha
+        for file_path, blob_sha in fake.trees[original_tree].items()
+        if file_path.startswith(INDEX_NODE_PATH_PREFIX)
+    }
+
+    def count_node_blob_reads():
+        return sum(
+            1
+            for method, route, _query, _data, _headers in fake.calls
+            if method == "GET"
+            and "/git/blobs/" in route
+            and route.rsplit("/", 1)[1] in node_blob_shas
+        )
+
+    budgeted_branch_head_calls = []
+    original_budgeted_branch_head = port.branch_head_with_budget
+
+    def track_budgeted_branch_head(branch, *, request_budget):
+        budgeted_branch_head_calls.append((branch, request_budget))
+        return original_budgeted_branch_head(
+            branch,
+            request_budget=request_budget,
+        )
+
+    monkeypatch.setattr(port, "branch_head_with_budget", track_budgeted_branch_head)
+
     reader = MemoryReader(port)
     first = reader.read_catalogue_page(
         "knowledge_records",
@@ -2000,7 +2036,21 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     assert first["memory_commit_sha"] == commit_sha
     assert first["items"] == expected["knowledge_records"][:7]
     assert first["next_cursor"] is not None
+    first_budgeted_read_count = len(budgeted_reads)
+    assert first_budgeted_read_count >= 2  # family root descriptor plus B+ node blobs
+    first_reads = budgeted_reads[:first_budgeted_read_count]
+    first_tree_budgets = {id(item[2]): item[2] for item in first_reads}
+    first_api_budgets = {id(item[3]): item[3] for item in first_reads}
+    assert len(first_tree_budgets) == 1
+    assert len(first_api_budgets) == 1
+    first_tree_budget = next(iter(first_tree_budgets.values()))
+    first_api_budget = next(iter(first_api_budgets.values()))
+    assert first_tree_budget.parent is first_api_budget
+    assert first_tree_budget.limit == reader_module.MAX_CATALOGUE_PAGE_TREE_GETS
+    assert first_api_budget.limit == reader_module.MAX_CATALOGUE_PAGE_API_GETS
+    assert first_api_budget.used >= first_tree_budget.used
 
+    second_start = len(budgeted_reads)
     second = reader.read_catalogue_page(
         "knowledge_records",
         limit=7,
@@ -2009,23 +2059,68 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     )
     assert second["items"] == expected["knowledge_records"][7:14]
     assert second["memory_commit_sha"] == commit_sha
+    second_reads = budgeted_reads[second_start:]
+    assert second_reads
+    second_tree_budgets = {id(item[2]): item[2] for item in second_reads}
+    second_api_budgets = {id(item[3]): item[3] for item in second_reads}
+    assert len(second_tree_budgets) == 1
+    assert len(second_api_budgets) == 1
+    second_tree_budget = next(iter(second_tree_budgets.values()))
+    second_api_budget = next(iter(second_api_budgets.values()))
+    assert second_tree_budget.parent is second_api_budget
+    assert second_tree_budget is not first_tree_budget
+    assert second_api_budget is not first_api_budget
+
+    # A normal moving-branch page read must charge ref lookup, current.json,
+    # family root descriptor and B+ node reads to one shared API budget.
+    branch_page_start = len(budgeted_reads)
+    branch_page = reader.read_catalogue_page(
+        "knowledge_records",
+        limit=7,
+    )
+    assert branch_page["memory_commit_sha"] == commit_sha
+    branch_page_reads = budgeted_reads[branch_page_start:]
+    branch_page_tree_budgets = {id(item[2]): item[2] for item in branch_page_reads}
+    branch_page_api_budgets = {id(item[3]): item[3] for item in branch_page_reads}
+    assert len(branch_page_tree_budgets) == 1
+    assert len(branch_page_api_budgets) == 1
+    branch_page_tree_budget = next(iter(branch_page_tree_budgets.values()))
+    branch_page_api_budget = next(iter(branch_page_api_budgets.values()))
+    assert branch_page_tree_budget.parent is branch_page_api_budget
+    assert budgeted_branch_head_calls[-1][0] == MEMORY_BRANCH
+    assert budgeted_branch_head_calls[-1][1] is branch_page_api_budget
+
+    # A deliberately tiny aggregate API ceiling must stop before any next
+    # index-node blob GET; root metadata and B+ pages share the same budget.
+    before_budget_exhaustion = count_node_blob_reads()
+    with monkeypatch.context() as budget_patch:
+        budget_patch.setattr(reader_module, "MAX_CATALOGUE_PAGE_API_GETS", 1)
+        with pytest.raises(MemoryReadError, match="bounded GET budget checks"):
+            MemoryReader(port).read_catalogue_page(
+                "knowledge_records",
+                limit=7,
+                commit_sha=commit_sha,
+            )
+    assert count_node_blob_reads() == before_budget_exhaustion
+
+    # The local Tree ceiling is independent of the aggregate API ceiling.
+    # Clearing only the small exact-tree-entry cache forces a real path walk.
+    before_tree_budget_exhaustion = count_node_blob_reads()
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    with monkeypatch.context() as tree_patch:
+        tree_patch.setattr(reader_module, "MAX_CATALOGUE_PAGE_TREE_GETS", 1)
+        with pytest.raises(MemoryReadError, match="bounded GET budget checks"):
+            MemoryReader(port).read_catalogue_page(
+                "knowledge_records",
+                limit=7,
+                commit_sha=commit_sha,
+            )
+    assert count_node_blob_reads() == before_tree_budget_exhaustion
 
     # The exact same root at a different commit is still a different snapshot.
     # A cursor issued for the first commit must be rejected before any B+ node
     # blob is fetched from the second commit.
-    original_tree = fake.commits[commit_sha]["tree"]
-    node_blob_shas = {
-        blob_sha
-        for file_path, blob_sha in fake.trees[original_tree].items()
-        if file_path.startswith(INDEX_NODE_PATH_PREFIX)
-    }
-    count_node_blob_reads = lambda: sum(
-        1
-        for method, route, _query, _data, _headers in fake.calls
-        if method == "GET"
-        and "/git/blobs/" in route
-        and route.rsplit("/", 1)[1] in node_blob_shas
-    )
     before_stale_cursor = count_node_blob_reads()
     next_commit = port.commit_files(
         {f"{MEMORY_ROOT}synthetic/page-reader-commit-advance.json": b"next snapshot"},
@@ -2318,3 +2413,22 @@ def test_gitdata_tree_retry_stops_before_request_when_aggregate_budget_is_exhaus
     assert fake.calls == []
     assert api_budget.used == 1
     assert tree_budget.used == 1
+
+
+def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monkeypatch):
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                raise AssertionError("commit identity validation must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(ValueError, match="commit_sha must be a full Git SHA"):
+        port.verify_trusted_memory_commit(HostileScalar())
+
+    assert not any(
+        method == "GET" and "/commits/" in route
+        for method, route, *_ in fake.calls
+    )
