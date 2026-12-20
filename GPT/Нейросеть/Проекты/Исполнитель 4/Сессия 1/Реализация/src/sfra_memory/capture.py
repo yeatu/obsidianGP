@@ -34,11 +34,7 @@ from .write_request import (
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-_MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:;[A-Za-z0-9=_-]+)?$")
-_ARTIFACT_KINDS = {^_.+-]+/[A-Za-z0-9!#_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-_MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:;[A-Za-z0-9=_-]+)?$")
-_ARTIFACT_KINDS = {^_.+-]+(?:;[A-Za-z0-9=_-]+)?$")
 # Keep caller-supplied reference collections bounded before normalizing them.
 # The final canonical request still has the stricter byte-size limit.
 _MAX_CAPTURE_REFERENCE_ITEMS = 4096
