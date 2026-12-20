@@ -210,6 +210,18 @@ def test_local_capture_producers_cli_previews_then_stages_and_submits_separately
     monkeypatch.setattr(cli, "GitHubGitDataPort", forbidden_github)
     monkeypatch.setattr(sfra_context_builder, "TiktokenCounter", SyntheticWordCounter)
 
+    producer_errors = []
+    original_build_capture_from_producers = cli.build_capture_from_producers
+
+    def capture_producer_error(*args, **kwargs):
+        try:
+            return original_build_capture_from_producers(*args, **kwargs)
+        except Exception as exc:
+            producer_errors.append(exc)
+            raise
+
+    monkeypatch.setattr(cli, "build_capture_from_producers", capture_producer_error)
+
     stage_errors = []
     original_stage_capture_bundle = cli.stage_capture_bundle
 
@@ -254,7 +266,11 @@ def test_local_capture_producers_cli_previews_then_stages_and_submits_separately
     # Default mode only computes a redacted preview and leaves no bundle behind.
     preview_exit = cli.main(base_args)
     preview_output = capsys.readouterr()
-    assert preview_exit == 0
+    assert preview_exit == 0, (
+        f"producer capture failed: {type(producer_errors[-1]).__name__}: {producer_errors[-1]}"
+        if producer_errors
+        else preview_output.err
+    )
     preview = json.loads(preview_output.out)
     assert preview["artifact_count"] == 4
     assert preview["write_performed"] is False
