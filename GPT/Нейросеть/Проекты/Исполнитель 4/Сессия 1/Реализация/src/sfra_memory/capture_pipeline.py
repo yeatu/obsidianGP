@@ -361,16 +361,33 @@ def submit_capture_bundle(
         payload_path = payloads_dir / f"{digest}.bin"
         expected_request = canonical_json_bytes(request) + b"\n"
         if request_path.exists() or request_path.is_symlink():
-            if request_path.is_symlink() or not request_path.is_file() or request_path.read_bytes() != expected_request:
+            try:
+                existing_request = _read_regular_file(
+                    request_path, root, max_bytes=MAX_REQUEST_BYTES
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox contains an unreadable or oversized request file") from None
+            if existing_request != expected_request:
                 raise CaptureError("local inbox contains a conflicting request ID")
-            if not payload_path.is_file() or payload_path.is_symlink() or payload_path.read_bytes() != payload:
+            try:
+                existing_payload = _read_regular_file(
+                    payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError("local inbox replay is missing or has unreadable payload bytes") from None
+            if existing_payload != payload:
                 raise CaptureError("local inbox replay is missing its exact payload bytes")
             replays += 1
         else:
-            if payload_path.exists() and (
-                payload_path.is_symlink() or not payload_path.is_file() or payload_path.read_bytes() != payload
-            ):
-                raise CaptureError("local inbox contains a conflicting content-addressed payload")
+            if payload_path.exists() or payload_path.is_symlink():
+                try:
+                    existing_payload = _read_regular_file(
+                        payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
+                    )
+                except MemoryWriteRequestError:
+                    raise CaptureError("local inbox contains an unreadable or oversized content-addressed payload") from None
+                if existing_payload != payload:
+                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
             pending.append((dict(request), payload))
 
     for request, payload in pending:
