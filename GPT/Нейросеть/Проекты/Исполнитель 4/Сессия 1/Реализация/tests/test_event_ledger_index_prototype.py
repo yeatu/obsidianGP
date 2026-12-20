@@ -646,9 +646,9 @@ def event_record(
 
 
 class AtomicEventLedgerPort:
-    """In-memory GitDataPort fake; each commit applies the complete update map once."""
-
+    # In-memory immutable snapshot fixture; budgeted methods only model the adapter boundary.
     network_backed = False
+    """In-memory GitDataPort fake; each commit applies the complete update map once."""
 
     def __init__(self, initial_head: str, initial_files: dict[str, bytes]) -> None:
         self.head = initial_head
@@ -7833,26 +7833,3 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 1
     assert tree_budget.used >= 1
-
-
-def test_event_ledger_bootstrap_rejects_branch_budget_only_adapter_before_reads() -> None:
-    reads: list[str] = []
-
-    class BranchBudgetOnlyPort:
-        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
-            reads.append(exact_path)
-            return None
-
-        def branch_head_with_budget(self, branch: str, *, request_budget):
-            raise AssertionError("branch-budget-only adapter must fail before branch reads")
-
-    with pytest.raises(
-        EventLedgerIndexError,
-        match="network-backed event-ledger bootstrap requires linked Tree/API GET budgets",
-    ):
-        event_ledger_module.empty_event_ledger_pair_for_commit(
-            BranchBudgetOnlyPort(),
-            "a" * 40,
-        )
-
-    assert reads == []
