@@ -230,7 +230,9 @@ class FakeGitDataPort:
                 "f" * 40,
                 subject.current_bytes,
             )
-        files = self.snapshots[attested_subject.memory_commit_sha]
+        # The fake verifier reads the real exact-commit blobs but can emit a
+        # deliberately wrong subject binding to exercise Store's rebind check.
+        files = self.snapshots[subject.memory_commit_sha]
         event_head_raw = files[EVENT_LEDGER_HEAD_PATH]
         event_head = json.loads(event_head_raw.decode("utf-8"))
         event_head_sha256 = content_digest(event_head_raw)
