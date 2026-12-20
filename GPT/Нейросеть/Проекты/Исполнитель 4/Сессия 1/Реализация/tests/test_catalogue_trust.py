@@ -440,7 +440,13 @@ def append_pair(
     return child_root_bytes, changed
 
 
-def make_synthetic_event(event_id: str, *, record_kind: str = "interaction_record"):
+def make_synthetic_event(
+    event_id: str,
+    *,
+    record_kind: str = "interaction_record",
+    sequence: int = 1,
+    previous_event_sha256: str | None = None,
+):
     event_type = {
         "knowledge_record": "knowledge_record_added",
         "interaction_record": "interaction_record_added",
@@ -454,17 +460,17 @@ def make_synthetic_event(event_id: str, *, record_kind: str = "interaction_recor
         "event_type": event_type,
         "format": "sfra.memory.event.v1",
         "metadata": {"record_kind": record_kind},
-        "payload_sha256": content_digest(b"synthetic event payload"),
-        "previous_event_sha256": None,
+        "payload_sha256": content_digest(b"synthetic event payload " + str(sequence).encode("ascii")),
+        "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
-        "sequence": 1,
+        "sequence": sequence,
         "target": {"target_id": "synthetic-target", "target_type": "interaction"},
     }
     raw = canonical_json_bytes(event)
     return raw, {
         "event_id": event_id,
         "event_sha256": content_digest(raw),
-        "sequence": 1,
+        "sequence": sequence,
     }
 
 
@@ -473,7 +479,7 @@ def store_catalogue_subject(
     subject: ExactCatalogueSubject,
     root_bytes_by_family: dict[str, bytes],
     *,
-    event_record_bytes: bytes | None = None,
+    event_record_bytes: bytes | tuple[bytes, ...] | None = None,
 ) -> None:
     """Materialize exact Catalogue and EventLedger roots in a fake commit."""
     files = port.snapshots[subject.memory_commit_sha]
@@ -490,19 +496,32 @@ def store_catalogue_subject(
     if generation == 0:
         assert current.get("event_head") is None
         assert event_record_bytes is None
-        events = []
+        event_records: tuple[bytes, ...] = ()
     else:
-        assert generation == 1
-        assert type(event_record_bytes) is bytes
-        event = json.loads(event_record_bytes.decode("utf-8"))
+        if type(event_record_bytes) is bytes:
+            event_records = (event_record_bytes,)
+        else:
+            assert type(event_record_bytes) is tuple
+            event_records = event_record_bytes
+        assert len(event_records) == generation
+        events = []
+        previous_event_sha = None
+        for expected_sequence, raw in enumerate(event_records, start=1):
+            event = json.loads(raw.decode("utf-8"))
+            assert event["sequence"] == expected_sequence
+            assert event["previous_event_sha256"] == previous_event_sha
+            event_sha = content_digest(raw)
+            events.append((event["event_id"], event_sha))
+            files[event_record_path(event_sha)] = raw
+            previous_event_sha = event_sha
         catalogue_head = current["event_head"]
-        assert event["sequence"] == generation
-        assert event["event_id"] == catalogue_head["event_id"]
-        assert content_digest(event_record_bytes) == catalogue_head["event_sha256"]
-        events = [(event["event_id"], catalogue_head["event_sha256"])]
+        assert type(catalogue_head) is dict
+        assert catalogue_head["sequence"] == generation
+        assert catalogue_head["event_id"] == event["event_id"]
+        assert catalogue_head["event_sha256"] == previous_event_sha
 
     pair, event_root_bytes = build_event_ledger_indexes(
-        events,
+        events if generation else [],
         leaf_capacity=2,
         fanout=3,
     )
@@ -511,11 +530,10 @@ def store_catalogue_subject(
     event_root_sha = content_digest(event_root_bytes)
     event_root_path = event_ledger_root_path(event_root_sha)
     files[event_root_path] = event_root_bytes
-    if events:
-        event_id, event_sha = events[0]
-        event_id_digest = event_id_key(event_id)
-        files[event_record_path(event_sha)] = event_record_bytes
-        previous_event_sha = json.loads(event_record_bytes.decode("utf-8"))["previous_event_sha256"]
+    if generation:
+        event_id_digest = event_id_key(event["event_id"])
+        event_sha = content_digest(event_records[-1])
+        previous_event_sha = json.loads(event_records[-1].decode("utf-8"))["previous_event_sha256"]
     else:
         event_id_digest = None
         event_sha = None
@@ -1569,8 +1587,24 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
         parent_sha,
         [digest_number(index) for index in range(1, 5)],
     )
-    parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
-    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    parent_event_bytes, parent_event_head = make_synthetic_event(
+        "synthetic-parent-event",
+        sequence=1,
+    )
+    parent_subject = make_subject(
+        parent_sha,
+        selected_root=parent_root,
+        selected_count=4,
+        generation=1,
+        event_head=parent_event_head,
+        updated_at="2026-12-20T11:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        parent_subject,
+        {"knowledge_records": parent_root},
+        event_record_bytes=parent_event_bytes,
+    )
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -1583,12 +1617,16 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
         parent_root,
         digest_number(999),
     )
-    child_event_bytes, child_event_head = make_synthetic_event("synthetic-broken-chain-event")
+    child_event_bytes, child_event_head = make_synthetic_event(
+        "synthetic-broken-chain-event",
+        sequence=2,
+        previous_event_sha256=parent_event_head["event_sha256"],
+    )
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
         selected_count=5,
-        generation=1,
+        generation=2,
         event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
     )
@@ -1596,7 +1634,7 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
         port,
         child_subject,
         {"knowledge_records": child_root},
-        event_record_bytes=child_event_bytes,
+        event_record_bytes=(parent_event_bytes, child_event_bytes),
     )
     child_head = json.loads(port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH])
     child_head["previous_event_sha256"] = digest_number(777777)
