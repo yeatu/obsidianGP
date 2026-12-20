@@ -367,6 +367,61 @@ def test_gitdata_compare_commit_tree_paths_enforces_changed_path_limit_for_modif
         )
 
 
+def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
+    monkeypatch,
+):
+    import sfra_memory.github_gitdata as module
+
+    parent_commit = "1" * 40
+    child_commit = "2" * 40
+    prefix = INDEX_NODE_PATH_PREFIX
+    components = prefix.rstrip("/").split("/")
+    trees = {}
+    reads = []
+
+    def tree_entry(name, sha):
+        return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
+
+    def blob_entry(name, sha, mode="100644"):
+        return {"path": name, "mode": mode, "type": "blob", "sha": sha}
+
+    for commit_prefix, tree_prefix in (("p", parent_commit), ("c", child_commit)):
+        for depth, component in enumerate(components):
+            current = f"{commit_prefix}{depth}"
+            next_tree = f"{commit_prefix}{depth + 1}"
+            trees[current] = (
+                [tree_entry(component, next_tree)]
+                if depth < len(components) - 1
+                else [
+                    tree_entry("aa", f"{commit_prefix}a"),
+                    tree_entry("bb", f"{commit_prefix}b"),
+                ]
+            )
+        # The returned commit tree is the root before descending through prefix parts.
+        trees[f"{commit_prefix}0"] = [tree_entry(components[0], f"{commit_prefix}1")]
+
+    class TreeDeltaPort:
+        def _commit_tree_sha(self, commit_sha, *, request_budget=None):
+            return "p0" if commit_sha == parent_commit else "c0"
+
+        def _tree_entries(self, tree_sha, *, tree_get_budget=None):
+            reads.append(tree_sha)
+            return list(trees[tree_sha])
+
+    monkeypatch.setattr(module, "MAX_PENDING_TREE_NODES", 1)
+    port = TreeDeltaPort()
+
+    with pytest.raises(GitDataError, match="pending-directory bound"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            prefix,
+        )
+
+    assert "pa" not in reads and "pb" not in reads
+    assert "ca" not in reads and "cb" not in reads
+
+
 def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bounds(
     monkeypatch,
 ):
