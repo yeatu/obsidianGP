@@ -1178,16 +1178,16 @@ def _validate_predicate(
     phases_shape_valid = (
         type(required) is list
         and bool(required)
-        and len(required) <= len(SUPPORTED_AUDIT_PHASES)
         and all(type(item) is str for item in required)
         and len(set(required)) == len(required)
-        and all(phase in SUPPORTED_AUDIT_PHASES for phase in required)
         and type(completed) is list
         and completed == required
     )
     if audit_mode == "full_exact_commit":
         phases_valid = (
             phases_shape_valid
+            and len(required) <= len(SUPPORTED_AUDIT_PHASES)
+            and all(phase in SUPPORTED_AUDIT_PHASES for phase in required)
             and all(phase in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
         )
     else:
