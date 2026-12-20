@@ -592,6 +592,27 @@ def test_bootstrap_predicate_rejects_duck_typed_audit_profiles() -> None:
         )
 
 
+def test_verified_bootstrap_attestation_rejects_a_different_predicate_repository() -> None:
+    subject = make_subject("5" * 40)
+    verifier = FakeAttestationVerifier()
+    policy, _bundle, _verified, predicate = make_bootstrap(subject, verifier)
+    wrong_repository_predicate = dict(predicate)
+    wrong_repository_predicate["repository"] = "another-owner/obsidianGP"
+    bundle = verifier.sign(
+        subject.current_bytes,
+        policy,
+        wrong_repository_predicate,
+    )
+
+    with pytest.raises(CatalogueTrustError, match="exact commit/root/profile"):
+        verify_catalogue_root_attestation(
+            bundle,
+            subject,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
 def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject():
     subject = make_subject("5" * 40)
     verifier = FakeAttestationVerifier()
