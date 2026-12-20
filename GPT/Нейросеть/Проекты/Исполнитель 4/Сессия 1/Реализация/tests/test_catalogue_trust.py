@@ -3065,22 +3065,17 @@ def make_event_ledger_v3_chunked_append_fixture(
     chunk_files = {}
     for chunk in chunks:
         chunk_sha = content_digest(chunk)
-        chunk_path = (
-            "memory/v1/interactions/chunks/"
-            + chunk_sha.split(":", 1)[1]
-            + ".bin"
-        )
-        parts.append({
-            "path": location.location.path,
-            "sha256": chunk_sha,
-            "byte_size": len(chunk),
-        })
         location = build_payload_chunk_location_object(
             "interactions",
             chunk_sha,
             SHA256_PREFIX_2_V1,
         )
         locations.append(location)
+        parts.append({
+            "path": location.location.path,
+            "sha256": chunk_sha,
+            "byte_size": len(chunk),
+        })
         chunk_files[location.location.path] = chunk
 
     record = {
