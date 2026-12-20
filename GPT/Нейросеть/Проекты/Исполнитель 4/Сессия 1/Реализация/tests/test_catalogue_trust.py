@@ -5,6 +5,8 @@ import hmac
 import json
 from types import SimpleNamespace
 
+from sfra_memory.catalogue_trust import CataloguePathCopyProof
+
 import pytest
 
 from sfra_memory.audit_contract import (
@@ -258,7 +260,7 @@ def seed_pair(
     files: dict[str, bytes] = {}
     for tree in (ordered, membership):
         for node_sha, raw in tree.nodes.items():
-            path = catalogue_index_node_path(f"sha256:{node_sha}", sharded=True)
+            path = catalogue_index_node_path(node_sha, sharded=True)
             files[path] = raw
     port.snapshots[parent_sha] = files
     return root_bytes
@@ -420,7 +422,7 @@ def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject(
         )
 
     unsigned_json = canonical_json_bytes({"predicate": predicate})
-    with pytest.raises(CatalogueTrustError, match="cryptographic"):
+    with pytest.raises(CatalogueTrustError, match="verifier rejected"):
         verify_catalogue_root_attestation(
             unsigned_json,
             subject,
@@ -749,7 +751,14 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
     successor_predicate = build_successor_predicate(
         parent_attestation,
         child_subject,
-        proof,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        changed_node_paths=changed,
     )
     successor_bundle = verifier.sign(
         child_subject.current_bytes,
@@ -760,13 +769,71 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         successor_bundle,
         child_subject,
         parent_attestation=parent_attestation,
-        proof=proof,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        changed_node_paths=changed,
         policy=parent_policy,
         verifier=verifier,
     )
     assert successor.predicate["attestation_kind"] == "path_copy"
     assert successor.predicate["parent_attestation_bundle_sha256"] == parent_attestation.bundle_sha256
     assert successor.bootstrap_bundle_sha256 == parent_attestation.bundle_sha256
+
+
+def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "f" * 40
+    child_sha = "0" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    _policy, _bundle, parent_attestation, _predicate = make_bootstrap(parent_subject, verifier)
+    child_root, changed = append_pair(
+        port, parent_sha, child_sha, parent_root, digest_number(999)
+    )
+    proof = verify_catalogue_pair_path_copy(
+        port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        changed_node_paths=changed,
+    )
+    forged_proof = CataloguePathCopyProof(
+        family=proof.family,
+        parent_commit_sha=proof.parent_commit_sha,
+        child_commit_sha=proof.child_commit_sha,
+        inserted_digest=proof.inserted_digest,
+        old_root_sha256=proof.old_root_sha256,
+        new_root_sha256=proof.new_root_sha256,
+        old_ordered_node_sha256=proof.old_ordered_node_sha256,
+        new_ordered_node_sha256=proof.new_ordered_node_sha256,
+        old_membership_node_sha256=proof.old_membership_node_sha256,
+        new_membership_node_sha256=proof.new_membership_node_sha256,
+        old_record_count=proof.old_record_count,
+        new_record_count=proof.new_record_count,
+        node_reads=proof.node_reads,
+        unchanged_sibling_refs=proof.unchanged_sibling_refs,
+        added_node_paths=proof.added_node_paths,
+        proof_sha256=digest_number(123456),
+    )
+    child_subject = make_subject(child_sha, selected_root=child_root, selected_count=5)
+
+    with pytest.raises(TypeError):
+        build_successor_predicate(parent_attestation, child_subject, forged_proof)
 
 
 def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof():
@@ -801,7 +868,18 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         changed_node_paths=changed,
     )
     child_subject = make_subject(child_sha, selected_root=child_root, selected_count=17)
-    predicate = build_successor_predicate(parent_attestation, child_subject, proof)
+    predicate = build_successor_predicate(
+        parent_attestation,
+        child_subject,
+        port=port,
+        family="knowledge_records",
+        parent_commit_sha=parent_sha,
+        child_commit_sha=child_sha,
+        parent_root_bytes=parent_root,
+        child_root_bytes=child_root,
+        inserted_digest=digest_number(999),
+        changed_node_paths=changed,
+    )
     predicate["parent_attestation_bundle_sha256"] = digest_number(123456)
     bundle = verifier.sign(child_subject.current_bytes, policy, predicate)
 
@@ -810,7 +888,14 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
             bundle,
             child_subject,
             parent_attestation=parent_attestation,
-            proof=proof,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            changed_node_paths=changed,
             policy=policy,
             verifier=verifier,
         )
