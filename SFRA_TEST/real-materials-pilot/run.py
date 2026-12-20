@@ -1001,7 +1001,15 @@ def verify_structured_search_filter_projection(
     for item in items:
         source_path = _projection_item_value(item, "source_path")
         raw_text = _projection_item_value(item, "raw_text")
-        if not isinstance(source_path, str) or not source_path:
+        if type(source_path) is not str or not source_path:
+            raise PilotFailure(case_label + ": filtered result has no canonical source path")
+        if len(source_path) > 4096:
+            raise PilotFailure(case_label + ": filtered result has no canonical source path")
+        try:
+            source_path_bytes = source_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise PilotFailure(case_label + ": filtered result has no canonical source path") from None
+        if len(source_path_bytes) > 4096:
             raise PilotFailure(case_label + ": filtered result has no canonical source path")
         path_parts = source_path.split("/")
         if (
@@ -1010,7 +1018,7 @@ def verify_structured_search_filter_projection(
             or chr(92) in source_path
             or source_path[:2].endswith(":")
             or any(part in {"", ".", ".."} for part in path_parts)
-            or any(ord(char) < 32 or ord(char) == 127 for char in source_path)
+            or any(0x00 <= ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F for char in source_path)
         ):
             raise PilotFailure(case_label + ": filtered result has no canonical source path")
         if source_path in excluded:
