@@ -1421,7 +1421,6 @@ class MemoryStore:
                 FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
-                network_backed=tree_get_budget is not None,
             )
             root_bytes = None
         else:
@@ -1459,7 +1458,6 @@ class MemoryStore:
                 event_pair,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
-                network_backed=tree_get_budget is not None,
             ):
                 raise MemoryStoreError(
                     "candidate assignment history exists without its required lineage sidecar"
@@ -1540,6 +1538,7 @@ class MemoryStore:
                 root_bytes,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
+                network_backed=tree_get_budget is not None,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(

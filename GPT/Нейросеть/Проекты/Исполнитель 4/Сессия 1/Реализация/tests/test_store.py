@@ -3924,7 +3924,7 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
     port.after_catalogue_attestation = mutate
     with pytest.raises(
         MemoryStoreError,
-        match="candidate Lineage HEAD does not match the exact-root audit attestation",
+        match="EventLedger/Lineage sidecar bytes do not match the exact-root audit attestation",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -3938,10 +3938,61 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
 
     assert port.head == original_head
     assert port.commits == 0
-    assert not any(
-        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
-        for _commit_sha, path in port.index_node_reads
+    assert port.index_node_reads == []
+    assert port.trusted_commit_publications == 0
+
+
+
+def test_v3_store_rejects_lineage_root_mutation_after_attestation_before_node_reads():
+    port = make_v2_fake_port()
+    original_head = port.head
+    snapshot = port.snapshots[original_head]
+    event_head = json.loads(snapshot[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=original_head,
+        leaf_capacity=2,
+        fanout=3,
     )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    lineage_root_path = facet_assignment_lineage_root_path(lineage_root_sha)
+    snapshot[lineage_root_path] = lineage_root_bytes
+    for tree in (
+        lineage.assignment_sequences,
+        lineage.assignment_ids,
+        lineage.reviewed_successors,
+        lineage.cardinality_groups,
+    ):
+        for node_digest, node_bytes in tree.nodes.items():
+            snapshot[facet_assignment_lineage_node_path(node_digest)] = node_bytes
+    snapshot[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_head["root_sha256"],
+        lineage_root_bytes=lineage_root_bytes,
+    )
+
+    def mutate(files):
+        head = json.loads(files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH].decode("utf-8"))
+        files[head["lineage_root_path"]] = b"changed-after-attestation"
+
+    port.after_catalogue_attestation = mutate
+    with pytest.raises(
+        MemoryStoreError,
+        match="EventLedger/Lineage sidecar bytes do not match the exact-root audit attestation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-attested-lineage-root-mutation",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.index_node_reads == []
     assert port.trusted_commit_publications == 0
 
 
