@@ -177,7 +177,7 @@ def _snapshot_write_request(value: Mapping[str, Any]) -> dict[str, Any]:
         allowed_fields=_WRITE_REQUEST_FIELDS,
         required_fields=_WRITE_REQUEST_REQUIRED_FIELDS,
         label="request",
-        snapshot_fields=frozenset({"record", "payload_ref"}),
+        snapshot_fields=frozenset({"record", "payload_ref", "taxonomy_action"}),
     )
 
 
@@ -1056,6 +1056,12 @@ def build_e1_index_snapshot_request(
             parent_descriptors,
             parent_signatures,
         )
+        try:
+            manifest = _parse_json_object(manifest_bytes, "E1 manifest")
+        except MemoryWriteRequestError:
+            raise CaptureError(
+                "E1 manifest is not valid unique-key UTF-8 JSON"
+            ) from None
     except MemoryWriteRequestError:
         raise CaptureError(
             "E1 state manifest or database is unreadable or oversized or changed"
@@ -1077,18 +1083,17 @@ def build_e1_index_snapshot_request(
         (verifier_state / "structure.sqlite3").write_bytes(database_bytes)
         try:
             verified = verify_state(verifier_root)
+            verified_snapshot, _verified_bytes = _bounded_json_snapshot(
+                verified,
+                label="E1 verifier result",
+                maximum_bytes=MAX_REQUEST_BYTES,
+            )
         except Exception:
             raise CaptureError(
                 "trusted E1 state verifier rejected the pinned snapshot"
             ) from None
 
-    if not isinstance(verified, Mapping):
-        raise CaptureError("E1 verifier did not return a manifest mapping")
-    try:
-        manifest = json.loads(manifest_bytes.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        raise CaptureError("E1 manifest is not valid bounded UTF-8 JSON") from None
-    if not isinstance(manifest, dict) or dict(verified) != manifest:
+    if type(verified_snapshot) is not dict or verified_snapshot != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
     database_digest = content_digest(database_bytes)
     if manifest.get("database_sha256") != database_digest:
