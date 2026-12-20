@@ -4197,3 +4197,47 @@ def test_store_requires_budgeted_exact_path_reader_after_budgeted_branch_head() 
     assert port.commits == 0
     assert port.branch_head_budget_reads == 1
     assert port.provenance_reads == []
+
+def test_store_does_not_fall_back_to_unbudgeted_catalogue_root_reads() -> None:
+    port = make_v2_fake_port()
+    original_reader = port.read_file_streaming_with_budget
+
+    def disable_budgeted_reader_after_catalogue_subject(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        result = original_reader(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if path == CATALOGUE:
+            port.read_file_streaming_with_budget = None
+        return result
+
+    port.read_file_streaming_with_budget = disable_budgeted_reader_after_catalogue_subject
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="require read_file_streaming_with_budget\\(\\)",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-no-unbudgeted-catalogue-root-read",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.budgeted_reads) == 1
+    assert port.budgeted_reads[0][1] == CATALOGUE
+    assert port.catalogue_root_descriptor_reads == []
