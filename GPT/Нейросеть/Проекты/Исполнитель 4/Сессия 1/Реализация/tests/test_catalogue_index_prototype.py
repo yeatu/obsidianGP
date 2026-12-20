@@ -859,6 +859,76 @@ def test_persisted_mapping_and_membership_point_lookups_use_selected_child_refs_
         ]
 
 
+def test_pinned_reader_normalizes_hostile_commit_sha_before_port_callbacks() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+    values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader()
+    commit_sha = "c" * 40
+    reader = PersistentCatalogueIndexReader(
+        port,
+        HostileCommitSHA(commit_sha),
+        root_bytes,
+    )
+
+    assert type(reader.commit_sha) is str
+    assert reader.commit_sha == commit_sha
+    assert reader.page(0, 1) == [(0, values[0])]
+    assert port.calls
+    assert all(type(observed_sha) is str for observed_sha, _path in port.calls)
+    assert {observed_sha for observed_sha, _path in port.calls} == {commit_sha}
+
+
+def test_persisted_tree_normalizes_hostile_commit_sha_before_root_read() -> None:
+    class HostileCommitSHA(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __add__(self, _other):
+            raise AssertionError("caller-controlled concatenation must not run")
+
+    _values, ordered, _membership, _root_bytes, port, _reader = make_pinned_reader()
+    commit_sha = "d" * 40
+    tree = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        ordered.root,
+        leaf_capacity=ordered.leaf_capacity,
+        fanout=ordered.fanout,
+        port=port,
+        commit_sha=HostileCommitSHA(commit_sha),
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=False,
+    )
+
+    assert type(tree._read_commit_sha) is str
+    assert tree._read_commit_sha == commit_sha
+    assert port.calls
+    assert all(type(observed_sha) is str for observed_sha, _path in port.calls)
+    assert {observed_sha for observed_sha, _path in port.calls} == {commit_sha}
+
+
 def test_pinned_reader_reads_only_selected_page_nodes_from_exact_commit() -> None:
     values, ordered, membership, _root, port, reader = make_pinned_reader()
 
