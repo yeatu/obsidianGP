@@ -155,6 +155,7 @@ def _validate_tree_group_snapshot_binding(
             for marker in ("network_backed", "is_network_backed")
         )
         or callable(getattr(first._read_port, "read_file_streaming_with_budget", None))
+        or callable(getattr(first._read_port, "branch_head_with_budget", None))
     )
     if (tree_get_budget is None) != (request_budget is None):
         raise CatalogueIndexError(
