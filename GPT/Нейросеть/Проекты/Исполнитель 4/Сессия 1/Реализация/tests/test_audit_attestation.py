@@ -153,6 +153,8 @@ def test_verified_attestation_pins_subject_predicate_and_signer_policy() -> None
         "--signer-digest",
         SIGNER_DIGEST,
         "--deny-self-hosted-runners",
+        "--limit",
+        "30",
         "--predicate-type",
         AUDIT_ATTESTATION_PREDICATE_TYPE,
         "--format",
@@ -227,6 +229,17 @@ def test_mismatched_or_incomplete_verified_results_fail_closed(
             SUBJECT_BYTES,
             expected_predicate=PREDICATE,
         )
+
+
+def test_verifier_rejects_predicate_bound_to_another_repository_before_cli() -> None:
+    runner = _Runner()
+    verifier = _verifier(runner)
+    expected = {**PREDICATE, "repository": "other/repository"}
+
+    with pytest.raises(AuditAttestationError, match="repository does not match"):
+        verifier.verify(SUBJECT_BYTES, expected_predicate=expected)
+
+    assert runner.command is None
 
 
 def test_nonzero_github_cli_result_never_yields_a_trust_anchor() -> None:
