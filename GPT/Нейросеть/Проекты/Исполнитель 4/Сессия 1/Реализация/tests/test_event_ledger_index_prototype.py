@@ -7695,6 +7695,6 @@ def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
 
     with pytest.raises(
         EventLedgerIndexError,
-        match="exact built-in B\+ tree instances",
+        match=r"exact built-in B\+ tree instances",
     ):
         pair.page(0, 1)
