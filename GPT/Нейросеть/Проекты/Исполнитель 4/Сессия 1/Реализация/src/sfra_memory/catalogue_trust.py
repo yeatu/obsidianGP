@@ -1702,7 +1702,7 @@ def _load_exact_event_ledger_head(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
-) -> tuple[dict[str, Any], bytes]:
+) -> tuple[dict[str, Any], bytes, bytes]:
     raw = _read_exact_commit_file(
         port,
         commit_sha,
@@ -1781,7 +1781,7 @@ def _load_exact_event_ledger_head(
         or root["event_count"] != count
     ):
         raise CatalogueTrustError("exact EventLedger root descriptor does not match its HEAD")
-    return head, raw
+    return head, raw, root_raw
 
 
 def _load_exact_lineage_head(
@@ -1796,6 +1796,7 @@ def _load_exact_lineage_head(
     bytes | None,
     str | None,
     dict[str, str | None],
+    bytes | None,
 ]:
     raw = _read_exact_commit_file(
         port,
@@ -1810,7 +1811,7 @@ def _load_exact_lineage_head(
             "assignment_id": None,
             "reviewed_successor": None,
             "cardinality_group": None,
-        }
+        }, None
     try:
         head = validate_facet_assignment_lineage_head(
             raw,
@@ -1937,7 +1938,7 @@ def _load_exact_lineage_head(
         "reviewed_successor": root["reviewed_successor_root"]["sha256"],
         "cardinality_group": root["cardinality_group_root"]["sha256"],
     }
-    return head, raw, head["lineage_root_sha256"], root_digests
+    return head, raw, head["lineage_root_sha256"], root_digests, root_raw
 
 
 def _verify_successor_event_ledger_transition(
@@ -1951,13 +1952,13 @@ def _verify_successor_event_ledger_transition(
     request_budget: Any | None,
 ) -> dict[str, Any]:
     """Bind the child Store commit and both Auditor snapshots to exact index roots."""
-    parent_head, parent_head_raw = _load_exact_event_ledger_head(
+    parent_head, parent_head_raw, parent_event_root_raw = _load_exact_event_ledger_head(
         port,
         parent_commit_sha,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
-    child_head, child_head_raw = _load_exact_event_ledger_head(
+    child_head, child_head_raw, child_event_root_raw = _load_exact_event_ledger_head(
         port,
         child_commit_sha,
         tree_get_budget=tree_get_budget,
@@ -2058,6 +2059,7 @@ def _verify_successor_event_ledger_transition(
         parent_lineage_raw,
         parent_lineage_root_sha,
         parent_lineage_root_digests,
+        parent_lineage_root_raw,
     ) = _load_exact_lineage_head(
         port,
         parent_commit_sha,
@@ -2070,6 +2072,7 @@ def _verify_successor_event_ledger_transition(
         child_lineage_raw,
         child_lineage_root_sha,
         child_lineage_root_digests,
+        child_lineage_root_raw,
     ) = _load_exact_lineage_head(
         port,
         child_commit_sha,
