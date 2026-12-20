@@ -852,6 +852,85 @@ def test_mapping_snapshot_rejects_str_subclass_keys_before_hash_or_lookup() -> N
         capture_module._source_binding(HostileMapping())
 
 
+def test_capture_string_fields_reject_str_subclasses_before_caller_hooks() -> None:
+    import sfra_memory.capture as capture_module
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+    with pytest.raises(CaptureError, match="bounded non-empty string"):
+        capture_module._source_binding({
+            "repository": HostileString("yeatu/obsidianGP"),
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        })
+
+    with pytest.raises(CaptureError, match="bounded non-empty string"):
+        capture_module._producer({
+            "component": HostileString("E2"),
+            "version": "1.0.0",
+        })
+
+    with pytest.raises(CaptureError, match="bounded non-empty string"):
+        capture_module._node_refs([{
+            "node_id": HostileString("node-1"),
+            "content_hash": "sha256:" + "a" * 64,
+        }])
+
+    with pytest.raises(CaptureError, match="SHA-256 references"):
+        capture_module._digest_refs(
+            [HostileString("sha256:" + "a" * 64)],
+            "interaction_refs",
+        )
+
+
+def test_capture_request_scalar_strings_are_builtin_before_bounds_or_membership() -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+    arguments = {
+        "request_id": "capture-request",
+        "artifact_kind": "other",
+        "source_binding": {
+            "repository": "yeatu/obsidianGP",
+            "branch": "main",
+            "commit_sha": "a" * 40,
+            "scope": "ГП/",
+        },
+        "producer": {"component": "E2", "version": "1.0.0"},
+        "payload_bytes": b"payload",
+        "media_type": "application/json",
+        "created_at": "2026-12-20T12:00:00Z",
+    }
+
+    bad_request_id = dict(arguments)
+    bad_request_id["request_id"] = HostileString("capture-request")
+    with pytest.raises(CaptureError, match="request_id is invalid"):
+        build_computation_artifact_request(**bad_request_id)
+
+    bad_kind = dict(arguments)
+    bad_kind["artifact_kind"] = HostileString("other")
+    with pytest.raises(CaptureError, match="artifact_kind is unsupported"):
+        build_computation_artifact_request(**bad_kind)
+
+    bad_media = dict(arguments)
+    bad_media["media_type"] = HostileString("application/json")
+    with pytest.raises(CaptureError, match="bounded valid type/subtype"):
+        build_computation_artifact_request(**bad_media)
+
+
 def test_artifact_batch_rejects_tuple_subclass_before_custom_iteration() -> None:
     import sfra_memory.capture as capture_module
 
