@@ -61,6 +61,8 @@ _MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_MARKDOWN_LINES_PER_DOCUMENT = 100_000
 _MAX_NODES_PER_DOCUMENT = 100_000
+_MAX_SOURCE_PATH_BYTES = 4096
+_MAX_COLLIDING_DOCUMENT_SAMPLES = 512
 
 
 
@@ -934,23 +936,32 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
     colliding_documents = []
+    colliding_document_count = 0
+    colliding_documents_digest = hashlib.sha256()
+    colliding_documents_digest.update(b"sfra-pilot-colliding-documents-v1\\0")
     if markdown_files is None:
         markdown_files = list_markdown_files(vault_root)
     total_nodes = 0
     disambiguated_nodes = 0
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
+        try:
+            relative_path_bytes = relative_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise PilotFailure("source path is not valid UTF-8") from None
+        if len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES:
+            raise PilotFailure("source path exceeds the configured byte limit")
         markdown_text = read_vault_markdown_file(vault_root, relative_path)
         if not isinstance(markdown_text, str):
             raise PilotFailure("Markdown reader returned a non-text document")
         markdown_text = str.__str__(markdown_text)
         line_separators = (
-            markdown_text.count("\n")
-            + markdown_text.count("\r")
-            - markdown_text.count("\r\n")
+            markdown_text.count("\\n")
+            + markdown_text.count("\\r")
+            - markdown_text.count("\\r\\n")
         )
         line_count = line_separators + (
-            1 if markdown_text and not markdown_text.endswith(("\n", "\r")) else 0
+            1 if markdown_text and not markdown_text.endswith(("\\n", "\\r")) else 0
         )
         if line_count > _MAX_MARKDOWN_LINES_PER_DOCUMENT:
             raise PilotFailure(
@@ -1009,8 +1020,15 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
                 )
 
         if document_has_collisions:
-            colliding_documents.append(relative_path)
+            colliding_document_count += 1
+            colliding_documents_digest.update(len(relative_path_bytes).to_bytes(8, "big"))
+            colliding_documents_digest.update(relative_path_bytes)
+            # Keep the report readable for ordinary corpora without retaining
+            # one Python string per colliding document in a large corpus.
+            if len(colliding_documents) < _MAX_COLLIDING_DOCUMENT_SAMPLES:
+                colliding_documents.append(relative_path)
 
+    colliding_documents_digest.update(colliding_document_count.to_bytes(8, "big"))
     return {
         "documents": len(markdown_files),
         "nodes": total_nodes,
@@ -1020,6 +1038,11 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
         # SQLite partial unique index in load_node_identity_inventory(), not
         # by retaining a corpus-sized Python set in this preflight.
         "colliding_documents": colliding_documents,
+        "colliding_document_count": colliding_document_count,
+        "colliding_documents_truncated": (
+            colliding_document_count > len(colliding_documents)
+        ),
+        "colliding_documents_sha256": "sha256:" + colliding_documents_digest.hexdigest(),
     }
 
 
@@ -1187,6 +1210,9 @@ def main():
                 ),
                 "final_unique_node_ids": first_inventory["unique_node_ids"],
                 "colliding_documents": collision_scan["colliding_documents"],
+                "colliding_document_count": collision_scan["colliding_document_count"],
+                "colliding_documents_truncated": collision_scan["colliding_documents_truncated"],
+                "colliding_documents_sha256": collision_scan["colliding_documents_sha256"],
             },
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",

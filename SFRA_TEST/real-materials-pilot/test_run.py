@@ -711,6 +711,19 @@ def test_node_identity_inventory_python_heap_is_bounded_for_large_row_counts(
     # budget at 40k rows. This measures Python allocations, not SQLite RSS.
     assert peak < 2 * 1024 * 1024
 
+def _expected_colliding_document_digest(paths: list[str]) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    digest.update(b"sfra-pilot-colliding-documents-v1\\0")
+    for path in paths:
+        encoded = path.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    digest.update(len(paths).to_bytes(8, "big"))
+    return "sha256:" + digest.hexdigest()
+
+
 def test_node_id_collision_preflight_bounds_python_heap_across_many_documents(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -792,6 +805,11 @@ def test_node_id_collision_preflight_bounds_python_heap_across_many_documents(
     assert result["colliding_documents"] == [
         path.name for path in markdown_files
     ]
+    assert result["colliding_document_count"] == document_count
+    assert result["colliding_documents_truncated"] is False
+    assert result["colliding_documents_sha256"] == _expected_colliding_document_digest(
+        [path.name for path in markdown_files]
+    )
     assert "final_unique_node_ids" not in result
     assert "collisions" not in result
     # A global set of 25,600 final IDs or a per-node collision report would
@@ -1100,3 +1118,113 @@ def test_source_identity_inventory_must_match_persisted_node_id_path_and_hash(
     else:
         with pytest.raises(PilotFailure, match="persisted E1 identity does not match"):
             verify(database, source_root, [source_file])
+
+def test_node_id_collision_report_bounds_paths_for_large_collision_sets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import sys
+    import tracemalloc
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    document_count = 20_000
+    markdown_files = [
+        source_root / f"document-{index:05d}.md"
+        for index in range(document_count)
+    ]
+
+    class ParsedDocument:
+        def __init__(self, relative_path: str) -> None:
+            self.nodes = [
+                SimpleNamespace(local_key=f"{relative_path}#node-{index}")
+                for index in range(2)
+            ]
+
+        def iter_nodes(self):
+            return iter(self.nodes)
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, relative: relative
+    indexer.parse_markdown = lambda _raw, relative: ParsedDocument(relative)
+
+    def deterministic_node_id(_namespace, _node):
+        return "node_" + "a" * 64
+
+    def source_address_node_ids(namespace, parsed):
+        return {
+            node.local_key: "node_" + hashlib.sha256(
+                (namespace + "/" + node.local_key).encode("utf-8")
+            ).hexdigest()
+            for node in parsed.nodes
+        }
+
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = deterministic_node_id
+    indexer.source_address_node_ids = source_address_node_ids
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    tracemalloc.start()
+    try:
+        result = _RUNNER_NAMESPACE["scan_node_id_collisions"](
+            source_root,
+            markdown_files,
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    sample_limit = _RUNNER_NAMESPACE["_MAX_COLLIDING_DOCUMENT_SAMPLES"]
+    assert sample_limit == 512
+    assert result["documents"] == document_count
+    assert result["nodes"] == document_count * 2
+    assert result["colliding_document_count"] == document_count
+    assert result["colliding_documents_truncated"] is True
+    assert result["colliding_documents"] == [
+        path.name for path in markdown_files[:sample_limit]
+    ]
+    assert result["colliding_documents_sha256"] == _expected_colliding_document_digest(
+        [path.name for path in markdown_files]
+    )
+    # The full set is represented by a streaming digest and count. Only the
+    # first fixed-size sample is retained in Python memory.
+    assert peak < 1 * 1024 * 1024
+
+
+def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "overlong-path.md"
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("source read must not happen before the path-byte preflight")
+
+    indexer.read_vault_markdown_file = unexpected_read
+    indexer.parse_markdown = unexpected_read
+    indexer.source_address_node_ids = unexpected_read
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_read
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+    monkeypatch.setitem(
+        _RUNNER_NAMESPACE,
+        "_MAX_SOURCE_PATH_BYTES",
+        8,
+    )
+
+    with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
