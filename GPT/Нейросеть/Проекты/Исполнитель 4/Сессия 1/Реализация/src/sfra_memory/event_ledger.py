@@ -71,12 +71,7 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import (
-    MEMORY_ROOT,
-    GitHubGetRequestBudget,
-    GitHubGitDataPort,
-    GitTreeRequestBudget,
-)
+from .github_gitdata import MEMORY_ROOT
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -1088,63 +1083,20 @@ def prepare_event_ledger_commit(
     # boundary before any callback, lookup or equality operation can touch it.
     pair.commit_sha = pair_commit_sha
     if facet_assignment_lineage is None:
-        exact_port = getattr(pair, "_sidecar_read_port", None)
-        sidecar_tree_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
-        sidecar_api_budget = getattr(pair, "_sidecar_read_request_budget", None)
-        if exact_port is None:
-            exact_port = getattr(pair.ordered, "_read_port", None)
-            sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
-            sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
+        exact_port = getattr(pair.ordered, "_read_port", None)
         if exact_port is not None:
-            budgeted_sidecar_reader = getattr(
-                exact_port,
-                "read_file_streaming_with_budget",
-                None,
-            )
-            if sidecar_tree_budget is not None:
-                if (
-                    type(sidecar_tree_budget) is not GitTreeRequestBudget
-                    or type(sidecar_api_budget) is not GitHubGetRequestBudget
-                    or sidecar_tree_budget.parent is not sidecar_api_budget
-                    or not callable(budgeted_sidecar_reader)
-                ):
-                    raise EventLedgerIndexError(
-                        "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
-                    )
-                existing_sidecar_head = budgeted_sidecar_reader(
+            sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+            if not callable(sidecar_reader):
+                sidecar_reader = getattr(exact_port, "read_file", None)
+            if callable(sidecar_reader):
+                existing_sidecar_head = sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    tree_get_budget=sidecar_tree_budget,
-                    request_budget=sidecar_api_budget,
                 )
-            else:
-                network_backed = (
-                    isinstance(exact_port, GitHubGitDataPort)
-                    or any(
-                        getattr(exact_port, marker, False) is True
-                        for marker in ("network_backed", "is_network_backed")
-                    )
-                    or callable(budgeted_sidecar_reader)
-                )
-                if sidecar_api_budget is not None or network_backed:
+                if existing_sidecar_head is not None:
                     raise EventLedgerIndexError(
-                        "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
+                        "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
                     )
-                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
-                if not callable(sidecar_reader):
-                    sidecar_reader = getattr(exact_port, "read_file", None)
-                existing_sidecar_head = (
-                    sidecar_reader(
-                        expected_head_sha,
-                        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
-                    )
-                    if callable(sidecar_reader)
-                    else None
-                )
-            if existing_sidecar_head is not None:
-                raise EventLedgerIndexError(
-                    "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
-                )
     if facet_assignment_lineage is not None:
         if facet_assignment_lineage.commit_sha is not None:
             try:
@@ -1925,7 +1877,11 @@ def audit_event_ledger_stream(
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
     Phase-aware continuation supports exactly one terminal phase per profile:
     orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots,
-    orphan_assignment_references or catalogue_objects. Payload cursors replay the
+    orphan_assignment_references or catalogue_objects. When
+    include_historical_index_reachability is enabled, that phase is included in
+    the canonical profile but intentionally left incomplete here; a separate
+    Historical Index Auditor must complete it against the same immutable commit.
+    Payload cursors replay the
     exact v2 chunk namespaces or the full v3 descriptor inventory and both physical
     chunk namespaces from the pinned commit. Catalogue-object cursors replay the
     saved exact-prefix object inventory with metadata-only lookahead before blob
@@ -1953,18 +1909,10 @@ def audit_event_ledger_stream(
     all four exact-commit catalogue membership roots with the object directory.
     Its content-free result fields remain None when this optional pass is not
     requested. This is not the production v1 MemoryAuditor.
-
-    When include_historical_index_reachability is enabled, the canonical profile
-    additionally requires historical_node_reachability. This EventLedger scan
-    intentionally leaves that phase incomplete; a separate Historical Index
-    Auditor must complete it against the same immutable commit snapshot.
     """
-    if (
-        type(scan_catalogue_objects) is not bool
-        or type(include_historical_index_reachability) is not bool
-    ):
+    if type(scan_catalogue_objects) is not bool:
         raise EventLedgerStreamAuditError(
-            "catalogue object and historical reachability scan flags must be booleans"
+            "catalogue object scan flag must be a boolean"
         )
     try:
         commit_sha = _normalize_commit_sha(commit_sha)
@@ -4983,8 +4931,6 @@ def empty_event_ledger_pair_for_commit(
     *,
     leaf_capacity: int = 256,
     fanout: int = 128,
-    tree_get_budget: GitTreeRequestBudget | None = None,
-    request_budget: GitHubGetRequestBudget | None = None,
 ) -> EventLedgerIndexPair:
     """Create an empty four-root bootstrap draft pinned to one exact base commit.
 
@@ -5000,33 +4946,6 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(port, GitHubGitDataPort)
-        or any(
-            getattr(port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(budgeted_reader)
-    )
-    if tree_get_budget is None:
-        if request_budget is not None:
-            raise EventLedgerIndexError(
-                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
-            )
-        if network_backed:
-            raise EventLedgerIndexError(
-                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
-            )
-    elif (
-        type(tree_get_budget) is not GitTreeRequestBudget
-        or type(request_budget) is not GitHubGetRequestBudget
-        or tree_get_budget.parent is not request_budget
-        or not callable(budgeted_reader)
-    ):
-        raise EventLedgerIndexError(
-            "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
-        )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
@@ -5034,7 +4953,10 @@ def empty_event_ledger_pair_for_commit(
     )
     pair.commit_sha = commit_sha
     pair.root_sha = None
-    pair._sidecar_read_port = port
-    pair._sidecar_read_tree_get_budget = tree_get_budget
-    pair._sidecar_read_request_budget = request_budget
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_port = port
+        tree._read_commit_sha = commit_sha
+        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
+        tree._read_node_path_sharded = True
+        tree._read_path_streaming = True
     return pair
