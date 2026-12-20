@@ -4219,3 +4219,29 @@ def test_store_rejects_network_adapter_without_budgeted_file_reader_before_any_r
     assert port.budgeted_branch_head_reads == []
     assert port.read_paths == []
     assert port.budgeted_reads == []
+
+
+def test_store_rejects_budgeted_v2_adapter_without_branch_head_budget_before_io() -> None:
+    port = make_v2_fake_port()
+    original_head = port.head
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="budgeted candidate v2 writes require branch_head_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-no-budgeted-branch-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
