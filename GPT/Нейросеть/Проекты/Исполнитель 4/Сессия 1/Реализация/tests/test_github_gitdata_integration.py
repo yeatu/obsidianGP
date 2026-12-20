@@ -2015,6 +2015,18 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
             and route.rsplit("/", 1)[1] in node_blob_shas
         )
 
+    budgeted_branch_head_calls = []
+    original_budgeted_branch_head = port.branch_head_with_budget
+
+    def track_budgeted_branch_head(branch, *, request_budget):
+        budgeted_branch_head_calls.append((branch, request_budget))
+        return original_budgeted_branch_head(
+            branch,
+            request_budget=request_budget,
+        )
+
+    monkeypatch.setattr(port, "branch_head_with_budget", track_budgeted_branch_head)
+
     reader = MemoryReader(port)
     first = reader.read_catalogue_page(
         "knowledge_records",
@@ -2058,6 +2070,25 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     assert second_tree_budget.parent is second_api_budget
     assert second_tree_budget is not first_tree_budget
     assert second_api_budget is not first_api_budget
+
+    # A normal moving-branch page read must charge ref lookup, current.json,
+    # family root descriptor and B+ node reads to one shared API budget.
+    branch_page_start = len(budgeted_reads)
+    branch_page = reader.read_catalogue_page(
+        "knowledge_records",
+        limit=7,
+    )
+    assert branch_page["memory_commit_sha"] == commit_sha
+    branch_page_reads = budgeted_reads[branch_page_start:]
+    branch_page_tree_budgets = {id(item[2]): item[2] for item in branch_page_reads}
+    branch_page_api_budgets = {id(item[3]): item[3] for item in branch_page_reads}
+    assert len(branch_page_tree_budgets) == 1
+    assert len(branch_page_api_budgets) == 1
+    branch_page_tree_budget = next(iter(branch_page_tree_budgets.values()))
+    branch_page_api_budget = next(iter(branch_page_api_budgets.values()))
+    assert branch_page_tree_budget.parent is branch_page_api_budget
+    assert budgeted_branch_head_calls[-1][0] == MEMORY_BRANCH
+    assert budgeted_branch_head_calls[-1][1] is branch_page_api_budget
 
     # A deliberately tiny aggregate API ceiling must stop before any next
     # index-node blob GET; root metadata and B+ pages share the same budget.
