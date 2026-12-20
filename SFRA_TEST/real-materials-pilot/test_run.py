@@ -13,6 +13,7 @@ _RUNNER_NAMESPACE = runpy.run_path(str(_RUNNER))
 extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
+format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
@@ -1219,12 +1220,9 @@ def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
     identity.deterministic_node_id = unexpected_read
     monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
     monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
-    monkeypatch.setitem(
-        _RUNNER_NAMESPACE,
-        "_MAX_SOURCE_PATH_BYTES",
-        8,
-    )
+    scan_function = _RUNNER_NAMESPACE["scan_node_id_collisions"]
+    monkeypatch.setitem(scan_function.__globals__, "_MAX_SOURCE_PATH_BYTES", 8)
 
     with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
-        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+        scan_function(source_root, [source_file])
 
