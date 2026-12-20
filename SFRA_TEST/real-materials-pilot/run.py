@@ -730,9 +730,14 @@ def require_target_in_search_pack(
     context_pack_items,
     projected_items,
     projection_content_status,
-    target_content_hash=None,
+    target_content_hash,
 ):
     """Require the exact selected node identity and content digest in B1 and W1."""
+    if (
+        not isinstance(target_content_hash, str)
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash) is None
+    ):
+        raise PilotFailure(case_label + ": SearchVault candidate has no valid content hash")
     b1_matches = _items_for_node(context_pack_items, target_node_id)
     w1_matches = _items_for_node(projected_items, target_node_id)
     if len(b1_matches) != 1:
