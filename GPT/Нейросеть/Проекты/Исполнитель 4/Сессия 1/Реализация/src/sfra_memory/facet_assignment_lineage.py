@@ -17,6 +17,7 @@ from typing import Any
 
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
+    CatalogueIndexError,
     CatalogueIndexReadPort,
     GIT_SHA_RE,
     MAX_BLOB_BYTES,
