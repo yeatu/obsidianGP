@@ -1991,6 +1991,101 @@ def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
             verifier=verifier,
         )
 
+
+def test_successor_rejects_lineage_root_change_without_a_facet_assignment_event():
+    verifier = FakeAttestationVerifier()
+    port = FakeGitDataPort()
+    parent_sha = "a" * 40
+    child_sha = "b" * 40
+    parent_root = seed_pair(
+        port,
+        parent_sha,
+        [digest_number(index) for index in range(1, 5)],
+    )
+    parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
+    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
+        parent_subject,
+        verifier,
+        port=port,
+    )
+
+    child_root, _changed = append_pair(
+        port,
+        parent_sha,
+        child_sha,
+        parent_root,
+        digest_number(999),
+    )
+    child_event_bytes, child_event_head = make_synthetic_event(
+        "synthetic-non-assignment-event",
+        record_kind="interaction_record",
+    )
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=5,
+        generation=1,
+        event_head=child_event_head,
+        updated_at="2026-12-20T12:00:00Z",
+    )
+    store_catalogue_subject(
+        port,
+        child_subject,
+        {"knowledge_records": child_root},
+        event_record_bytes=child_event_bytes,
+    )
+
+    # Change exact lineage-root bytes without adding a facet-assignment event.
+    # The child has a valid sidecar, but an ordinary event cannot change roots.
+    lineage = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=3,
+        fanout=4,
+    )
+    lineage_root_bytes = lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    for node_digest, node_bytes in lineage.created_nodes.items():
+        port.snapshots[child_sha][facet_assignment_lineage_node_path(node_digest)] = (
+            node_bytes
+        )
+    child_event_head_raw = json.loads(
+        port.snapshots[child_sha][EVENT_LEDGER_HEAD_PATH].decode("utf-8")
+    )
+    port.snapshots[child_sha][facet_assignment_lineage_root_path(lineage_root_sha)] = (
+        lineage_root_bytes
+    )
+    port.snapshots[child_sha][FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+        build_facet_assignment_lineage_head(
+            event_count=1,
+            event_ledger_root_sha256=child_event_head_raw["root_sha256"],
+            lineage_root_bytes=lineage_root_bytes,
+        )
+    )
+    profile, report, historical = make_audit_evidence(child_subject, port=port)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="changed facet-assignment lineage roots without an assignment event",
+    ):
+        build_successor_predicate(
+            parent_bundle,
+            parent_subject,
+            child_subject,
+            port=port,
+            family="knowledge_records",
+            parent_commit_sha=parent_sha,
+            child_commit_sha=child_sha,
+            parent_root_bytes=parent_root,
+            child_root_bytes=child_root,
+            inserted_digest=digest_number(999),
+            audit_profile=profile,
+            audit_report=report,
+            historical_index_result=historical,
+            policy=policy,
+            verifier=verifier,
+        )
+
+
 def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_event():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
