@@ -122,6 +122,56 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
     return record, additional
 
 
+def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+
+    writer = _load_v3_writer(store, HEAD_1, catalogue)
+
+    assert writer.commit_sha == HEAD_1
+    assert writer.event_count == 0
+    assert writer.payload_chunk_count == 0
+    assert writer.root_sha256 is None
+
+
+def test_v3_writer_rejects_an_empty_head_that_points_to_a_nonempty_v2_root():
+    port = _candidate_port()
+    store = MemoryStore(port)
+    snapshot = port.snapshots[HEAD_1]
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    writer = EventLedgerV3IndexWriter.empty_for_commit(port, HEAD_1)
+    event_sha = content_digest(b"synthetic event indexed behind an empty HEAD")
+    assert writer.append_event("hidden-event", event_sha) is True
+
+    # Keep HEAD metadata empty while pointing it at a structurally valid,
+    # non-empty V2 root. The loader must reject from root metadata alone,
+    # before trying to read any of the declared event-index nodes.
+    root_bytes = writer._pair.root_descriptor()
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    snapshot[root_path] = root_bytes
+    snapshot[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": 0,
+    })
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate EventLedger v2 indexes are not completely empty",
+    ):
+        _load_v3_writer(store, HEAD_1, catalogue)
+
+
 def test_v3_writer_tail_digest_accessor_remains_a_property():
     # Store append consumes this value directly; a plain method would serialize
     # the bound method into the EventLedger event envelope instead of a digest.
