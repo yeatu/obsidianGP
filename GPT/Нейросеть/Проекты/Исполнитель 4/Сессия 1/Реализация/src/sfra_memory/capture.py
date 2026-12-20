@@ -38,6 +38,9 @@ _MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:;[A
 # Keep caller-supplied reference collections bounded before normalizing them.
 # The final canonical request still has the stricter byte-size limit.
 _MAX_CAPTURE_REFERENCE_ITEMS = 4096
+# Bound aggregate in-memory/staged payloads across a capture batch. Per-artifact
+# limits alone would permit 100 * MAX_PAYLOAD_BYTES (2 GiB) in one operation.
+MAX_CAPTURE_BATCH_PAYLOAD_BYTES = 64 * 1024 * 1024
 _MAX_NODE_ID_CHARS = 2048
 _MAX_REFERENCE_ROLE_CHARS = 128
 _WRITE_REQUEST_FIELDS = {
@@ -461,6 +464,7 @@ def _snapshot_artifact_batch(
         raise CaptureError("artifact batch must contain between 1 and 100 items")
 
     snapshot = []
+    total_payload_bytes = 0
     for index, item in enumerate(artifacts):
         if len(snapshot) >= 100:
             raise CaptureError("artifact batch exceeds the configured item limit")
@@ -484,6 +488,14 @@ def _snapshot_artifact_batch(
         request_snapshot = _snapshot_write_request(request)
         if type(payload) is not bytes:
             raise CaptureError(f"artifact batch item {index} payload must be built-in bytes")
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            raise CaptureError(f"artifact batch item {index} payload exceeds the per-artifact byte limit")
+        if len(payload) > MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes:
+            raise CaptureError(
+                "artifact batch exceeds the aggregate payload byte limit of "
+                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
+            )
+        total_payload_bytes += len(payload)
         snapshot.append((request_snapshot, payload))
     if len(snapshot) != declared_length:
         raise CaptureError("artifact batch changed while it was being read")
