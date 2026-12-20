@@ -2942,6 +2942,157 @@ class MemoryStore:
             if type(sequence_now) is not int or sequence_now < 0:
                 raise MemoryStoreError("catalogue generation is invalid")
 
+            indexes = catalogue.get("catalogue_indexes")
+            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+                raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
+
+            root_metadata: dict[str, tuple[Mapping[str, Any], bytes, PersistentCatalogueIndexReader]] = {}
+            height_modes: set[bool] = set()
+            budgeted_root_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            for family in sorted(family_names):
+                family_pointer = indexes.get(family)
+                if (
+                    not isinstance(family_pointer, Mapping)
+                    or set(family_pointer) != {"count", "path", "sha256"}
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer for {family} is malformed"
+                    )
+                family_digest = family_pointer.get("sha256")
+                family_count = family_pointer.get("count")
+                family_path = family_pointer.get("path")
+                if (
+                    not isinstance(family_digest, str)
+                    or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", family_digest)
+                    or type(family_count) is not int
+                    or family_count < 0
+                    or family_path != (
+                        f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+                        f"{family_digest.split(':', 1)[1]}.json"
+                    )
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer for {family} is invalid"
+                    )
+                try:
+                    if callable(budgeted_root_reader) and index_tree_get_budget is not None:
+                        family_root_bytes = budgeted_root_reader(
+                            head,
+                            family_path,
+                            tree_get_budget=index_tree_get_budget,
+                            request_budget=index_api_get_budget,
+                        )
+                    else:
+                        family_root_bytes = read_exact(head, family_path)
+                except Exception:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root descriptor for {family} exceeded the shared index GET budget or could not be read"
+                    ) from None
+                if (
+                    not isinstance(family_root_bytes, bytes)
+                    or content_digest(family_root_bytes) != family_digest
+                ):
+                    raise MemoryStoreError(
+                        f"v2 catalogue index root for {family} is missing or corrupt"
+                    )
+                try:
+                    # Parse the immutable descriptor and NodeRefs only; no
+                    # ordered/membership B+ root node is fetched before audit.
+                    family_reader = PersistentCatalogueIndexReader(
+                        self.port,
+                        head,
+                        family_root_bytes,
+                    )
+                except CatalogueIndexError:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root descriptor for {family} is malformed"
+                    ) from None
+                if family_reader.record_count != family_count:
+                    raise MemoryStoreError(
+                        f"v2 catalogue root pointer count for {family} does not match its descriptor"
+                    )
+                root_metadata[family] = (
+                    family_pointer,
+                    family_root_bytes,
+                    family_reader,
+                )
+                height_modes.add(family_reader.height_metadata_enabled)
+
+            if len(height_modes) != 1:
+                raise MemoryStoreError(
+                    "catalogue family roots mix legacy V2 and height-aware V3 index formats"
+                )
+
+            pointer, root_bytes, selected_root_reader = root_metadata[catalogue_key]
+            root_count = pointer["count"]
+            root_digest = pointer["sha256"]
+            root_path = pointer["path"]
+
+            if selected_root_reader.height_metadata_enabled:
+                verify_commit = getattr(
+                    self.port,
+                    "verify_trusted_memory_commit",
+                    None,
+                )
+                if not callable(verify_commit):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires verified memory-writer commit provenance"
+                    )
+                try:
+                    trusted_parent = verify_commit(
+                        head,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not verify the exact parent commit provenance"
+                    ) from None
+                if trusted_parent is not True:
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a verified single-parent GitHub Actions commit"
+                    )
+
+                try:
+                    repository = getattr(self.port, "repository", None)
+                    audit_subject = build_catalogue_audit_subject(
+                        repository,
+                        head,
+                        catalogue_raw,
+                    )
+                except CatalogueAuditAttestationError:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not construct an exact-root audit subject"
+                    ) from None
+                verify_audit_attestation = getattr(
+                    self.port,
+                    "verify_catalogue_root_audit_attestation",
+                    None,
+                )
+                if not callable(verify_audit_attestation):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a verified exact-root Historical Index Auditor attestation"
+                    )
+                try:
+                    audit_attestation = verify_audit_attestation(
+                        audit_subject.canonical_bytes,
+                        request_budget=index_api_get_budget,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "V3 catalogue append could not verify the exact-root Historical Index Auditor attestation"
+                    ) from None
+                if not validate_verified_catalogue_audit_attestation(
+                    audit_subject,
+                    audit_attestation,
+                ):
+                    raise MemoryStoreError(
+                        "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
+                    )
+
             event_ledger_head_raw = read_exact(head, EVENT_LEDGER_HEAD_PATH)
             if event_ledger_head_raw is None:
                 # The first candidate v2 append may bootstrap an empty four-root
@@ -3090,111 +3241,13 @@ class MemoryStore:
                 incoming_record_kind=record_kind,
             )
 
-            indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
-                raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
-            pointer = indexes.get(catalogue_key)
-            if not isinstance(pointer, Mapping) or set(pointer) != {"count", "path", "sha256"}:
-                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is malformed")
-            root_digest = pointer.get("sha256")
-            root_count = pointer.get("count")
-            root_path = pointer.get("path")
-            if (
-                not isinstance(root_digest, str)
-                or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_digest)
-                or type(root_count) is not int
-                or root_count < 0
-                or root_path != (
-                    f"{MEMORY_ROOT}catalogue/index-roots/{catalogue_key}/sha256/"
-                    f"{root_digest.split(':', 1)[1]}.json"
-                )
-            ):
-                raise MemoryStoreError(f"v2 catalogue root pointer for {catalogue_key} is invalid")
-            root_bytes = read_exact(head, root_path)
-            if root_bytes is None or content_digest(root_bytes) != root_digest:
-                raise MemoryStoreError("v2 catalogue index root is missing or corrupt")
-
+            pointer, root_bytes, selected_root_reader = root_metadata[catalogue_key]
+            root_count = pointer["count"]
+            root_digest = pointer["sha256"]
+            root_path = pointer["path"]
             try:
-                # Parse and validate the immutable root descriptor without
-                # loading either B+ root node. V3 must prove the exact current
-                # root was audited before the Store performs even a root-node
-                # GET against an untrusted graph.
-                root_metadata = PersistentCatalogueIndexReader(
-                    self.port,
-                    head,
-                    root_bytes,
-                )
-                if root_metadata.record_count != root_count:
-                    raise MemoryStoreError("v2 catalogue root pointer count mismatch")
-                if root_metadata.height_metadata_enabled:
-                    verify_commit = getattr(
-                        self.port,
-                        "verify_trusted_memory_commit",
-                        None,
-                    )
-                    if not callable(verify_commit):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires verified memory-writer commit provenance"
-                        )
-                    try:
-                        trusted_parent = verify_commit(
-                            head,
-                            request_budget=index_api_get_budget,
-                        )
-                    except Exception:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not verify the exact parent commit provenance"
-                        ) from None
-                    if trusted_parent is not True:
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a verified single-parent GitHub Actions commit"
-                        )
-
-                    # Writer provenance authenticates who created the parent
-                    # commit; it does not prove that the exact immutable V3
-                    # catalogue graph passed the full Historical Index Auditor.
-                    # Bind the audit statement to this exact commit, canonical
-                    # current.json bytes, every family root and one fixed profile.
-                    try:
-                        repository = getattr(self.port, "repository", None)
-                        audit_subject = build_catalogue_audit_subject(
-                            repository,
-                            head,
-                            catalogue_raw,
-                        )
-                    except CatalogueAuditAttestationError:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not construct an exact-root audit subject"
-                        ) from None
-                    verify_audit_attestation = getattr(
-                        self.port,
-                        "verify_catalogue_root_audit_attestation",
-                        None,
-                    )
-                    if not callable(verify_audit_attestation):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a verified exact-root Historical Index Auditor attestation"
-                        )
-                    try:
-                        audit_attestation = verify_audit_attestation(
-                            audit_subject.canonical_bytes,
-                            request_budget=index_api_get_budget,
-                        )
-                    except Exception:
-                        raise MemoryStoreError(
-                            "V3 catalogue append could not verify the exact-root Historical Index Auditor attestation"
-                        ) from None
-                    if not validate_verified_catalogue_audit_attestation(
-                        audit_subject,
-                        audit_attestation,
-                    ):
-                        raise MemoryStoreError(
-                            "V3 catalogue append requires a complete Historical Index Auditor attestation for the exact parent root"
-                        )
-
-                # The root descriptor has now passed the exact-root trust gate.
-                # Only at this point may the lazy ordered/membership readers
-                # fetch their immutable root envelopes.
+                # Root descriptors are already verified and attested above.
+                # Opening this pair fetches its two B+ root node blobs.
                 index_pair = CatalogueIndexPair.from_root_descriptor(
                     self.port,
                     head,
@@ -3207,7 +3260,7 @@ class MemoryStore:
                     raise MemoryStoreError("v2 catalogue root pointer count mismatch")
                 if (
                     index_pair.ordered._height_metadata_enabled
-                    != root_metadata.height_metadata_enabled
+                    != selected_root_reader.height_metadata_enabled
                 ):
                     raise MemoryStoreError("catalogue root height metadata changed during preflight")
                 prior_event_key = event_id_key(event_id)
