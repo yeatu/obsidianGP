@@ -264,6 +264,7 @@ class AuditProfile:
         scan_orphan_taxonomy_snapshots: bool = False,
         scan_orphan_facet_assignment_references: bool = False,
         scan_catalogue_objects: bool = False,
+        include_historical_index_reachability: bool = False,
         max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
         max_phase_items_per_invocation: int | None = None,
         max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
@@ -285,12 +286,18 @@ class AuditProfile:
             if type(enabled) is not bool:
                 raise AuditContractError(f"{label} scan option must be a boolean")
 
+        if type(include_historical_index_reachability) is not bool:
+            raise AuditContractError(
+                "historical index reachability profile option must be a boolean"
+            )
         selected_phases = {
             "events",
             "index_reconciliation",
             "catalogue_taxonomy_reconciliation",
             *(phase for phase, enabled in scan_options.items() if enabled),
         }
+        if include_historical_index_reachability:
+            selected_phases.add("historical_node_reachability")
         required_phases = tuple(
             phase for phase in SUPPORTED_AUDIT_PHASES if phase in selected_phases
         )
