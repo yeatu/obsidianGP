@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,9 +16,12 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import build_catalogue_indexes
 from sfra_memory.catalogue_trust import (
     CATALOGUE_FAMILIES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
+    PREDICATE_TYPE,
     TRUST_REQUIRED_AUDIT_PHASES,
     CatalogueTrustError,
     ExactCatalogueSubject,
+    TrustedSignerPolicy,
 )
 from sfra_memory.event_ledger import EventLedgerStreamAuditResult
 from sfra_memory.historical_index_audit import HistoricalIndexAuditResult
@@ -395,3 +399,352 @@ def test_audit_subject_and_both_auditors_must_share_one_exact_commit(monkeypatch
             port,
             COMMIT_SHA,
         )
+
+
+PARENT_COMMIT_SHA = "b" * 40
+CHILD_COMMIT_SHA = "c" * 40
+INSERTED_DIGEST = content_digest(b"synthetic inserted catalogue record")
+
+
+class ExactSuccessorReadPort:
+    network_backed = True
+
+    def __init__(self, *, current_bytes_by_commit, root_bytes_by_commit):
+        self.current_bytes_by_commit = current_bytes_by_commit
+        self.root_bytes_by_commit = root_bytes_by_commit
+        self.reads = []
+        self.read_budgets = []
+        self.provenance_calls = []
+        self.provenance_budgets = []
+        self.trusted_child = True
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        self.reads.append((commit_sha, path))
+        self.read_budgets.append(request_budget)
+        tree_get_budget.consume()
+        request_budget.consume()
+        if path == "memory/v1/catalogue/current.json":
+            return self.current_bytes_by_commit.get(commit_sha)
+        return self.root_bytes_by_commit.get((commit_sha, path))
+
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha,
+        *,
+        expected_parent_sha=None,
+        request_budget=None,
+    ):
+        self.provenance_calls.append((commit_sha, expected_parent_sha))
+        self.provenance_budgets.append(request_budget)
+        if request_budget is not None:
+            request_budget.consume()
+        return self.trusted_child
+
+
+def _successor_policy() -> TrustedSignerPolicy:
+    return TrustedSignerPolicy(
+        repository="yeatu/obsidianGP",
+        repository_id="1366399016",
+        repository_owner_id="80479754",
+        signer_workflow=(
+            "yeatu/obsidianGP/.github/workflows/sfra-catalogue-audit.yml"
+        ),
+        signer_digest="a" * 40,
+        predicate_type=PREDICATE_TYPE,
+        audit_profile_sha256=_audit_profile().sha256,
+    )
+
+
+def _successor_current_and_roots():
+    current_bytes = _current_bytes()
+    current = json.loads(current_bytes.decode("utf-8"))
+    empty_root = build_catalogue_indexes(
+        [],
+        leaf_capacity=2,
+        fanout=3,
+    )[2]
+    roots = {}
+    for family in CATALOGUE_FAMILIES:
+        pointer = current["catalogue_indexes"][family]
+        roots[(PARENT_COMMIT_SHA, pointer["path"])] = empty_root
+        roots[(CHILD_COMMIT_SHA, pointer["path"])] = empty_root
+    return current_bytes, roots
+
+
+def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof(
+    monkeypatch,
+):
+    current_bytes, roots = _successor_current_and_roots()
+    subjects = {
+        PARENT_COMMIT_SHA: current_bytes,
+        CHILD_COMMIT_SHA: current_bytes,
+    }
+    port = ExactSuccessorReadPort(
+        current_bytes_by_commit=subjects,
+        root_bytes_by_commit=roots,
+    )
+    child_subject = ExactCatalogueSubject.capture(CHILD_COMMIT_SHA, current_bytes)
+    report_bytes = canonical_json_bytes({"format": "synthetic-complete-child-audit"})
+    historical = _historical_result(CHILD_COMMIT_SHA)
+    child_audit = SimpleNamespace(
+        subject=child_subject,
+        audit_profile=_audit_profile(),
+        audit_report_bytes=report_bytes,
+        audit_report_sha256=content_digest(report_bytes),
+        historical_index_result=historical,
+    )
+    observed = {}
+
+    monkeypatch.setattr(
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
+        lambda _port, commit_sha, **_kwargs: (
+            child_audit if commit_sha == CHILD_COMMIT_SHA else None
+        ),
+    )
+
+    def build_successor(
+        parent_bundle,
+        parent_subject,
+        subject,
+        **kwargs,
+    ):
+        observed.update({
+            "parent_bundle": parent_bundle,
+            "parent_subject": parent_subject,
+            "subject": subject,
+            **kwargs,
+        })
+        # The real build_successor_predicate reserves the bounded online
+        # parent-attestation lookup once, before invoking its verifier.
+        if parent_bundle is None:
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+                kwargs["request_budget"].consume()
+        return {
+            "format": "sfra.catalogue-root-trust.v1",
+            "schema_version": 1,
+            "attestation_kind": "path_copy",
+            "memory_commit_sha": CHILD_COMMIT_SHA,
+            "parent_memory_commit_sha": PARENT_COMMIT_SHA,
+            "catalogue_current_sha256": subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(subject.family_root_sha256),
+            "path_copy_family": "knowledge_records",
+            "path_copy_inserted_digest": INSERTED_DIGEST,
+            "parent_attestation_bundle_sha256": content_digest(b"parent bundle"),
+            "bootstrap_attestation_bundle_sha256": content_digest(b"bootstrap bundle"),
+            "path_copy_proof_sha256": content_digest(b"path-copy proof"),
+            "event_ledger_transition_sha256": content_digest(b"ledger transition"),
+        }
+
+    monkeypatch.setattr(trust_audit, "build_successor_predicate", build_successor)
+    verifier = SimpleNamespace(verify=lambda *_args, **_kwargs: None)
+
+    evidence = trust_audit.build_exact_catalogue_successor_audit_evidence(
+        port,
+        PARENT_COMMIT_SHA,
+        CHILD_COMMIT_SHA,
+        family="knowledge_records",
+        inserted_digest=INSERTED_DIGEST,
+        policy=_successor_policy(),
+        verifier=verifier,
+        parent_bundle=None,
+        max_proof_api_gets=12,
+    )
+
+    assert evidence.parent_subject.memory_commit_sha == PARENT_COMMIT_SHA
+    assert evidence.subject.memory_commit_sha == CHILD_COMMIT_SHA
+    assert evidence.family == "knowledge_records"
+    assert evidence.inserted_digest == INSERTED_DIGEST
+    assert evidence.audit_report_bytes == report_bytes
+    assert evidence.predicate_bytes == canonical_json_bytes({
+        "format": "sfra.catalogue-root-trust.v1",
+        "schema_version": 1,
+        "attestation_kind": "path_copy",
+        "memory_commit_sha": CHILD_COMMIT_SHA,
+        "parent_memory_commit_sha": PARENT_COMMIT_SHA,
+        "catalogue_current_sha256": child_subject.catalogue_current_sha256,
+        "catalogue_family_root_sha256": dict(child_subject.family_root_sha256),
+        "path_copy_family": "knowledge_records",
+        "path_copy_inserted_digest": INSERTED_DIGEST,
+        "parent_attestation_bundle_sha256": content_digest(b"parent bundle"),
+        "bootstrap_attestation_bundle_sha256": content_digest(b"bootstrap bundle"),
+        "path_copy_proof_sha256": content_digest(b"path-copy proof"),
+        "event_ledger_transition_sha256": content_digest(b"ledger transition"),
+    })
+    assert observed["parent_bundle"] is None
+    assert observed["parent_subject"].memory_commit_sha == PARENT_COMMIT_SHA
+    assert observed["subject"].memory_commit_sha == CHILD_COMMIT_SHA
+    assert observed["audit_report"] == json.loads(report_bytes.decode("utf-8"))
+    assert observed["historical_index_result"] is historical
+    assert observed["parent_root_bytes"] == build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
+    assert observed["child_root_bytes"] == build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
+    assert port.provenance_calls == [(CHILD_COMMIT_SHA, PARENT_COMMIT_SHA)]
+    assert port.reads[0] == (PARENT_COMMIT_SHA, "memory/v1/catalogue/current.json")
+    assert len(port.reads) == 3
+    assert all(budget is observed["request_budget"] for budget in port.read_budgets)
+    assert port.provenance_budgets == [observed["request_budget"]]
+    assert observed["request_budget"].limit == 12
+    assert observed["request_budget"].used == 12
+    assert observed["request_budget"].used == (
+        MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+        + len(port.reads)
+        + len(port.provenance_calls)
+    )
+    assert evidence.proof_api_get_attempts == observed["request_budget"].used
+    assert evidence.proof_tree_get_attempts == len(port.reads)
+
+
+def test_successor_audit_evidence_rejects_a_corrupt_child_root_before_predicate(
+    monkeypatch,
+):
+    current_bytes, roots = _successor_current_and_roots()
+    child = ExactCatalogueSubject.capture(CHILD_COMMIT_SHA, current_bytes)
+    bad_path = json.loads(current_bytes.decode("utf-8"))["catalogue_indexes"]["knowledge_records"]["path"]
+    roots[(CHILD_COMMIT_SHA, bad_path)] = b"corrupt root bytes"
+    port = ExactSuccessorReadPort(
+        current_bytes_by_commit={
+            PARENT_COMMIT_SHA: current_bytes,
+            CHILD_COMMIT_SHA: current_bytes,
+        },
+        root_bytes_by_commit=roots,
+    )
+    report_bytes = canonical_json_bytes({"format": "synthetic-complete-child-audit"})
+    child_audit = SimpleNamespace(
+        subject=child,
+        audit_profile=_audit_profile(),
+        audit_report_bytes=report_bytes,
+        audit_report_sha256=content_digest(report_bytes),
+        historical_index_result=_historical_result(CHILD_COMMIT_SHA),
+    )
+    predicate_called = []
+    monkeypatch.setattr(
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
+        lambda *_args, **_kwargs: child_audit,
+    )
+    monkeypatch.setattr(
+        trust_audit,
+        "build_successor_predicate",
+        lambda *_args, **_kwargs: predicate_called.append(True),
+    )
+
+    with pytest.raises(CatalogueTrustError, match="child selected Catalogue root descriptor is missing or corrupt"):
+        trust_audit.build_exact_catalogue_successor_audit_evidence(
+            port,
+            PARENT_COMMIT_SHA,
+            CHILD_COMMIT_SHA,
+            family="knowledge_records",
+            inserted_digest=INSERTED_DIGEST,
+            policy=_successor_policy(),
+            verifier=SimpleNamespace(verify=lambda *_args, **_kwargs: None),
+        )
+    assert predicate_called == []
+
+
+def test_successor_audit_evidence_rejects_a_signer_policy_for_another_audit_profile(
+    monkeypatch,
+):
+    current_bytes, roots = _successor_current_and_roots()
+    child_audit = SimpleNamespace(
+        subject=ExactCatalogueSubject.capture(CHILD_COMMIT_SHA, current_bytes),
+        audit_profile=_audit_profile(),
+        audit_report_bytes=canonical_json_bytes({"format": "synthetic-complete-child-audit"}),
+        audit_report_sha256=content_digest(b"synthetic report"),
+        historical_index_result=_historical_result(CHILD_COMMIT_SHA),
+    )
+    port = ExactSuccessorReadPort(
+        current_bytes_by_commit={
+            PARENT_COMMIT_SHA: current_bytes,
+            CHILD_COMMIT_SHA: current_bytes,
+        },
+        root_bytes_by_commit=roots,
+    )
+    policy = replace(
+        _successor_policy(),
+        audit_profile_sha256=content_digest(b"a different profile"),
+    )
+    monkeypatch.setattr(
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
+        lambda *_args, **_kwargs: child_audit,
+    )
+    predicate_called = []
+    monkeypatch.setattr(
+        trust_audit,
+        "build_successor_predicate",
+        lambda *_args, **_kwargs: predicate_called.append(True),
+    )
+
+    with pytest.raises(CatalogueTrustError, match="different complete audit profile"):
+        trust_audit.build_exact_catalogue_successor_audit_evidence(
+            port,
+            PARENT_COMMIT_SHA,
+            CHILD_COMMIT_SHA,
+            family="knowledge_records",
+            inserted_digest=INSERTED_DIGEST,
+            policy=policy,
+            verifier=SimpleNamespace(verify=lambda *_args, **_kwargs: None),
+        )
+    assert port.provenance_calls == []
+    assert predicate_called == []
+
+
+def test_successor_audit_evidence_rejects_untrusted_child_commit_before_root_proof(
+    monkeypatch,
+):
+    current_bytes, roots = _successor_current_and_roots()
+    port = ExactSuccessorReadPort(
+        current_bytes_by_commit={
+            PARENT_COMMIT_SHA: current_bytes,
+            CHILD_COMMIT_SHA: current_bytes,
+        },
+        root_bytes_by_commit=roots,
+    )
+    port.trusted_child = False
+    report_bytes = canonical_json_bytes({"format": "synthetic-complete-child-audit"})
+    child_audit = SimpleNamespace(
+        subject=ExactCatalogueSubject.capture(CHILD_COMMIT_SHA, current_bytes),
+        audit_profile=_audit_profile(),
+        audit_report_bytes=report_bytes,
+        audit_report_sha256=content_digest(report_bytes),
+        historical_index_result=_historical_result(CHILD_COMMIT_SHA),
+    )
+    audit_called = []
+    predicate_called = []
+
+    def unexpected_audit(*_args, **_kwargs):
+        audit_called.append(True)
+        return child_audit
+
+    monkeypatch.setattr(
+        trust_audit,
+        "build_exact_catalogue_bootstrap_audit_evidence",
+        unexpected_audit,
+    )
+    monkeypatch.setattr(
+        trust_audit,
+        "build_successor_predicate",
+        lambda *_args, **_kwargs: predicate_called.append(True),
+    )
+
+    with pytest.raises(CatalogueTrustError, match="not the exact trusted single-parent Store commit"):
+        trust_audit.build_exact_catalogue_successor_audit_evidence(
+            port,
+            PARENT_COMMIT_SHA,
+            CHILD_COMMIT_SHA,
+            family="knowledge_records",
+            inserted_digest=INSERTED_DIGEST,
+            policy=_successor_policy(),
+            verifier=SimpleNamespace(verify=lambda *_args, **_kwargs: None),
+        )
+    assert audit_called == []
+    assert predicate_called == []
+    assert port.reads == []
+    assert port.provenance_calls == [(CHILD_COMMIT_SHA, PARENT_COMMIT_SHA)]
