@@ -2518,7 +2518,6 @@ def _verify_event_ledger_index_append_delta(
     expected_payload_chunk_paths = {"interactions": set(), "artifacts": set()}
     expected_location_descriptor_paths: set[str] = set()
     resolved_chunk_paths: dict[str, str] = {}
-    parent_chunk_bytes: dict[str, bytes | None] = {}
     new_payload_keys = {key for key, _value in payload_insertions}
     for map_key, part in sorted(manifest_parts.items()):
         if payload_manifest_namespace not in {"interactions", "artifacts"}:
@@ -2585,22 +2584,20 @@ def _verify_event_ledger_index_append_delta(
                 )
 
         resolved_chunk_paths[map_key] = chunk_path
-        parent_chunk_raw = _read_exact_commit_file(
-            port,
-            parent_sha,
-            chunk_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
         if is_new_reference:
+            parent_chunk_raw = _read_exact_commit_file(
+                port,
+                parent_sha,
+                chunk_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
             if parent_chunk_raw is not None:
                 raise CatalogueTrustError(
                     "new EventLedger payload reference reuses an unindexed parent chunk path"
                 )
             expected_payload_chunk_paths[namespace].add(chunk_path)
-        parent_chunk_bytes[map_key] = parent_chunk_raw
 
-    verified_child_chunk_bytes: dict[str, bytes] = {}
     if manifest is not None:
         def read_manifest_part(part: Any) -> bytes | None:
             try:
@@ -2613,23 +2610,31 @@ def _verify_event_ledger_index_append_delta(
                 raise CatalogueTrustError(
                     "successor payload manifest path is not bound to the exact EventLedger location"
                 )
-            return _read_exact_commit_file(
+            child_chunk_raw = _read_exact_commit_file(
                 port,
                 child_sha,
                 part.path,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
-
-        def retain_verified_part(part: Any, chunk: bytes) -> None:
-            map_key = payload_chunk_key(manifest.namespace, part.sha256)
-            verified_child_chunk_bytes[map_key] = chunk
+            if map_key not in new_payload_keys:
+                parent_chunk_raw = _read_exact_commit_file(
+                    port,
+                    parent_sha,
+                    part.path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+                if parent_chunk_raw != child_chunk_raw:
+                    raise CatalogueTrustError(
+                        "existing EventLedger payload chunk changed across immutable commits"
+                    )
+            return child_chunk_raw
 
         try:
             verify_payload_chunk_manifest(
                 manifest,
                 read_part=read_manifest_part,
-                on_verified_part=retain_verified_part,
             )
         except CatalogueTrustError:
             raise
@@ -2637,14 +2642,6 @@ def _verify_event_ledger_index_append_delta(
             raise CatalogueTrustError(
                 "successor payload manifest parts or aggregate bytes are invalid at the exact child commit"
             ) from None
-
-    for map_key, parent_chunk_raw in parent_chunk_bytes.items():
-        if map_key in new_payload_keys:
-            continue
-        if parent_chunk_raw != verified_child_chunk_bytes.get(map_key):
-            raise CatalogueTrustError(
-                "existing EventLedger payload chunk changed across immutable commits"
-            )
 
     for namespace in ("interactions", "artifacts"):
         exact_namespace_delta(
