@@ -168,6 +168,8 @@ class FakeGitDataPort:
         self.trusted_catalogue_audit_attestation = True
         self.catalogue_audit_attestation_checks = []
         self.index_node_reads = []
+        self.catalogue_root_descriptor_reads = []
+        self.catalogue_root_descriptor_reads_before_checks = []
         self.catalogue_audit_index_node_reads_before_checks = []
         self.trusted_commit_publications = 0
 
@@ -199,6 +201,9 @@ class FakeGitDataPort:
         self.catalogue_audit_index_node_reads_before_checks.append(
             len(self.index_node_reads)
         )
+        self.catalogue_root_descriptor_reads_before_checks.append(
+            len(self.catalogue_root_descriptor_reads)
+        )
         if request_budget is not None:
             request_budget.consume()
         if self.trusted_catalogue_audit_attestation is not True:
@@ -228,6 +233,8 @@ class FakeGitDataPort:
             FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
         )):
             self.index_node_reads.append(path)
+        if path.startswith("memory/v1/catalogue/index-roots/"):
+            self.catalogue_root_descriptor_reads.append(path)
         return self.snapshots[commit_sha].get(path)
 
     def read_file_streaming(self, commit_sha, path):
@@ -1263,6 +1270,7 @@ def test_v3_store_accepts_a_verified_exact_root_attestation_before_path_copy():
     assert len(port.provenance_reads) == 1
     assert len(port.catalogue_audit_attestation_checks) == 1
     assert port.catalogue_audit_index_node_reads_before_checks == [0]
+    assert port.catalogue_root_descriptor_reads_before_checks == [4]
     subject_bytes, api_budget = port.catalogue_audit_attestation_checks[0]
     subject = json.loads(subject_bytes.decode("utf-8"))
     assert subject["memory_commit_sha"] == original_head
@@ -1325,6 +1333,7 @@ def test_v3_store_refuses_a_missing_exact_root_audit_attestation_before_commit()
     assert len(port.provenance_reads) == 1
     assert len(port.catalogue_audit_attestation_checks) == 1
     assert port.catalogue_audit_index_node_reads_before_checks == [0]
+    assert port.catalogue_root_descriptor_reads_before_checks == [4]
     subject_bytes, _budget = port.catalogue_audit_attestation_checks[0]
     subject = json.loads(subject_bytes.decode("utf-8"))
     assert subject["memory_commit_sha"] == original_head
