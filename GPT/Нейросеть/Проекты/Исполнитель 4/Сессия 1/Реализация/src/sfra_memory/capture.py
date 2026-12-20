@@ -370,7 +370,7 @@ def preview_computation_artifact(
     It includes exact content digests and the source binding so the operator can
     verify what would be submitted before choosing a separate append operation.
     """
-    if not isinstance(payload_bytes, bytes) or not payload_bytes:
+    if type(payload_bytes) is not bytes or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
@@ -396,14 +396,14 @@ def preview_computation_artifact(
     binding = _source_binding(record.get("source_binding"))
     producer = _producer(record.get("producer"))
     artifact_kind = record.get("artifact_kind")
-    if not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS:
+    if type(artifact_kind) is not str or artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
     payload_meta = record.get("payload")
     if not isinstance(payload_meta, Mapping):
         raise CaptureError("artifact payload metadata is invalid")
     media_type = payload_meta.get("media_type")
     if (
-        not isinstance(media_type, str)
+        type(media_type) is not str
         or not _MEDIA_TYPE_RE.fullmatch(media_type)
         or payload_ref.get("media_type") != media_type
     ):
