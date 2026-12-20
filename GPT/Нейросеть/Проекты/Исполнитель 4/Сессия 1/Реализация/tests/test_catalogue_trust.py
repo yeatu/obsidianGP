@@ -4312,22 +4312,3 @@ def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
         )
 
 
-def test_trusted_signer_policy_rejects_noncanonical_workflow_paths(
-    workflow_path: str,
-) -> None:
-    profile, _report, _historical = make_audit_evidence(
-        make_subject("7" * 40)
-    )
-    with pytest.raises(
-        CatalogueTrustError,
-        match="must pin an exact repository workflow path and refs/heads/main",
-    ):
-        TrustedSignerPolicy(
-            repository="yeatu/obsidianGP",
-            repository_id="1366399016",
-            repository_owner_id="80479754",
-            signer_workflow=workflow_path,
-            signer_digest="a" * 40,
-            predicate_type=PREDICATE_TYPE,
-            audit_profile_sha256=profile.sha256,
-        )
