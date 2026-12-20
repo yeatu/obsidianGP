@@ -76,6 +76,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1118,14 +1119,7 @@ def prepare_event_ledger_commit(
                     request_budget=sidecar_api_budget,
                 )
             else:
-                network_backed = (
-                    isinstance(exact_port, GitHubGitDataPort)
-                    or any(
-                        getattr(exact_port, marker, False) is True
-                        for marker in ("network_backed", "is_network_backed")
-                    )
-                    or callable(budgeted_sidecar_reader)
-                )
+                network_backed = is_network_backed_gitdata_port(exact_port)
                 if sidecar_api_budget is not None or network_backed:
                     raise EventLedgerIndexError(
                         "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
@@ -2062,11 +2056,7 @@ def audit_event_ledger_stream(
     )
 
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(port, GitHubGitDataPort)
-        or getattr(port, "network_backed", False) is True
-        or getattr(port, "is_network_backed", False) is True
-    )
+    network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
@@ -4979,14 +4969,7 @@ def empty_event_ledger_pair_for_commit(
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(port, GitHubGitDataPort)
-        or any(
-            getattr(port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(budgeted_reader)
-    )
+    network_backed = is_network_backed_gitdata_port(port)
     if tree_get_budget is None:
         if request_budget is not None:
             raise EventLedgerIndexError(
