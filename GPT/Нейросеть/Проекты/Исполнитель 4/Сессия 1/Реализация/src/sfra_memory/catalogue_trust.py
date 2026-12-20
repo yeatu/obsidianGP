@@ -4364,6 +4364,64 @@ def build_successor_predicate(
         or not child_current["updated_at"]
     ):
         raise CatalogueTrustError("successor Catalogue timestamp is malformed")
+
+    if audit_mode == "parent_full_plus_child_delta":
+        event_index_delta = event_ledger_transition["event_index_delta"]
+        lineage_index_delta = event_ledger_transition["lineage_index_delta"]
+        node_paths_by_namespace = {
+            "catalogue": tuple(proof.added_node_paths),
+            "event_ledger": tuple(event_index_delta["added_node_paths"]),
+            "facet_lineage": (
+                ()
+                if lineage_index_delta is None
+                else tuple(lineage_index_delta["added_node_paths"])
+            ),
+        }
+        expected_memory_changes: dict[str, str] = {
+            MEMORY_CATALOGUE_PATH: "modified",
+            EVENT_LEDGER_HEAD_PATH: "modified",
+            child_catalogue_root_path: "added",
+            event_ledger_transition["event_root_path"]: "added",
+            event_ledger_transition["event_record_path"]: "added",
+        }
+        for node_path in node_paths_by_namespace["catalogue"]:
+            expected_memory_changes[node_path] = "added"
+        for node_path in node_paths_by_namespace["event_ledger"]:
+            expected_memory_changes[node_path] = "added"
+        for node_path in node_paths_by_namespace["facet_lineage"]:
+            expected_memory_changes[node_path] = "added"
+        for object_path, status in expected_catalogue_object_delta.items():
+            expected_memory_changes[object_path] = status
+        if event_ledger_transition["event_payload_object_added"]:
+            expected_memory_changes[
+                event_ledger_transition["event_payload_object_path"]
+            ] = "added"
+        if event_ledger_transition["lineage_head_status"] is not None:
+            expected_memory_changes[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = (
+                event_ledger_transition["lineage_head_status"]
+            )
+        if lineage_index_delta is not None:
+            expected_memory_changes[lineage_index_delta["root_path"]] = "added"
+            expected_memory_changes[lineage_index_delta["reference_path"]] = "added"
+
+        child_audit_predicate = _build_successor_delta_audit_predicate(
+            port,
+            parent_subject.memory_commit_sha,
+            subject,
+            parent_predicate,
+            child_snapshot_binding,
+            expected_memory_changes,
+            node_paths_by_namespace,
+            {
+                "catalogue": 1,
+                "event_ledger": 1,
+                "facet_lineage": 1 if lineage_index_delta is not None else 0,
+            },
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            tree_get_attempts_start=tree_get_attempts_start,
+            api_get_attempts_start=api_get_attempts_start,
+        )
     return {
         "format": PREDICATE_FORMAT,
         "schema_version": 1,
