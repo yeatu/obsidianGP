@@ -7566,6 +7566,19 @@ def test_event_ledger_constructor_requires_exact_linked_api_tree_budget_pair() -
             tree._read_path_streaming = True
             tree._read_tree_get_budget = tree_budget
             tree._read_api_request_budget = api_budget
+        if tree_budget is not None:
+            def read_file_streaming_with_budget(
+                commit_sha: str,
+                exact_path: str,
+                *,
+                tree_get_budget,
+                request_budget,
+            ):
+                assert tree_get_budget is tree_budget
+                assert request_budget is api_budget
+                return port.read_file(commit_sha, exact_path)
+
+            port.read_file_streaming_with_budget = read_file_streaming_with_budget
         return pair, port
 
     api_budget = GitHubGetRequestBudget(100)
