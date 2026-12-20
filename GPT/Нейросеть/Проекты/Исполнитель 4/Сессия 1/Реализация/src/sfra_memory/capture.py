@@ -397,20 +397,14 @@ def build_computation_artifact_request(
     return request
 
 
-def preview_computation_artifact(
+def _preflight_computation_artifact_request(
     request: Mapping[str, Any],
-    payload_bytes: bytes,
-) -> dict[str, Any]:
-    """Validate a computation request and return metadata without writing or networking.
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, str, bytes]:
+    """Validate and snapshot all request-only fields before any payload read.
 
-    The preview intentionally excludes payload contents, source paths and node IDs.
-    It includes exact content digests and the source binding so the operator can
-    verify what would be submitted before choosing a separate append operation.
+    This is deliberately separate from payload digest verification so bundle
+    loaders can reject malformed write requests before materializing bodies.
     """
-    if type(payload_bytes) is not bytes or not payload_bytes:
-        raise CaptureError("payload_bytes must be non-empty bytes")
-    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
-        raise CaptureError("payload exceeds the configured memory writer size limit")
     try:
         normalized = _snapshot_write_request(request)
         Draft202012Validator(
@@ -418,11 +412,10 @@ def preview_computation_artifact(
             format_checker=FormatChecker(),
         ).validate(normalized)
         _scan_sensitive_value(normalized)
-        _scan_sensitive_bytes(payload_bytes)
     except (MemoryWriteRequestError, ValidationError) as exc:
-        raise CaptureError("request or payload failed memory-writer validation") from exc
+        raise CaptureError("request failed memory-writer validation") from exc
 
-    record = normalized["record"]
+    record = normalized.get("record")
     payload_ref = normalized.get("payload_ref")
     if not isinstance(record, Mapping) or not isinstance(payload_ref, Mapping):
         raise CaptureError("computation request record or payload reference is invalid")
@@ -446,6 +439,39 @@ def preview_computation_artifact(
     ):
         raise CaptureError("artifact and request media types differ")
 
+    try:
+        request_bytes = canonical_json_bytes(normalized)
+    except (TypeError, ValueError, UnicodeError):
+        raise CaptureError("write request cannot be represented as canonical JSON") from None
+    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
+        raise CaptureError("write request exceeds the configured size limit")
+    return normalized, dict(binding), dict(producer), artifact_kind, media_type, request_bytes
+
+
+def preview_computation_artifact(
+    request: Mapping[str, Any],
+    payload_bytes: bytes,
+) -> dict[str, Any]:
+    """Validate a computation request and return metadata without writing or networking.
+
+    The preview intentionally excludes payload contents, source paths and node IDs.
+    It includes exact content digests and the source binding so the operator can
+    verify what would be submitted before choosing a separate append operation.
+    """
+    if type(payload_bytes) is not bytes or not payload_bytes:
+        raise CaptureError("payload_bytes must be non-empty bytes")
+    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
+        raise CaptureError("payload exceeds the configured memory writer size limit")
+    normalized, binding, producer, artifact_kind, media_type, request_bytes = (
+        _preflight_computation_artifact_request(request)
+    )
+    try:
+        _scan_sensitive_bytes(payload_bytes)
+    except MemoryWriteRequestError as exc:
+        raise CaptureError("payload failed memory-writer validation") from exc
+    record = normalized["record"]
+    payload_ref = normalized["payload_ref"]
+
     actual_digest = content_digest(payload_bytes)
     if (
         payload_ref.get("sha256") != actual_digest
@@ -453,13 +479,6 @@ def preview_computation_artifact(
         or payload_ref.get("path") != f"payloads/{actual_digest.split(':', 1)[1]}.bin"
     ):
         raise CaptureError("payload bytes do not match the content-addressed request reference")
-
-    try:
-        request_bytes = canonical_json_bytes(normalized)
-    except (TypeError, ValueError, UnicodeError):
-        raise CaptureError("write request cannot be represented as canonical JSON") from None
-    if len(request_bytes) + 1 > MAX_REQUEST_BYTES:
-        raise CaptureError("write request exceeds the configured size limit")
 
     source_binding = {
         key: binding[key]
@@ -1245,12 +1264,6 @@ def build_e1_index_snapshot_request(
     )
     return request, payload
 def _validate_sqlite_snapshot(payload: bytes, required_tables: set[str]) -> None:
-    # This helper writes the payload to a temporary SQLite file. Enforce the
-    # public per-artifact bound before bytes methods or filesystem allocation.
-    if type(payload) is not bytes:
-        raise CaptureError("SQLite snapshot must be a built-in bytes value")
-    if len(payload) > MAX_PAYLOAD_BYTES:
-        raise CaptureError("SQLite snapshot exceeds the configured payload byte limit")
     if not payload.startswith(b"SQLite format 3\x00"):
         raise CaptureError("SQLite snapshot has an invalid header")
     with tempfile.TemporaryDirectory(prefix="sfra-capture-sqlite-") as temp_dir:
