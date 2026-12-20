@@ -862,6 +862,14 @@ def _items_for_node(items, node_id):
     ]
 
 
+def _retrieval_candidate_projection_items(items):
+    """Exclude required dependency/parent context from retrieval-only filters."""
+    return [
+        item for item in items
+        if _projection_item_value(item, "inclusion_reason") == "retrieval_candidate"
+    ]
+
+
 def _search_diagnostic_details(search_result, code):
     for item in getattr(search_result, "diagnostics", ()):
         if isinstance(item, dict) and item.get("code") == code:
@@ -1292,16 +1300,31 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 excluded_paths=excluded_paths,
                 literal_line_markers=literal_line_markers,
             )
+            # Exact path exclusions apply to every included node. Literal
+            # task markers apply only to retrieval candidates; B1 may add
+            # required parents/dependencies as context, which need not be tasks.
             b1_filter_count = verify_structured_search_filter_projection(
                 spec["label"] + " B1 Included",
                 included_items,
                 excluded_paths=excluded_paths,
-                literal_line_markers=literal_line_markers,
+                check_markers=False,
             )
             w1_filter_count = verify_structured_search_filter_projection(
                 spec["label"] + " W1 projection",
                 projected_items,
                 excluded_paths=excluded_paths,
+                check_markers=False,
+            )
+            b1_retrieval_items = _retrieval_candidate_projection_items(included_items)
+            w1_retrieval_items = _retrieval_candidate_projection_items(projected_items)
+            b1_marker_count = verify_structured_search_filter_projection(
+                spec["label"] + " B1 retrieval Included",
+                b1_retrieval_items,
+                literal_line_markers=literal_line_markers,
+            )
+            w1_marker_count = verify_structured_search_filter_projection(
+                spec["label"] + " W1 retrieval projection",
+                w1_retrieval_items,
                 literal_line_markers=literal_line_markers,
             )
             excluded_filter_details = (
@@ -1383,6 +1406,10 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                     "w1_projected_item_count": len(projected_items),
                     "b1_filter_checked_count": b1_filter_count,
                     "w1_filter_checked_count": w1_filter_count,
+                    "b1_retrieval_marker_checked_count": b1_marker_count,
+                    "w1_retrieval_marker_checked_count": w1_marker_count,
+                    "b1_non_retrieval_context_count": len(included_items) - len(b1_retrieval_items),
+                    "w1_non_retrieval_context_count": len(projected_items) - len(w1_retrieval_items),
                     "search_projection_content_status": search_projection.get("content_status"),
                     "read_outcome": "NOT_RUN_FILTER_ONLY",
                     "comments_written_to_github": False,
