@@ -953,7 +953,7 @@ def verify_structured_search_filter_projection(
             or chr(92) in source_path
             or source_path[:2].endswith(":")
             or any(part in {"", ".", ".."} for part in path_parts)
-            or any(ord(char) < 32 for char in source_path)
+            or any(ord(char) < 32 or ord(char) == 127 for char in source_path)
         ):
             raise PilotFailure(case_label + ": filtered result has no canonical source path")
         if source_path in excluded:
