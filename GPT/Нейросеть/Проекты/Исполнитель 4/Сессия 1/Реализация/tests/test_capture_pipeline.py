@@ -494,10 +494,10 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     with pytest.raises(CaptureError, match="aggregate.*byte limit"):
         capture_pipeline._load_capture_bundle(bundle)
 
-    # The first payload body is read with the complete remaining allowance.
-    # The second request JSON declares an 8-byte payload while only seven bytes
-    # remain, so the loader rejects the reference before opening its .bin file.
-    assert payload_read_limits == [16]
+    # Both request documents are validated before the loader opens any payload.
+    # The second request pushes the declared aggregate above the cap, so the
+    # bundle is rejected while the payload read list is still empty.
+    assert payload_read_limits == []
 
 
 
@@ -733,6 +733,58 @@ def test_bundle_loader_rejects_malformed_payload_reference_before_payload_read(
     with pytest.raises(CaptureError, match="canonical, bounded content address"):
         capture_pipeline._load_capture_bundle(bundle)
 
+    assert payload_reads == []
+
+
+
+
+def test_bundle_loader_preflights_every_request_binding_before_any_payload_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-request-preflight"
+    artifacts = [
+        _artifact("request-preflight-first", "E1", "snapshot_manifest", b"first-payload"),
+        _artifact("request-preflight-second", "E2", "retrieval_result", b"second-payload"),
+    ]
+    capture_pipeline.stage_capture_bundle(bundle, artifacts)
+
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    second_request_path = bundle / manifest["artifacts"][1]["request_file"]
+    second_request = json.loads(second_request_path.read_text(encoding="utf-8"))
+    second_request["payload_ref"]["path"] = "payloads/" + "f" * 64 + ".bin"
+    second_request_path.write_text(
+        json.dumps(second_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    request_reads: list[str] = []
+    payload_reads: list[str] = []
+
+    def recording_reader(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("requests/"):
+            request_reads.append(relative)
+        elif relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(
+        CaptureError,
+        match="do not match request identity and payload reference",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert request_reads == [
+        "requests/request-preflight-first.json",
+        "requests/request-preflight-second.json",
+    ]
     assert payload_reads == []
 
 
