@@ -790,10 +790,11 @@ def require_target_in_search_pack(
 
 
 def _markdown_lines_outside_fenced_blocks(raw_text):
-    """Return Markdown lines while excluding fenced code examples."""
+    """Return Markdown lines outside fenced code and multiline HTML comments."""
     visible_lines = []
     fence_char = None
     fence_length = 0
+    in_html_comment = False
     for line in re.split(r"\r\n|\r|\n", raw_text):
         if fence_char is not None:
             closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
@@ -814,7 +815,33 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_char = marker[0]
                 fence_length = len(marker)
                 continue
-        visible_lines.append(line)
+
+        # Markdown headings/lists inside HTML comments are not visible source
+        # structure. Carry comment state across lines and preserve visible text
+        # before and after an inline or multiline comment.
+        visible_parts = []
+        position = 0
+        while position < len(line):
+            if in_html_comment:
+                closing_index = line.find("-->", position)
+                if closing_index < 0:
+                    position = len(line)
+                    break
+                in_html_comment = False
+                position = closing_index + 3
+                continue
+            opening_index = line.find("<!--", position)
+            if opening_index < 0:
+                visible_parts.append(line[position:])
+                break
+            visible_parts.append(line[position:opening_index])
+            closing_index = line.find("-->", opening_index + 4)
+            if closing_index < 0:
+                in_html_comment = True
+                position = len(line)
+                break
+            position = closing_index + 3
+        visible_lines.append("".join(visible_parts))
     return visible_lines
 
 
