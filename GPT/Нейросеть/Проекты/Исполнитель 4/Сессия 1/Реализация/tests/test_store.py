@@ -1253,7 +1253,8 @@ def test_v3_store_accepts_a_verified_exact_root_attestation_before_path_copy():
     assert result.commit_sha == port.head
     assert result.commit_sha != original_head
     assert port.commits == 1
-    assert len(port.provenance_reads) == 1
+    # One GET authenticates the parent; commit_files authenticates the new child before ref publication.
+    assert len(port.provenance_reads) == 2
     assert len(port.catalogue_audit_attestation_checks) == 1
     assert port.catalogue_audit_node_reads_before_checks == [0]
     subject_bytes, api_budget = port.catalogue_audit_attestation_checks[0]
