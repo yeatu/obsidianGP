@@ -3228,6 +3228,39 @@ def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_d
         )
 
 
+
+
+@pytest.mark.parametrize("namespace", ["interactions", "artifacts"])
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_physical_chunk(
+    namespace: str,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+    orphan_raw = b"orphan physical payload chunk without a location descriptor"
+    orphan_sha = content_digest(orphan_raw)
+    orphan_path = (
+        f"memory/v1/{namespace}/chunks/"
+        + orphan_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    port.snapshots[fixture["child_sha"]][orphan_path] = orphan_raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
 def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object() -> None:
     port = FakeGitDataPort()
     fixture = make_event_ledger_v3_chunked_append_fixture(port)
