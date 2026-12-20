@@ -154,7 +154,7 @@ class FakeGitHubApi:
                 }}})
             if "mutation CreateTrustedMemoryCommit" in query:
                 input_value = payload["variables"]["input"]
-                branch_name = input_value["branch"]["refName"]
+                branch_name = input_value["branch"]["branchName"]
                 expected_head = input_value["expectedHeadOid"]
                 if self.refs.get(branch_name) != expected_head:
                     return FakeResponse({"errors": [{"message": "expected head oid mismatch"}]})
@@ -3376,3 +3376,35 @@ def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_signer(monkeypa
     assert result is None
     assert budget.used == 0
     assert fake.calls == []
+
+
+def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalBudgetPort:
+        network_backed = False
+
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBudgetPort:
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class ExplicitNetworkPort:
+        network_backed = True
+
+        def branch_head_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class ContradictoryPort:
+        network_backed = False
+        is_network_backed = True
+
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    assert is_network_backed_gitdata_port(ExplicitLocalBudgetPort()) is False
+    assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
+    assert is_network_backed_gitdata_port(ContradictoryPort()) is True
