@@ -1326,7 +1326,30 @@ class MemoryStore:
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
 
-    def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+    def _read_exact_candidate_file(
+        self,
+        head: str,
+        path: str,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
+    ) -> bytes | None:
+        budgeted_reader = getattr(
+            self.port,
+            "read_file_streaming_with_budget",
+            None,
+        )
+        if tree_get_budget is not None:
+            if not callable(budgeted_reader):
+                raise MemoryStoreError(
+                    "budgeted candidate index reads require read_file_streaming_with_budget()"
+                )
+            return budgeted_reader(
+                head,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(head, path)
@@ -1347,17 +1370,22 @@ class MemoryStore:
         self,
         head: str,
         event_pair: EventLedgerIndexPair,
+        *,
+        tree_get_budget: Any | None = None,
+        request_budget: Any | None = None,
     ) -> bool:
-        """Search a pre-sidecar candidate ledger pagewise before first assignment bootstrap."""
+        """Search a pre-sidecar candidate ledger pagewise under the shared GET budget."""
         page_size = 128
         for start in range(0, event_pair.event_count, page_size):
             found = False
             for sequence, digest in event_pair.page(start, page_size):
-                raw = self._read_exact_candidate_file(head, event_record_path(digest))
-                if (
-                    not isinstance(raw, bytes)
-                    or content_digest(raw) != digest
-                ):
+                raw = self._read_exact_candidate_file(
+                    head,
+                    event_record_path(digest),
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
+                if not isinstance(raw, bytes) or content_digest(raw) != digest:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
@@ -1387,6 +1415,8 @@ class MemoryStore:
             raw_head = self._read_exact_candidate_file(
                 head,
                 FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             root_bytes = None
         else:
@@ -1419,7 +1449,12 @@ class MemoryStore:
                     )
             if incoming_record_kind != "facet_assignment":
                 return None
-            if self._candidate_event_history_has_facet_assignments(head, event_pair):
+            if self._candidate_event_history_has_facet_assignments(
+                head,
+                event_pair,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            ):
                 raise MemoryStoreError(
                     "candidate assignment history exists without its required lineage sidecar"
                 )
@@ -1436,9 +1471,7 @@ class MemoryStore:
             )
         if expected_attestation_predicate is not None and (
             content_digest(raw_head)
-            != expected_attestation_predicate.get(
-                "facet_assignment_lineage_head_sha256"
-            )
+            != expected_attestation_predicate.get("facet_assignment_lineage_head_sha256")
         ):
             raise MemoryStoreError(
                 "candidate Lineage HEAD does not match the exact-root audit attestation"
@@ -1453,6 +1486,8 @@ class MemoryStore:
                 root_bytes = self._read_exact_candidate_file(
                     head,
                     sidecar_head["lineage_root_path"],
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
                 )
             if (
                 type(root_bytes) is not bytes
