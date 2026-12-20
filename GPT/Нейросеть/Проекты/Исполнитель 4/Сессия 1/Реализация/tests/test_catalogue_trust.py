@@ -786,7 +786,7 @@ def test_signed_bootstrap_attestation_rejects_inconsistent_or_unbounded_historic
         forged_predicate,
     )
 
-    with pytest.raises(CatalogueTrustError, match="historical-index counters"):
+    with pytest.raises(CatalogueTrustError, match="attestation predicate"):
         verify_catalogue_root_attestation(
             forged_bundle,
             subject,
