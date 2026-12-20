@@ -885,6 +885,7 @@ _BOOTSTRAP_KEYS = frozenset({
     "historical_index_counts",
 })
 _SUCCESSOR_KEYS = _BOOTSTRAP_KEYS | frozenset({
+    "event_ledger_transition_sha256",
     "parent_memory_commit_sha",
     "parent_attestation_bundle_sha256",
     "bootstrap_attestation_bundle_sha256",
@@ -993,6 +994,10 @@ def _validate_predicate(
             "bootstrap attestation bundle digest",
         )
         _require_sha256(predicate.get("path_copy_proof_sha256"), "path-copy proof digest")
+        _require_sha256(
+            predicate.get("event_ledger_transition_sha256"),
+            "EventLedger transition proof digest",
+        )
         family = predicate.get("path_copy_family")
         if type(family) is not str or family not in CATALOGUE_FAMILIES:
             raise CatalogueTrustError("path-copy predicate family is invalid")
@@ -1703,7 +1708,8 @@ def _verify_successor_event_ledger_transition(
             "computation_artifact",
             "facet_assignment",
         }
-        or child_current.get("event_head", {}).get("event_id") != child_event["event_id"]
+        or type(child_current.get("event_head")) is not dict
+        or child_current["event_head"].get("event_id") != child_event["event_id"]
     ):
         raise CatalogueTrustError("successor tail event does not match its exact EventLedger and Catalogue heads")
 
@@ -1839,6 +1845,15 @@ def build_successor_predicate(
 
     parent_current = _strict_json_object(parent_current_raw, "parent catalogue/current.json")
     child_current = _strict_json_object(child_current_raw, "child catalogue/current.json")
+    event_ledger_transition_sha256 = _verify_successor_event_ledger_transition(
+        port,
+        parent_subject.memory_commit_sha,
+        subject.memory_commit_sha,
+        parent_current,
+        child_current,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     parent_indexes = parent_current.get("catalogue_indexes")
     child_indexes = child_current.get("catalogue_indexes")
     if type(parent_indexes) is not dict or type(child_indexes) is not dict:
@@ -2024,6 +2039,7 @@ def build_successor_predicate(
         "path_copy_proof_sha256": proof.proof_sha256,
         "path_copy_family": proof.family,
         "path_copy_inserted_digest": proof.inserted_digest,
+        "event_ledger_transition_sha256": event_ledger_transition_sha256,
     }
 
 
