@@ -45,6 +45,19 @@ from .catalogue_index import (
     catalogue_index_node_path,
 )
 
+from .event_ledger import (
+    EVENT_LEDGER_FORMAT,
+    EVENT_LEDGER_HEAD_PATH,
+    event_id_key,
+    event_ledger_root_path,
+    event_record_path,
+)
+from .facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_FORMAT,
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    validate_facet_assignment_lineage_head,
+)
+
 MEMORY_CATALOGUE_PATH = "memory/v1/catalogue/current.json"
 CATALOGUE_FAMILIES = (
     "computation_artifacts",
@@ -929,6 +942,7 @@ _BOOTSTRAP_KEYS = frozenset({
     "historical_index_counts",
 })
 _SUCCESSOR_KEYS = _BOOTSTRAP_KEYS | frozenset({
+    "event_ledger_transition_sha256",
     "parent_memory_commit_sha",
     "parent_attestation_bundle_sha256",
     "bootstrap_attestation_bundle_sha256",
@@ -1040,6 +1054,10 @@ def _validate_predicate(
             "bootstrap attestation bundle digest",
         )
         _require_sha256(predicate.get("path_copy_proof_sha256"), "path-copy proof digest")
+        _require_sha256(
+            predicate.get("event_ledger_transition_sha256"),
+            "EventLedger transition proof digest",
+        )
         family = predicate.get("path_copy_family")
         if type(family) is not str or family not in CATALOGUE_FAMILIES:
             raise CatalogueTrustError("path-copy predicate family is invalid")
@@ -1504,6 +1522,315 @@ def _read_exact_commit_file(
     return reader(commit_sha, path)
 
 
+def _load_exact_event_ledger_head(
+    port: Any,
+    commit_sha: str,
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> tuple[dict[str, Any], bytes]:
+    raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        EVENT_LEDGER_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if raw is None:
+        raise CatalogueTrustError("successor EventLedger HEAD is missing from an exact commit")
+    head = _strict_json_object(raw, "exact EventLedger HEAD")
+    required = {
+        "event_count",
+        "event_id_key",
+        "event_sha256",
+        "format",
+        "previous_event_sha256",
+        "root_path",
+        "root_sha256",
+        "schema_version",
+        "sequence",
+    }
+    count = head.get("event_count")
+    root_sha = head.get("root_sha256")
+    if (
+        set(head) != required
+        or head.get("format") != "sfra.memory.event-ledger-head.v2"
+        or type(head.get("schema_version")) is not int
+        or head["schema_version"] != 2
+        or type(count) is not int
+        or count < 0
+        or type(head.get("sequence")) is not int
+        or head["sequence"] != count
+        or type(root_sha) is not str
+        or _SHA256_RE.fullmatch(root_sha) is None
+        or head.get("root_path") != event_ledger_root_path(root_sha)
+    ):
+        raise CatalogueTrustError("exact EventLedger HEAD descriptor is malformed")
+    if count == 0:
+        if any(
+            head.get(field) is not None
+            for field in ("event_id_key", "event_sha256", "previous_event_sha256")
+        ):
+            raise CatalogueTrustError("empty exact EventLedger HEAD has a non-empty tail")
+    elif (
+        type(head.get("event_id_key")) is not str
+        or _SHA256_RE.fullmatch(head["event_id_key"]) is None
+        or type(head.get("event_sha256")) is not str
+        or _SHA256_RE.fullmatch(head["event_sha256"]) is None
+        or (
+            head.get("previous_event_sha256") is not None
+            and (
+                type(head.get("previous_event_sha256")) is not str
+                or _SHA256_RE.fullmatch(head["previous_event_sha256"]) is None
+            )
+        )
+        or (count == 1 and head.get("previous_event_sha256") is not None)
+        or (count > 1 and head.get("previous_event_sha256") is None)
+    ):
+        raise CatalogueTrustError("non-empty exact EventLedger HEAD has an invalid tail")
+
+    root_raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        head["root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if type(root_raw) is not bytes or content_digest(root_raw) != root_sha:
+        raise CatalogueTrustError("exact EventLedger root descriptor is missing or corrupt")
+    root = _strict_json_object(root_raw, "exact EventLedger root descriptor")
+    if (
+        root.get("format") != EVENT_LEDGER_FORMAT
+        or type(root.get("schema_version")) is not int
+        or root["schema_version"] != 2
+        or type(root.get("event_count")) is not int
+        or root["event_count"] != count
+    ):
+        raise CatalogueTrustError("exact EventLedger root descriptor does not match its HEAD")
+    return head, raw
+
+
+def _load_exact_lineage_head(
+    port: Any,
+    commit_sha: str,
+    event_head: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
+    raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if raw is None:
+        return None, None, None
+    try:
+        head = validate_facet_assignment_lineage_head(
+            raw,
+            expected_event_count=event_head["event_count"],
+            expected_event_ledger_root_sha256=event_head["root_sha256"],
+        )
+    except Exception:
+        raise CatalogueTrustError(
+            "exact facet-assignment lineage HEAD is not anchored to its EventLedger root"
+        ) from None
+    root_raw = _read_exact_commit_file(
+        port,
+        commit_sha,
+        head["lineage_root_path"],
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(root_raw) is not bytes
+        or content_digest(root_raw) != head["lineage_root_sha256"]
+    ):
+        raise CatalogueTrustError("exact facet-assignment lineage root is missing or corrupt")
+    root = _strict_json_object(root_raw, "exact facet-assignment lineage root descriptor")
+    if (
+        root.get("format") != FACET_ASSIGNMENT_LINEAGE_FORMAT
+        or type(root.get("schema_version")) is not int
+        or root["schema_version"] != 1
+        or type(root.get("assignment_event_count")) is not int
+        or root["assignment_event_count"] != head["assignment_event_count"]
+    ):
+        raise CatalogueTrustError("exact facet-assignment lineage root does not match its HEAD")
+    required_root_fields = (
+        "assignment_event_sequence_root",
+        "assignment_id_root",
+        "reviewed_successor_root",
+        "cardinality_group_root",
+    )
+    for field in required_root_fields:
+        node_ref = root.get(field)
+        if (
+            type(node_ref) is not dict
+            or type(node_ref.get("sha256")) is not str
+            or _SHA256_RE.fullmatch(node_ref["sha256"]) is None
+        ):
+            raise CatalogueTrustError("exact facet-assignment lineage root references are malformed")
+    return head, raw, head["lineage_root_sha256"]
+
+
+def _verify_successor_event_ledger_transition(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_current: Mapping[str, Any],
+    child_current: Mapping[str, Any],
+    *,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> str:
+    """Bind the child Store commit to exactly one append of the parent's EventLedger tail."""
+    parent_head, parent_head_raw = _load_exact_event_ledger_head(
+        port,
+        parent_commit_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_head, child_head_raw = _load_exact_event_ledger_head(
+        port,
+        child_commit_sha,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    parent_generation = parent_current.get("generation")
+    child_generation = child_current.get("generation")
+    if (
+        type(parent_generation) is not int
+        or type(child_generation) is not int
+        or parent_generation != parent_head["event_count"]
+        or child_generation != child_head["event_count"]
+        or child_head["event_count"] != parent_head["event_count"] + 1
+        or child_head.get("previous_event_sha256") != parent_head.get("event_sha256")
+    ):
+        raise CatalogueTrustError(
+            "successor EventLedger HEAD does not extend the exact parent event hash-chain tail"
+        )
+
+    def verify_catalogue_head(current: Mapping[str, Any], head: Mapping[str, Any]) -> None:
+        catalogue_event_head = current.get("event_head")
+        if head["event_count"] == 0:
+            if catalogue_event_head is not None:
+                raise CatalogueTrustError(
+                    "empty EventLedger HEAD disagrees with the exact Catalogue event head"
+                )
+            return
+        if (
+            type(catalogue_event_head) is not dict
+            or set(catalogue_event_head) != {"event_id", "event_sha256", "sequence"}
+            or type(catalogue_event_head.get("event_id")) is not str
+            or type(catalogue_event_head.get("event_sha256")) is not str
+            or type(catalogue_event_head.get("sequence")) is not int
+            or catalogue_event_head["sequence"] != head["event_count"]
+            or catalogue_event_head["event_sha256"] != head["event_sha256"]
+            or event_id_key(catalogue_event_head["event_id"]) != head["event_id_key"]
+        ):
+            raise CatalogueTrustError(
+                "exact Catalogue event head disagrees with its EventLedger HEAD"
+            )
+
+    verify_catalogue_head(parent_current, parent_head)
+    verify_catalogue_head(child_current, child_head)
+
+    child_event_raw = _read_exact_commit_file(
+        port,
+        child_commit_sha,
+        event_record_path(child_head["event_sha256"]),
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(child_event_raw) is not bytes
+        or content_digest(child_event_raw) != child_head["event_sha256"]
+    ):
+        raise CatalogueTrustError("successor EventLedger tail event is missing or corrupt")
+    child_event = _strict_json_object(child_event_raw, "successor EventLedger tail event")
+    metadata = child_event.get("metadata")
+    record_kind = metadata.get("record_kind") if type(metadata) is dict else None
+    if (
+        type(child_event.get("event_id")) is not str
+        or event_id_key(child_event["event_id"]) != child_head["event_id_key"]
+        or type(child_event.get("sequence")) is not int
+        or child_event["sequence"] != child_head["event_count"]
+        or child_event.get("previous_event_sha256")
+        != child_head.get("previous_event_sha256")
+        or type(record_kind) is not str
+        or record_kind not in {
+            "knowledge_record",
+            "interaction_record",
+            "computation_artifact",
+            "facet_assignment",
+        }
+        or type(child_current.get("event_head")) is not dict
+        or child_current["event_head"].get("event_id") != child_event["event_id"]
+    ):
+        raise CatalogueTrustError("successor tail event does not match its exact EventLedger and Catalogue heads")
+
+    parent_lineage, parent_lineage_raw, parent_lineage_root_sha = _load_exact_lineage_head(
+        port,
+        parent_commit_sha,
+        parent_head,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    child_lineage, child_lineage_raw, child_lineage_root_sha = _load_exact_lineage_head(
+        port,
+        child_commit_sha,
+        child_head,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    parent_assignment_count = (
+        0 if parent_lineage is None else parent_lineage["assignment_event_count"]
+    )
+    if child_lineage is None:
+        if record_kind == "facet_assignment" or parent_lineage is not None:
+            raise CatalogueTrustError("successor facet-assignment lineage HEAD is missing")
+        child_assignment_count = 0
+    else:
+        child_assignment_count = child_lineage["assignment_event_count"]
+    expected_assignment_count = parent_assignment_count + (
+        1 if record_kind == "facet_assignment" else 0
+    )
+    if child_assignment_count != expected_assignment_count:
+        raise CatalogueTrustError(
+            "successor facet-assignment lineage count does not match its appended event"
+        )
+    if (
+        record_kind != "facet_assignment"
+        and parent_lineage_root_sha is not None
+        and child_lineage_root_sha != parent_lineage_root_sha
+    ):
+        raise CatalogueTrustError(
+            "successor changed facet-assignment lineage roots without an assignment event"
+        )
+    if record_kind == "facet_assignment" and child_lineage_root_sha == parent_lineage_root_sha:
+        raise CatalogueTrustError(
+            "successor assignment event did not append to the facet-assignment lineage roots"
+        )
+
+    transition = {
+        "child_event_head_sha256": content_digest(child_head_raw),
+        "child_event_root_sha256": child_head["root_sha256"],
+        "child_lineage_head_sha256": (
+            None if child_lineage_raw is None else content_digest(child_lineage_raw)
+        ),
+        "child_lineage_root_sha256": child_lineage_root_sha,
+        "parent_event_head_sha256": content_digest(parent_head_raw),
+        "parent_event_root_sha256": parent_head["root_sha256"],
+        "parent_lineage_head_sha256": (
+            None if parent_lineage_raw is None else content_digest(parent_lineage_raw)
+        ),
+        "parent_lineage_root_sha256": parent_lineage_root_sha,
+        "tail_event_sha256": child_head["event_sha256"],
+    }
+    return content_digest(canonical_json_bytes(transition))
+
 def build_successor_predicate(
     parent_bundle: bytes,
     parent_subject: ExactCatalogueSubject,
@@ -1576,6 +1903,15 @@ def build_successor_predicate(
 
     parent_current = _strict_json_object(parent_current_raw, "parent catalogue/current.json")
     child_current = _strict_json_object(child_current_raw, "child catalogue/current.json")
+    event_ledger_transition_sha256 = _verify_successor_event_ledger_transition(
+        port,
+        parent_subject.memory_commit_sha,
+        subject.memory_commit_sha,
+        parent_current,
+        child_current,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
     parent_indexes = parent_current.get("catalogue_indexes")
     child_indexes = child_current.get("catalogue_indexes")
     if type(parent_indexes) is not dict or type(child_indexes) is not dict:
@@ -1761,6 +2097,7 @@ def build_successor_predicate(
         "path_copy_proof_sha256": proof.proof_sha256,
         "path_copy_family": proof.family,
         "path_copy_inserted_digest": proof.inserted_digest,
+        "event_ledger_transition_sha256": event_ledger_transition_sha256,
     }
 
 
