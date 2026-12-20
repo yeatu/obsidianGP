@@ -1298,6 +1298,25 @@ def test_v3_store_refuses_a_missing_exact_root_audit_attestation_before_commit()
         (None, "a" * 40),
     ],
 )
+def test_catalogue_audit_profile_binds_all_historical_auditor_default_limits():
+    import inspect
+
+    from sfra_memory.catalogue_audit_attestation import CATALOGUE_AUDIT_PROFILE
+    from sfra_memory.historical_index_audit import audit_historical_index_nodes
+
+    parameters = inspect.signature(audit_historical_index_nodes).parameters
+    assert CATALOGUE_AUDIT_PROFILE["resource_limits"] == {
+        "root_descriptors": parameters["max_root_descriptors"].default,
+        "node_files": parameters["max_node_files"].default,
+        "node_total_bytes": parameters["max_node_total_bytes"].default,
+        "pending_nodes": parameters["max_pending_nodes"].default,
+        "reachable_nodes": parameters["max_reachable_nodes"].default,
+        "tree_gets": parameters["max_tree_gets"].default,
+        "api_gets": parameters["max_api_gets"].default,
+        "blob_bytes": 512 * 1024,
+    }
+
+
 def test_catalogue_audit_subject_rejects_malformed_repository_and_commit_identity(
     repository,
     commit_sha: str,
