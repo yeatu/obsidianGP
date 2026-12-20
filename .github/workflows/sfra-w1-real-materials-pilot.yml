@@ -355,12 +355,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test ! -e "ГП"
-          test ! -e "sfra-state"
-          sparse_paths="$(git sparse-checkout list)"
-          grep -Fxq ".github" <<< "$sparse_paths"
-          grep -Fxq "SFRA_TEST/real-materials-pilot" <<< "$sparse_paths"
-          grep -Fxq "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1" <<< "$sparse_paths"
+          for forbidden in "ГП" "sfra-state"; do
+            if [[ -e "$forbidden" || -L "$forbidden" ]]; then
+              echo "::error::Harness checkout unexpectedly contains forbidden path: $forbidden"
+              ls -ld -- "$forbidden" || true
+              exit 1
+            fi
+          done
+          sparse_paths="$(git sparse-checkout list | sed -e 's#^/##' -e 's#/$##')"
+          printf 'HARNESS_SPARSE_CHECKOUT_PATHS<<EOF\n%s\nEOF\n' "$sparse_paths"
+          for expected in \
+            ".github" \
+            "SFRA_TEST/real-materials-pilot" \
+            "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"; do
+            if ! grep -Fxq "$expected" <<< "$sparse_paths"; then
+              echo "::error::Expected sparse checkout path missing: $expected"
+              exit 1
+            fi
+          done
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
