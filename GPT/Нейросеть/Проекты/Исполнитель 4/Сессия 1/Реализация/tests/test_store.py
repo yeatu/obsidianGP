@@ -1,11 +1,18 @@
 import json
 import sqlite3
+from types import MappingProxyType
 
 import pytest
 
 import sfra_memory.store as store_module
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.catalogue_trust import (
+    AUDITOR_PROTOCOL_VERSION,
+    PREDICATE_FORMAT,
+    ExactCatalogueSubject,
+    VerifiedCatalogueRootAttestation,
+)
 from sfra_memory.catalogue_index import (
     FORMAT_NODE,
     FORMAT_ROOT,
@@ -153,6 +160,8 @@ class FakeGitDataPort:
         self.budgeted_reads = []
         self.provenance_reads = []
         self.trusted_memory_commit = True
+        self.catalogue_root_attestation_mode = "valid"
+        self.catalogue_root_attestation_reads = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -170,6 +179,46 @@ class FakeGitDataPort:
         if request_budget is not None:
             request_budget.consume()
         return self.trusted_memory_commit
+
+    def verify_catalogue_root_attestation(
+        self,
+        subject,
+        *,
+        request_budget=None,
+    ):
+        self.catalogue_root_attestation_reads.append((subject, request_budget))
+        if request_budget is not None:
+            request_budget.consume()
+        if self.catalogue_root_attestation_mode == "missing":
+            return None
+        if self.catalogue_root_attestation_mode == "raw_result":
+            return {"subject": subject, "signature_verified": True}
+
+        attested_subject = subject
+        if self.catalogue_root_attestation_mode == "wrong_commit":
+            attested_subject = ExactCatalogueSubject.capture(
+                "f" * 40,
+                subject.current_bytes,
+            )
+        predicate = MappingProxyType({
+            "format": PREDICATE_FORMAT,
+            "schema_version": 1,
+            "auditor_protocol_version": AUDITOR_PROTOCOL_VERSION,
+            "attestation_kind": "bootstrap",
+            "memory_commit_sha": attested_subject.memory_commit_sha,
+            "catalogue_current_sha256": attested_subject.catalogue_current_sha256,
+            "catalogue_family_root_sha256": dict(attested_subject.family_root_sha256),
+            "audit_profile_sha256": content_digest(b"synthetic audit profile"),
+            "audit_report_sha256": content_digest(b"synthetic audit report"),
+            "audit_snapshot_sha256": content_digest(b"synthetic audit snapshot"),
+            "historical_index_audit_sha256": content_digest(b"synthetic historical audit"),
+        })
+        return VerifiedCatalogueRootAttestation(
+            subject=attested_subject,
+            predicate=predicate,
+            bundle_sha256=content_digest(b"synthetic verified bundle"),
+            bootstrap_bundle_sha256=content_digest(b"synthetic bootstrap bundle"),
+        )
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
