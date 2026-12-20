@@ -315,6 +315,23 @@ def test_gitdata_verifies_exact_signed_actions_commit_with_shared_get_budget(mon
     )
 
 
+def test_gitdata_fails_closed_without_a_pinned_catalogue_auditor_attestation_verifier(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
+
+    result = port.verify_catalogue_root_audit_attestation(
+        b"synthetic exact-root audit subject",
+        request_budget=budget,
+    )
+
+    assert result is None
+    # No attestation API call is attempted until the signer workflow and its
+    # immutable workflow digest are configured in a separately reviewed change.
+    assert budget.used == 0
+    assert not any("/attestations/" in route for _method, route, *_ in fake.calls)
+
+
 @pytest.mark.parametrize(
     "override",
     [
