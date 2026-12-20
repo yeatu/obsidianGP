@@ -256,6 +256,7 @@ def make_policy(profile_sha256: str) -> TrustedSignerPolicy:
 class FakeGitDataPort:
     def __init__(self) -> None:
         self.snapshots: dict[str, dict[str, bytes]] = {}
+        self.commit_parents: dict[str, str | None] = {}
         self.read_order: list[tuple[str, str]] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
@@ -264,6 +265,46 @@ class FakeGitDataPort:
 
     def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
         return self.read_file(commit_sha, path)
+
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha: str,
+        *,
+        expected_parent_sha: str | None = None,
+        request_budget=None,
+    ) -> bool:
+        return (
+            commit_sha in self.snapshots
+            and self.commit_parents.get(commit_sha) == expected_parent_sha
+        )
+
+    def compare_commit_tree_paths(
+        self,
+        parent_commit_sha: str,
+        child_commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+        max_changed_paths: int = 1024,
+    ) -> dict[str, str]:
+        parent_files = self.snapshots[parent_commit_sha]
+        child_files = self.snapshots[child_commit_sha]
+        changed: dict[str, str] = {}
+        for file_path in sorted(set(parent_files) | set(child_files)):
+            if not file_path.startswith(prefix):
+                continue
+            before = parent_files.get(file_path)
+            after = child_files.get(file_path)
+            if before is None:
+                changed[file_path] = "added"
+            elif after is None:
+                changed[file_path] = "removed"
+            elif before != after:
+                changed[file_path] = "modified"
+            if len(changed) > max_changed_paths:
+                raise ValueError("synthetic tree delta exceeds the path bound")
+        return changed
 
 
 def seed_pair(
@@ -285,6 +326,7 @@ def seed_pair(
             path = catalogue_index_node_path(node_sha, sharded=True)
             files[path] = raw
     port.snapshots[parent_sha] = files
+    port.commit_parents[parent_sha] = None
     return root_bytes
 
 
@@ -311,6 +353,7 @@ def append_pair(
         else:
             assert child_files[path] == raw
     port.snapshots[child_sha] = child_files
+    port.commit_parents[child_sha] = parent_sha
     return child_root_bytes, changed
 
 
@@ -591,7 +634,6 @@ def test_path_copy_proof_handles_a_root_split_and_both_catalogue_indexes():
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(3),
-        changed_node_paths=changed,
     )
     assert proof.old_record_count == 2
     assert proof.new_record_count == 3
@@ -642,7 +684,6 @@ def test_path_copy_proof_reads_changed_paths_and_skips_untouched_sibling_blobs()
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=inserted,
-        changed_node_paths=changed,
     )
 
     assert proof.unchanged_sibling_refs > 0
@@ -695,9 +736,6 @@ def test_path_copy_proof_rejects_a_forged_untouched_sibling_height():
             parent_root_bytes=parent_root,
             child_root_bytes=forged_root_bytes,
             inserted_digest=digest_number(999),
-            changed_node_paths=changed,
-            policy=policy,
-            verifier=verifier,
         )
 
 
@@ -719,8 +757,15 @@ def test_path_copy_proof_rejects_an_unreferenced_added_index_node():
         parent_root,
         digest_number(999),
     )
-    orphan_path = INDEX_NODE_PATH_PREFIX + "ff/" + ("f" * 62) + ".json"
-    changed[orphan_path] = "added"
+    orphan_ordered, _orphan_membership, _orphan_root = build_catalogue_indexes(
+        [digest_number(987654321)],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    orphan_sha, orphan_raw = next(iter(orphan_ordered.nodes.items()))
+    orphan_path = catalogue_index_node_path(orphan_sha, sharded=True)
+    assert orphan_path not in port.snapshots[child_sha]
+    port.snapshots[child_sha][orphan_path] = orphan_raw
 
     with pytest.raises(CatalogueTrustError, match="unreferenced"):
         verify_catalogue_pair_path_copy(
@@ -731,9 +776,6 @@ def test_path_copy_proof_rejects_an_unreferenced_added_index_node():
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
-            changed_node_paths=changed,
-            policy=policy,
-            verifier=verifier,
         )
 
 
@@ -756,9 +798,14 @@ def test_path_copy_proof_rejects_node_modifications_and_deletions():
         digest_number(999),
     )
     path = next(iter(changed))
+    original_child_files = dict(port.snapshots[child_sha])
     for status in ("modified", "removed"):
-        delta = dict(changed)
-        delta[path] = status
+        mutated_child_files = dict(original_child_files)
+        if status == "modified":
+            mutated_child_files[path] = mutated_child_files[path] + b" "
+        else:
+            mutated_child_files.pop(path)
+        port.snapshots[child_sha] = mutated_child_files
         with pytest.raises(CatalogueTrustError, match="modification or deletion"):
             verify_catalogue_pair_path_copy(
                 port,
@@ -768,7 +815,6 @@ def test_path_copy_proof_rejects_node_modifications_and_deletions():
                 parent_root_bytes=parent_root,
                 child_root_bytes=child_root,
                 inserted_digest=digest_number(999),
-                changed_node_paths=delta,
             )
 
 
@@ -809,7 +855,6 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
-        changed_node_paths=changed,
     )
     child_subject = make_subject(
         child_sha,
@@ -834,7 +879,6 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
-        changed_node_paths=changed,
         policy=parent_policy,
         verifier=verifier,
     )
@@ -855,7 +899,6 @@ def test_successor_attestation_links_parent_bundle_exact_root_and_path_proof():
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
-        changed_node_paths=changed,
         policy=parent_policy,
         verifier=verifier,
     )
@@ -889,7 +932,6 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
-        changed_node_paths=changed,
     )
     forged_proof = CataloguePathCopyProof(
         family=proof.family,
@@ -923,7 +965,6 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
-            changed_node_paths=changed,
             policy=_policy,
             verifier=verifier,
         )
@@ -991,7 +1032,6 @@ def test_successor_proof_rejects_a_changed_non_selected_family_root():
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
-            changed_node_paths=changed,
             policy=policy,
             verifier=verifier,
         )
@@ -1059,7 +1099,6 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
-            changed_node_paths=changed,
             policy=policy,
             verifier=verifier,
         )
@@ -1094,7 +1133,6 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
-        changed_node_paths=changed,
     )
     child_subject = make_subject(
         child_sha,
@@ -1119,7 +1157,6 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         parent_root_bytes=parent_root,
         child_root_bytes=child_root,
         inserted_digest=digest_number(999),
-        changed_node_paths=changed,
         policy=policy,
         verifier=verifier,
     )
@@ -1139,7 +1176,6 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
             parent_root_bytes=parent_root,
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
-            changed_node_paths=changed,
             policy=policy,
             verifier=verifier,
         )
