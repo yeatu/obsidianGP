@@ -18,6 +18,25 @@ from sfra_memory.payload_chunks import (
 )
 
 
+def test_payload_chunk_string_snapshot_bypasses_hostile_instance_class_lookup() -> None:
+    callbacks: list[str] = []
+
+    class HostileString(str):
+        def __getattribute__(self, name):
+            if name == "__class__":
+                callbacks.append(name)
+                raise AssertionError("chunk path validation must not inspect caller __class__")
+            return super().__getattribute__(name)
+
+    value = payload_chunk_path(
+        HostileString("interactions"),
+        "sha256:" + "a" * 64,
+        FLAT_SHA256_V1,
+    )
+    assert value == "memory/v1/interactions/chunks/" + "a" * 64 + ".bin"
+    assert callbacks == []
+
+
 def test_payload_chunk_paths_are_canonical_for_both_namespaces_and_schemes() -> None:
     zero = "sha256:" + "0" * 64
     all_f = "sha256:" + "f" * 64

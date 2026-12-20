@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from typing import Iterable
 
-from .canonical import canonical_json_bytes
+from .canonical import _safe_isinstance, canonical_json_bytes
 
 PAYLOAD_CHUNK_LOCATION_FORMAT = "sfra.memory.payload-chunk-location.v1"
 FLAT_SHA256_V1 = "flat-sha256-v1"
@@ -39,7 +39,7 @@ class PayloadChunkPathError(ValueError):
 
 def _snapshot_bounded_text(value: object, label: str, maximum_chars: int) -> str:
     """Copy a caller string only after a builtin length check."""
-    if not isinstance(value, str):
+    if not _safe_isinstance(value, str):
         raise PayloadChunkPathError(f"{label} must be a bounded string")
     if str.__len__(value) > maximum_chars:
         raise PayloadChunkPathError(f"{label} exceeds the configured length limit")
@@ -51,7 +51,7 @@ def _snapshot_bounded_text(value: object, label: str, maximum_chars: int) -> str
 
 def _snapshot_bounded_utf8_text(value: object, label: str, maximum_bytes: int) -> str:
     """Preflight UTF-8 size before encoding or copying an untrusted string."""
-    if not isinstance(value, str):
+    if not _safe_isinstance(value, str):
         raise PayloadChunkPathError(f"{label} must be bounded UTF-8 text")
     if str.__len__(value) == 0 or str.__len__(value) > maximum_bytes:
         raise PayloadChunkPathError(f"{label} is empty or oversized")
@@ -295,12 +295,12 @@ def parse_payload_chunk_location_value(
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise PayloadChunkPathError("payload chunk location is not valid unambiguous JSON") from None
     if (
-        not isinstance(parsed, dict)
+        not _safe_isinstance(parsed, dict)
         or set(parsed) != {"format", "path", "path_scheme", "sha256"}
         or parsed.get("format") != PAYLOAD_CHUNK_LOCATION_FORMAT
         or parsed.get("sha256") != digest
-        or not isinstance(parsed.get("path_scheme"), str)
-        or not isinstance(parsed.get("path"), str)
+        or not _safe_isinstance(parsed.get("path_scheme"), str)
+        or not _safe_isinstance(parsed.get("path"), str)
     ):
         raise PayloadChunkPathError("payload chunk location envelope is malformed")
     location = PayloadChunkLocation(

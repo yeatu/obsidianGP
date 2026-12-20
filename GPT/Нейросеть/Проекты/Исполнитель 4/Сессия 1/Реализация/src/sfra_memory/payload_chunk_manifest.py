@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .canonical import _safe_isinstance
 from .github_gitdata import MAX_BLOB_BYTES
 from .payload_chunks import (
     FLAT_SHA256_V1,
@@ -91,7 +92,7 @@ def _snapshot_manifest_parts_before_outer_callbacks(
     previously returned part dictionary or alter the parts inventory before
     the parser gets around to copying it.
     """
-    if not isinstance(value, list):
+    if not _safe_isinstance(value, list):
         raise PayloadChunkManifestError(
             "payload manifest is invalid or outside configured bounds"
         )
@@ -112,11 +113,11 @@ def _snapshot_manifest_parts_before_outer_callbacks(
     # mutated value as the original.
     snapshots: list[dict[str, Any] | None] = [None] * size
     for index, part in enumerate(original_items):
-        if not isinstance(part, Mapping):
+        if not _safe_isinstance(part, Mapping):
             raise PayloadChunkManifestError(
                 "payload chunk part contains missing or unknown fields"
             )
-        if isinstance(part, dict):
+        if _safe_isinstance(part, dict):
             snapshots[index] = _snapshot_manifest_mapping(
                 part,
                 allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
@@ -160,12 +161,12 @@ def _snapshot_manifest_mapping(
     max_nested_parts: int = MAX_PAYLOAD_MANIFEST_PARTS,
 ) -> dict[str, Any]:
     """Copy a bounded manifest Mapping without trusting keys(), len(), get() or items()."""
-    if not isinstance(value, Mapping):
+    if not _safe_isinstance(value, Mapping):
         raise PayloadChunkManifestError(invalid_message)
 
     copied: dict[str, Any] = {}
     observed_keys: list[str] = []
-    if isinstance(value, dict):
+    if _safe_isinstance(value, dict):
         expected_size = dict.__len__(value)
         if expected_size > len(allowed_fields):
             raise PayloadChunkManifestError(invalid_message)
@@ -285,7 +286,7 @@ def _snapshot_manifest_parts(
     list_guards: list[tuple[list[Any], list[Any]]],
 ) -> list[Any]:
     """Copy a JSON parts array using builtin list storage accessors."""
-    if not isinstance(value, list):
+    if not _safe_isinstance(value, list):
         raise PayloadChunkManifestError(
             "payload manifest is invalid or outside configured bounds"
         )
@@ -462,9 +463,9 @@ def parse_payload_chunk_manifest(
     # parts list, or a sibling builtin part during its own value reads.
     raw_part_snapshots: list[dict[str, Any] | None] = [None] * len(raw_parts)
     for index, part in enumerate(raw_parts):
-        if not isinstance(part, Mapping):
+        if not _safe_isinstance(part, Mapping):
             raise PayloadChunkManifestError("payload chunk part contains missing or unknown fields")
-        if isinstance(part, dict):
+        if _safe_isinstance(part, dict):
             raw_part_snapshots[index] = _snapshot_manifest_mapping(
                 part,
                 allowed_fields=_V1_PART_FIELDS | _V2_PART_FIELDS,
@@ -581,7 +582,7 @@ def verify_payload_chunk_manifest(
     Two duplicate-detection sets remain bounded by the configured maximum
     manifest part count.
     """
-    if not isinstance(manifest, PayloadChunkManifest):
+    if not _safe_isinstance(manifest, PayloadChunkManifest):
         raise PayloadChunkManifestError("payload manifest must be parsed before content verification")
     if not callable(read_part):
         raise PayloadChunkManifestError("payload chunk reader callback is required")
@@ -611,7 +612,7 @@ def verify_payload_chunk_manifest(
         or type(total_digest) is not str
         or len(total_digest) != _SHA256_REFERENCE_CHARS
         or _SHA256_REF_RE.fullmatch(total_digest) is None
-        or not isinstance(raw_parts, tuple)
+        or not _safe_isinstance(raw_parts, tuple)
     ):
         raise PayloadChunkManifestError("parsed payload manifest metadata is malformed")
     part_count = tuple.__len__(raw_parts)
@@ -641,7 +642,7 @@ def verify_payload_chunk_manifest(
             raise PayloadChunkManifestError(
                 "parsed payload manifest contains an invalid part record"
             ) from None
-        if not isinstance(original, PayloadChunkManifestPart):
+        if not _safe_isinstance(original, PayloadChunkManifestPart):
             raise PayloadChunkManifestError("parsed payload manifest contains an invalid part record")
         try:
             path = PayloadChunkManifestPart.path.__get__(original, type(original))
@@ -712,7 +713,7 @@ def verify_payload_chunk_manifest(
         )
         chunk = read_part(read_descriptor)
         if (
-            not isinstance(chunk, bytes)
+            not _safe_isinstance(chunk, bytes)
             or bytes.__len__(chunk) != byte_size
             or "sha256:" + hashlib.sha256(chunk).hexdigest() != digest
         ):
@@ -745,7 +746,7 @@ def _snapshot_manifest_part_record(
     value: object,
 ) -> tuple[dict[str, Any], tuple[Any, Any, Any, Any]]:
     """Capture one exact frozen part record before the Sequence can call back again."""
-    if not isinstance(value, PayloadChunkManifestPart):
+    if not _safe_isinstance(value, PayloadChunkManifestPart):
         raise PayloadChunkManifestError(
             "payload manifest parts must be validated part records"
         )
@@ -779,7 +780,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
     error_message = (
         "payload manifest parts must be a non-empty sequence of validated part records"
     )
-    if isinstance(parts, (str, bytes, bytearray)) or not isinstance(parts, Sequence):
+    if any(_safe_isinstance(parts, item_type) for item_type in (str, bytes, bytearray)) or not _safe_isinstance(parts, Sequence):
         raise PayloadChunkManifestError(error_message)
 
     snapshots: list[dict[str, Any] | None] = []
@@ -806,7 +807,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
         snapshots.append(record)
         record_guards.append((value, fields))
 
-    if isinstance(parts, list):
+    if _safe_isinstance(parts, list):
         size = list.__len__(parts)
         if size == 0:
             raise PayloadChunkManifestError(error_message)
@@ -816,7 +817,7 @@ def _snapshot_manifest_part_sequence(parts: object) -> list[dict[str, Any]]:
             )
         for index in range(size):
             capture(list.__getitem__(parts, index))
-    elif isinstance(parts, tuple):
+    elif _safe_isinstance(parts, tuple):
         size = tuple.__len__(parts)
         if size == 0:
             raise PayloadChunkManifestError(error_message)

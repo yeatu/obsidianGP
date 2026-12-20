@@ -64,6 +64,35 @@ def raw_v2(namespace: str, media_type: str, sha256: str, byte_size: int, parts: 
     }
 
 
+def test_manifest_part_mapping_type_check_does_not_read_hostile_instance_class() -> None:
+    from collections.abc import Mapping
+
+    callbacks: list[str] = []
+    raw = v1_manifest()
+    part = raw["parts"][0]
+
+    class HostilePart(Mapping):
+        def __getattribute__(self, name):
+            if name == "__class__":
+                callbacks.append(name)
+                raise AssertionError("manifest snapshot must not inspect caller __class__")
+            return super().__getattribute__(name)
+
+        def __getitem__(self, key):
+            return part[key]
+
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+    raw["parts"] = [HostilePart()]
+    parsed = parse_payload_chunk_manifest(raw, namespace="interactions")
+    assert parsed.version == 1
+    assert callbacks == []
+
+
 def test_manifest_v1_remains_compatible_with_implicit_flat_path_scheme() -> None:
     parsed = parse_payload_chunk_manifest(
         v1_manifest(),
