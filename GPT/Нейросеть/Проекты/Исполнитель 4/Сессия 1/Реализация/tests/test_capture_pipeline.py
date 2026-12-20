@@ -441,6 +441,7 @@ def test_bundle_loader_rejects_mismatched_payload_path_before_opening_payload(
     tmp_path,
     monkeypatch,
 ) -> None:
+    from pathlib import Path
     import sfra_memory.capture_pipeline as capture_pipeline
 
     bundle = tmp_path / "bundle"
