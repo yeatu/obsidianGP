@@ -80,9 +80,17 @@ def _hash(value: Any, name: str, *, nullable: bool = False) -> str | None:
 
 
 MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES = 4096
+MAX_CANDIDATE_SOURCE_PATH_LENGTH = 4096
+MAX_CANDIDATE_SOURCE_PATH_UTF8_BYTES = 4096
 
 
-def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
+def _relative_path_tuple(
+    value: Any,
+    name: str,
+    *,
+    max_path_length: int = MAX_EXCLUDED_SOURCE_PATH_LENGTH,
+    max_utf8_bytes: int = MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES,
+) -> tuple[str, ...]:
     if value is None:
         return ()
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
@@ -102,7 +110,7 @@ def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
             )
-        if item_length > MAX_EXCLUDED_SOURCE_PATH_LENGTH:
+        if item_length > max_path_length:
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
             )
@@ -117,7 +125,7 @@ def _relative_path_tuple(value: Any, name: str) -> tuple[str, ...]:
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
             ) from None
-        if len(path_bytes) > MAX_EXCLUDED_SOURCE_PATH_UTF8_BYTES:
+        if len(path_bytes) > max_utf8_bytes:
             raise ContractValidationError(
                 f"{name}[{index}] must be a canonical relative POSIX source path"
             )
@@ -829,9 +837,11 @@ def parse_candidate(
         )
 
     node_id = _string(obj["node_id"], "candidate.node_id")
-    source_path = _string(obj["source_path"], "candidate.source_path")
     source_path = _relative_path_tuple(
-        (source_path,), "candidate.source_path"
+        (obj["source_path"],),
+        "candidate.source_path",
+        max_path_length=MAX_CANDIDATE_SOURCE_PATH_LENGTH,
+        max_utf8_bytes=MAX_CANDIDATE_SOURCE_PATH_UTF8_BYTES,
     )[0]
     heading_path = _string_tuple(obj.get("heading_path"), "candidate.heading_path")
     line_start = _integer(obj["line_start"], "candidate.line_start", minimum=1)
