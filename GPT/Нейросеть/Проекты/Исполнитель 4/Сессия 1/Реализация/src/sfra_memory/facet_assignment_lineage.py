@@ -278,6 +278,8 @@ class FacetAssignmentLineageIndex:
             reviewed_successors,
             cardinality_groups,
         )
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise FacetAssignmentLineageError("lineage requires exact built-in B+ tree instances")
         if any(tree.kind != "mapping" for tree in trees):
             raise FacetAssignmentLineageError("all four lineage roots must be mapping B+ trees")
         bounds = {(tree.leaf_capacity, tree.fanout) for tree in trees}
@@ -511,6 +513,14 @@ class FacetAssignmentLineageIndex:
             ) from None
 
     def _validate_snapshot_binding(self) -> None:
+        trees = (
+            self.assignment_sequences,
+            self.assignment_ids,
+            self.reviewed_successors,
+            self.cardinality_groups,
+        )
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise FacetAssignmentLineageError("lineage requires exact built-in B+ tree instances")
         if (
             self._tree_get_budget is not self.assignment_sequences._read_tree_get_budget
             or self._request_budget
