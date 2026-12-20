@@ -1490,6 +1490,10 @@ def test_require_expected_search_content_rejects_text_tampering_with_stale_diges
         assert mismatch_layer + " raw text does not match its content hash" in str(error.value)
 
 
+@pytest.mark.parametrize(
+    "missing_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
 def test_require_expected_search_content_requires_actual_markdown_subheadings(
     missing_layer: str,
 ) -> None:
