@@ -50,6 +50,9 @@ GITHUB_WEB_FLOW_ID = 19864447
 GITHUB_ACTIONS_BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 GITHUB_WEB_FLOW_EMAIL = "noreply@github.com"
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# A trusted commit read-back must remain inside the same API and Tree GET budgets
+# as staging-ref and signature verification, and must finish before publication.
+MAX_TRUSTED_COMMIT_READBACK_TREE_GETS = 800
 # Keep the GraphQL mutation request (including base64 expansion) bounded. Very large
 # atomic writes fail closed rather than falling back to unsigned Git Data REST commits.
 MAX_TRUSTED_GRAPHQL_REQUEST_BYTES = 16 * 1024 * 1024
@@ -1269,6 +1272,26 @@ class GitHubGitDataPort:
                     "new memory commit is not a verified single-parent GitHub Actions commit"
                 )
 
+            # Verify every staged blob through the same bounded exact-commit
+            # reader before publishing the branch ref. A failed or exhausted
+            # read-back must never leave a partially accepted production write.
+            readback_tree_budget = GitTreeRequestBudget(
+                limit=MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
+                purpose="trusted memory commit staging read-back",
+                parent=request_budget,
+            )
+            for path, expected_content in updates.items():
+                observed_content = self.read_file_streaming_with_budget(
+                    commit_sha,
+                    path,
+                    tree_get_budget=readback_tree_budget,
+                    request_budget=request_budget,
+                )
+                if observed_content != expected_content:
+                    raise GitDataError(
+                        "trusted staging memory commit read-back verification failed"
+                    )
+
             # The verified commit is a child of expected_head. A non-forced ref
             # update publishes it only while sfra-memory is still on that parent.
             try:
@@ -1314,7 +1337,12 @@ class GitHubGitDataPort:
     ) -> str:
         if type(require_trusted_memory_commit) is not bool:
             raise ValueError("require_trusted_memory_commit must be boolean")
-        if require_trusted_memory_commit and not _safe_isinstance(request_budget, GitHubGetRequestBudget):
+        if request_budget is not None and not _safe_isinstance(
+            request_budget,
+            GitHubGetRequestBudget,
+        ):
+            raise ValueError("request_budget must be a GitHubGetRequestBudget")
+        if require_trusted_memory_commit and request_budget is None:
             raise ValueError("trusted memory commits require an invocation GET budget")
         branch = _builtin_text(branch, "branch", maximum_length=64)
         expected_head = _builtin_text(expected_head, "expected_head", maximum_length=40)
@@ -1325,7 +1353,15 @@ class GitHubGitDataPort:
             raise ValueError("only the sfra-memory branch is supported")
         if not updates:
             raise ValueError("at least one memory file update is required")
-        if self.branch_head(branch) != expected_head:
+        current_head = (
+            self.branch_head(branch)
+            if request_budget is None
+            else self.branch_head_with_budget(
+                branch,
+                request_budget=request_budget,
+            )
+        )
+        if current_head != expected_head:
             raise BranchConflict("memory branch changed before commit construction")
         normalized_updates: dict[str, bytes] = {}
         for path, content in updates.items():
@@ -1384,8 +1420,25 @@ class GitHubGitDataPort:
                 {"sha": commit_sha, "force": False},
             )
 
-        for path, expected in updates.items():
-            observed = self.read_file_streaming(commit_sha, path)
-            if observed != expected:
-                raise GitDataError("memory commit read-back verification failed")
+        if not require_trusted_memory_commit:
+            if request_budget is None:
+                for path, expected in updates.items():
+                    observed = self.read_file_streaming(commit_sha, path)
+                    if observed != expected:
+                        raise GitDataError("memory commit read-back verification failed")
+            else:
+                readback_tree_budget = GitTreeRequestBudget(
+                    limit=MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
+                    purpose="memory commit read-back",
+                    parent=request_budget,
+                )
+                for path, expected in updates.items():
+                    observed = self.read_file_streaming_with_budget(
+                        commit_sha,
+                        path,
+                        tree_get_budget=readback_tree_budget,
+                        request_budget=request_budget,
+                    )
+                    if observed != expected:
+                        raise GitDataError("memory commit read-back verification failed")
         return commit_sha
