@@ -998,3 +998,42 @@ def test_write_request_rejects_payload_directory_change_after_request_read(
 
     assert mutated is True
     assert store.calls == []
+
+
+def test_bounded_file_reader_allows_regular_state_snapshot_directory(
+    tmp_path,
+) -> None:
+    from sfra_memory.write_request import _read_regular_file
+
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    manifest = state / "manifest.json"
+    manifest.write_text('{"format":"e1.state.v1"}', encoding="utf-8")
+
+    assert _read_regular_file(
+        manifest,
+        root,
+        max_bytes=1024,
+    ) == b'{"format":"e1.state.v1"}'
+
+
+def test_bounded_file_reader_rejects_symlinked_state_snapshot_directory(
+    tmp_path,
+) -> None:
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "e1-state"
+    root.mkdir()
+    outside = tmp_path / "outside-state"
+    outside.mkdir()
+    manifest = outside / "manifest.json"
+    manifest.write_text('{"format":"e1.state.v1"}', encoding="utf-8")
+    (root / "state").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(MemoryWriteRequestError, match="safely|symlink|changed"):
+        _read_regular_file(
+            root / "state" / "manifest.json",
+            root,
+            max_bytes=1024,
+        )
