@@ -2160,3 +2160,30 @@ def test_structured_filter_projection_accepts_exact_4096_path_limits(path: str) 
         [{"source_path": path, "raw_text": "- [ ] task"}],
         literal_line_markers=("- [ ] ",),
     ) == 1
+
+
+def test_markdown_heading_and_bullet_scanners_ignore_multiline_html_comments() -> None:
+    raw_text = (
+        "<!-- commented example\n"
+        "#### 7.1. Fake heading\n"
+        "- fake task bullet\n"
+        "-->\n"
+        "#### 7.1. Actual heading\n"
+        "- actual task bullet\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- actual task bullet",
+    )
+
+
+def test_markdown_scanners_preserve_visible_content_around_inline_html_comments() -> None:
+    raw_text = "#### Actual heading <!-- not a heading -->\n- actual task <!-- not another task -->\n"
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {"Actual heading"}
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- actual task ",
+    )
