@@ -2577,7 +2577,7 @@ def test_v3_store_routes_every_exact_path_read_through_one_shared_get_budget() -
     assert "memory/v1/catalogue/current.json" in budgeted_paths
     assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
     assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
-    assert any(path.startswith("memory/v1/payload-chunk-locations/") for path in budgeted_paths)
+    assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
     assert all(api is api_budget and tree is tree_budget for _sha, _path, tree, api in port.budgeted_reads)
 
 
