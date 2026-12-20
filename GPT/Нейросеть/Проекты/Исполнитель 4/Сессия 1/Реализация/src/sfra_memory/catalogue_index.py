@@ -486,12 +486,13 @@ class PersistentBPlusTree:
             if (
                 type(node_height) is not int
                 or not 0 <= node_height <= MAX_INDEX_TREE_HEIGHT
-                or (ref.height is not None and ref.height != node_height)
+                or ref.height != node_height
             ):
                 raise CatalogueIndexError("index node authenticated height is invalid")
-            ref = NodeRef(ref.sha256, ref.minimum, ref.maximum, ref.count, node_height)
-            if ref.sha256 == self.root.sha256 and self.root.height is None:
-                self.root = ref
+            # V3 root/child descriptors already carry the authenticated height.
+            # Keep the caller's NodeRef instead of allocating a duplicate for
+            # every loaded node; point lookups should allocate only the selected
+            # child reference at each level.
         elif ref.height is not None:
             raise CatalogueIndexError("index node is missing its parent-authenticated height")
 
