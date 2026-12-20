@@ -329,3 +329,7 @@ synthetic snapshot identities, and aggregate projection counts/bytes; it
 never contains source excerpts. It does not process the production Vault,
 activate the production worker, or establish final LLM natural-language
 answer quality. The probe does not itself run a real-source pilot or establish production readiness.
+
+## Current E2/W1 source-path boundary
+
+The E2 importer path validator is being aligned with the canonical relative POSIX path contract used by B1/W1. [PR #1641](https://github.com/yeatu/obsidianGP/pull/1641) adds absolute/traversal, drive-prefix, edge-whitespace and control-character rejection. Its stacked child [PR #1646](https://github.com/yeatu/obsidianGP/pull/1646) additionally snapshots `str` subclasses without invoking caller hooks, bounds both character count and UTF-8 bytes at 4096, and rejects C0/C1 controls and unpaired surrogates. Both remain candidate code until exact-head CI and independent review complete.
