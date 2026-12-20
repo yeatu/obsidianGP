@@ -1397,7 +1397,7 @@ def test_require_target_in_search_pack_rejects_stale_b1_or_w1_content_digest(
             target_content_hash=expected_hash,
         )
 
-    assert mismatch_layer + " has a mismatched content hash" in str(error.value)
+    assert "mismatched content hash in " + mismatch_layer in str(error.value)
 
 
 def test_require_expected_search_content_verifies_same_node_in_e2_b1_and_w1() -> None:
@@ -2133,9 +2133,9 @@ def test_selected_node_projection_rejects_mismatched_content_hash() -> None:
     selected = {
         "node_id": "selected-node",
         "source_path": "Хогвартс/Состояние учеников.md",
-        "content_hash": "sha256:expected",
+        "content_hash": "sha256:" + "a" * 64,
     }
-    stale = dict(selected, content_hash="sha256:stale")
+    stale = dict(selected, content_hash="sha256:" + "b" * 64)
 
     with pytest.raises(PilotFailure, match="mismatched content hash"):
         require(
