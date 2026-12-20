@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -566,3 +567,52 @@ def test_bundle_loader_rejects_mismatched_payload_path_before_opening_payload(
 
     assert request["payload_ref"]["path"] != wrong_payload_path
     assert payload_reads == []
+
+
+
+def test_submit_bundle_rejects_symlink_inserted_during_pinned_root_creation(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "capture-pinned-root-mkdir-race",
+        "E2",
+        "retrieval_result",
+        b'{"fixture":"root-create-race"}',
+    )
+    stage_capture_bundle(bundle, [artifact])
+
+    inbox_root = tmp_path / "inbox" / "new"
+    inbox_link = tmp_path / "inbox"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    original_mkdir = os.mkdir
+    swapped = False
+
+    def insert_symlink_before_root_mkdir(name, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if name == "inbox" and dir_fd is not None and not swapped:
+            opened_parent = os.fstat(dir_fd)
+            named_parent = os.stat(tmp_path, follow_symlinks=False)
+            if (opened_parent.st_dev, opened_parent.st_ino) == (
+                named_parent.st_dev,
+                named_parent.st_ino,
+            ):
+                os.symlink(outside, inbox_link, target_is_directory=True)
+                swapped = True
+        return original_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(capture_module.os, "mkdir", insert_symlink_before_root_mkdir)
+
+    with pytest.raises(CaptureError, match="could not be created or opened safely"):
+        submit_capture_bundle(bundle, inbox_root)
+
+    assert swapped is True
+    assert inbox_link.is_symlink()
+    assert not (outside / "new").exists()
+    assert not (outside / "requests").exists()
+    assert not (outside / "payloads").exists()
