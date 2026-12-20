@@ -30,6 +30,7 @@ from sfra_memory.event_ledger import (
     EVENT_RECORD_PATH_PREFIX,
     EventLedgerIndexPair,
     audit_event_ledger_stream,
+    build_event_ledger_indexes,
     event_ledger_node_path,
     event_payload_object_path,
     event_record_path,
@@ -1270,6 +1271,34 @@ def make_v2_fake_port(
         "event_head": None,
         "updated_at": None,
     })
+    if height_metadata_enabled:
+        event_pair, event_root_bytes = build_event_ledger_indexes(
+            [],
+            leaf_capacity=2,
+            fanout=3,
+        )
+        for tree in (
+            event_pair.ordered,
+            event_pair.event_ids,
+            event_pair.event_digests,
+            event_pair.payload_chunks,
+        ):
+            for node_digest, node_bytes in tree.nodes.items():
+                snapshot[event_ledger_node_path(node_digest)] = node_bytes
+        event_root_sha = content_digest(event_root_bytes)
+        event_root_path = event_ledger_root_path(event_root_sha)
+        snapshot[event_root_path] = event_root_bytes
+        snapshot[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+            "event_count": 0,
+            "event_id_key": None,
+            "event_sha256": None,
+            "format": "sfra.memory.event-ledger-head.v2",
+            "previous_event_sha256": None,
+            "root_path": event_root_path,
+            "root_sha256": event_root_sha,
+            "schema_version": 2,
+            "sequence": 0,
+        })
     return port
 
 
