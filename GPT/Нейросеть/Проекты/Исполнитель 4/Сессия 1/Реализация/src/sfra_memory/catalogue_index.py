@@ -1531,10 +1531,21 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
         return result
 
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=reject_duplicate_keys,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        raise CatalogueIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON"
+        ) from None
+    if not isinstance(value, dict):
+        raise CatalogueIndexError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise CatalogueIndexError(f"{label} is not canonical JSON") from None
+    if canonical != raw:
         raise CatalogueIndexError(f"{label} is not a canonical JSON object")
     return value
 
