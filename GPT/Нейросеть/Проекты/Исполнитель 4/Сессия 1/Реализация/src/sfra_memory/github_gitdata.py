@@ -27,10 +27,7 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # GitHub signs Git Data API commits and exposes the resolved author identity.
 GITHUB_ACTIONS_BOT_LOGIN = "github-actions[bot]"
 GITHUB_ACTIONS_BOT_ID = 41898282
-GITHUB_WEB_FLOW_LOGIN = "web-flow"
-GITHUB_WEB_FLOW_ID = 19864447
 GITHUB_ACTIONS_BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
-GITHUB_WEB_FLOW_EMAIL = "noreply@github.com"
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
 # Keep each API tree response and the traversal frontier bounded. The iterator has no
@@ -404,13 +401,13 @@ class GitHubGitDataPort:
             and author.get("login") == GITHUB_ACTIONS_BOT_LOGIN
             and type(author.get("id")) is int
             and author.get("id") == GITHUB_ACTIONS_BOT_ID
-            and committer.get("login") == GITHUB_WEB_FLOW_LOGIN
+            and committer.get("login") == GITHUB_ACTIONS_BOT_LOGIN
             and type(committer.get("id")) is int
-            and committer.get("id") == GITHUB_WEB_FLOW_ID
+            and committer.get("id") == GITHUB_ACTIONS_BOT_ID
             and git_author.get("name") == GITHUB_ACTIONS_BOT_LOGIN
             and git_author.get("email") == GITHUB_ACTIONS_BOT_EMAIL
-            and git_committer.get("name") == "GitHub"
-            and git_committer.get("email") == GITHUB_WEB_FLOW_EMAIL
+            and git_committer.get("name") == GITHUB_ACTIONS_BOT_LOGIN
+            and git_committer.get("email") == GITHUB_ACTIONS_BOT_EMAIL
             and verification.get("verified") is True
             and verification.get("reason") == "valid"
         )
