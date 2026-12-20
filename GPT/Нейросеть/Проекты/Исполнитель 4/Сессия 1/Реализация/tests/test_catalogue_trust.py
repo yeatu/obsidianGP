@@ -45,6 +45,61 @@ from sfra_memory.catalogue_trust import (
 )
 
 
+
+class _TrackedVerifierStream:
+    def __init__(self, value: bytes) -> None:
+        self.value = value
+        self.offset = 0
+        self.requested_sizes: list[int] = []
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self.requested_sizes.append(size)
+        if size < 0:
+            size = len(self.value) - self.offset
+        result = self.value[self.offset:self.offset + size]
+        self.offset += len(result)
+        return result
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeVerifierProcess:
+    def __init__(
+        self,
+        stdout: bytes,
+        *,
+        returncode: int = 0,
+        timeout_once: bool = False,
+    ) -> None:
+        self.stdout = _TrackedVerifierStream(stdout)
+        self.returncode = returncode
+        self.timeout_once = timeout_once
+        self.wait_timeouts: list[int | None] = []
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        self.wait_timeouts.append(timeout)
+        if timeout is not None and self.timeout_once:
+            self.timeout_once = False
+            raise subprocess.TimeoutExpired("gh attestation verify", timeout)
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _fake_verifier_factory(process, calls: list[tuple[list[str], dict[str, object]]] | None = None):
+    def factory(command, **kwargs):
+        if calls is not None:
+            calls.append((command, kwargs))
+        assert kwargs.get("stdout") is subprocess.PIPE
+        assert kwargs.get("stderr") is subprocess.DEVNULL
+        assert kwargs.get("bufsize") == 0
+        return process
+    return factory
+
 def digest_number(value: int) -> str:
     return "sha256:" + f"{value:064x}"
 
