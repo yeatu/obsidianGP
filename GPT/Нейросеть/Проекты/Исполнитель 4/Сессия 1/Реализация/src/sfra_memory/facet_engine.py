@@ -2122,15 +2122,10 @@ def _snapshot_facet_query_taxonomy_identity(
                 or current_key_set != set(observed_keys)
             ):
                 raise ValueError("taxonomy Mapping changed during identity snapshot")
-            current_taxonomy_id = taxonomy["taxonomy_id"]
-            current_version = taxonomy["version"]
-            if (
-                not isinstance(current_taxonomy_id, str)
-                or str.__str__(current_taxonomy_id) != taxonomy_id
-                or type(current_version) is not int
-                or current_version != version
-            ):
-                raise ValueError("taxonomy Mapping changed during identity snapshot")
+            # Keep the values captured by the first lookup authoritative.
+            # A second __getitem__ call is another user callback and may itself
+            # produce different values or side effects, violating the
+            # single-read Mapping contract.
         except ValueError:
             raise
         except Exception:
@@ -2146,7 +2141,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
     active: set[int] = set()
     mapping_guards: list[tuple[dict[Any, Any], tuple[tuple[Any, Any], ...]]] = []
     custom_mapping_guards: list[
-        tuple[Mapping[str, Any], tuple[str, ...], tuple[tuple[str, Any], ...]]
+        tuple[Mapping[str, Any], tuple[str, ...]]
     ] = []
     list_guards: list[tuple[list[Any], tuple[Any, ...]]] = []
 
@@ -2319,13 +2314,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                         raise ValueError(f"{label} mapping lookup failed safely") from None
                     guard_builtin_graph(item_value, f"{label}.{key}")
                     result[key] = item_value
-                custom_mapping_guards.append(
-                    (
-                        value,
-                        tuple(observed_keys),
-                        tuple((key, result[key]) for key in keys),
-                    )
-                )
+                custom_mapping_guards.append((value, tuple(observed_keys)))
             return result
         finally:
             active.remove(identity)
@@ -2508,7 +2497,7 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
 
     # Caller-controlled Mapping lookups can mutate any previously visited
     # builtin object, including a sibling facet or an earlier value list.
-    for original, expected_keys, expected_entries in custom_mapping_guards:
+    for original, expected_keys in custom_mapping_guards:
         try:
             iterator = iter(original)
             current_keys: list[str] = []
@@ -2532,9 +2521,6 @@ def _snapshot_facet_query_taxonomy(taxonomy: Any) -> dict[str, Any]:
                 or current_key_set != set(expected_keys)
             ):
                 raise ValueError("taxonomy Mapping changed during query snapshot")
-            for key, expected_value in expected_entries:
-                if original[key] is not expected_value:
-                    raise ValueError("taxonomy Mapping changed during query snapshot")
         except ValueError:
             raise
         except Exception:
