@@ -2072,6 +2072,21 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
             )
     assert count_node_blob_reads() == before_budget_exhaustion
 
+    # The local Tree ceiling is independent of the aggregate API ceiling.
+    # Clearing only the small exact-tree-entry cache forces a real path walk.
+    before_tree_budget_exhaustion = count_node_blob_reads()
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+    with monkeypatch.context() as tree_patch:
+        tree_patch.setattr(reader_module, "MAX_CATALOGUE_PAGE_TREE_GETS", 1)
+        with pytest.raises(MemoryReadError, match="bounded GET budget checks"):
+            MemoryReader(port).read_catalogue_page(
+                "knowledge_records",
+                limit=7,
+                commit_sha=commit_sha,
+            )
+    assert count_node_blob_reads() == before_tree_budget_exhaustion
+
     # The exact same root at a different commit is still a different snapshot.
     # A cursor issued for the first commit must be rejected before any B+ node
     # blob is fetched from the second commit.
