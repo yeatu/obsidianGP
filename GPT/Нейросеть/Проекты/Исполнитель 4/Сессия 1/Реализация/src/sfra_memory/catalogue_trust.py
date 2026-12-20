@@ -1,22 +1,23 @@
-"""Exact-root attestation and bounded Catalogue V3 path-copy proof prototype.
+"""Exact-root attestation verification and bounded Catalogue V3 path-copy proof.
 
-This module deliberately does not enable a production workflow or grant
-OIDC/attestation permissions. The production signer adapter must run the
-GitHub attestation verifier with an exact repository, reusable signer
-workflow, signer digest and custom predicate type. A caller-supplied JSON
-predicate is never accepted as proof by itself.
+The GitData adapter and CLI can perform online verification when a complete,
+repository-specific signer policy is explicitly supplied. With no policy, the
+adapter returns no attestation and Store remains fail-closed. The current
+writer workflow deliberately supplies no policy and has no OIDC or attestation
+write permission; this module does not enable signing or production trust by
+itself. A caller-supplied JSON predicate is never accepted as proof.
 
 The trust model is:
-1. A bootstrap Auditor attestation binds a full, complete exact-commit audit
-   to catalogue/current.json and all four immutable family roots.
+1. A bootstrap Auditor attestation binds a complete exact-commit audit to
+   catalogue/current.json and all four immutable family roots.
 2. A successor attestation links to the verified parent bundle and a bounded
-   path-copy proof. The proof reads only nodes on the changed paths and confirms
-   that every untouched sibling reference is byte-for-byte identical.
-3. The next Store admission must verify the exact current root's attestation.
+   path-copy proof. The proof reads only changed paths and confirms every
+   untouched sibling reference is byte-for-byte identical.
+3. Store admission verifies the attestation for the exact current root.
    Missing, stale, wrong-root or unverifiable attestations fail closed.
 
-The module is a synthetic-only protocol prototype. Store admission and GitHub
-workflow/permission integration remain deliberately separate follow-up work.
+A dedicated trusted signer workflow and orchestration of the complete
+exact-child audit remain separate, not-yet-enabled integration work.
 """
 
 from __future__ import annotations
