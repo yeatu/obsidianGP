@@ -502,11 +502,13 @@ def test_builder_applies_task_markers_to_retrieval_but_keeps_required_context(bu
     assert set(included) == {"parent", "dependency"}
     assert included["parent"]["inclusion_reason"] == "retrieval_candidate"
     assert included["dependency"]["inclusion_reason"] == "required_dependency"
-    assert pack["status"] == "complete"
-    assert not any(
-        item["code"] == "dependency_candidate_filtered_by_request"
-        for item in pack["Diagnostics"]
-    )
+    # Literal marker filters do not prove an exhaustive source scan. The pack
+    # must stay partial even though the required dependency was preserved.
+    assert pack["search_complete"] is False
+    assert pack["status"] == "partial"
+    diagnostic_codes = {item["code"] for item in pack["Diagnostics"]}
+    assert "strict_source_filters_require_exhaustive_scan" in diagnostic_codes
+    assert "dependency_candidate_filtered_by_request" not in diagnostic_codes
 
 
 def test_builder_still_excludes_required_context_outside_allowlisted_paths(builder):
