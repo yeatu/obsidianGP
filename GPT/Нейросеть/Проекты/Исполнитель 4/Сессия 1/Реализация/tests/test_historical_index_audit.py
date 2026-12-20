@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import Iterator
 
@@ -35,7 +36,12 @@ from sfra_memory.facet_assignment_lineage import (
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
-from sfra_memory.github_gitdata import MEMORY_BRANCH, MEMORY_ROOT
+from sfra_memory.github_gitdata import (
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
 import sfra_memory.historical_index_audit as historical_index_audit
 from sfra_memory.historical_index_audit import (
     HistoricalIndexAuditError,
@@ -240,6 +246,7 @@ def add_event_ledger_v3_root(files: dict[str, bytes]) -> tuple[str, dict[str, ob
     add_lineage_root(files, root_sha, event_count=1)
     catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
     catalogue = json.loads(files[catalogue_path])
+    catalogue["generation"] = 1
     catalogue["event_head"] = {
         "sequence": 1,
         "event_id": event_id,
@@ -295,7 +302,7 @@ def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePor
     files[f"{MEMORY_ROOT}catalogue/current.json"] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v2",
         "schema_version": 2,
-        "generation": 0,
+        "generation": len(events),
         "branch": MEMORY_BRANCH,
         "root": "memory/v1",
         "taxonomy": {
@@ -307,7 +314,14 @@ def populated_fixture(events: list[tuple[str, str]] | None = None) -> FixturePor
         },
         "source_snapshots": [],
         "catalogue_indexes": indexes,
-        "event_head": None,
+        "event_head": (
+            {
+                "sequence": len(events),
+                "event_id": events[-1][0],
+                "event_sha256": events[-1][1],
+            }
+            if events else None
+        ),
         "updated_at": None,
     })
     return FixturePort(files)
@@ -481,10 +495,24 @@ def test_historical_audit_reconciles_current_catalogue_pointer_count():
 
 def test_historical_audit_reconciles_event_ledger_head_count_with_immutable_root():
     port = populated_fixture()
+    event_id = "event-a"
+    event_sha = "sha256:" + "a" * 64
     head = __import__("json").loads(port.files[EVENT_LEDGER_HEAD_PATH])
     head["event_count"] = 1
     head["sequence"] = 1
+    head["event_id_key"] = event_id_key(event_id)
+    head["event_sha256"] = event_sha
     port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = __import__("json").loads(port.files[catalogue_path])
+    catalogue["generation"] = 1
+    catalogue["event_head"] = {
+        "sequence": 1,
+        "event_id": event_id,
+        "event_sha256": event_sha,
+    }
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
 
     with pytest.raises(HistoricalIndexAuditError, match="EventLedger event_count disagrees"):
         audit_historical_index_nodes(port, PINNED_COMMIT)
@@ -676,6 +704,54 @@ def test_historical_audit_enforces_one_shared_tree_get_cap(monkeypatch) -> None:
     assert len(tree_calls) == 1
 
 
+def test_historical_audit_reuses_invocation_budgets_and_reports_only_its_delta(monkeypatch) -> None:
+    from test_github_gitdata_integration import FakeGitHubApi, make_port
+
+    fixture = populated_fixture()
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    exact_commit = port.commit_files(
+        fixture.files,
+        expected_head=port.branch_head(),
+        message="Synthetic historical audit shared invocation budgets",
+    )
+    port._tree_cache.clear()
+    port._tree_entry_cache.clear()
+    port._tree_entry_cache_bytes = 0
+
+    api_budget = GitHubGetRequestBudget(
+        limit=800,
+        purpose="synthetic outer append invocation",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=4096,
+        purpose="synthetic outer append Tree GETs",
+        parent=api_budget,
+    )
+    # Model requests already consumed by Store before the Auditor is invoked.
+    api_budget.consume()
+    tree_budget.consume()
+    initial_api_used = api_budget.used
+    initial_tree_used = tree_budget.used
+
+    result = audit_historical_index_nodes(
+        port,
+        exact_commit,
+        max_api_gets=api_budget.limit - initial_api_used,
+        max_tree_gets=tree_budget.limit - initial_tree_used,
+        shared_api_get_budget=api_budget,
+        shared_tree_get_budget=tree_budget,
+    )
+
+    assert result.api_get_attempts == api_budget.used - initial_api_used
+    assert result.tree_get_attempts == tree_budget.used - initial_tree_used
+    assert result.api_get_attempts > 0
+    assert result.tree_get_attempts > 0
+    # The report deliberately excludes the two earlier invocation requests.
+    assert result.api_get_attempts < api_budget.used
+    assert result.tree_get_attempts < tree_budget.used
+
+
 def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_reads() -> None:
     port = populated_fixture()
     port.network_backed = True
@@ -862,3 +938,577 @@ def test_historical_audit_detects_concrete_github_adapter_before_any_request(mon
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert requests == []
+
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("format", "sfra.memory.catalogue.v1"),
+        ("schema_version", 3),
+        ("schema_version", True),
+        ("generation", -1),
+        ("generation", 1.5),
+        ("generation", True),
+        ("branch", "other-branch"),
+        ("root", "memory/other"),
+    ],
+)
+def test_historical_audit_rejects_malformed_current_catalogue_identity(
+    field: str,
+    value: object,
+) -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue[field] = value
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current candidate catalogue format, version or identity",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_rejects_current_catalogue_pointer_extensions() -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["catalogue_indexes"]["knowledge_records"]["unreviewed"] = True
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current catalogue pointer for knowledge_records is malformed",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+
+@pytest.mark.parametrize(
+    ("events", "previous_event_sha256", "message"),
+    [
+        (
+            [("event-a", "sha256:" + "a" * 64)],
+            "sha256:" + "f" * 64,
+            "first current EventLedger event must have a null previous-event digest",
+        ),
+        (
+            [
+                ("event-a", "sha256:" + "a" * 64),
+                ("event-b", "sha256:" + "b" * 64),
+            ],
+            None,
+            "non-first current EventLedger event must have a previous-event digest",
+        ),
+        (
+            [
+                ("event-a", "sha256:" + "a" * 64),
+                ("event-b", "sha256:" + "b" * 64),
+            ],
+            "sha256:" + "b" * 64,
+            "non-empty current EventLedger HEAD has invalid tail metadata",
+        ),
+    ],
+)
+def test_historical_audit_enforces_event_head_predecessor_nullability_by_sequence(
+    events,
+    previous_event_sha256,
+    message: str,
+) -> None:
+    port = populated_fixture(events)
+    head = json.loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    head["previous_event_sha256"] = previous_event_sha256
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(HistoricalIndexAuditError, match=message):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("sequence", 2),
+        ("event_id", "different-event"),
+        ("event_sha256", "sha256:" + "f" * 64),
+        ("unreviewed", True),
+    ],
+)
+def test_historical_audit_reconciles_current_catalogue_event_head_with_ledger_head(
+    field: str,
+    value: object,
+) -> None:
+    event = ("event-a", "sha256:" + "a" * 64)
+    port = populated_fixture([event])
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["event_head"][field] = value
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current catalogue event_head",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+@pytest.mark.parametrize("forged_field", ["event_id", "event_sha256"])
+def test_historical_audit_requires_current_event_head_tail_to_match_immutable_indexes(
+    forged_field: str,
+) -> None:
+    event_sha = "sha256:" + "a" * 64
+    port = populated_fixture([("event-a", event_sha)])
+    head = json.loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    if forged_field == "event_id":
+        head["event_id_key"] = event_id_key("event-forged")
+        catalogue["event_head"]["event_id"] = "event-forged"
+    else:
+        forged_sha = "sha256:" + "f" * 64
+        head["event_sha256"] = forged_sha
+        catalogue["event_head"]["event_sha256"] = forged_sha
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    # The Catalogue and HEAD agree with each other, and the root descriptor
+    # still has the expected event count. Only the immutable B+ tail indexes
+    # reveal that this is not the event at the pinned final sequence.
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current EventLedger HEAD tail does not match its immutable index roots",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_requires_event_head_predecessor_to_match_ordered_index() -> None:
+    events = [
+        ("event-a", "sha256:" + "a" * 64),
+        ("event-b", "sha256:" + "b" * 64),
+    ]
+    port = populated_fixture(events)
+    head = json.loads(port.files[EVENT_LEDGER_HEAD_PATH])
+    head["previous_event_sha256"] = "sha256:" + "f" * 64
+    port.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(head)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current EventLedger HEAD tail does not match its immutable index roots",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_requires_null_catalogue_event_head_for_empty_ledger() -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["event_head"] = {
+        "sequence": 1,
+        "event_id": "unexpected",
+        "event_sha256": "sha256:" + "f" * 64,
+    }
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="must be null for an empty EventLedger",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+def test_historical_audit_requires_catalogue_event_head_for_nonempty_ledger() -> None:
+    event = ("event-a", "sha256:" + "a" * 64)
+    port = populated_fixture([event])
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["event_head"] = None
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current catalogue event_head",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+
+def test_historical_audit_requires_catalogue_generation_to_match_event_count() -> None:
+    event = ("event-a", "sha256:" + "a" * 64)
+    port = populated_fixture([event])
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    catalogue = json.loads(port.files[catalogue_path])
+    catalogue["generation"] = 0
+    port.files[catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="current catalogue generation disagrees with the current EventLedger event_count",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+
+
+def test_historical_audit_allows_legacy_snapshot_without_current_catalogue() -> None:
+    port = populated_fixture()
+    catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
+    del port.files[catalogue_path]
+
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.root_descriptor_count > 0
+    assert report.orphan_node_count == 0
+
+
+def _new_historical_walk_connection() -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        """
+        CREATE TABLE reachable_nodes (
+            namespace TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            descriptor BLOB NOT NULL,
+            state INTEGER NOT NULL,
+            subtree_height INTEGER,
+            node_is_leaf INTEGER NOT NULL,
+            node_arity INTEGER NOT NULL,
+            PRIMARY KEY(namespace, kind, digest)
+        ) WITHOUT ROWID
+        """
+    )
+    return connection
+
+
+def _run_historical_tree_walk(
+    tree: PersistentBPlusTree,
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    connection: sqlite3.Connection | None = None,
+) -> None:
+    saved_nodes = dict(tree.nodes)
+    original_load = tree._load
+
+    def load_saved_node(ref, *, is_root: bool | None = None):
+        raw = saved_nodes.get(ref.sha256)
+        if raw is not None:
+            tree.nodes[ref.sha256] = raw
+        return original_load(ref, is_root=is_root)
+
+    monkeypatch.setattr(tree, "_load", load_saved_node)
+    owns_connection = connection is None
+    if connection is None:
+        connection = _new_historical_walk_connection()
+    try:
+        historical_index_audit._walk_tree(
+            connection,
+            "catalogue",
+            tree,
+            max_pending_nodes=64,
+            max_reachable_nodes=128,
+        )
+    finally:
+        if owns_connection:
+            connection.close()
+
+
+def test_historical_tree_walk_rejects_excessive_depth_before_loading_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    left = tree._store_internal([
+        tree._store_leaf([(0, "sha256:" + "0" * 64)]),
+        tree._store_leaf([(1, "sha256:" + "1" * 64)]),
+    ])
+    right = tree._store_internal([
+        tree._store_leaf([(2, "sha256:" + "2" * 64)]),
+        tree._store_leaf([(3, "sha256:" + "3" * 64)]),
+    ])
+    tree.root = tree._store_internal([left, right])
+    monkeypatch.setattr(
+        historical_index_audit,
+        "MAX_HISTORICAL_INDEX_TREE_HEIGHT",
+        1,
+    )
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match=r"historical B\+ traversal exceeded its configured tree-height limit",
+    ):
+        _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+def test_historical_tree_walk_rejects_nonuniform_leaf_depth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    shallow = tree._store_leaf([(0, "sha256:" + "0" * 64)])
+    deep = tree._store_internal([
+        tree._store_leaf([(1, "sha256:" + "1" * 64)]),
+        tree._store_leaf([(2, "sha256:" + "2" * 64)]),
+    ])
+    tree.root = tree._store_internal([shallow, deep])
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match=r"historical B\+ tree leaves are not at a uniform depth",
+    ):
+        _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+
+def test_historical_tree_walk_checks_cached_subtree_height_in_each_retained_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    shared_leaf = first._store_leaf([(0, "sha256:" + "0" * 64)])
+    shared_leaf_raw = first.nodes[shared_leaf.sha256]
+    first_other_leaf = first._store_leaf([(1, "sha256:" + "1" * 64)])
+    first.root = first._store_internal([shared_leaf, first_other_leaf])
+
+    connection = _new_historical_walk_connection()
+    try:
+        _run_historical_tree_walk(
+            first,
+            monkeypatch=monkeypatch,
+            connection=connection,
+        )
+
+        second = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+        second.nodes[shared_leaf.sha256] = shared_leaf_raw
+        second.refs[shared_leaf.sha256] = shared_leaf
+        deeper_branch = second._store_internal([
+            second._store_leaf([(1, "sha256:" + "1" * 64)]),
+            second._store_leaf([(2, "sha256:" + "2" * 64)]),
+        ])
+        second.root = second._store_internal([shared_leaf, deeper_branch])
+
+        # The shared leaf was already inventoried as a completed node at
+        # relative height zero. Its absolute depth in this second root must
+        # still be compared with the leaves below the newly visited branch.
+        with pytest.raises(
+            HistoricalIndexAuditError,
+            match=r"historical B\+ tree leaves are not at a uniform depth",
+        ):
+            _run_historical_tree_walk(
+                second,
+                monkeypatch=monkeypatch,
+                connection=connection,
+            )
+    finally:
+        connection.close()
+
+
+
+
+
+def test_historical_tree_walk_accepts_two_child_root_at_larger_fanout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [
+            (0, "sha256:" + "0" * 64),
+            (1, "sha256:" + "1" * 64),
+            (2, "sha256:" + "2" * 64),
+        ],
+        leaf_capacity=2,
+        fanout=5,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert len(root_node["children"]) == 2
+
+    # A two-child root is legal at fanout 5 even though non-root internal
+    # nodes require at least three children. The audit must preserve root
+    # context when it reloads the root from the retained-root frontier.
+    _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+def test_historical_walk_rejects_child_blob_with_forged_height() -> None:
+    from sfra_memory.catalogue_index import NodeRef
+
+    values = [
+        f"sha256:{number:064x}"
+        for number in range(1, 4)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=5,
+        height_metadata_enabled=True,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert root_node["height"] == 1
+    assert len(root_node["children"]) == 2
+
+    # The forged parent and its external root reference agree that its
+    # children have height 1. The immutable child leaf blobs still declare
+    # height 0, so retained-root traversal must preserve the parent claim when
+    # it loads each child rather than silently dropping it.
+    root_node["height"] = 2
+    for child in root_node["children"]:
+        child["height"] = 1
+    forged_root_raw = canonical_json_bytes(root_node)
+    forged_root_sha = content_digest(forged_root_raw)
+    forged_root = NodeRef(
+        forged_root_sha,
+        tree.root.minimum,
+        tree.root.maximum,
+        tree.root.count,
+        2,
+    )
+
+    files = {
+        catalogue_index_node_path(digest, sharded=True): raw
+        for digest, raw in tree.nodes.items()
+    }
+    files[catalogue_index_node_path(forged_root_sha, sharded=True)] = forged_root_raw
+    tree.root = forged_root
+    tree.nodes.clear()
+    tree.refs.clear()
+    tree._read_port = FixturePort(files)
+    tree._read_commit_sha = PINNED_COMMIT
+    tree._read_node_path_sharded = True
+
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        """
+        CREATE TABLE reachable_nodes (
+            namespace TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            descriptor BLOB NOT NULL,
+            state INTEGER NOT NULL,
+            subtree_height INTEGER,
+            node_is_leaf INTEGER NOT NULL,
+            node_arity INTEGER NOT NULL,
+            PRIMARY KEY(namespace, kind, digest)
+        ) WITHOUT ROWID
+        """
+    )
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="node failed structural or digest validation",
+    ):
+        historical_index_audit._walk_tree(
+            connection,
+            "catalogue:knowledge_records",
+            tree,
+            max_pending_nodes=100,
+            max_reachable_nodes=100,
+        )
+    connection.close()
+
+
+
+def test_historical_tree_walk_rejects_root_only_node_reused_as_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = PersistentBPlusTree(
+        "ordered",
+        leaf_capacity=2,
+        fanout=5,
+        height_metadata_enabled=True,
+    )
+    first_left = first._store_leaf([(0, "sha256:" + "0" * 64)])
+    first_right = first._store_leaf([(1, "sha256:" + "1" * 64)])
+    # Two children are valid for a retained root at fanout 5, but not for a
+    # non-root internal node (which requires at least three).
+    first.root = first._store_internal(
+        [first_left, first_right],
+        is_root=True,
+    )
+    shared_root = first.root
+    shared_root_raw = first.nodes[shared_root.sha256]
+
+    connection = _new_historical_walk_connection()
+    try:
+        _run_historical_tree_walk(
+            first,
+            monkeypatch=monkeypatch,
+            connection=connection,
+        )
+
+        second = PersistentBPlusTree(
+            "ordered",
+            leaf_capacity=2,
+            fanout=5,
+            height_metadata_enabled=True,
+        )
+        # Reuse the already audited two-child root below a new retained root.
+        # The shared-node SQLite dedup path must re-check its non-root
+        # occupancy context rather than treating root validity as universal.
+        second.nodes[shared_root.sha256] = shared_root_raw
+        second.refs[shared_root.sha256] = shared_root
+        sibling = second._store_internal([
+            second._store_leaf([(2, "sha256:" + "2" * 64)]),
+            second._store_leaf([(3, "sha256:" + "3" * 64)]),
+            second._store_leaf([(4, "sha256:" + "4" * 64)]),
+        ])
+        second.root = second._store_internal(
+            [shared_root, sibling],
+            is_root=True,
+        )
+
+        with pytest.raises(
+            HistoricalIndexAuditError,
+            match="occupancy is invalid in retained-root context",
+        ):
+            _run_historical_tree_walk(
+                second,
+                monkeypatch=monkeypatch,
+                connection=connection,
+            )
+    finally:
+        connection.close()
+
+def test_historical_tree_walk_accepts_legacy_v2_fanout_two_unary_internal_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = [
+        f"sha256:{number:064x}"
+        for number in range(5)
+    ]
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(sequence, digest) for sequence, digest in enumerate(values)],
+        leaf_capacity=2,
+        fanout=2,
+        height_metadata_enabled=False,
+    )
+    root_node = json.loads(tree.nodes[tree.root.sha256])
+    assert root_node["format"] == "sfra.memory.catalogue-index-node.v2"
+    assert root_node["schema_version"] == 2
+    assert "height" not in root_node
+    assert len(root_node["children"]) == 2
+
+    internal_nodes = [
+        json.loads(raw)
+        for raw in tree.nodes.values()
+        if json.loads(raw).get("leaf") is False
+    ]
+    assert any(len(node["children"]) == 1 for node in internal_nodes)
+    assert all(
+        node["format"] == "sfra.memory.catalogue-index-node.v2"
+        and node["schema_version"] == 2
+        and "height" not in node
+        for node in internal_nodes
+    )
+
+    # Legacy v2's fanout-two writer could produce a one-child non-root internal
+    # node. The exact-commit Historical Index Auditor must continue to accept
+    # that valid shape while recomputing actual depth without height claims.
+    _run_historical_tree_walk(tree, monkeypatch=monkeypatch)
+
+
+def test_strict_json_object_normalizes_excessive_json_nesting() -> None:
+    raw = b'{"nested":' + b"[" * 20_000 + b"0" + b"]" * 20_000 + b"}"
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="strict JSON is not a canonical UTF-8 JSON object",
+    ):
+        historical_index_audit._strict_json_object(raw, "strict JSON")
