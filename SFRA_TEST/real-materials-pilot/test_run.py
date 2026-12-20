@@ -1276,6 +1276,39 @@ def test_scan_node_id_collisions_rejects_noncanonical_paths_before_source_read(
 
 
 
+def test_scan_node_id_collisions_rejects_utf8_byte_overflow_before_source_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    # Six Unicode characters encode to nine UTF-8 bytes, isolating the byte
+    # ceiling from the independent character-count ceiling.
+    source_file = source_root / "ééé.md"
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("over-budget UTF-8 path must be rejected before source read")
+
+    indexer.read_vault_markdown_file = unexpected_read
+    indexer.parse_markdown = unexpected_read
+    indexer.source_address_node_ids = unexpected_read
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_read
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+    scan_function = _RUNNER_NAMESPACE["scan_node_id_collisions"]
+    monkeypatch.setitem(scan_function.__globals__, "_MAX_SOURCE_PATH_BYTES", 8)
+
+    with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
+        scan_function(source_root, [source_file])
+
+
 def test_find_candidate_selects_expected_heading_and_content_within_expected_path() -> None:
     find = _RUNNER_NAMESPACE["find_candidate"]
     unrelated = SimpleNamespace(
