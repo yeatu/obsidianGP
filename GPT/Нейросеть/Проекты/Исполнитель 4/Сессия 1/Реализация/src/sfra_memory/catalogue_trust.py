@@ -3974,10 +3974,11 @@ def build_successor_predicate(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
-    audit_profile: Any,
-    audit_report: Mapping[str, Any],
-    historical_index_result: Any,
+    audit_profile: Any | None = None,
+    audit_report: Mapping[str, Any] | None = None,
+    historical_index_result: Any | None = None,
     policy: TrustedSignerPolicy,
+    audit_mode: str = "full_exact_commit",
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
@@ -3995,19 +3996,46 @@ def build_successor_predicate(
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
+    tree_get_attempts_start = (
+        getattr(tree_get_budget, "used", 0)
+        if tree_get_budget is not None
+        else 0
+    )
+    api_get_attempts_start = (
+        getattr(request_budget, "used", 0)
+        if request_budget is not None
+        else 0
+    )
+    if type(tree_get_attempts_start) is not int or type(api_get_attempts_start) is not int:
+        raise CatalogueTrustError("successor shared GET budget counters are invalid")
     if parent_bundle is None:
         _charge_online_attestation_lookup(request_budget)
     parent_subject = _validated_catalogue_subject(parent_subject)
     subject = _validated_catalogue_subject(subject)
-    # A parent audit is not evidence about the child commit. Require the complete
-    # exact-child Auditor result before constructing any successor predicate.
-    child_audit_predicate = build_bootstrap_predicate(
-        subject,
-        expected_repository=policy.repository,
-        audit_profile=audit_profile,
-        audit_report=audit_report,
-        historical_index_result=historical_index_result,
-    )
+    if audit_mode == "full_exact_commit":
+        if audit_profile is None or audit_report is None or historical_index_result is None:
+            raise CatalogueTrustError(
+                "full successor audit mode requires a complete exact-child Auditor result"
+            )
+        child_audit_predicate = build_bootstrap_predicate(
+            subject,
+            expected_repository=policy.repository,
+            audit_profile=audit_profile,
+            audit_report=audit_report,
+            historical_index_result=historical_index_result,
+        )
+    elif audit_mode == "parent_full_plus_child_delta":
+        if (
+            audit_profile is not None
+            or audit_report is not None
+            or historical_index_result is not None
+        ):
+            raise CatalogueTrustError(
+                "incremental successor audit mode does not accept a caller-constructed child audit"
+            )
+        child_audit_predicate = None
+    else:
+        raise CatalogueTrustError("successor audit mode is unsupported")
     parent_attestation = verify_catalogue_root_attestation(
         parent_bundle,
         parent_subject,
@@ -4222,11 +4250,14 @@ def build_successor_predicate(
             raise CatalogueTrustError(
                 "parent audit attestation EventLedger/Lineage snapshot is not bound to its exact commit roots"
             )
-    for field, expected_value in child_snapshot_binding.items():
-        if child_audit_predicate.get(field) != expected_value:
-            raise CatalogueTrustError(
-                "child audit report EventLedger/Lineage snapshot is not bound to its exact commit roots"
-            )
+    if audit_mode == "full_exact_commit":
+        if type(child_audit_predicate) is not dict:
+            raise CatalogueTrustError("full successor child audit predicate is missing")
+        for field, expected_value in child_snapshot_binding.items():
+            if child_audit_predicate.get(field) != expected_value:
+                raise CatalogueTrustError(
+                    "child audit report EventLedger/Lineage snapshot is not bound to its exact commit roots"
+                )
     parent_roots = dict(parent_attestation.subject.family_root_sha256)
     child_roots = dict(subject.family_root_sha256)
     if (
