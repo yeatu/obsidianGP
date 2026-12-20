@@ -655,11 +655,25 @@ class MemoryReader:
             "facet_assignments": _MAX_FACET_ASSIGNMENTS,
             "computation_artifacts": _MAX_COMPUTATION_ARTIFACTS,
         }
-        if not isinstance(family, str) or family not in families:
+        try:
+            family = _builtin_reader_text(
+                family,
+                "catalogue page family",
+                maximum_length=64,
+            )
+            cursor = _builtin_reader_text(
+                cursor,
+                "catalogue page cursor",
+                maximum_length=512,
+                optional=True,
+            )
+        except ValueError:
+            raise MemoryReadError("catalogue page family or cursor is invalid") from None
+        if family not in families:
             raise MemoryReadError("catalogue page family is unsupported")
         if type(limit) is not int or not 1 <= limit <= MAX_PAGE_ENTRIES:
             raise MemoryReadError(f"catalogue page limit must be between 1 and {MAX_PAGE_ENTRIES}")
-        if cursor is not None and (not isinstance(cursor, str) or not cursor):
+        if cursor == "":
             raise MemoryReadError("catalogue page cursor is invalid")
 
         head, catalogue = self._snapshot(commit_sha, allow_v2=True)
