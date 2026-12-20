@@ -2768,6 +2768,49 @@ def test_lineage_append_delta_rejects_unreferenced_added_node_blob():
         )
 
 
+
+def test_lineage_noop_delta_allows_only_head_reanchor_and_rejects_orphan_nodes():
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(port)
+    non_assignment_child_sha = "9" * 40
+    child_files = dict(port.snapshots[fixture["parent_sha"]])
+    child_lineage_head = build_facet_assignment_lineage_head(
+        event_count=3,
+        event_ledger_root_sha256=digest_number(99001),
+        lineage_root_bytes=fixture["parent_lineage_root_bytes"],
+    )
+    child_files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = child_lineage_head
+    port.snapshots[non_assignment_child_sha] = child_files
+    port.commit_parents[non_assignment_child_sha] = fixture["parent_sha"]
+
+    trust_module._verify_lineage_namespace_noop(
+        port,
+        fixture["parent_sha"],
+        non_assignment_child_sha,
+        parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+        child_lineage_head_raw=child_lineage_head,
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    orphan_raw = canonical_json_bytes({"format": "synthetic-unreferenced-lineage-node"})
+    orphan_path = facet_assignment_lineage_node_path(content_digest(orphan_raw))
+    child_files[orphan_path] = orphan_raw
+    with pytest.raises(
+        CatalogueTrustError,
+        match="non-assignment successor changed the exact Lineage node/root/reference namespace",
+    ):
+        trust_module._verify_lineage_namespace_noop(
+            port,
+            fixture["parent_sha"],
+            non_assignment_child_sha,
+            parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+            child_lineage_head_raw=child_lineage_head,
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
 def test_successor_rejects_an_event_ledger_head_that_breaks_parent_hash_chain():
     verifier = FakeAttestationVerifier()
     port = FakeGitDataPort()
