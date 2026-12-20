@@ -530,8 +530,8 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 verifier did not return a manifest mapping")
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise CaptureError("E1 manifest is not valid UTF-8 JSON") from None
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise CaptureError("E1 manifest is not valid bounded UTF-8 JSON") from None
     if not isinstance(manifest, dict) or dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
     database_digest = content_digest(database_bytes)
