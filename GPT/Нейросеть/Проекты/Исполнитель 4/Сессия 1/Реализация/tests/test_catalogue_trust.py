@@ -3432,7 +3432,10 @@ def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_physical_chunk(
             fixture["child_event_sha256"],
             tree_get_budget=None,
             request_budget=None,
-        )def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object() -> None:
+        )
+
+
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object() -> None:
     port = FakeGitDataPort()
     fixture = make_event_ledger_v3_chunked_append_fixture(port)
     orphan = build_payload_chunk_location_object(
