@@ -654,6 +654,55 @@ def _build_inbox_plan_from_root(
                 or current_signature != expected_signature
             ):
                 raise InboxPlanError("inbox file changed during plan construction")
+
+        # File validation itself may take time. Recheck every containing
+        # directory after the last file stat so an entry added while that
+        # validation loop was running cannot escape the inventory snapshot.
+        try:
+            final_opened_root = os.fstat(root_descriptor)
+            final_named_root = root.lstat()
+        except OSError:
+            raise InboxPlanError("inbox root changed during plan construction") from None
+        if (
+            not stat.S_ISDIR(final_opened_root.st_mode)
+            or (final_opened_root.st_dev, final_opened_root.st_ino)
+            != expected_root_identity
+            or _filesystem_signature(final_opened_root) != expected_root_signature
+            or stat.S_ISLNK(final_named_root.st_mode)
+            or not stat.S_ISDIR(final_named_root.st_mode)
+            or (final_named_root.st_dev, final_named_root.st_ino)
+            != expected_root_identity
+            or _filesystem_signature(final_named_root) != expected_root_signature
+        ):
+            raise InboxPlanError("inbox root changed during plan construction")
+
+        for directory_name, expected_identity in directory_identities.items():
+            directory_descriptor = directory_descriptors[directory_name]
+            try:
+                final_opened_directory = os.fstat(directory_descriptor)
+                final_named_directory = os.stat(
+                    directory_name,
+                    dir_fd=root_descriptor,
+                    follow_symlinks=False,
+                )
+            except OSError:
+                raise InboxPlanError(
+                    "inbox directory changed during plan construction"
+                ) from None
+            if (
+                not stat.S_ISDIR(final_opened_directory.st_mode)
+                or (final_opened_directory.st_dev, final_opened_directory.st_ino)
+                != expected_identity
+                or _filesystem_signature(final_opened_directory)
+                != directory_signatures[directory_name]
+                or stat.S_ISLNK(final_named_directory.st_mode)
+                or not stat.S_ISDIR(final_named_directory.st_mode)
+                or (final_named_directory.st_dev, final_named_directory.st_ino)
+                != expected_identity
+                or _filesystem_signature(final_named_directory)
+                != directory_signatures[directory_name]
+            ):
+                raise InboxPlanError("inbox directory changed during plan construction")
     finally:
         for directory_descriptor in directory_descriptors.values():
             os.close(directory_descriptor)
