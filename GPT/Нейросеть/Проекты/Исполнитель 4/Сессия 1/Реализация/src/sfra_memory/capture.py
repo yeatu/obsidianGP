@@ -1044,6 +1044,52 @@ def build_e1_index_snapshot_request(
             parent_descriptors=parent_descriptors,
             parent_signatures=parent_signatures,
         )
+        try:
+            manifest = _parse_json_object(manifest_bytes, "E1 manifest")
+        except MemoryWriteRequestError:
+            raise CaptureError(
+                "E1 manifest is not valid unique-key UTF-8 JSON"
+            ) from None
+
+        # Reject malformed manifest metadata before opening the database or
+        # invoking the trusted verifier. JSON parsing yields exact builtin
+        # scalars, and exact-type checks keep this contract explicit.
+        database_path_value = manifest.get("database")
+        declared_database_digest = manifest.get("database_sha256")
+        source_repository = manifest.get("source_repository")
+        vault_ref = manifest.get("vault_ref", manifest.get("source_branch"))
+        vault_commit = manifest.get("vault_commit_sha", manifest.get("source_commit"))
+        version = manifest.get("indexer_version")
+        schema_version = manifest.get("format_version")
+        if database_path_value != "state/structure.sqlite3":
+            raise CaptureError("E1 manifest database path is invalid")
+        if (
+            type(declared_database_digest) is not str
+            or not _SHA256_RE.fullmatch(declared_database_digest)
+        ):
+            raise CaptureError("E1 manifest database_sha256 is invalid")
+        if type(source_repository) is not str or not source_repository:
+            raise CaptureError("E1 manifest source_repository is invalid")
+        if type(vault_ref) is not str or not vault_ref:
+            raise CaptureError("E1 manifest has no vault_ref")
+        if (
+            type(vault_commit) is not str
+            or len(vault_commit) not in {40, 64}
+            or any(char not in "0123456789abcdef" for char in vault_commit.lower())
+        ):
+            raise CaptureError("E1 manifest has no valid vault_commit_sha")
+        if type(version) is not str or not version:
+            raise CaptureError("E1 manifest has no indexer_version")
+        if type(schema_version) is not int:
+            raise CaptureError("E1 manifest format_version is invalid")
+
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
         database_bytes = _read_regular_file(
             database_path,
             root,
@@ -1060,12 +1106,6 @@ def build_e1_index_snapshot_request(
             parent_descriptors,
             parent_signatures,
         )
-        try:
-            manifest = _parse_json_object(manifest_bytes, "E1 manifest")
-        except MemoryWriteRequestError:
-            raise CaptureError(
-                "E1 manifest is not valid unique-key UTF-8 JSON"
-            ) from None
     except MemoryWriteRequestError:
         raise CaptureError(
             "E1 state manifest or database is unreadable or oversized or changed"
@@ -1075,6 +1115,13 @@ def build_e1_index_snapshot_request(
             os.close(state_descriptor)
         if root_descriptor >= 0:
             os.close(root_descriptor)
+
+    binding = _source_binding(source_binding)
+    if source_repository != binding["repository"]:
+        raise CaptureError("E1 source repository differs from main source binding")
+    database_digest = content_digest(database_bytes)
+    if declared_database_digest != database_digest:
+        raise CaptureError("E1 database bytes do not match the verified manifest")
 
     # The verifier must inspect the exact pair already read above. Reopening the
     # original state_dir would reintroduce a directory replacement window after
@@ -1099,22 +1146,6 @@ def build_e1_index_snapshot_request(
 
     if type(verified_snapshot) is not dict or verified_snapshot != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
-    database_digest = content_digest(database_bytes)
-    if manifest.get("database_sha256") != database_digest:
-        raise CaptureError("E1 database bytes do not match the verified manifest")
-    binding = _source_binding(source_binding)
-    if manifest.get("source_repository") != binding["repository"]:
-        raise CaptureError("E1 source repository differs from main source binding")
-    vault_ref = manifest.get("vault_ref", manifest.get("source_branch"))
-    vault_commit = manifest.get("vault_commit_sha", manifest.get("source_commit"))
-    if not isinstance(vault_ref, str) or not vault_ref:
-        raise CaptureError("E1 manifest has no vault_ref")
-    if (
-        not isinstance(vault_commit, str)
-        or len(vault_commit) not in {40, 64}
-        or any(char not in "0123456789abcdef" for char in vault_commit.lower())
-    ):
-        raise CaptureError("E1 manifest has no valid vault_commit_sha")
     snapshot_id = binding.get("snapshot_id")
     if snapshot_id not in (None, database_digest):
         raise CaptureError("source_binding.snapshot_id differs from E1 database digest")
