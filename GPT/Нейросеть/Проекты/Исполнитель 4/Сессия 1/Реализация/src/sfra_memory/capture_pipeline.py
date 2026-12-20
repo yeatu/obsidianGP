@@ -35,6 +35,10 @@ from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
+    _open_pinned_directory,
+    _open_pinned_child_directory,
+    _stat_signature,
+    _verify_pinned_read_directories,
     _parse_json_object,
     _read_regular_file,
 )
@@ -309,58 +313,118 @@ def _load_capture_bundle(
     _check_no_symlink_components(root)
     if root.is_symlink() or not root.is_dir():
         raise CaptureError("capture bundle root must be a regular directory")
-    manifest_raw = _read_regular_file(
-        root / "capture-manifest.json", root, max_bytes=MAX_REQUEST_BYTES
-    )
-    manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
-    if (
-        set(manifest) != {"format", "schema_version", "artifacts"}
-        or manifest.get("format") != _MANIFEST_FORMAT
-        or manifest.get("schema_version") != 1
-        or not isinstance(manifest.get("artifacts"), list)
-        or not 1 <= len(manifest["artifacts"]) <= 100
-    ):
-        raise CaptureError("capture bundle manifest does not match the v1 contract")
+    try:
+        root_descriptor = _open_pinned_directory(root)
+    except MemoryWriteRequestError:
+        raise CaptureError("capture bundle root is unsafe") from None
 
-    artifacts: list[tuple[dict[str, Any], bytes]] = []
-    total_payload_bytes = 0
-    for item in manifest["artifacts"]:
-        if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
-            raise CaptureError("capture bundle manifest entry is malformed")
-        for field in ("request_file", "payload_file"):
-            value = item[field]
-            path = Path(value) if isinstance(value, str) else Path("")
-            if (
-                not isinstance(value, str)
-                or not value
-                or path.is_absolute()
-                or any(part in {"", ".", ".."} for part in path.parts)
-            ):
-                raise CaptureError("capture bundle manifest contains an unsafe path")
-        request_raw = _read_regular_file(
-            root / item["request_file"], root, max_bytes=MAX_REQUEST_BYTES
+    parent_descriptors: dict[str, int] = {}
+    parent_signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
+    try:
+        root_signature = _stat_signature(os.fstat(root_descriptor))
+        for name in ("requests", "payloads"):
+            descriptor, signature = _open_pinned_child_directory(root_descriptor, name)
+            parent_descriptors[name] = descriptor
+            parent_signatures[name] = signature
+
+        manifest_raw = _read_regular_file(
+            root / "capture-manifest.json",
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+            root_descriptor=root_descriptor,
+            expected_root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
         )
-        remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
-        if remaining_payload_bytes <= 0:
-            raise CaptureError(
-                "capture bundle exceeds the aggregate payload byte limit of "
-                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
-            )
-        try:
-            payload = _read_regular_file(
-                root / item["payload_file"],
+        manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
+        if (
+            set(manifest) != {"format", "schema_version", "artifacts"}
+            or manifest.get("format") != _MANIFEST_FORMAT
+            or manifest.get("schema_version") != 1
+            or not isinstance(manifest.get("artifacts"), list)
+            or not 1 <= len(manifest["artifacts"]) <= 100
+        ):
+            raise CaptureError("capture bundle manifest does not match the v1 contract")
+
+        artifacts: list[tuple[dict[str, Any], bytes]] = []
+        total_payload_bytes = 0
+        for item in manifest["artifacts"]:
+            if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
+                raise CaptureError("capture bundle manifest entry is malformed")
+            request_file = item["request_file"]
+            payload_file = item["payload_file"]
+            if (
+                type(request_file) is not str
+                or re.fullmatch(
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    request_file,
+                ) is None
+                or type(payload_file) is not str
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
+            ):
+                raise CaptureError(
+                    "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
+                )
+
+            request_raw = _read_regular_file(
+                root / request_file,
                 root,
-                max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                max_bytes=MAX_REQUEST_BYTES,
+                root_descriptor=root_descriptor,
+                expected_root_signature=root_signature,
+                parent_descriptors=parent_descriptors,
+                parent_signatures=parent_signatures,
             )
-        except MemoryWriteRequestError:
-            raise CaptureError(
-                "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
-            ) from None
-        request = _parse_json_object(request_raw, "write request")
-        total_payload_bytes += len(payload)
-        artifacts.append((request, payload))
-    preview = preview_computation_artifact_batch(artifacts)
-    return artifacts, preview
+            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+            if remaining_payload_bytes <= 0:
+                raise CaptureError(
+                    "capture bundle exceeds the aggregate payload byte limit of "
+                    f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
+                )
+            try:
+                payload = _read_regular_file(
+                    root / payload_file,
+                    root,
+                    max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                    root_descriptor=root_descriptor,
+                    expected_root_signature=root_signature,
+                    parent_descriptors=parent_descriptors,
+                    parent_signatures=parent_signatures,
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError(
+                    "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
+                ) from None
+
+            request = _parse_json_object(request_raw, "write request")
+            request_id = request.get("request_id")
+            payload_ref = request.get("payload_ref")
+            if (
+                type(request_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
+                or request_file != f"requests/{request_id}.json"
+                or not isinstance(payload_ref, Mapping)
+                or payload_file != payload_ref.get("path")
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths do not match request identity and payload reference"
+                )
+            total_payload_bytes += len(payload)
+            artifacts.append((request, payload))
+
+        preview = preview_computation_artifact_batch(artifacts)
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
+        return artifacts, preview
+    finally:
+        for descriptor in parent_descriptors.values():
+            os.close(descriptor)
+        os.close(root_descriptor)
 
 
 def submit_capture_bundle(
