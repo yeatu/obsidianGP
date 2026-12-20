@@ -845,10 +845,19 @@ def test_lineage_object_budgets_must_match_tree_bindings_and_stay_pinned(
 @pytest.mark.parametrize("budget_pair", ["missing_api", "missing_tree", "different_parent"])
 def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
     budget_pair: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     index = make_index()
     port = MemoryPort()
     root_bytes, _root_sha = persist(index, port)
+    read_calls: list[str] = []
+    original_reader = port.read_file
+
+    def recording_reader(commit_sha: str, exact_path: str) -> bytes | None:
+        read_calls.append(exact_path)
+        return original_reader(commit_sha, exact_path)
+
+    monkeypatch.setattr(port, "read_file", recording_reader)
 
     api_budget = GitHubGetRequestBudget(100)
     tree_budget = GitTreeRequestBudget(50, parent=api_budget)
@@ -871,3 +880,5 @@ def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
             tree_get_budget=tree_budget,
             request_budget=request_budget,
         )
+
+    assert read_calls == []
