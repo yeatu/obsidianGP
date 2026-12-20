@@ -1840,6 +1840,7 @@ def audit_event_ledger_stream(
     scan_orphan_taxonomy_snapshots: bool = False,
     scan_orphan_facet_assignment_references: bool = False,
     scan_catalogue_objects: bool = False,
+    include_historical_index_reachability: bool = False,
     resume_cursor: str | None = None,
     phase_resume_cursor: str | None = None,
     max_pages: int | None = None,
@@ -1876,7 +1877,11 @@ def audit_event_ledger_stream(
     prefix from sequence zero; cursor contents never authorize skipping earlier events.
     Phase-aware continuation supports exactly one terminal phase per profile:
     orphan_event_records, orphan_payload_chunks, orphan_taxonomy_snapshots,
-    orphan_assignment_references or catalogue_objects. Payload cursors replay the
+    orphan_assignment_references or catalogue_objects. When
+    include_historical_index_reachability is enabled, that phase is included in
+    the canonical profile but intentionally left incomplete here; a separate
+    Historical Index Auditor must complete it against the same immutable commit.
+    Payload cursors replay the
     exact v2 chunk namespaces or the full v3 descriptor inventory and both physical
     chunk namespaces from the pinned commit. Catalogue-object cursors replay the
     saved exact-prefix object inventory with metadata-only lookahead before blob
@@ -1960,6 +1965,7 @@ def audit_event_ledger_stream(
             scan_orphan_taxonomy_snapshots=scan_orphan_taxonomy_snapshots,
             scan_orphan_facet_assignment_references=scan_orphan_facet_assignment_references,
             scan_catalogue_objects=scan_catalogue_objects,
+            include_historical_index_reachability=include_historical_index_reachability,
         )
     except AuditContractError as exc:
         raise EventLedgerStreamAuditError(f"invalid event-ledger audit profile: {exc}") from exc
@@ -4723,7 +4729,11 @@ def audit_event_ledger_stream(
                     catalogue_object_bytes_verified=None,
                     catalogue_object_family_counts=None,
                     audit_profile_sha256=audit_profile_sha256,
-                    audit_report=build_report(audit_profile.required_phases[:-1]),
+                    audit_report=build_report(
+                        audit_profile.required_phases[:-2]
+                        if include_historical_index_reachability
+                        else audit_profile.required_phases[:-1]
+                    ),
                     inventory_items_scanned=inventory_items_scanned,
                     resume_phase="catalogue_objects",
                     verified_phase_items=catalogue_object_summary.next_position,
@@ -4794,7 +4804,15 @@ def audit_event_ledger_stream(
                 for family, count in catalogue_object_summary.family_counts
             },
         }
-    audit_report = build_report(audit_profile.required_phases, phase_counts)
+    event_completed_phases = (
+        tuple(
+            phase for phase in audit_profile.required_phases
+            if phase != "historical_node_reachability"
+        )
+        if include_historical_index_reachability
+        else audit_profile.required_phases
+    )
+    audit_report = build_report(event_completed_phases, phase_counts)
 
     return EventLedgerStreamAuditResult(
         commit_sha=commit_sha,
