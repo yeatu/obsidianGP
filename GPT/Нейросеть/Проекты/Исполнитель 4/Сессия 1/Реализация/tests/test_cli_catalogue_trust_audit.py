@@ -144,7 +144,7 @@ def test_audit_catalogue_bootstrap_cli_rejects_symlink_output_directory_before_a
     assert list(target.iterdir()) == []
 
 
-def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_before_evidence_writes(
+def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file_creation(
     tmp_path,
     monkeypatch,
     capsys,
@@ -181,9 +181,12 @@ def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_before_evid
         if (
             not swapped
             and dir_fd is not None
-            and os.fspath(path) == output_dir.name
-            and flags & getattr(os, "O_DIRECTORY", 0)
+            and os.fspath(path) == "current.json"
+            and flags & os.O_CREAT
         ):
+            # Swap the public directory after the helper has verified it but
+            # immediately before its first descriptor-relative file creation.
+            # The open must remain pinned to the original empty directory.
             os.rename(output_dir, moved_dir)
             os.symlink(target, output_dir, target_is_directory=True)
             swapped = True
