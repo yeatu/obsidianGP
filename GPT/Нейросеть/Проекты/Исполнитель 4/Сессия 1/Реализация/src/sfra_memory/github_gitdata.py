@@ -18,6 +18,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .catalogue_audit_attestation import VerifiedCatalogueAuditAttestation
+
 MEMORY_BRANCH = "sfra-memory"
 MEMORY_ROOT = "memory/v1/"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -342,6 +344,31 @@ class GitHubGitDataPort:
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid memory branch head")
         return sha
+
+    def verify_catalogue_root_audit_attestation(
+        self,
+        subject_bytes: bytes,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> VerifiedCatalogueAuditAttestation | None:
+        """Return a cryptographically verified exact-root Auditor statement.
+
+        This adapter intentionally fails closed until the repository has a
+        pinned trusted reusable Auditor workflow and a verifier configured for
+        its signer workflow digest. A writer-authored JSON receipt, a commit
+        signature, or the post-publication audit step is not a substitute.
+
+        The future verifier must fetch an attestation for the SHA-256 of these
+        exact subject bytes, verify signature and transparency timestamps,
+        constrain repository + reusable-workflow identity/digest, and return
+        the verified predicate only after those cryptographic checks succeed.
+        The Store independently validates the subject and every predicate
+        field. No workflow permissions or live-memory calls are enabled here.
+        """
+        # No trusted reusable Auditor attestation signer is pinned yet. Returning
+        # None keeps all real GitHub-backed V3 lazy appends fail-closed; synthetic
+        # test ports can exercise the exact subject/predicate protocol separately.
+        return None
 
     def verify_trusted_memory_commit(
         self,
