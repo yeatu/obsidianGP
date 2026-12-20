@@ -164,7 +164,7 @@ def test_stage_cleanup_does_not_follow_child_directory_swapped_after_stat(
     replacement.mkdir()
     sentinel = replacement / "keep.txt"
     sentinel.write_text("external request directory must survive", encoding="utf-8")
-    detached: list[Path] = []
+    detached = []
     observed_swap: list[bool] = []
     original_stat = os.stat
 
@@ -191,11 +191,11 @@ def test_stage_cleanup_does_not_follow_child_directory_swapped_after_stat(
                 (temporary_root / "requests").rename(detached_requests)
                 replacement.rename(temporary_root / "requests")
                 swapped = True
+                observed_swap.append(True)
             return result
 
         monkeypatch.setattr(capture_pipeline.os, "stat", racing_stat)
         detached.append(detached_requests)
-        observed_swap.append(swapped)
         raise CaptureError("injected requests directory swap")
 
     monkeypatch.setattr(
@@ -209,6 +209,7 @@ def test_stage_cleanup_does_not_follow_child_directory_swapped_after_stat(
         stage_capture_bundle(output, [artifact])
 
     assert not output.exists()
+    assert observed_swap == [True]
     assert detached and detached[0].is_dir()
     assert list(detached[0].iterdir()) == []
     # The replacement is now under the temporary root's requests name. Cleanup
