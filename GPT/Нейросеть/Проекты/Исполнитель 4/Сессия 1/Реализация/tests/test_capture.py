@@ -641,6 +641,36 @@ def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp
 
 
 
+def test_e1_snapshot_rejects_duplicate_manifest_keys_before_verifier(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"synthetic-database"
+    database_digest = content_digest(database)
+    manifest = (
+        '{"format_version":1,'
+        '"database":"state/structure.sqlite3",'
+        f'"database_sha256":"{database_digest}",'
+        f'"database_sha256":"{database_digest}",'
+        '"source_repository":"yeatu/obsidianGP",'
+        '"vault_ref":"synthetic",'
+        '"vault_commit_sha":"' + "b" * 40 + '",'
+        '"indexer_version":"0.2.0"}'
+    )
+    (state / "manifest.json").write_text(manifest, encoding="utf-8")
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_calls = []
+
+    with pytest.raises(CaptureError, match="unique-key UTF-8 JSON"):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-duplicate-manifest-key",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(root) or {},
+        )
+
+    assert verifier_calls == []
+
+
 def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
     import sfra_memory.capture as capture_module
 
@@ -1437,6 +1467,65 @@ def test_write_request_nested_record_is_bounded_before_canonical_materialization
     monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
     with pytest.raises(CaptureError, match="configured JSON byte limit"):
         capture_module._snapshot_write_request(request)
+
+
+def test_write_request_snapshot_detaches_taxonomy_action_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    original_taxonomy_action = {
+        "action": "propose",
+        "nested": {"status": "before"},
+    }
+    original_payload_ref = {
+        "path": "payloads/" + "a" * 64 + ".bin",
+        "sha256": "sha256:" + "a" * 64,
+        "byte_size": 1,
+    }
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter((
+                "format",
+                "schema_version",
+                "request_id",
+                "record_kind",
+                "actor_type",
+                "actor_id",
+                "created_at",
+                "target_type",
+                "record",
+                "taxonomy_action",
+                "payload_ref",
+            ))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "record":
+                return {"format": "sfra.computation-artifact.v1", "schema_version": 1}
+            if key == "taxonomy_action":
+                return original_taxonomy_action
+            if key == "payload_ref":
+                original_taxonomy_action["nested"]["status"] = "after"
+                return original_payload_ref
+            scalar_values = {
+                "format": "sfra.memory.write-request.v1",
+                "schema_version": 1,
+                "request_id": "capture-taxonomy-callback",
+                "record_kind": "computation_artifact",
+                "actor_type": "assistant",
+                "actor_id": "assistant",
+                "created_at": "2026-12-20T12:00:00Z",
+                "target_type": "artifact",
+            }
+            return scalar_values[key]
+
+    snapshot = _snapshot_write_request(MutatingRequest())
+
+    assert original_taxonomy_action["nested"]["status"] == "after"
+    assert snapshot["taxonomy_action"]["nested"]["status"] == "before"
+    assert snapshot["taxonomy_action"] is not original_taxonomy_action
 
 
 def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization(
