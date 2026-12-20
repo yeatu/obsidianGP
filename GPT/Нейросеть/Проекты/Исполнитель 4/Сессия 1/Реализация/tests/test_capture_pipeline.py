@@ -1192,3 +1192,101 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
 
     with pytest.raises(CaptureError, match="created_at"):
         build(created_at=HostileString("2026-12-20T12:00:00Z"))
+
+
+
+def test_bundle_loader_rejects_boolean_schema_version_before_request_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "boolean-schema-version"
+    stage_capture_bundle(
+        bundle,
+        [_artifact("boolean-schema-version", "E2", "other", b'{"ok":true}')],
+    )
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["schema_version"] = True
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    file_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        file_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="manifest does not match the v1 contract"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert file_reads == ["capture-manifest.json"]
+
+
+def test_bundle_loader_limits_payload_fstat_to_declared_size_before_body_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+    import sfra_memory.write_request as write_request_module
+
+    bundle = tmp_path / "declared-size-preflight"
+    payload = b"oversized-physical-payload" * 64
+    request, _payload = _artifact(
+        "declared-size-preflight",
+        "E2",
+        "other",
+        payload,
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+
+    manifest = json.loads(
+        (bundle / "capture-manifest.json").read_text(encoding="utf-8")
+    )
+    request_path = bundle / manifest["artifacts"][0]["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request["payload_ref"]["byte_size"] = 1
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+    payload_path = bundle / manifest["artifacts"][0]["payload_file"]
+    payload_stat = payload_path.stat()
+    payload_identity = (payload_stat.st_dev, payload_stat.st_ino)
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_read_limits = []
+
+    def recording_reader(path, root, **kwargs):
+        if path.suffix == ".bin":
+            payload_read_limits.append(kwargs["max_bytes"])
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+
+    original_os_read = write_request_module.os.read
+    payload_body_reads = []
+
+    def recording_os_read(file_descriptor, size):
+        opened = write_request_module.os.fstat(file_descriptor)
+        if (opened.st_dev, opened.st_ino) == payload_identity:
+            payload_body_reads.append(size)
+        return original_os_read(file_descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "read", recording_os_read)
+    with pytest.raises(
+        CaptureError,
+        match="capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert payload_read_limits == [1]
+    # The bounded reader checks fstat before os.read, so the oversized body is
+    # never materialized even though the per-file and aggregate caps are larger.
+    assert payload_body_reads == []
+
