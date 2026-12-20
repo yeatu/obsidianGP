@@ -1222,3 +1222,328 @@ def test_capture_inbox_write_uses_pinned_child_descriptor_during_symlink_swap(
             swapped_path.unlink()
         if parked.exists() and not swapped_path.exists():
             parked.rename(swapped_path)
+
+
+def test_artifact_batch_detaches_earlier_nested_dict_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    first_payload = b'{"batch":"first"}'
+    second_payload = b'{"batch":"second"}'
+    first = build_computation_artifact_request(
+        request_id="batch-mapping-cross-mutation-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=first_payload,
+        media_type="application/json",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id="batch-mapping-cross-mutation-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=second_payload,
+        media_type="application/json",
+    )
+    first["record"]["producer"]["version"] = "before"
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("request snapshot must not trust caller Mapping.__len__")
+
+        def __getitem__(self, key):
+            first["record"]["producer"]["version"] = "after"
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, first_payload),
+        (MutatingRequest(), second_payload),
+    ])
+
+    assert first["record"]["producer"]["version"] == "after"
+    assert snapshot[0][0]["record"]["producer"]["version"] == "before"
+    assert snapshot[0][0] is not first
+
+
+def test_artifact_batch_detaches_earlier_nested_list_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    first_payload = b'{"batch":"first-list"}'
+    second_payload = b'{"batch":"second-list"}'
+    first = build_computation_artifact_request(
+        request_id="batch-list-cross-mutation-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=first_payload,
+        media_type="application/json",
+    )
+    second_backing = build_computation_artifact_request(
+        request_id="batch-list-cross-mutation-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=second_payload,
+        media_type="application/json",
+    )
+    first["record"]["facet_assignments"] = ["sha256:" + "a" * 64]
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("request snapshot must not trust caller Mapping.__len__")
+
+        def __getitem__(self, key):
+            first["record"]["facet_assignments"][0] = "sha256:" + "b" * 64
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, first_payload),
+        (MutatingRequest(), second_payload),
+    ])
+
+    assert first["record"]["facet_assignments"] == ["sha256:" + "b" * 64]
+    assert snapshot[0][0]["record"]["facet_assignments"] == [
+        "sha256:" + "a" * 64
+    ]
+    assert snapshot[0][0] is not first
+
+
+
+
+def test_write_request_nested_record_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    payload = b'{"bounded":"fixture"}'
+    request = build_computation_artifact_request(
+        request_id="capture-nested-bound-before-encode",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1.0.0"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+    request["record"]["untrusted_large_value"] = "x" * (capture_module.MAX_REQUEST_BYTES + 128)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized nested request must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._snapshot_write_request(request)
+
+
+
+
+def test_write_request_snapshot_detaches_taxonomy_action_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    original_taxonomy_action = {
+        "action": "propose",
+        "nested": {"status": "before"},
+    }
+    original_payload_ref = {
+        "path": "payloads/" + "a" * 64 + ".bin",
+        "sha256": "sha256:" + "a" * 64,
+        "byte_size": 1,
+    }
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter((
+                "format",
+                "schema_version",
+                "request_id",
+                "record_kind",
+                "actor_type",
+                "actor_id",
+                "created_at",
+                "target_type",
+                "record",
+                "taxonomy_action",
+                "payload_ref",
+            ))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            if key == "record":
+                return {"format": "sfra.computation-artifact.v1", "schema_version": 1}
+            if key == "taxonomy_action":
+                return original_taxonomy_action
+            if key == "payload_ref":
+                original_taxonomy_action["nested"]["status"] = "after"
+                return original_payload_ref
+            scalar_values = {
+                "format": "sfra.memory.write-request.v1",
+                "schema_version": 1,
+                "request_id": "capture-taxonomy-callback",
+                "record_kind": "computation_artifact",
+                "actor_type": "assistant",
+                "actor_id": "assistant",
+                "created_at": "2026-12-20T12:00:00Z",
+                "target_type": "artifact",
+            }
+            return scalar_values[key]
+
+    snapshot = _snapshot_write_request(MutatingRequest())
+
+    assert original_taxonomy_action["nested"]["status"] == "after"
+    assert snapshot["taxonomy_action"]["nested"]["status"] == "before"
+    assert snapshot["taxonomy_action"] is not original_taxonomy_action
+
+
+def test_json_mapping_nested_payload_is_bounded_before_canonical_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "MAX_PAYLOAD_BYTES", 64)
+
+    def unexpected_materialization(_value):
+        raise AssertionError("oversized nested payload must fail before canonical materialization")
+
+    monkeypatch.setattr(capture_module, "canonical_json_bytes", unexpected_materialization)
+    with pytest.raises(CaptureError, match="configured JSON byte limit"):
+        capture_module._snapshot_json_mapping(
+            {"nested": {"content": "x" * 128}},
+            label="bounded nested payload",
+        )
+
+
+
+
+def test_json_mapping_snapshot_rejects_custom_callback_mutating_prior_builtin_descendant() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.capture as capture_module
+
+    earlier = {"state": "before"}
+
+    class MutatingMapping(Mapping):
+        def __iter__(self):
+            yield "trigger"
+
+        def __len__(self):
+            raise AssertionError("bounded copier must not trust custom Mapping.__len__")
+
+        def __getitem__(self, _key):
+            earlier["state"] = "after"
+            return "callback"
+
+    supplied = {
+        "a_builtin_descendant": earlier,
+        "z_custom_callback": MutatingMapping(),
+    }
+    with pytest.raises(CaptureError, match="cannot be snapshotted as bounded JSON"):
+        capture_module._snapshot_json_mapping(
+            supplied,
+            label="nested mutation fixture",
+        )
+
+    assert earlier == {"state": "after"}
+
+
+def test_capture_scalar_string_subclasses_are_rejected_before_caller_hooks() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hash must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def strip(self):
+            raise AssertionError("caller-controlled strip must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    def hostile(value: str) -> str:
+        return HostileString(value)
+
+    source_fields = {
+        "repository": "yeatu/obsidianGP",
+        "branch": "main",
+        "commit_sha": "a" * 40,
+        "scope": "ГП/",
+        "source_inventory_sha256": "sha256:" + "1" * 64,
+        "snapshot_id": "sha256:" + "2" * 64,
+    }
+    for field, value in source_fields.items():
+        candidate = dict(source_fields)
+        candidate[field] = hostile(value)
+        with pytest.raises(CaptureError):
+            capture_module._source_binding(candidate)
+
+    producer_fields = {
+        "component": "fixture",
+        "version": "1.0.0",
+        "schema_version": "1",
+        "configuration_sha256": "sha256:" + "3" * 64,
+    }
+    for field, value in producer_fields.items():
+        candidate = dict(producer_fields)
+        candidate[field] = hostile(value)
+        with pytest.raises(CaptureError):
+            capture_module._producer(candidate)
+
+    digest = "sha256:" + "a" * 64
+    for field, value in (
+        ("node_id", "node-1"),
+        ("content_hash", digest),
+        ("role", "retrieved"),
+    ):
+        reference = {"node_id": "node-1", "content_hash": digest, "role": "retrieved"}
+        reference[field] = hostile(value)
+        with pytest.raises(CaptureError):
+            capture_module._node_refs([reference])
+
+    with pytest.raises(CaptureError):
+        capture_module._digest_refs([hostile(digest)], "interaction_refs")
+    with pytest.raises(CaptureError):
+        capture_module._timestamp(hostile("2026-12-20T12:00:00Z"))
+
+
+def test_computation_artifact_builder_rejects_hostile_scalar_subclasses() -> None:
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled string hash must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled string equality must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-controlled bytes length must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled bytes truthiness must not run")
+
+    payload = b'{"fixture":"safe"}'
+    base = {
+        "request_id": "capture-exact-builtins",
+        "artifact_kind": "other",
+        "source_binding": _source_binding(),
+        "producer": {"component": "fixture", "version": "1.0.0"},
+        "payload_bytes": payload,
+        "media_type": "application/json",
+    }
+    candidates = [
+        {**base, "request_id": HostileString("capture-exact-builtins")},
+        {**base, "artifact_kind": HostileString("other")},
+        {**base, "media_type": HostileString("application/json")},
+        {**base, "payload_bytes": HostileBytes(payload)},
+    ]
+    for candidate in candidates:
+        with pytest.raises(CaptureError):
+            build_computation_artifact_request(**candidate)
