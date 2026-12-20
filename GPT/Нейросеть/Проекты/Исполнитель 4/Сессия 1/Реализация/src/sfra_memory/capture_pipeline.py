@@ -302,6 +302,8 @@ def _remove_pinned_directory_entry(
             not stat.S_ISDIR(opened.st_mode)
             or not stat.S_ISDIR(named_after.st_mode)
             or (opened.st_dev, opened.st_ino)
+            != (named_before.st_dev, named_before.st_ino)
+            or (opened.st_dev, opened.st_ino)
             != (named_after.st_dev, named_after.st_ino)
         ):
             return
