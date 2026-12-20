@@ -994,7 +994,7 @@ def test_successor_builder_does_not_accept_a_caller_constructed_path_copy_proof(
         child_subject
     )
 
-    with pytest.raises(CatalogueTrustError, match="bundle is missing"):
+    with pytest.raises(CatalogueTrustError, match="attestation bundle is empty"):
         build_successor_predicate(
             parent_attestation,
             parent_subject,
