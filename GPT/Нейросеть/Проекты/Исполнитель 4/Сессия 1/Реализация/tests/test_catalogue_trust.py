@@ -6,6 +6,7 @@ import json
 from types import MappingProxyType, SimpleNamespace
 
 from sfra_memory.catalogue_trust import CataloguePathCopyProof
+from sfra_memory.historical_index_audit import HistoricalIndexAuditResult
 
 import pytest
 
@@ -154,7 +155,7 @@ def make_audit_evidence(subject: ExactCatalogueSubject):
         snapshot,
         completed_phases=profile.required_phases,
     )
-    historical = SimpleNamespace(
+    historical = HistoricalIndexAuditResult(
         commit_sha=subject.memory_commit_sha,
         root_descriptor_count=10,
         catalogue_root_descriptor_count=4,
@@ -474,15 +475,84 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
 def test_bootstrap_predicate_refuses_orphan_or_wrong_commit_historical_audit(override):
     subject = make_subject("4" * 40)
     profile, report, historical = make_audit_evidence(subject)
-    values = vars(historical).copy()
-    values.update(override)
-    changed = SimpleNamespace(**values)
+    from dataclasses import replace
+
+    changed = replace(historical, **override)
     with pytest.raises(CatalogueTrustError):
         build_bootstrap_predicate(
             subject,
             audit_profile=profile,
             audit_report=report,
             historical_index_result=changed,
+        )
+
+
+
+def test_bootstrap_predicate_rejects_duck_typed_historical_audit_results() -> None:
+    subject = make_subject("4" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    fake_result = SimpleNamespace(**{
+        field: getattr(historical, field)
+        for field in historical.__dataclass_fields__
+    })
+
+    with pytest.raises(CatalogueTrustError, match="exact Auditor result type"):
+        build_bootstrap_predicate(
+            subject,
+            audit_profile=profile,
+            audit_report=report,
+            historical_index_result=fake_result,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("root_descriptor_count", True),
+        ("catalogue_root_descriptor_count", -1),
+        ("event_ledger_root_descriptor_count", "2"),
+        ("facet_lineage_root_descriptor_count", 1.5),
+        ("node_file_count", -1),
+        ("reachable_node_count", 27.0),
+        ("node_total_bytes", -1),
+        ("tree_get_attempts", 4097),
+        ("api_get_attempts", 4097),
+        ("namespace_node_counts", (("catalogue", 26), ("event_ledger", 1))),
+    ],
+)
+def test_bootstrap_predicate_rejects_inconsistent_historical_audit_counters(
+    field: str,
+    value: Any,
+) -> None:
+    from dataclasses import replace
+
+    subject = make_subject("4" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    changed = replace(historical, **{field: value})
+
+    with pytest.raises(CatalogueTrustError):
+        build_bootstrap_predicate(
+            subject,
+            audit_profile=profile,
+            audit_report=report,
+            historical_index_result=changed,
+        )
+
+
+def test_bootstrap_predicate_rejects_duck_typed_audit_profiles() -> None:
+    subject = make_subject("4" * 40)
+    profile, report, historical = make_audit_evidence(subject)
+    fake_profile = SimpleNamespace(
+        sha256=profile.sha256,
+        required_phases=profile.required_phases,
+    )
+
+    with pytest.raises(CatalogueTrustError, match="exact AuditProfile type"):
+        build_bootstrap_predicate(
+            subject,
+            audit_profile=fake_profile,
+            audit_report=report,
+            historical_index_result=historical,
         )
 
 
