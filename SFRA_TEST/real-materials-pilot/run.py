@@ -753,10 +753,7 @@ def require_target_in_search_pack(
             raise PilotFailure(
                 case_label + ": selected Node ID has a mismatched source path in " + label
             )
-        if (
-            target_content_hash is not None
-            and _projection_item_value(item, "content_hash") != target_content_hash
-        ):
+        if _projection_item_value(item, "content_hash") != target_content_hash:
             raise PilotFailure(
                 case_label + ": selected Node ID has a mismatched content hash in " + label
             )
