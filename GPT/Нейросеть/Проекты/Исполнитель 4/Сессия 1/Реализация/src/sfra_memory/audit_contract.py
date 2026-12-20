@@ -264,15 +264,19 @@ class AuditProfile:
         scan_orphan_taxonomy_snapshots: bool = False,
         scan_orphan_facet_assignment_references: bool = False,
         scan_catalogue_objects: bool = False,
+        include_historical_index_reachability: bool = False,
         max_items_per_invocation: int = MAX_AUDIT_ITEMS_PER_INVOCATION,
         max_phase_items_per_invocation: int | None = None,
         max_tree_entries: int = MAX_AUDIT_TREE_ENTRIES,
         max_response_bytes: int = MAX_AUDIT_RESPONSE_BYTES,
     ) -> "AuditProfile":
-        """Build the one canonical profile for candidate EventLedger stream runs.
+        """Build the canonical profile for one exact-commit audit.
 
-        Scan flags become selected report phases. Cursor advancement and replay
-        budgets are profile inputs too, so a resume cannot silently change them.
+        Scan flags select the EventLedger inventory phases. The optional
+        historical-reachability phase is deliberately deferred to the separate
+        Historical Index Auditor; EventLedger leaves it incomplete until that
+        second exact-commit scan succeeds. Cursor/replay budgets remain profile
+        inputs so a resume cannot silently change them.
         """
         scan_options = {
             "orphan_event_records": scan_orphan_event_records,
@@ -285,12 +289,18 @@ class AuditProfile:
             if type(enabled) is not bool:
                 raise AuditContractError(f"{label} scan option must be a boolean")
 
+        if type(include_historical_index_reachability) is not bool:
+            raise AuditContractError(
+                "historical index reachability profile option must be a boolean"
+            )
         selected_phases = {
             "events",
             "index_reconciliation",
             "catalogue_taxonomy_reconciliation",
             *(phase for phase, enabled in scan_options.items() if enabled),
         }
+        if include_historical_index_reachability:
+            selected_phases.add("historical_node_reachability")
         required_phases = tuple(
             phase for phase in SUPPORTED_AUDIT_PHASES if phase in selected_phases
         )

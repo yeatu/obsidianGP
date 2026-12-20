@@ -258,6 +258,188 @@ def make_port(monkeypatch, fake):
     )
 
 
+def make_tree_diff_port(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    parent_commit = "1" * 40
+    child_commit = "2" * 40
+    parent_root = "c" * 40
+    child_root = "d" * 40
+    parent_memory = "e" * 40
+    child_memory = "f" * 40
+    parent_v1 = "0" * 40
+    child_v1 = "3" * 40
+    parent_catalogue = "4" * 40
+    child_catalogue = "5" * 40
+    parent_index = "6" * 40
+    child_index = "7" * 40
+    parent_sha256 = "8" * 40
+    child_sha256 = "9" * 40
+    shared_shard = "a" * 40
+    old_shard = "b" * 40
+    new_shard = "1" * 40
+
+    def tree_entry(name, sha):
+        return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
+
+    def blob_entry(name, sha, *, mode="100644"):
+        return {"path": name, "mode": mode, "type": "blob", "sha": sha}
+
+    trees = {
+        parent_root: [tree_entry("memory", parent_memory)],
+        child_root: [tree_entry("memory", child_memory)],
+        parent_memory: [tree_entry("v1", parent_v1)],
+        child_memory: [tree_entry("v1", child_v1)],
+        parent_v1: [tree_entry("catalogue", parent_catalogue)],
+        child_v1: [tree_entry("catalogue", child_catalogue)],
+        parent_catalogue: [tree_entry("index", parent_index)],
+        child_catalogue: [tree_entry("index", child_index)],
+        parent_index: [tree_entry("sha256", parent_sha256)],
+        child_index: [tree_entry("sha256", child_sha256)],
+        parent_sha256: [
+            tree_entry("aa", shared_shard),
+            tree_entry("bb", old_shard),
+        ],
+        child_sha256: [
+            tree_entry("aa", shared_shard),
+            tree_entry("bb", new_shard),
+        ],
+        shared_shard: [blob_entry("stable-node.json", "d" * 40)],
+        old_shard: [
+            blob_entry("modified-node.json", "e" * 40),
+            blob_entry("removed-node.json", "f" * 40),
+        ],
+        new_shard: [
+            blob_entry("added-node.json", "0" * 40),
+            blob_entry("modified-node.json", "1" * 40),
+        ],
+    }
+    commit_trees = {
+        parent_commit: parent_root,
+        child_commit: child_root,
+    }
+    tree_reads: list[str] = []
+
+    def commit_tree_sha(commit_sha, *, request_budget=None):
+        return commit_trees[commit_sha]
+
+    def read_tree(tree_sha, *, tree_get_budget=None):
+        tree_reads.append(tree_sha)
+        return list(trees[tree_sha])
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree_sha)
+    monkeypatch.setattr(port, "_tree_entries", read_tree)
+    return port, parent_commit, child_commit, tree_reads, shared_shard
+
+
+def test_gitdata_compare_commit_tree_paths_reports_exact_bounded_delta_and_skips_shared_subtrees(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, tree_reads, shared_shard = make_tree_diff_port(monkeypatch)
+
+    changes = port.compare_commit_tree_paths(
+        parent_commit,
+        child_commit,
+        INDEX_NODE_PATH_PREFIX,
+    )
+
+    prefix = INDEX_NODE_PATH_PREFIX.rstrip("/")
+    assert changes == {
+        f"{prefix}/bb/added-node.json": "added",
+        f"{prefix}/bb/modified-node.json": "modified",
+        f"{prefix}/bb/removed-node.json": "removed",
+    }
+    assert shared_shard not in tree_reads
+
+
+def test_gitdata_compare_commit_tree_paths_enforces_changed_path_limit_for_modified_blobs(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, _reads, _shared = make_tree_diff_port(monkeypatch)
+
+    with pytest.raises(GitDataError, match="changed-path bound"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            max_changed_paths=2,
+        )
+
+
+def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
+    monkeypatch,
+):
+    import sfra_memory.github_gitdata as module
+
+    parent_commit = "1" * 40
+    child_commit = "2" * 40
+    prefix = INDEX_NODE_PATH_PREFIX
+    components = prefix.rstrip("/").split("/")
+    trees = {}
+    reads = []
+
+    def tree_entry(name, sha):
+        return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
+
+    parent_ids = [f"{index:040x}" for index in range(1, len(components) + 4)]
+    child_ids = [f"{index:040x}" for index in range(101, 101 + len(components) + 3)]
+
+    for identifiers in (parent_ids, child_ids):
+        for depth, component in enumerate(components):
+            trees[identifiers[depth]] = [tree_entry(component, identifiers[depth + 1])]
+        trees[identifiers[len(components)]] = [
+            tree_entry("aa", identifiers[len(components) + 1]),
+            tree_entry("bb", identifiers[len(components) + 2]),
+        ]
+
+    class TreeDeltaPort:
+        def _commit_tree_sha(self, commit_sha, *, request_budget=None):
+            return parent_ids[0] if commit_sha == parent_commit else child_ids[0]
+
+        def _tree_entries(self, tree_sha, *, tree_get_budget=None):
+            reads.append(tree_sha)
+            return list(trees[tree_sha])
+
+    monkeypatch.setattr(module, "MAX_PENDING_TREE_NODES", 1)
+    port = TreeDeltaPort()
+
+    with pytest.raises(GitDataError, match="pending-directory bound"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            prefix,
+        )
+
+    assert parent_ids[len(components) + 1] not in reads
+    assert parent_ids[len(components) + 2] not in reads
+    assert child_ids[len(components) + 1] not in reads
+    assert child_ids[len(components) + 2] not in reads
+
+
+def test_gitdata_compare_commit_tree_paths_enforces_compared_tree_and_prefix_bounds(
+    monkeypatch,
+):
+    port, parent_commit, child_commit, tree_reads, _shared = make_tree_diff_port(monkeypatch)
+
+    with pytest.raises(GitDataError, match="compared-directory bound"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            INDEX_NODE_PATH_PREFIX,
+            max_compared_trees=1,
+        )
+
+    prior_reads = len(tree_reads)
+    with pytest.raises(ValueError, match="safe memory/v1"):
+        port.compare_commit_tree_paths(
+            parent_commit,
+            child_commit,
+            "memory/v1/../../outside/",
+        )
+    assert len(tree_reads) == prior_reads
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
