@@ -1038,6 +1038,8 @@ def test_successor_proof_rejects_catalogue_metadata_changes_outside_append_trans
             child_root_bytes=child_root,
             inserted_digest=digest_number(999),
             changed_node_paths=changed,
+            policy=policy,
+            verifier=verifier,
         )
 
 
@@ -1072,7 +1074,18 @@ def test_successor_attestation_refuses_wrong_parent_bundle_or_transition_proof()
         inserted_digest=digest_number(999),
         changed_node_paths=changed,
     )
-    child_subject = make_subject(child_sha, selected_root=child_root, selected_count=17)
+    child_subject = make_subject(
+        child_sha,
+        selected_root=child_root,
+        selected_count=17,
+        generation=1,
+        event_head={
+            "event_id": "synthetic-event-17",
+            "event_sha256": digest_number(17017),
+            "sequence": 1,
+        },
+        updated_at="2026-12-20T12:00:00Z",
+    )
     predicate = build_successor_predicate(
         parent_bundle,
         parent_subject,
