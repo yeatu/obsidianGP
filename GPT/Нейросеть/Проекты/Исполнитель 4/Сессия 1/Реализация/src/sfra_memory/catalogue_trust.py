@@ -33,6 +33,7 @@ from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
+from .audit_contract import SUPPORTED_AUDIT_PHASES
 from .canonical import canonical_json_bytes, content_digest
 from .catalogue_index import (
     CatalogueIndexError,
@@ -787,8 +788,6 @@ def validate_verified_catalogue_root_attestation(
             return False
     return True
 
-
-
 def _historical_audit_payload(result: Any) -> dict[str, Any]:
     """Accept only the immutable result type emitted by the Historical Auditor."""
     from .historical_index_audit import (
@@ -1120,7 +1119,11 @@ def _validate_predicate(
     if (
         type(required) is not list
         or not required
+        or len(required) > len(SUPPORTED_AUDIT_PHASES)
         or any(type(item) is not str for item in required)
+        or len(set(required)) != len(required)
+        or any(phase not in SUPPORTED_AUDIT_PHASES for phase in required)
+        or type(completed) is not list
         or completed != required
         or any(phase not in required for phase in TRUST_REQUIRED_AUDIT_PHASES)
     ):
@@ -1215,15 +1218,38 @@ def verify_catalogue_root_attestation(
     ):
         raise CatalogueTrustError("attestation signature, signer, transparency or subject identity is invalid")
 
-    kind = _validate_predicate(verified.predicate, subject, policy)
+    # Capture one detached canonical predicate snapshot before validation.
+    # A verifier may retain references to nested dictionaries/lists; validate
+    # and expose the same immutable snapshot, not two observations of mutable data.
+    try:
+        predicate_snapshot = _thaw_verified_json_value(verified.predicate)
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+        predicate_bytes = canonical_json_bytes(predicate_snapshot)
+        if len(predicate_bytes) > MAX_ATTESTATION_BYTES:
+            raise CatalogueTrustError("attestation predicate exceeds its byte limit")
+        predicate_snapshot = _strict_json_value(
+            predicate_bytes.decode("utf-8", errors="strict"),
+            "verified signer predicate",
+        )
+        if type(predicate_snapshot) is not dict:
+            raise CatalogueTrustError("attestation predicate must be a JSON object")
+    except CatalogueTrustError:
+        raise
+    except Exception:
+        raise CatalogueTrustError(
+            "attestation predicate could not be detached from verifier-owned data"
+        ) from None
+
+    kind = _validate_predicate(predicate_snapshot, subject, policy)
     bootstrap_digest = (
         verified.bundle_sha256
         if kind == "bootstrap"
-        else verified.predicate["bootstrap_attestation_bundle_sha256"]
+        else predicate_snapshot["bootstrap_attestation_bundle_sha256"]
     )
     return VerifiedCatalogueRootAttestation(
         subject=subject,
-        predicate=MappingProxyType(dict(verified.predicate)),
+        predicate=predicate_snapshot,
         bundle_sha256=verified.bundle_sha256,
         bootstrap_bundle_sha256=bootstrap_digest,
         _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
@@ -2282,7 +2308,7 @@ def build_successor_predicate(
         or type(subject) is not ExactCatalogueSubject
     ):
         raise CatalogueTrustError("successor requires exact verified parent and child catalogue subjects")
-    parent_predicate = dict(parent_attestation.predicate)
+    parent_predicate = _thaw_verified_json_value(parent_attestation.predicate)
     for field, expected_value in parent_snapshot_binding.items():
         if parent_predicate.get(field) != expected_value:
             raise CatalogueTrustError(
@@ -2488,7 +2514,7 @@ def verify_successor_attestation(
         request_budget=request_budget,
         max_node_reads=max_node_reads,
     )
-    if dict(verified.predicate) != expected:
+    if _thaw_verified_json_value(verified.predicate) != expected:
         raise CatalogueTrustError("successor attestation does not bind the exact parent proof and child root")
     return VerifiedCatalogueRootAttestation(
         subject=verified.subject,
