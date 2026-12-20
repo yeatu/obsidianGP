@@ -707,6 +707,9 @@ def test_bootstrap_predicate_requires_complete_audit_for_the_exact_commit_and_ro
         )
 
 
+
+@pytest.mark.parametrize("phase_mutation", ["duplicate", "unsupported"])
+
 def test_bootstrap_predicate_uses_the_serialized_audit_snapshot_not_later_mapping_gets() -> None:
     subject = make_subject("2" * 40)
     profile, report, historical = make_audit_evidence(subject)
