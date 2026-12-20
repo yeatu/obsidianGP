@@ -191,3 +191,33 @@ def test_submit_rejects_oversized_existing_payload_before_append(tmp_path):
         submit_capture_bundle(bundle, inbox)
 
     assert not (inbox / "requests" / "bundle-oversized-payload.json").exists()
+
+
+def test_stage_rejects_unbounded_preview_mapping_before_creating_output_directory(tmp_path):
+    from collections.abc import Mapping
+
+    artifacts = [
+        _artifact("bundle-unbounded-preview", "E2", "retrieval_result", b'{"fixture":"preview"}'),
+    ]
+
+    class UnboundedPreview(Mapping):
+        def __getitem__(self, key):
+            if key == "format":
+                return "sfra.memory.capture-preview-batch.v1"
+            raise KeyError(key)
+
+        def __iter__(self):
+            yield "format"
+            index = 0
+            while True:
+                yield f"unexpected-{index}"
+                index += 1
+
+        def __len__(self):
+            return 1
+
+    output = tmp_path / "must-not-exist"
+    with pytest.raises(CaptureError, match="bounded batch preview"):
+        stage_capture_bundle(output, artifacts, preview=UnboundedPreview())
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
