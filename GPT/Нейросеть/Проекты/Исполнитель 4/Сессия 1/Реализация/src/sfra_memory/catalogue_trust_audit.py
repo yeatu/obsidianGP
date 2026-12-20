@@ -25,6 +25,7 @@ from .canonical import canonical_json_bytes, content_digest
 from .catalogue_trust import (
     CATALOGUE_FAMILIES,
     MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
     MEMORY_CATALOGUE_PATH,
     TRUST_REQUIRED_AUDIT_PHASES,
     ArtifactAttestationVerifier,
@@ -565,6 +566,14 @@ def build_exact_catalogue_successor_audit_evidence(
         child_current,
         "child",
     )
+
+    # GhAttestationVerifier performs a bounded online lookup with this
+    # maximum result count. Reserve the complete possible GET cost in the
+    # shared proof budget before invoking it; no hidden network work may sit
+    # outside the caller-visible ceiling.
+    if parent_bundle is None:
+        for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+            proof_api_budget.consume()
 
     try:
         predicate = build_successor_predicate(
