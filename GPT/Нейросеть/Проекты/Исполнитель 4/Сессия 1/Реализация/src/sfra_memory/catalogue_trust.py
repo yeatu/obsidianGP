@@ -413,12 +413,13 @@ def _run_bounded_attestation_verifier(
 
 
 class GhAttestationVerifier:
-    """Use GitHub CLI to verify the bundle against an exact subject and signer.
+    """Verify an exact subject using either an offline bundle or GitHub's API.
 
-    The CLI is invoked with --repo, --predicate-type, --signer-workflow and
-    --signer-digest. These flags are security requirements, not optional
-    display filters. The signed predicate is still validated by this module
-    because predicate contents are user-controlled metadata.
+    Online mode omits the bundle flag so GitHub CLI resolves the attestation
+    against the repository's current identity. Offline verification remains
+    available for reproducible review, but cannot detect repository renames.
+    Both paths pin repository, predicate type, signer workflow and digest;
+    this module additionally checks numeric repository IDs and the predicate.
     """
 
     def __init__(self, *, popen_factory=subprocess.Popen) -> None:
@@ -1336,7 +1337,7 @@ def _read_exact_commit_file(
 
 
 def build_successor_predicate(
-    parent_bundle: bytes,
+    parent_bundle: bytes | None,
     parent_subject: ExactCatalogueSubject,
     subject: ExactCatalogueSubject,
     *,
@@ -1599,7 +1600,7 @@ def verify_successor_attestation(
     bundle: bytes,
     subject: ExactCatalogueSubject,
     *,
-    parent_bundle: bytes,
+    parent_bundle: bytes | None,
     parent_subject: ExactCatalogueSubject,
     port: Any,
     family: str,
