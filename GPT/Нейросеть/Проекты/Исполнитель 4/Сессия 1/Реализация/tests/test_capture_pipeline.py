@@ -96,3 +96,53 @@ def test_submit_preflights_conflicting_request_ids_without_partial_append(tmp_pa
         submit_capture_bundle(bundle, inbox)
 
     assert not (inbox / "requests" / "bundle-conflict-a.json").exists()
+
+def test_bundle_loader_pins_one_root_across_manifest_request_and_payload_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "pin-bundle-root",
+        "synthetic-producer",
+        "synthetic.kind",
+        b"synthetic-payload",
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [artifact])
+    replacement = tmp_path / "bundle-replacement"
+    shutil.copytree(bundle, replacement)
+    parked = tmp_path / "bundle-original"
+    original_reader = capture_pipeline._read_regular_file
+    swapped = False
+
+    def replace_bundle_after_manifest(path, root, **kwargs):
+        nonlocal swapped
+        result = original_reader(path, root, **kwargs)
+        if path.name == "capture-manifest.json" and not swapped:
+            root.rename(parked)
+            replacement.rename(root)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_read_regular_file",
+        replace_bundle_after_manifest,
+    )
+
+    try:
+        with pytest.raises(MemoryWriteRequestError, match="root changed"):
+            capture_pipeline._load_capture_bundle(bundle)
+    finally:
+        if bundle.exists():
+            shutil.rmtree(bundle)
+        if parked.exists():
+            parked.rename(bundle)
+        if replacement.exists():
+            shutil.rmtree(replacement)
+
+    assert swapped is True
+
