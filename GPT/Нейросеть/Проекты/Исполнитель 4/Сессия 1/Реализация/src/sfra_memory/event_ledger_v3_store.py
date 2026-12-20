@@ -1163,6 +1163,7 @@ def append_record_v3(
             getattr(store.port, marker, False) is True
             for marker in ("network_backed", "is_network_backed")
         )
+        or callable(getattr(store.port, "branch_head_with_budget", None))
     )
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
