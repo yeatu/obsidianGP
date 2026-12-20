@@ -1660,3 +1660,91 @@ def test_structured_search_filter_projection_rejects_false_positives(
             excluded_paths=excluded_paths,
             literal_line_markers=markers,
         )
+
+
+@pytest.mark.parametrize(
+    "mismatch_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_ignores_fenced_code_when_matching_subheadings(
+    mismatch_layer: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    complete_text = "#### 7.1. Alpha\n"
+    fenced_text = "~~~markdown\n#### 7.1. Alpha\n~~~\n"
+    candidate_text = fenced_text if mismatch_layer == "SearchVault result" else complete_text
+    b1_text = fenced_text if mismatch_layer == "B1 Context Pack" else complete_text
+    w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
+    candidate = SimpleNamespace(
+        node_id="register-node",
+        heading_path=(heading,),
+        raw_text=candidate_text,
+    )
+    included = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": b1_text,
+    }]
+    projected = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": w1_text,
+    }]
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "synthetic-register",
+            candidate,
+            included,
+            projected,
+            expected_subheadings=("7.1. Alpha",),
+        )
+
+    assert mismatch_layer + " omitted expected Markdown subheading 7.1. Alpha" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "mismatch_layer",
+    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
+)
+def test_require_expected_search_content_ignores_fenced_code_when_counting_task_bullets(
+    mismatch_layer: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    complete_text = "#### 7.1. Alpha\n- first task\n- second task\n"
+    fenced_text = "#### 7.1. Alpha\n~~~markdown\n- first task\n- second task\n~~~\n"
+    candidate_text = fenced_text if mismatch_layer == "SearchVault result" else complete_text
+    b1_text = fenced_text if mismatch_layer == "B1 Context Pack" else complete_text
+    w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
+    candidate = SimpleNamespace(
+        node_id="register-node",
+        heading_path=(heading,),
+        raw_text=candidate_text,
+    )
+    included = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": b1_text,
+    }]
+    projected = [{
+        "node_id": "register-node",
+        "heading_path": [heading],
+        "raw_text": w1_text,
+    }]
+
+    with pytest.raises(PilotFailure) as error:
+        require(
+            "synthetic-register",
+            candidate,
+            included,
+            projected,
+            expected_bullet_count=2,
+            expected_bullets=("- first task", "- second task"),
+        )
+
+    assert (
+        mismatch_layer + " expected 2 task bullets, got 0"
+        in str(error.value)
+    )
