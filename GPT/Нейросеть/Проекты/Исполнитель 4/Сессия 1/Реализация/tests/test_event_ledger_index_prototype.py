@@ -7698,3 +7698,24 @@ def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
         match=r"exact built-in B\+ tree instances",
     ):
         pair.page(0, 1)
+
+
+def test_event_ledger_public_read_rejects_cleared_persisted_ports() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+        leaf_capacity=2,
+        fanout=3,
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    pair = EventLedgerIndexPair.from_root_descriptor(port, "a" * 40, descriptor)
+    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
+        tree._read_port = None
+    port.calls.clear()
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="one exact shared memory snapshot",
+    ):
+        pair.page(0, 1)
+
+    assert port.calls == []
