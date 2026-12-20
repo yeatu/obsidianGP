@@ -684,8 +684,9 @@ def test_bundle_loader_binds_manifest_paths_to_request_identity_and_payload_refe
     ("field", "replacement"),
     [
         ("sha256", "not-a-sha256"),
+        ("sha256", "sha256:" + "f" * 64),
         ("byte_size", True),
-        ("byte_size", 512 * 1024 + 1),
+        ("byte_size", 20 * 1024 * 1024 + 1),
         ("media_type", "not-a-media-type"),
     ],
 )
