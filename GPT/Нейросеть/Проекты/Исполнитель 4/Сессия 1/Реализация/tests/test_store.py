@@ -1440,6 +1440,7 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     event_head = json.loads(port.snapshots[HEAD_1][EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
     assert port.branch_head_budget_reads == 1
     assert CATALOGUE in budgeted_paths
+    assert "memory/v1/schemas/interaction-record.schema.json" in budgeted_paths
     expected_root_paths = {
         root_path
         for _commit_sha, root_path in port.catalogue_root_descriptor_reads
@@ -3171,6 +3172,13 @@ def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage()
     assert sidecar_head["event_count"] == 2
     assert sidecar_head["assignment_event_count"] == 2
     assert sidecar_head["event_ledger_root_sha256"] == v2_head["root_sha256"]
+
+    budgeted_paths = {path for _commit_sha, path, _tree, _api in port.budgeted_reads}
+    assert "memory/v1/schemas/facet-assignment.schema.json" in budgeted_paths
+    assert "memory/v1/taxonomy/core-v1.json" in budgeted_paths
+    assert "memory/v1/schemas/facet-taxonomy.schema.json" in budgeted_paths
+    assert first.object_path in budgeted_paths
+    assert len(port.budgeted_reads) == len(port.read_paths)
 
     lineage_root = second_snapshot[sidecar_head["lineage_root_path"]]
     lineage = FacetAssignmentLineageIndex.from_root_descriptor(port, reviewed.commit_sha, lineage_root)
