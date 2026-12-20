@@ -347,6 +347,42 @@ def test_v3_writer_rejects_pair_substitution_after_construction():
         _ = writer.event_count
 
 
+def test_v3_writer_rejects_pair_instance_shadowing_snapshot_validator():
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    writer._pair._validate_snapshot_binding = lambda: None
+
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="EventLedger pair shadows a built-in method or property",
+    ):
+        _ = writer.event_count
+
+
+def test_v3_writer_rejects_bplus_instance_shadowing_direct_get():
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    writer._pair.ordered.get = lambda *_args, **_kwargs: "sha256:" + "f" * 64
+
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="EventLedger B\\+ tree shadows a built-in method or property",
+    ):
+        _ = writer.tail_event_sha256
+
+
 def test_v3_writer_tail_digest_accessor_remains_a_property():
     # Store append consumes this value directly; a plain method would serialize
     # the bound method into the EventLedger event envelope instead of a digest.
