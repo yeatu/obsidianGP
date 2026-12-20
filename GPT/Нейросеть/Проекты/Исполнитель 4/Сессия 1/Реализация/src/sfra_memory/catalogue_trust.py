@@ -38,6 +38,7 @@ from .canonical import canonical_json_bytes, content_digest, logical_record_id
 from .catalogue_index import (
     CatalogueIndexError,
     NodeRef,
+    PersistentBPlusTree,
     PersistentCatalogueIndexReader,
     INDEX_NODE_PATH_PREFIX,
     MAX_INDEX_TREE_HEIGHT,
