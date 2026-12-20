@@ -706,3 +706,27 @@ def test_lineage_reader_rejects_oversized_commit_before_root_or_port_access() ->
 
     assert callbacks == []
 
+
+def test_lineage_constructor_rejects_mixed_persisted_commit_bindings() -> None:
+    index = make_index()
+    port = MemoryPort()
+    root_bytes, root_sha = persist(index, port)
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reopened.assignment_ids._read_commit_sha = "2" * 40
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="one exact shared memory snapshot",
+    ):
+        FacetAssignmentLineageIndex(
+            reopened.assignment_sequences,
+            reopened.assignment_ids,
+            reopened.reviewed_successors,
+            reopened.cardinality_groups,
+            commit_sha=COMMIT,
+            root_sha=root_sha,
+        )
