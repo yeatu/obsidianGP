@@ -785,3 +785,118 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
 
     with pytest.raises(CaptureError, match="created_at"):
         build(created_at=HostileString("2026-12-20T12:00:00Z"))
+
+
+@pytest.mark.parametrize("field", ["node_id", "content_hash"])
+def test_build_capture_from_producers_rejects_hostile_e2_identity_scalars_before_lookup(
+    tmp_path,
+    monkeypatch,
+    field,
+) -> None:
+    import importlib.metadata
+    import sys
+    from types import ModuleType
+
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+    hit = {
+        "node_id": "node-1",
+        "content_hash": "sha256:" + "a" * 64,
+    }
+    hit[field] = HostileString(hit[field])
+    report = {
+        "integrity": {"ok": True},
+        "search": {"results": [hit]},
+    }
+    lookup_calls = []
+
+    sfra_indexer = ModuleType("sfra_indexer")
+    sfra_indexer.__path__ = []
+    sfra_indexer_state = ModuleType("sfra_indexer.state")
+    sfra_indexer_state.verify_state_directory = lambda _root: {}
+    sfra_search = ModuleType("sfra_search")
+    sfra_search.__path__ = []
+    sfra_search_runtime = ModuleType("sfra_search.runtime")
+
+    def search_structural_database(
+        _source_db,
+        _query,
+        *,
+        limit,
+        entity_config,
+        snapshot_output,
+    ):
+        snapshot_output.write_bytes(b"synthetic-e2-snapshot")
+        return report
+
+    sfra_search_runtime.search_structural_database = search_structural_database
+    sfra_search_structural = ModuleType("sfra_search.structural")
+
+    def get_source_node(*args, **kwargs):
+        lookup_calls.append((args, kwargs))
+        raise AssertionError("source node lookup must not run for hostile identity")
+
+    sfra_search_structural.get_source_node = get_source_node
+    sfra_context_builder = ModuleType("sfra_context_builder")
+    sfra_context_builder.__path__ = []
+    sfra_context_builder.ContextBuilder = object
+    sfra_context_builder.TiktokenCounter = object
+    sfra_context_validation = ModuleType("sfra_context_builder.validation")
+    sfra_context_validation.validate_context_pack = lambda _pack: None
+
+    for name, module in (
+        ("sfra_indexer", sfra_indexer),
+        ("sfra_indexer.state", sfra_indexer_state),
+        ("sfra_search", sfra_search),
+        ("sfra_search.runtime", sfra_search_runtime),
+        ("sfra_search.structural", sfra_search_structural),
+        ("sfra_context_builder", sfra_context_builder),
+        ("sfra_context_builder.validation", sfra_context_validation),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "1.0.0")
+    monkeypatch.setattr(
+        capture_pipeline,
+        "build_e1_index_snapshot_request",
+        lambda **_kwargs: ({}, b"synthetic-e1"),
+    )
+    monkeypatch.setattr(
+        capture_pipeline,
+        "build_e2_index_snapshot_request",
+        lambda **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        capture_pipeline,
+        "build_e2_retrieval_result_request",
+        lambda **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        capture_pipeline,
+        "build_b1_context_pack_request",
+        lambda **_kwargs: {},
+    )
+
+    source_db = tmp_path / "source.sqlite3"
+    source_db.write_bytes(b"synthetic-source-database")
+    with pytest.raises(CaptureError, match=r"exact Node ID \+ Content Hash"):
+        build_capture_from_producers(
+            e1_state_dir=tmp_path / "e1-state",
+            e2_source_database=source_db,
+            query="synthetic query",
+            source_commit_sha="a" * 40,
+            request_prefix="capture",
+        )
+
+    assert lookup_calls == []
+
