@@ -1,0 +1,153 @@
+# W1 production runbook
+
+**Status:** operational procedure draft; this document does not activate production.  
+**Reviewed against main:** `35b6bcebda879fa58b6049276bf79c17b01ad8a2` (2026-12-20).  
+**Authority:** [Issue #436](https://github.com/yeatu/obsidianGP/issues/436), [Issue #483](https://github.com/yeatu/obsidianGP/issues/483), SFRA collaboration regulation 2.1.
+
+This runbook describes the existing narrow W1 Issue worker. It does not enable the workflow, change repository settings, authorize a broader data path, or replace the owner-approved scope. A production action is permitted only after every applicable gate below has current, exact evidence.
+
+## 1. Scope and invariants
+
+The only production route covered here is:
+
+- Repository: yeatu/obsidianGP, default branch main.
+- Workflow: .github/workflows/sfra-w1-issue-worker.yml.
+- Event: issues.opened only. No issues.edited, issue_comment, schedule, dispatch, repository-dispatch or pull-request production route.
+- Admission: owner-authored Issue by yeatu, in this repository, on the default main ref, title beginning [SFRA], and a valid sfra.issue.v1 body accepted by the application parser.
+- Source: yeatu/obsidianGP@main:ГП/, pinned to the event's full GITHUB_SHA. Do not resolve a moving ref again inside the request.
+- Worker permissions: admission job has no permissions; worker job has only contents: read and issues: write. Checkout uses persist-credentials: false.
+- Writes: only the bounded, provenance-validated response/status comments to the originating Issue. No source/Vault writes, other Issue writes, branch writes, persistent index, cache, artifact upload, PAT, OIDC or external provider.
+- Derived E1 SQLite/manifest/E3 sidecar data is invocation-local under runner temporary storage. It is rebuilt from the exact pinned source commit and removed on every exit path.
+- One composition is never shared concurrently. Existing deterministic two-slot admission limits active indexing workers to two. Per-Issue queueing is bounded by the existing GitHub Actions queue: max policy.
+
+These are non-negotiable invariants, not optional rollout preferences.
+
+## 2. Current evidence snapshot
+
+This table is deliberately conservative. Historical evidence is not silently promoted to current-head acceptance.
+
+| Gate/input | Evidence known | Current disposition |
+|---|---|---|
+| Worker trigger and permission shape | Current workflow on main `35b6bcebda879fa58b6049276bf79c17b01ad8a2` defines `issues.opened`, guarded admission, and worker-only `contents: read` / `issues: write`. The variable controlling admission is read at runtime and its current value is not verified here. | Code present; exact-head workflow acceptance must be rechecked before an operation. |
+| Read-only real-materials pilot route | `.github/workflows/sfra-w1-real-materials-pilot.yml` permits manual dispatch on `main` with exact `source_sha` and `confirm_read_only=true`; the job uses `contents: read` and a sparse checkout of `ГП/` only. | Route is implemented; no successful manual pilot on the current main/source SHA pair is evidenced here. A PR-event `harness-tests` success is not a real-materials pilot. |
+| Production variable SFRA_W1_PRODUCTION_ENABLED | Owner reported it set to 1 on 2026-12-09; admission succeeded in run [#48290705582](https://github.com/yeatu/obsidianGP/actions/runs/48290705582) (#483 comment [#7549806724](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7549806724)). | **CURRENT VALUE NOT VERIFIED.** Do not infer it from YAML or historical admission. Read it through an authorized repository-settings view before any operation. Do not change it as part of this engineering task. |
+| Actions run/log retention | Owner reported 90 days accepted on 2026-12-09 in #483 comment [#7549806724](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7549806724). | Historical confirmation only; current repository/org policy has not been re-read here. Verify effective retention before relying on old run logs. |
+| W1 runtime/build dependency pins | [PR #1570](https://github.com/yeatu/obsidianGP/pull/1570) merged at `ed94b9c95603aa927c16c2efbf20c5d82fd73628` from exact HEAD `b76fdfb7ca1c92d65bb67ed74a6da72192f3c182`. It pins CPython 3.11.18, `.github/constraints/w1-runtime.constraints.txt` and `.github/constraints/w1-build.constraints.txt`; workflows verify `pip check` and exact runtime versions. Exact-head fixture [#50591319811](https://github.com/yeatu/obsidianGP/actions/runs/50591319811) and synthetic suite [#50591319805](https://github.com/yeatu/obsidianGP/actions/runs/50591319805) passed. In pilot run [#50591319824](https://github.com/yeatu/obsidianGP/actions/runs/50591319824), harness passed but `real-materials-pilot` was skipped by the PR-event guard; the synthetic Issue job was also skipped. | Pins are present on main. The above evidence is exact to the merged PR HEAD, not the later main SHA; W1 exact-current-main regression and manual pilot evidence remain outstanding. |
+| Current W1 changes | PR #1607 (REST input preflight), #1611 (bounded full-corpus identity inventory), #1624 (stacked semantic/filter acceptance) and #1637 (B1 required-context filter semantics) remain open. Their exact-head checks have not all completed; stacked PR #1624 has no PR-event Actions run until it targets `main`. | Pending. None is substituted for current-main W1 acceptance. |
+| Read-only full-corpus pilot | Pilot [#48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) passed on harness f6e4ffab1b04b5b7d821318cc97ad0e9aeae6a85 and source a0f68907e7adc0515041971326fd3fa66a33fcd3 on 2026-12-09. | Historical read-only acceptance; not a current-main/source-SHA run. Do not reuse as current production acceptance. |
+| Historical live W1 requests | Issues #652–#657 and runs #48416707821, #48417044929, #48417459063, #48417915531, #48418375459 and #48418945051 were reported successful on main ae746008dc921ab60ece450a206b9910a26798de in #483 comment [#7567717809](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7567717809). | Historical evidence only. It does not prove that the current main, current settings or current dependencies are ready. |
+
+## 3. Pre-activation gates
+
+Do not start a production worker request until every applicable item is marked PASS with a link to evidence tied to the exact code/source commits. A missing item blocks only the production operation; safe engineering and synthetic work continue.
+
+### A. Exact code and workflow
+
+- [ ] Read current main SHA and confirm it is the intended production worker code revision.
+- [ ] Confirm the production worker workflow trigger remains exactly `issues.opened`; it must not gain an edited/comment/schedule/manual-dispatch route. Keep its narrow permission split unchanged.
+- [ ] Treat `.github/workflows/sfra-w1-real-materials-pilot.yml` as a separate read-only workflow: its manual `workflow_dispatch` on `main` is allowed only with a full source SHA and `confirm_read_only=true`; it is not a production worker trigger.
+- [ ] Confirm the admission job has no permissions and the worker has only contents: read and issues: write.
+- [ ] Confirm checkout uses the event SHA, persist-credentials: false, the exact source allowlist, clean-worktree checks, origin checks, symlink/special-file rejection, and sfra-state exclusion.
+- [ ] Confirm the worker source path remains read-only and no persistent database, sidecar, cache, artifact or provider write was added.
+- [ ] Confirm PR #1570's runtime/build constraints are present on the checked-out main SHA; verify CPython 3.11.18, `pip check` and installed-version assertions. Re-run the W1 fixture, synthetic Issue and producer suites on the exact current code SHA rather than transferring PR-event results.
+- [ ] Run the remaining E1/E2/E3/B1/V2.1/V2.2 regressions and producer integration on the exact code SHA. Record PASS/FAIL/SKIPPED distinctly; never treat a skipped pilot job as a pass.
+
+### B. Repository controls
+
+- [ ] Through an authorized repository-settings read, inspect the current value of SFRA_W1_PRODUCTION_ENABLED. Do not infer it from workflow code or historical comments.
+- [ ] If the variable is absent or not exactly 1, the worker is disabled. Do not bypass the guard or create/change the variable as part of this runbook.
+- [ ] Verify the effective Actions run/check/log retention, including organization policy. The historical 90-day acceptance is not a fresh settings read.
+- [ ] Confirm no broader token, PAT, OIDC, deployment or write permission has been introduced.
+
+### C. Dry-run and safety tests
+
+- [ ] Run the fixture-only W1 workflow on the exact code SHA. It must use fake/in-memory Issue and status ports and must never invoke the production worker.
+- [ ] Verify invalid repository, sender, author, title, PR, body schema, body digest, oversized body and changed-current-body cases fail before application services or remote write.
+- [ ] Verify duplicate delivery, STARTED replay, terminal marker handling, concurrent deliveries, two-slot admission, queue overflow and bounded comment pagination.
+- [ ] Verify response projection contains only allowed evidence, exact snapshot/source provenance, hashes and bounded UTF-8 bytes. No raw source, query body, exception message, token or temporary path may reach logs.
+- [ ] Verify temporary workspace cleanup on success and each injected failure stage.
+- [ ] Verify a disabled production gate results in admission being skipped. Do not create a real Issue merely to test the disabled state.
+
+### D. Source and recovery rehearsal
+
+- [ ] Dispatch `.github/workflows/sfra-w1-real-materials-pilot.yml` manually from `refs/heads/main`; provide `source_sha` as the exact full lowercase 40-character SHA of the canonical source commit and set `confirm_read_only=true`. The workflow pins its code checkout to the dispatch `github.sha` and validates both SHAs.
+- [ ] Confirm the manual run's `real-materials-pilot` job itself completes **SUCCESS**. A PR-event `harness-tests` pass or a skipped `real-materials-pilot` job is not source acceptance.
+- [ ] Verify the source checkout is canonical `yeatu/obsidianGP`, pinned to the supplied source SHA, and sparse-checks out only `ГП/`; worker permissions for this pilot are `contents: read` only.
+- [ ] The pilot must retain contents: read only, no Issue/comment write, no persistent state, no artifact/cache upload, and no source mutation.
+- [ ] Rebuild the same source commit into a second disposable workspace and compare the full logical Node ID/Content Hash inventory. A mismatch is a stop condition.
+- [ ] Rehearse recovery from a fresh temporary workspace: rebuild from the exact pinned source commit, re-verify the manifest/SQLite digest and E3 snapshot, confirm the prior workspace is not needed, and confirm cleanup. There is no persistent derived index to restore.
+- [ ] Preserve the originating Issue body and all authenticated markers. Do not edit/delete old requests, comments or markers during recovery.
+
+### E. Independent review, canary and rollback
+
+- [ ] Complete an independent security review of the exact worker/code SHA, workflow permissions, event parsing, source boundary, REST client, status/comment projector and failure behavior.
+- [ ] Reconcile the expected source/target state and attach the exact source SHA, code SHA, test runs, review evidence and recovery rehearsal to the acceptance record.
+- [ ] Confirm a monitored canary plan: one owner-authored [SFRA] Issue, exact expected query/operation, run observer, stop conditions, response readback, provenance/hash verification, byte-bound check, latency capture and cleanup confirmation.
+- [ ] Verify rollback before the canary: the responsible operator must know how to disable the existing production gate using authorized repository settings and verify subsequent admission is skipped. Do not rely on editing/deleting an Issue as a rollback.
+- [ ] Define who is watching the Actions run and originating Issue, and how a failure is reported without exposing content or credentials.
+- [ ] Only after all above PASS may the separately authorized narrow production action proceed. This runbook itself does not initiate it.
+
+## 4. Controlled canary procedure
+
+The canary is a production action and must not be used to replace any missing pre-activation gate.
+
+1. Re-read the current main SHA, workflow SHA, repository variable, effective permissions and exact source scope immediately before the request.
+2. Use one fresh owner-authored [SFRA] Issue with a valid sfra.issue.v1 body matching the approved narrow operation. Record its request ID and exact body digest. Do not reuse a historical failed Issue.
+3. Observe the admission and worker job. Confirm event SHA, checkout SHA, source root, clean tree, no symlinks/special files, no sfra-state, pinned dependency versions and the two-slot gate.
+4. Confirm the application call used the exact pinned snapshot. Observe only fixed allowlisted outcome codes and aggregate timings in logs.
+5. Read the terminal status/comment from the same Issue. Authenticate the Actions bot identity; verify the request/body digest, source SHA, code SHA, operation, provenance, all content hashes, UTF-8 byte budget and absence of unrelated Issue writes.
+6. Confirm temp SQLite/manifest/sidecar workspaces were removed. Record total elapsed time and stage timings without copying source content into logs.
+7. Do not increase traffic or expand the operation scope until the canary evidence is independently reviewed.
+
+## 5. Stop conditions
+
+Stop the specific production worker operation and preserve the original Issue/history if any of the following occurs:
+
+- wrong repository/ref/actor/title/event, PR-shaped Issue, invalid or changed body digest;
+- current settings are unknown, the production variable is not exactly 1, or permissions exceed the allowlist;
+- code/source SHA mismatch, dirty or wrong-origin checkout, symlink/special file, path escape, missing/extra source subtree or unexpected sfra-state;
+- dependency pin mismatch, test failure, failed exact read, manifest/SQLite/E3 verification failure or Node ID/Content Hash mismatch;
+- duplicate/unauthenticated marker, comment pagination overflow, nonterminal state ambiguity or idempotency conflict;
+- response contains non-allowlisted content, wrong snapshot, oversized UTF-8 body, raw source in logs, or a target other than the originating Issue;
+- workspace cleanup, monitoring, readback or rollback evidence is incomplete.
+
+Do not turn a failure into success by editing the Issue or manually deleting markers. Use the existing retry semantics below.
+
+## 6. Delivery and recovery semantics
+
+- **STARTED with no terminal marker:** preserve the Issue/body/first-seen digest. Re-run failed jobs for the original Actions run when the failure is a retryable runner interruption. Do not edit the Issue body or replace the first-seen digest.
+- **COMPLETED, REJECTED or FAILED:** terminal for that Issue/body digest. Do not clear, rebind or delete the marker. For a new attempt, preserve the original Issue/history and open a new owner-authored [SFRA] Issue with a fresh request ID and unchanged intent, linking back to the original.
+- **Queue overflow / pre-admission cancellation before STARTED:** preserve the original Issue/history and create a linked new owner-authored Issue with a fresh request ID. Cancellation is not an application-level REJECTED response.
+- **Comment history cap:** at 1,000 or more comments, fail closed. Preserve the old Issue and all comments; create a linked new request. Never bypass bounded pagination.
+- **Rollback:** disable further admission using the authorized repository setting, verify a later admission is skipped, preserve all Issue history and markers, then diagnose through synthetic fixtures. Do not write to the source Vault or mutate application data during rollback.
+- **Derived index recovery:** rebuild it from the exact pinned source commit in a fresh temporary workspace. It is not a durable store and must not be restored from an arbitrary artifact.
+
+The documented recovery window is up to 14 calendar days. Effective log/check retention must be checked against repository and organization settings; the source request and authenticated markers remain in the originating Issue.
+
+## 7. Acceptance record template
+
+For every future monitored production operation, append a new record to Issue #483 (or its linked acceptance issue) containing:
+
+- decision/date and exact main worker code SHA;
+- exact source SHA and ГП/ scope;
+- workflow run ID, originating Issue number, request ID and body digest;
+- current production-gate setting evidence and effective permissions;
+- exact-head synthetic/fixture run links and independent review reference;
+- read-only pilot / rebuild rehearsal evidence and inventory comparison;
+- admission/worker result, terminal marker, same-Issue response readback;
+- verified response provenance/hash/UTF-8 bounds and no unrelated writes;
+- temporary workspace cleanup and aggregate timing;
+- rollback verification, residual risks and operator disposition.
+
+Record skipped, queued, cancelled and failed checks as such. Never transfer evidence between code/source SHAs or different canary requests.
+
+## 8. Explicit non-goals
+
+This runbook does not authorize or implement:
+
+- source/Vault writes under ГП/;
+- persistent SQLite, sidecar, index, cache, artifact, branch or external-provider storage;
+- arbitrary Issue/comment operations or publication beyond the originating Issue;
+- broader permissions, PAT, OIDC, deployment or secret handling;
+- memory V1 migration, Catalogue activation, taxonomy activation or W1 scope expansion;
+- Gateway implementation.

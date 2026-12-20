@@ -1,4 +1,4 @@
-# SFRA Web adapter W1 — synthetic validation; production worker dormant
+# SFRA Web adapter W1 — synthetic validation; production gate state requires verification
 
 This isolated package implements the approved GitHub Issues → GitHub Actions → SFRA worker transport. The preserved Local MCP lane is not used by this adapter.
 
@@ -14,20 +14,26 @@ The owner has approved the following operating decisions (recorded in [Issue #14
 | Pending queue | `queue: max`; up to 100 pending per concurrency group |
 | Latency objective | p95 ≤5 minutes after worker admission; not yet a measured SLA |
 | Derived index retention | Invocation only |
-| Logs/checks retention | 14 days; repository-level setting must be verified |
+| Logs/checks retention | 90 days historically reported owner-accepted on 2026-12-09; current effective setting must be re-verified |
 | Manual recovery window | Up to 14 calendar days |
 | Source recovery | Rebuild from the exact pinned event commit SHA |
 | Additional infrastructure | None without measured need and separate approval |
 
-The owner removed C1's proposed manual 10-requests/day cap for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
+No manual 10-requests/day cap was set for the initial monitored pilot. Expected steady-state daily demand and peak arrival rate remain unquantified; this is not a guarantee of unlimited throughput. GitHub cancels/rejects runs added after the 100-pending limit of a concurrency group is full. The two deterministic worker-slot groups remain the active indexing cap. If a run is canceled before W1 admission/marker creation, preserve the original Issue and its history, then open a linked owner-authored `[SFRA]` Issue with a new request ID and unchanged request intent. Do not edit or delete the original Issue or markers. The behavior and limit are documented by [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
-## Current readiness — 2026-12-09
+## Current readiness — 2026-12-20
 
-- The bounded read-only real-materials pilot passed on [Actions run #48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891): 66/66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions, two identical full-corpus identity inventories, four retrieval/exact-read cases passed and eight in-memory W1 operations passed.
-- The pilot was read-only and did not post live Issue comments or change the Vault. Its one-off PR #553 was closed unmerged; evidence is retained in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547338626).
-- The production workflow remains default-off. Owner-scoped authorization for the existing worker is recorded in [#483](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7547761388). PR #555 added exact event-SHA, source-directory and persisted-state exclusion checks to the production worker; both synthetic workflow jobs also assert source/state absence.
-- Before production activation, verify the repository-level 14-day Actions retention setting, confirm current exact-head safety checks, document/verify recovery, then enable only `SFRA_W1_PRODUCTION_ENABLED=1` and complete one monitored live acceptance request. Until that is done, Production HOLD remains in force.
-- The approved production scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues; worker permissions `contents: read` and `issues: write`; source `yeatu/obsidianGP@main:ГП/` pinned to exact event `GITHUB_SHA`; bounded status/content comments only on the originating Issue; no source writes, persistent index, artifacts, cache, PAT, OIDC or provider.
+- Historical read-only full-corpus pilot [#48275558891](https://github.com/yeatu/obsidianGP/actions/runs/48275558891) passed on harness SHA `f6e4ffab1b04b5b7d821318cc97ad0e9aeae6a85` and source SHA `a0f68907e7adc0515041971326fd3fa66a33fcd3`: 66 Markdown files, 9,080 structural nodes, 21 passages, no unresolved Node ID collisions and identical independent identity inventories. This is historical evidence, not acceptance of current main/source.
+- Historical W1 owner-authored requests #652–#657 were reported successful on main `ae746008dc921ab60ece450a206b9910a26798de` in [#483 comment #7567717809](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7567717809). Do not transfer that evidence to later code or source SHAs.
+- The production workflow is guarded by `SFRA_W1_PRODUCTION_ENABLED == '1'`. The owner reported that variable was set on 2026-12-09 and the admission gate succeeded in [run #48290705582](https://github.com/yeatu/obsidianGP/actions/runs/48290705582). **Its current repository value has not been re-read in this documentation revision.** Do not infer the current value from YAML or historical runs.
+- The owner historically accepted 90-day Actions retention in [#483 comment #7549806724](https://github.com/yeatu/obsidianGP/issues/483#issuecomment-7549806724). Verify the effective current repository/organization setting before relying on run logs as evidence.
+- **W1 dependency pins are integrated.** [PR #1570](https://github.com/yeatu/obsidianGP/pull/1570) merged at `ed94b9c95603aa927c16c2efbf20c5d82fd73628`; its exact PR HEAD was `b76fdfb7ca1c92d65bb67ed74a6da72192f3c182`. It pins CPython 3.11.18, the complete runtime/test set in `.github/constraints/w1-runtime.constraints.txt`, and isolated build tools in `.github/constraints/w1-build.constraints.txt`; workflows run `pip check` and verify installed runtime versions. Exact-head W1 fixture tests [#50591319811](https://github.com/yeatu/obsidianGP/actions/runs/50591319811) and synthetic regression tests [#50591319805](https://github.com/yeatu/obsidianGP/actions/runs/50591319805) passed. In pilot workflow run [#50591319824](https://github.com/yeatu/obsidianGP/actions/runs/50591319824), `harness-tests` passed but the actual `real-materials-pilot` job was **SKIPPED** because the run was a pull-request event. The synthetic Issue job was also skipped. These results validate dependency integration and synthetic/harness paths, not a current-main real-source pilot or live Issue write.
+- Current `main` is `35b6bcebda879fa58b6049276bf79c17b01ad8a2`. The historical Search-kernel-only push run [#50594520489](https://github.com/yeatu/obsidianGP/actions/runs/50594520489) belongs to the older `327cc304e0d32d48476ecd86abb0979a99c46b99` commit and is not W1 evidence for current main. Exact-current-main W1 regression and a manual read-only pilot remain outstanding.
+- The separate read-only pilot workflow `.github/workflows/sfra-w1-real-materials-pilot.yml` supports manual dispatch on `main` with `source_sha` set to the exact full SHA of a canonical `main` commit containing `ГП/` and `confirm_read_only=true`. It pins the harness checkout to the dispatch code SHA, checks source ancestry, and separately checks out only `ГП/` with `contents: read`; it performs no Issue/comment write. A PR-event `harness-tests` success is not a pilot. Mark read-only acceptance only after the manual run's `real-materials-pilot` job itself succeeds on the recorded code/source SHA pair.
+- The full operational sequence is in [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md). It covers exact-head tests, settings verification, fixture dry-run, read-only source/rebuild rehearsal, independent security review, monitored canary, stop conditions, and rollback.
+- This document does not enable or disable the worker, change repository settings, dispatch a production event, or perform a live Issue/source operation. Production actions remain gated by the current requirements in [#436](https://github.com/yeatu/obsidianGP/issues/436) and [#483](https://github.com/yeatu/obsidianGP/issues/483).
+
+The approved scope remains: `issues.opened` only; owner-authored `[SFRA]` Issues; worker permissions `contents: read` and `issues: write`; source `yeatu/obsidianGP@main:ГП/` pinned to exact event `GITHUB_SHA`; bounded status/content comments only on the originating Issue; no source writes, persistent index, artifacts, cache, PAT, OIDC or provider.
 
 
 ## Implemented
@@ -38,7 +44,7 @@ The owner removed C1's proposed manual 10-requests/day cap for the initial monit
 - Bounded comment pagination reads at most 10 pages of 100 comments; excess history fails closed.
 - GitHub REST Issue/comment ports with bounded responses, sanitized failures and no request/response logging.
 - Thin handler around the existing V2.2 IssueWorkerCore contract.
-- The transport fixture uses injected synthetic-only V2.1-shaped search/read ports. Separately, `build_ephemeral_w1_composition()` can compose the real E1/E2/E3/B1/V2.1/V2.2 packages over a caller-supplied exact-SHA checkout; that production-source path remains dormant and is not exercised against `ГП/` by the fixture workflow.
+- The transport fixture uses injected synthetic-only V2.1-shaped search/read ports. Separately, `build_ephemeral_w1_composition()` can compose the real E1/E2/E3/B1/V2.1/V2.2 packages over a caller-supplied exact-SHA checkout. The fixture workflow does not call this composition or read `ГП/`; real-source access is isolated to the separate exact-SHA read-only pilot and the guarded production worker.
 - V2.2 status-v2 aggregate plus a separate W1-specific allowlisted synthetic evidence projection in the intended response comment only.
 - Runtime-enforced evidence allowlist: only the exact canonical query/case gq-004-exception-pair can create search evidence. Only nodes gate_rule and gate_exception with their exact pinned paths, SHA-256 hashes and line spans can create read evidence. The response projection validator independently enforces the same identity and verifies the excerpt bytes against the pinned content hash. Corpus v1.0.0 remains pinned by digest sha256:915304e812906f64003d9aacb0dd4b7701f7fbcf4f24fdc3cda21d1108b13068.
 - Per-Issue Actions concurrency with `cancel-in-progress: false` and `queue: max` (100 pending per Issue group). A credential-free admission job maps each Issue number to one of two deterministic slots; a separate worker-job concurrency group caps active indexing workers at two. Issues assigned to different slots may run concurrently; same-slot Issues serialize. Admission performs no checkout, source access or GitHub API call.
@@ -51,13 +57,14 @@ Workflow separation and current activation state:
 
 - `.github/workflows/sfra-web-adapter-w1-tests.yml` remains fixture-only. `pull_request` and `workflow_dispatch` run synthetic tests with `contents: read`; they never invoke the worker.
 - `.github/workflows/sfra-w1-issue-worker.yml` is the dedicated production-worker definition. It listens only for `issues.opened`, grants `contents: read` and `issues: write` only to its guarded worker job, serializes by Issue number with `cancel-in-progress: false` and `queue: max` (up to 100 pending runs per Issue group), and applies a second two-slot job-level queue to cap active indexing workers at two.
-- The worker job is default-off and is skipped unless the repository variable `SFRA_W1_PRODUCTION_ENABLED` is explicitly set to `1`. The job also sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch only after that guard passes.
+- `.github/workflows/sfra-w1-real-materials-pilot.yml` is a separate read-only path: its manual dispatch is restricted to `main`, requires a full `source_sha` and `confirm_read_only=true`, runs with `contents: read` only, and sparse-checks out the canonical `ГП/` source at the supplied SHA. It is not the production Issue worker.
+- Both the admission and worker jobs require `vars.SFRA_W1_PRODUCTION_ENABLED == '1'`. The worker job then sets the entrypoint's existing `SFRA_GITHUB_WORKER_ENABLED=1` kill-switch. This YAML describes the guard, not the current repository-variable value; that value remains unverified.
 - The Python event parser remains authoritative: exact repository, author/sender `yeatu`, `[SFRA]` title prefix, non-PR Issue, and a maximum 32 KiB UTF-8 request body. The worker uses the event's exact `GITHUB_SHA` for both code and source and indexes only the `ГП/` subtree.
 - The REST client reads the triggering Issue and its bounded comment ledger, then creates comments on that same Issue only. Checkout uses `persist-credentials: false`; no PAT, OIDC, provider, source artifact, external persistence or source-bearing log is used.
 
-The repository variable is intentionally not created or set. Therefore the presence of the workflow definition does not activate a production read or worker run. Independent verifier review, exact-head synthetic acceptance, and operational acceptance remain required before enabling it.
+The workflow definition alone does not establish whether the production worker is currently admitted: the repository variable is read at runtime. Historical evidence says it was set to 1 on 2026-12-09, but its current value has not been verified from repository Settings. Treat the current activation state as **UNVERIFIED** until an authorized settings read or exact workflow admission evidence confirms it.
 
-The owner authorization for the dormant workflow definition is recorded in Issue #483. Enabling it still requires the independent verifier review, exact-head synthetic acceptance, operational acceptance, and the current cloud data-plane decision. The completed W1 package and historical Issue #227 evidence remain preserved; the worker remains dormant.
+The worker must not be enabled or used for a new production operation solely because the variable was historically set. Follow [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) and the current gates in Issue #483: exact-head validation, settings/permissions verification, synthetic dry-run, read-only source and rebuild rehearsal, independent review, canary/monitoring and verified rollback. No setting is changed by this README update.
 
 The body must contain the exact sfra.issue.v1 request envelope accepted by V2.2. The handler binds the immutable event body digest, then the worker rereads the Issue through the GitHub API and compares its current body with the first-seen digest before invoking either application port. A response is written as a comment on that same synthetic request Issue.
 
@@ -72,14 +79,14 @@ Delivery is at-least-once for service execution, not exactly-once. Per-Issue con
 - Only bot-authored markers count. Human comments containing marker-shaped text are ignored.
 - Comment history is bounded to fewer than 1000 entries (10 pages × 100). At 1000 or more comments the worker fails closed rather than silently dropping the first-seen marker. Recovery from the history cap is to preserve the original Issue and comments, open a new owner-authored `[SFRA]` Issue with a new request ID, and link it to the history-capped Issue. Do not delete/edit old markers or bypass the cap.
 
-Manual recovery window is up to 14 calendar days. The 14-day Actions log/check retention setting must be verified at repository level; Issue bodies and comments remain the durable request history.
+Manual recovery window is up to 14 calendar days. The owner historically accepted 90-day Actions retention on 2026-12-09; verify the current effective repository/organization setting before relying on run logs. Issue bodies and comments remain the durable request history.
 
 ## Safety
 
 - Synthetic corpus v1.0.0 and disposable fixture data only.
 - The fixture workflow never checks out or mounts the real `ГП/` corpus, production SQLite or sidecar.
 - If later activated, the dedicated worker checks out only the allowlisted runtime directories and `ГП/`, then builds SQLite and the sidecar under its disposable runner workspace.
-- Fixture tests use synthetic ports and data. Production `read_source` activation remains blocked pending independent A review and C acceptance of the verifier chain.
+- Fixture tests use synthetic ports and data. The old E/A/C role protocol is superseded; independent review is required only where the current SFRA regulation defines it, and no reviewer identity or acceptance may be fabricated. Any production `read_source` operation remains subject to the current W1 runbook gates and exact source/provenance checks.
 - The worker has no `issues.edited`, `issue_comment`, HTTP server, MCP, production persistence or source-bearing artifact trigger.
 - Workflow stdout contains only a bounded outcome label. Synthetic excerpts and provenance are emitted only in the intended Issue response comment, never in logs, artifacts or exception text.
 
@@ -301,9 +308,7 @@ only fixed success/failure codes and aggregate counts, never source text.
 
 The workflow's pull-request job runs the E1, E2, B1, E3, V2.2 and W1 synthetic
 test suites. The Issue job runs only for the exact owner/title/event guard.
-The normal production worker may receive the generic `issues.opened` webhook,
-but its independent `SFRA_W1_PRODUCTION_ENABLED` guard remains unchanged and
-must leave its admission/worker jobs skipped.
+The generic production worker also receives `issues.opened` events independently of this synthetic probe workflow. Its admission and worker jobs have separate guards, including `SFRA_W1_PRODUCTION_ENABLED == '1'`. The synthetic title begins with `[SFRA]`, so the title prefix alone does not exclude it from the generic worker. Until an explicit synthetic-title exclusion is added to the production worker workflow, do not treat this Issue-based synthetic probe as isolated when the repository variable is enabled or its current value is unknown.
 
 This lane proves a connected GitHub Issue → Actions → strict W1 request
 validation → real E1/E2/E3/B1/V2.2 services over disposable synthetic data →
@@ -323,4 +328,4 @@ operation, fixed read target (for `read_source`), body digest, worker/run and
 synthetic snapshot identities, and aggregate projection counts/bytes; it
 never contains source excerpts. It does not process the production Vault,
 activate the production worker, or establish final LLM natural-language
-answer quality. The production HOLD in #483 remains unchanged.
+answer quality. The probe does not itself run a real-source pilot or establish production readiness.
