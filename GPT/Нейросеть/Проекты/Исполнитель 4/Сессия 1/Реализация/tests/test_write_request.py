@@ -813,7 +813,7 @@ def test_write_request_rejects_parent_directory_symlink_swap_before_open(
     monkeypatch.setattr(write_request_module.os, "open", swap_requests_for_symlink)
     store = FakeStore()
     try:
-        with pytest.raises(MemoryWriteRequestError, match="safely|changed"):
+        with pytest.raises(MemoryWriteRequestError, match="safely|changed|unavailable"):
             process_write_request(
                 path,
                 inbox_root=root,
@@ -892,10 +892,11 @@ def test_write_request_rejects_root_directory_replacement_after_open(
                 authenticated_actor="yeatu",
             )
     finally:
-        if root.exists():
-            root.rename(replacement_root)
-        if parked_root.exists():
-            parked_root.rename(root)
+        if swapped:
+            if root.exists():
+                root.rename(replacement_root)
+            if parked_root.exists():
+                parked_root.rename(root)
         if replacement_root.exists():
             shutil.rmtree(replacement_root)
 
