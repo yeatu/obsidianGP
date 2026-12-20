@@ -2520,3 +2520,110 @@ def test_gitdata_rejects_hostile_non_string_commit_identity_before_api_read(monk
         method == "GET" and "/commits/" in route
         for method, route, *_ in fake.calls
     )
+
+
+def test_gitdata_public_string_inputs_are_snapshotted_before_string_methods(monkeypatch):
+    class HostileString(str):
+        def strip(self):
+            raise AssertionError("caller-defined strip must not run")
+
+        def startswith(self, *_args):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def rstrip(self, *_args):
+            raise AssertionError("caller-defined rstrip must not run")
+
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined equality must not run")
+
+        __hash__ = str.__hash__
+
+    port = GitHubGitDataPort(
+        HostileString("yeatu/obsidianGP"),
+        HostileString("test-token"),
+        api_url=HostileString("https://api.github.com"),
+        timeout=1.0,
+    )
+    assert type(port.repository) is str
+    assert type(port._token) is str
+    assert type(port.api_url) is str
+
+    budget = GitHubGetRequestBudget(
+        limit=2,
+        purpose=HostileString("catalogue page"),
+    )
+    tree_budget = module_budget = __import__(
+        "sfra_memory.github_gitdata",
+        fromlist=["GitTreeRequestBudget"],
+    ).GitTreeRequestBudget(
+        limit=2,
+        purpose=HostileString("catalogue tree"),
+        parent=budget,
+    )
+    assert type(budget.purpose) is str
+    assert type(tree_budget.purpose) is str
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    monkeypatch.setattr(
+        port,
+        "_request",
+        lambda method, route, *args, **kwargs: {"object": {"sha": "a" * 40}},
+    )
+    assert port.branch_head(HostileString(MEMORY_BRANCH)) == "a" * 40
+
+    normalized_path = port._validate_memory_path(
+        HostileString("memory/v1/objects/example.json")
+    )
+    assert type(normalized_path) is str
+    assert normalized_path == "memory/v1/objects/example.json"
+
+
+def test_gitdata_streaming_read_uses_snapshotted_path_and_commit_sha(monkeypatch):
+    class HostileString(str):
+        def split(self, *_args):
+            raise AssertionError("caller-defined split must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        __hash__ = str.__hash__
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    assert port.read_file_streaming(
+        HostileString(fake.branch_head),
+        HostileString("memory/v1/missing.json"),
+    ) is None
+
+
+def test_gitdata_exact_tree_index_snapshots_commit_before_cache_lookup(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    seen = []
+
+    def commit_tree(commit_sha):
+        assert type(commit_sha) is str
+        seen.append(commit_sha)
+        return fake.initial_tree
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree)
+    monkeypatch.setattr(
+        port,
+        "_request",
+        lambda method, route, *args, **kwargs: {"truncated": False, "tree": []},
+    )
+
+    assert port._tree_index(HostileString(fake.branch_head)) == {}
+    assert seen == [fake.branch_head]
