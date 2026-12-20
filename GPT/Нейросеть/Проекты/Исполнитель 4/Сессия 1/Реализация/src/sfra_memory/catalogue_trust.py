@@ -459,8 +459,19 @@ class VerifiedCatalogueRootAttestation:
 
 
 def _historical_audit_payload(result: Any) -> dict[str, Any]:
-    fields = (
-        "commit_sha",
+    """Accept only the immutable result type emitted by the Historical Auditor."""
+    from .historical_index_audit import (
+        HistoricalIndexAuditResult,
+        MAX_HISTORICAL_INDEX_AUDIT_API_GETS,
+        MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS,
+    )
+
+    if type(result) is not HistoricalIndexAuditResult:
+        raise CatalogueTrustError(
+            "historical index audit result must be the exact Auditor result type"
+        )
+
+    integer_fields = (
         "root_descriptor_count",
         "catalogue_root_descriptor_count",
         "event_ledger_root_descriptor_count",
@@ -469,19 +480,61 @@ def _historical_audit_payload(result: Any) -> dict[str, Any]:
         "reachable_node_count",
         "orphan_node_count",
         "node_total_bytes",
-        "namespace_node_counts",
         "tree_get_attempts",
         "api_get_attempts",
     )
-    payload: dict[str, Any] = {}
-    for field in fields:
-        if not hasattr(result, field):
-            raise CatalogueTrustError("historical index audit result is incomplete")
+    values: dict[str, Any] = {"commit_sha": result.commit_sha}
+    for field in integer_fields:
         value = getattr(result, field)
-        if field == "namespace_node_counts":
-            value = [list(item) for item in value]
-        payload[field] = value
-    return payload
+        if type(value) is not int or value < 0:
+            raise CatalogueTrustError(f"historical index audit result has an invalid {field}")
+        values[field] = value
+
+    if type(result.commit_sha) is not str or _GIT_SHA_RE.fullmatch(result.commit_sha) is None:
+        raise CatalogueTrustError("historical index audit result commit SHA is invalid")
+    if (
+        values["root_descriptor_count"]
+        != values["catalogue_root_descriptor_count"]
+        + values["event_ledger_root_descriptor_count"]
+        + values["facet_lineage_root_descriptor_count"]
+        or values["catalogue_root_descriptor_count"] < len(CATALOGUE_FAMILIES)
+        or values["root_descriptor_count"] > 1_000_000
+        or values["node_total_bytes"] > 16 * 1024 * 1024 * 1024
+        or values["node_file_count"] > 5_000_000
+        or values["reachable_node_count"] > 10_000_000
+        or values["tree_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_TREE_GETS
+        or values["api_get_attempts"] > MAX_HISTORICAL_INDEX_AUDIT_API_GETS
+        or values["api_get_attempts"] < values["tree_get_attempts"]
+        or values["node_file_count"] != values["reachable_node_count"]
+        or values["orphan_node_count"] != 0
+    ):
+        raise CatalogueTrustError(
+            "historical index audit result counters exceed their consistency or resource bounds"
+        )
+
+    namespace_counts = result.namespace_node_counts
+    expected_namespaces = ("catalogue", "event_ledger", "facet_lineage")
+    if type(namespace_counts) is not tuple or len(namespace_counts) != len(expected_namespaces):
+        raise CatalogueTrustError("historical index audit namespace counts are malformed")
+    normalized_namespace_counts: list[list[Any]] = []
+    observed_names: list[str] = []
+    for entry in namespace_counts:
+        if (
+            type(entry) is not tuple
+            or len(entry) != 2
+            or type(entry[0]) is not str
+            or type(entry[1]) is not int
+            or entry[1] < 0
+        ):
+            raise CatalogueTrustError("historical index audit namespace counts are malformed")
+        observed_names.append(entry[0])
+        normalized_namespace_counts.append([entry[0], entry[1]])
+    if tuple(observed_names) != expected_namespaces or sum(entry[1] for entry in namespace_counts) != values["node_file_count"]:
+        raise CatalogueTrustError(
+            "historical index audit namespace totals do not reconcile with the node inventory"
+        )
+    values["namespace_node_counts"] = normalized_namespace_counts
+    return values
 
 
 def build_bootstrap_predicate(
@@ -497,9 +550,17 @@ def build_bootstrap_predicate(
     caller-provided success flag. A partial report, wrong commit/root binding,
     audit exception, missing phase or orphan node prevents predicate creation.
     """
-    from .audit_contract import serialize_audit_report, validate_audit_report
+    from .audit_contract import (
+        AuditProfile,
+        serialize_audit_report,
+        validate_audit_report,
+    )
 
     subject = _validated_catalogue_subject(subject)
+    if type(audit_profile) is not AuditProfile:
+        raise CatalogueTrustError(
+            "bootstrap audit profile must be the exact AuditProfile type"
+        )
     try:
         validate_audit_report(audit_report)
         report_bytes = serialize_audit_report(audit_report)
