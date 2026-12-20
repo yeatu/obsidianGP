@@ -18,11 +18,53 @@ class PilotFailure(RuntimeError):
     pass
 
 
+def format_failure_report(exc: Exception) -> str:
+    """Emit a fixed diagnostic code without serializing exception or cause details."""
+    if isinstance(exc, PilotFailure):
+        error_code = "PILOT_VALIDATION_FAILED"
+    elif isinstance(exc, sqlite3.Error):
+        error_code = "DATABASE_ERROR"
+    elif isinstance(exc, OSError):
+        error_code = "FILESYSTEM_ERROR"
+    elif isinstance(exc, (AttributeError, KeyError, TypeError, ValueError)):
+        error_code = "INVALID_RUNTIME_INPUT"
+    else:
+        error_code = "UNEXPECTED_RUNTIME_ERROR"
+    return json.dumps(
+        {"status": "failed", "error_code": error_code},
+        ensure_ascii=False,
+    )
+
+
+_HASH_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def sha256_file_streaming(path: Path) -> str:
+    """Hash a local snapshot file in fixed-size reads, never materializing it."""
+    digest = hashlib.sha256()
+    try:
+        with Path(path).open("rb") as handle:
+            while True:
+                chunk = handle.read(_HASH_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError:
+        raise PilotFailure("temporary snapshot database cannot be hashed safely") from None
+    return "sha256:" + digest.hexdigest()
+
+
 _FULL_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _MAX_SOURCE_TREE_ENTRIES = 500_000
 _MAX_MARKDOWN_DOCUMENTS = 100_000
 _MAX_MARKDOWN_DOCUMENT_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_MARKDOWN_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_MARKDOWN_LINES_PER_DOCUMENT = 100_000
+_MAX_NODES_PER_DOCUMENT = 100_000
+_MAX_SOURCE_PATH_BYTES = 4096
+_MAX_COLLIDING_DOCUMENT_SAMPLES = 512
+
+
 
 
 def resolve_path_without_symlinks(path: Path, label: str) -> Path:
@@ -148,34 +190,209 @@ def list_markdown_files(vault_root: Path) -> list[Path]:
 
 
 def load_node_identity_inventory(database_path):
-    """Read only the persisted source-path/Node-ID/Content-Hash tuples."""
+    """Return a streaming digest of the persisted source-path/Node-ID/Content-Hash tuples."""
     connection = sqlite3.connect(database_path)
     try:
         connection.execute("PRAGMA query_only = ON")
-        rows = connection.execute(
+        # E1 creates this partial unique index for source-address-v1. Require
+        # it explicitly, so uniqueness is enforced by SQLite rather than by
+        # allocating a Python set containing every Node ID.
+        index_metadata = next(
+            (
+                row
+                for row in connection.execute("PRAGMA index_list(structural_nodes)")
+                if row[1] == "idx_nodes_node_id"
+            ),
+            None,
+        )
+        index_columns = (
+            tuple(row[2] for row in connection.execute('PRAGMA index_info("idx_nodes_node_id")'))
+            if index_metadata is not None
+            else []
+        )
+        index_sql_row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("idx_nodes_node_id",),
+        ).fetchone()
+        index_sql = (
+            " ".join(index_sql_row[0].casefold().split())
+            if index_sql_row is not None and isinstance(index_sql_row[0], str)
+            else None
+        )
+        has_canonical_unique_node_id_index = (
+            index_metadata is not None
+            and index_metadata[2] == 1
+            and index_metadata[4] == 1
+            and len(index_columns) == 1
+            and index_columns == ("node_id",)
+            and index_sql
+            == (
+                "create unique index idx_nodes_node_id "
+                "on structural_nodes(node_id) where node_id is not null"
+            )
+        )
+        if not has_canonical_unique_node_id_index:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory lacks its canonical unique Node ID index"
+            )
+
+        total_rows, non_null_node_ids = connection.execute(
+            "SELECT COUNT(*), COUNT(node_id) FROM structural_nodes"
+        ).fetchone()
+        if total_rows != non_null_node_ids:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory contains missing Node IDs"
+            )
+
+        digest = hashlib.sha256()
+        digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\0")
+        digest.update(int(total_rows).to_bytes(8, "big"))
+        observed_rows = 0
+        cursor = connection.execute(
             """
             SELECT documents.source_path, structural_nodes.node_id,
                    structural_nodes.content_hash
-            FROM structural_nodes
+            FROM structural_nodes INDEXED BY idx_nodes_node_id
             JOIN documents USING (document_pk)
-            ORDER BY documents.source_path, structural_nodes.node_id
+            WHERE structural_nodes.node_id IS NOT NULL
+            ORDER BY structural_nodes.node_id
             """
-        ).fetchall()
+        )
+        for row in cursor:
+            source_path, node_id, content_hash = row
+            if (
+                not isinstance(source_path, str)
+                or not source_path
+                or source_path.startswith("/")
+                or re.match(r"^[A-Za-z]:", source_path) is not None
+                or "\x00" in source_path
+                or "\\" in source_path
+                or any(part in {"", ".", ".."} for part in source_path.split("/"))
+                or not isinstance(node_id, str)
+                or re.fullmatch(r"node_[0-9a-f]{64}", node_id) is None
+                or not isinstance(content_hash, str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash) is None
+            ):
+                raise PilotFailure(
+                    "full-corpus E1 identity inventory contains malformed values"
+                )
+            for value in row:
+                encoded = value.encode("utf-8")
+                digest.update(len(encoded).to_bytes(8, "big"))
+                digest.update(encoded)
+            observed_rows += 1
+        if observed_rows != total_rows:
+            raise PilotFailure(
+                "full-corpus E1 identity inventory contains unlinked or missing rows"
+            )
+        return {
+            "node_count": observed_rows,
+            "unique_node_ids": observed_rows,
+            "sha256": "sha256:" + digest.hexdigest(),
+        }
     finally:
         connection.close()
 
-    inventory = tuple(
-        (source_path, node_id, content_hash)
-        for source_path, node_id, content_hash in rows
-    )
-    if any(
-        not all(isinstance(value, str) and value for value in row)
-        for row in inventory
-    ):
-        raise PilotFailure("full-corpus E1 identity inventory contains malformed values")
-    if len({node_id for _, node_id, _ in inventory}) != len(inventory):
-        raise PilotFailure("persisted full-corpus E1 Node IDs are not unique")
-    return inventory
+
+def verify_source_node_identity_inventory(database_path, vault_root, markdown_files=None):
+    """Match every source node to its exact persisted E1 identity without a corpus-sized set."""
+    from sfra_indexer import parse_markdown, read_vault_markdown_file, source_address_node_ids
+
+    namespace = "github:yeatu/obsidianGP@main:ГП"
+    if markdown_files is None:
+        markdown_files = list_markdown_files(vault_root)
+
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        verified_nodes = 0
+        for source_file in markdown_files:
+            relative_path = source_file.relative_to(vault_root).as_posix()
+            markdown_text = read_vault_markdown_file(vault_root, relative_path)
+            if not isinstance(markdown_text, str):
+                raise PilotFailure("Markdown reader returned a non-text document")
+            markdown_text = str.__str__(markdown_text)
+            line_separators = (
+                markdown_text.count("\n")
+                + markdown_text.count("\r")
+                - markdown_text.count("\r\n")
+            )
+            line_count = line_separators + (
+                1 if markdown_text and not markdown_text.endswith(("\n", "\r")) else 0
+            )
+            if line_count > _MAX_MARKDOWN_LINES_PER_DOCUMENT:
+                raise PilotFailure(
+                    "Markdown document exceeds the configured line-count limit: "
+                    + relative_path
+                )
+
+            try:
+                parsed = parse_markdown(markdown_text, relative_path)
+                nodes = []
+                for node in parsed.iter_nodes():
+                    if len(nodes) >= _MAX_NODES_PER_DOCUMENT:
+                        raise PilotFailure(
+                            "Markdown document exceeds the configured structural-node limit: "
+                            + relative_path
+                        )
+                    nodes.append(node)
+                final_by_key = source_address_node_ids(namespace, parsed)
+            except PilotFailure:
+                raise
+            except Exception:
+                raise PilotFailure(
+                    "Markdown document source identities could not be reconstructed safely: "
+                    + relative_path
+                ) from None
+
+            if len(final_by_key) != len(nodes):
+                raise PilotFailure(
+                    "source identity reconstruction did not cover every document node: "
+                    + relative_path
+                )
+
+            # The persisted unique index makes each lookup bounded. Comparing
+            # path and content hash prevents a same-shaped but unrelated ID
+            # from being mistaken for coverage of this exact source fragment.
+            for node in nodes:
+                node_id = final_by_key.get(node.local_key)
+                if (
+                    not isinstance(node_id, str)
+                    or re.fullmatch(r"node_[0-9a-f]{64}", node_id) is None
+                ):
+                    raise PilotFailure(
+                        "source identity reconstruction produced a malformed Node ID: "
+                        + relative_path
+                    )
+                persisted = connection.execute(
+                    """
+                    SELECT documents.source_path, structural_nodes.content_hash
+                    FROM structural_nodes INDEXED BY idx_nodes_node_id
+                    JOIN documents USING (document_pk)
+                    WHERE structural_nodes.node_id = ?
+                    """,
+                    (node_id,),
+                ).fetchone()
+                if (
+                    persisted is None
+                    or persisted[0] != relative_path
+                    or persisted[1] != sha256_text(node.raw_text)
+                ):
+                    raise PilotFailure(
+                        "persisted E1 identity does not match the exact source node inventory"
+                    )
+                verified_nodes += 1
+
+        database_node_count = connection.execute(
+            "SELECT COUNT(*) FROM structural_nodes"
+        ).fetchone()[0]
+        if verified_nodes != database_node_count:
+            raise PilotFailure(
+                "source-derived identities do not cover the complete persisted E1 node inventory"
+            )
+        return verified_nodes
+    finally:
+        connection.close()
 
 
 def make_runtime(snapshot):
@@ -718,60 +935,114 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     from sfra_indexer.identity import deterministic_node_id
 
     namespace = "github:yeatu/obsidianGP@main:ГП"
-    collisions = []
+    colliding_documents = []
+    colliding_document_count = 0
+    colliding_documents_digest = hashlib.sha256()
+    colliding_documents_digest.update(b"sfra-pilot-colliding-documents-v1\\0")
     if markdown_files is None:
         markdown_files = list_markdown_files(vault_root)
     total_nodes = 0
     disambiguated_nodes = 0
-    final_ids = set()
     for source_file in markdown_files:
         relative_path = source_file.relative_to(vault_root).as_posix()
-        parsed = parse_markdown(
-            read_vault_markdown_file(vault_root, relative_path),
-            relative_path,
+        try:
+            relative_path_bytes = relative_path.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise PilotFailure("source path is not valid UTF-8") from None
+        if len(relative_path_bytes) > _MAX_SOURCE_PATH_BYTES:
+            raise PilotFailure("source path exceeds the configured byte limit")
+        markdown_text = read_vault_markdown_file(vault_root, relative_path)
+        if not isinstance(markdown_text, str):
+            raise PilotFailure("Markdown reader returned a non-text document")
+        markdown_text = str.__str__(markdown_text)
+        line_separators = (
+            markdown_text.count("\\n")
+            + markdown_text.count("\\r")
+            - markdown_text.count("\\r\\n")
         )
-        nodes = list(parsed.iter_nodes())
+        line_count = line_separators + (
+            1 if markdown_text and not markdown_text.endswith(("\\n", "\\r")) else 0
+        )
+        if line_count > _MAX_MARKDOWN_LINES_PER_DOCUMENT:
+            raise PilotFailure(
+                "Markdown document exceeds the configured line-count limit: "
+                + relative_path
+            )
+        parsed = parse_markdown(markdown_text, relative_path)
+        # Bound one document independently of the corpus-wide limits before
+        # materializing its node list or any per-node identity maps.
+        nodes = []
+        try:
+            for node in parsed.iter_nodes():
+                if len(nodes) >= _MAX_NODES_PER_DOCUMENT:
+                    raise PilotFailure(
+                        "Markdown document exceeds the configured structural-node limit: "
+                        + relative_path
+                    )
+                nodes.append(node)
+        except PilotFailure:
+            raise
+        except Exception:
+            raise PilotFailure(
+                "Markdown document structural nodes could not be enumerated safely: "
+                + relative_path
+            ) from None
         base_ids = {
             node.local_key: deterministic_node_id(namespace, node)
             for node in nodes
         }
+        if len(base_ids) != len(nodes):
+            raise PilotFailure(
+                "Markdown document contains duplicate structural-node local keys: "
+                + relative_path
+            )
         counts = Counter(base_ids.values())
         final_by_key = source_address_node_ids(namespace, parsed)
+        if len(final_by_key) != len(nodes):
+            raise PilotFailure(
+                "full-corpus E1 identity scan did not resolve every document node"
+            )
         total_nodes += len(nodes)
-        disambiguated_nodes += sum(
-            1 for node in nodes if counts[base_ids[node.local_key]] > 1
-        )
+        document_has_collisions = False
 
         for node in nodes:
             base_id = base_ids[node.local_key]
             if counts[base_id] > 1:
-                collisions.append({
-                    "base_node_id": base_id,
-                    "path": relative_path,
-                    "local_key": node.local_key,
-                    "parent_key": node.parent_key,
-                    "node_type": node.node_type,
-                    "heading_path": list(node.heading_path),
-                    "line_start": node.line_start,
-                    "line_end": node.line_end,
-                    "byte_start": node.byte_start,
-                    "byte_end": node.byte_end,
-                    "content_hash": sha256_text(node.raw_text),
-                    "resolved_node_id": final_by_key[node.local_key],
-                })
-            final_id = final_by_key[node.local_key]
-            if final_id in final_ids:
-                raise PilotFailure("final source-address-v1 Node ID repeated across source files")
-            final_ids.add(final_id)
+                document_has_collisions = True
+                disambiguated_nodes += 1
+            final_id = final_by_key.get(node.local_key)
+            if (
+                not isinstance(final_id, str)
+                or re.fullmatch(r"node_[0-9a-f]{64}", final_id) is None
+            ):
+                raise PilotFailure(
+                    "full-corpus E1 identity scan produced a malformed final Node ID"
+                )
 
+        if document_has_collisions:
+            colliding_document_count += 1
+            colliding_documents_digest.update(len(relative_path_bytes).to_bytes(8, "big"))
+            colliding_documents_digest.update(relative_path_bytes)
+            # Keep the report readable for ordinary corpora without retaining
+            # one Python string per colliding document in a large corpus.
+            if len(colliding_documents) < _MAX_COLLIDING_DOCUMENT_SAMPLES:
+                colliding_documents.append(relative_path)
+
+    colliding_documents_digest.update(colliding_document_count.to_bytes(8, "big"))
     return {
         "documents": len(markdown_files),
         "nodes": total_nodes,
-        "base_address_duplicate_count": len(collisions),
+        "base_address_duplicate_count": disambiguated_nodes,
         "disambiguated_node_count": disambiguated_nodes,
-        "unresolved_collision_count": 0,
-        "final_unique_node_ids": len(final_ids),
-        "collisions": collisions,
+        # Global final-ID uniqueness is proved by the persisted canonical
+        # SQLite partial unique index in load_node_identity_inventory(), not
+        # by retaining a corpus-sized Python set in this preflight.
+        "colliding_documents": colliding_documents,
+        "colliding_document_count": colliding_document_count,
+        "colliding_documents_truncated": (
+            colliding_document_count > len(colliding_documents)
+        ),
+        "colliding_documents_sha256": "sha256:" + colliding_documents_digest.hexdigest(),
     }
 
 
@@ -856,16 +1127,8 @@ def main():
         source_sha,
     )
     collision_scan = scan_node_id_collisions(source_root, markdown_files)
-    visible_paths = {
-        item.relative_to(source_root).as_posix()
-        for item in markdown_files
-    }
-    if len(visible_paths) != collision_scan["documents"]:
+    if collision_scan["documents"] != len(markdown_files):
         raise PilotFailure("full ГП Markdown source count changed during preflight")
-    if collision_scan["final_unique_node_ids"] != collision_scan["nodes"]:
-        raise PilotFailure("full ГП source-address Node IDs are not unique")
-    if collision_scan["unresolved_collision_count"] != 0:
-        raise PilotFailure("full ГП source-address collisions remain unresolved")
     if git(source_git, "status", "--porcelain", "--untracked-files=all"):
         raise PilotFailure("source checkout changed during full-corpus preflight")
 
@@ -895,11 +1158,30 @@ def main():
                 "independent full-corpus E1 builds produced different "
                 "source-path/Node-ID/Content-Hash inventories"
             )
+        if (
+            first_inventory["node_count"] != collision_scan["nodes"]
+            or first_inventory["unique_node_ids"] != first_inventory["node_count"]
+        ):
+            raise PilotFailure(
+                "persisted E1 Node ID index does not prove unique coverage of the full source scan"
+            )
+        source_verified_node_count = verify_source_node_identity_inventory(
+            first.index_result.database_path,
+            source_root,
+            markdown_files,
+        )
+        if source_verified_node_count != first_inventory["node_count"]:
+            raise PilotFailure(
+                "source identity verification does not cover the complete persisted E1 inventory"
+            )
         full_corpus_identity_stability = {
-            "first_node_count": len(first_inventory),
-            "second_node_count": len(second_inventory),
-            "unique_node_ids": len({node_id for _, node_id, _ in first_inventory}),
+            "first_node_count": first_inventory["node_count"],
+            "second_node_count": second_inventory["node_count"],
+            "unique_node_ids": first_inventory["unique_node_ids"],
+            "source_path_node_id_content_hash_inventory_sha256": first_inventory["sha256"],
             "source_path_node_id_content_hash_inventory_matches": True,
+            "source_scan_matches_persisted_inventory": True,
+            "source_nodes_verified_against_persisted_e1": source_verified_node_count,
         }
 
         runtime, runtime2 = make_runtime(snapshot), make_runtime(snapshot2)
@@ -923,11 +1205,14 @@ def main():
                 "structural_nodes": collision_scan["nodes"],
                 "base_address_duplicate_count": collision_scan["base_address_duplicate_count"],
                 "disambiguated_node_count": collision_scan["disambiguated_node_count"],
-                "unresolved_collision_count": collision_scan["unresolved_collision_count"],
-                "final_unique_node_ids": collision_scan["final_unique_node_ids"],
-                "colliding_documents": sorted({
-                    item["path"] for item in collision_scan["collisions"]
-                }),
+                "unresolved_collision_count": (
+                    collision_scan["nodes"] - first_inventory["unique_node_ids"]
+                ),
+                "final_unique_node_ids": first_inventory["unique_node_ids"],
+                "colliding_documents": collision_scan["colliding_documents"],
+                "colliding_document_count": collision_scan["colliding_document_count"],
+                "colliding_documents_truncated": collision_scan["colliding_documents_truncated"],
+                "colliding_documents_sha256": collision_scan["colliding_documents_sha256"],
             },
             "source": {
                 "repository": "yeatu/obsidianGP", "ref": "main", "path": "ГП/",
@@ -952,13 +1237,9 @@ def main():
                 "first_id": snapshot.ref.snapshot_id,
                 "second_id": snapshot2.ref.snapshot_id,
                 "first_manifest_sha256": snapshot.ref.manifest_sha256,
-                "first_database_sha256": "sha256:" + hashlib.sha256(
-                    snapshot.database_path.read_bytes()
-                ).hexdigest(),
+                "first_database_sha256": sha256_file_streaming(snapshot.database_path),
                 "second_manifest_sha256": snapshot2.ref.manifest_sha256,
-                "second_database_sha256": "sha256:" + hashlib.sha256(
-                    snapshot2.database_path.read_bytes()
-                ).hexdigest(),
+                "second_database_sha256": sha256_file_streaming(snapshot2.database_path),
             },
             "queries": results,
             "w1_offline": {
@@ -1033,20 +1314,8 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except PilotFailure as exc:
-        print(json.dumps({"status": "failed", "reason": str(exc)}, ensure_ascii=False))
+        print(format_failure_report(exc))
         raise SystemExit(1)
     except Exception as exc:
-        payload = {"status": "failed", "error_type": type(exc).__name__}
-        if type(exc).__name__ in {"AttributeError", "KeyError", "TypeError", "ValueError"}:
-            payload["message"] = str(exc)
-        if type(exc).__name__ == "EphemeralSnapshotError":
-            payload["reason"] = str(exc)
-            cause = exc.__cause__
-            if cause is not None:
-                payload["cause_type"] = type(cause).__name__
-                if type(cause).__name__ == "IntegrityError":
-                    payload["constraint"] = str(cause)
-                elif type(cause).__name__ in {"ValueError", "AttributeError", "KeyError", "TypeError", "StateError"}:
-                    payload["cause_message"] = str(cause)
-        print(json.dumps(payload, ensure_ascii=False))
+        print(format_failure_report(exc))
         raise SystemExit(1)

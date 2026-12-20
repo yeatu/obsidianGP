@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -387,10 +388,10 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
     indexer = ModuleType("sfra_indexer")
     indexer.__path__ = []
     indexer.parse_markdown = lambda _text, _path: ParsedDocument()
-    indexer.read_vault_markdown_file = lambda _root, _path: "# one\\n"
-    indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "final-node-id"}
+    indexer.read_vault_markdown_file = lambda _root, _path: "# one\n"
+    indexer.source_address_node_ids = lambda _namespace, _parsed: {"one": "node_" + "b" * 64}
     identity = ModuleType("sfra_indexer.identity")
-    identity.deterministic_node_id = lambda _namespace, _node: "base-node-id"
+    identity.deterministic_node_id = lambda _namespace, _node: "node_" + "c" * 64
     indexer.identity = identity
     monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
     monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
@@ -404,7 +405,9 @@ def test_scan_node_id_collisions_reuses_preflight_markdown_inventory(
 
     assert result["documents"] == 1
     assert result["nodes"] == 1
-    assert result["final_unique_node_ids"] == 1
+    assert result["base_address_duplicate_count"] == 0
+    assert result["disambiguated_node_count"] == 0
+    assert result["colliding_documents"] == []
 
 
 def test_list_markdown_files_rejects_parent_traversal_before_absolute(
@@ -508,3 +511,720 @@ def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> N
 def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -> None:
     with pytest.raises(PilotFailure, match="cannot be resolved safely"):
         resolve_path_without_symlinks(tmp_path / "missing", "source root")
+
+
+def test_snapshot_database_hash_uses_fixed_size_reads_without_read_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    database = tmp_path / "snapshot.sqlite"
+    payload = (b"synthetic-snapshot-page-" * 50_000) + b"tail"
+    database.write_bytes(payload)
+
+    def forbidden_read_bytes(_path):
+        raise AssertionError("snapshot database hashing must not materialize the full file")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
+    real_open = Path.open
+    read_sizes = []
+
+    class FixedReadGuard:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def read(self, size=-1):
+            read_sizes.append(size)
+            assert 0 < size <= _RUNNER_NAMESPACE["_HASH_READ_CHUNK_BYTES"]
+            return self.handle.read(size)
+
+    monkeypatch.setattr(
+        Path,
+        "open",
+        lambda path, *args, **kwargs: FixedReadGuard(real_open(path, *args, **kwargs)),
+    )
+
+    assert _RUNNER_NAMESPACE["sha256_file_streaming"](database) == (
+        "sha256:" + hashlib.sha256(payload).hexdigest()
+    )
+    assert len(read_sizes) >= 2
+    assert all(size == _RUNNER_NAMESPACE["_HASH_READ_CHUNK_BYTES"] for size in read_sizes)
+
+def test_node_identity_inventory_streams_sorted_rows_without_fetchall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import sqlite3
+
+    database = tmp_path / "identity.sqlite"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_nodes_node_id
+            ON structural_nodes(node_id) WHERE node_id IS NOT NULL;
+        INSERT INTO documents(document_pk, source_path)
+            VALUES (1, 'z-last.md'), (2, 'a-first.md');
+        INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
+            VALUES
+                (1, 1, 'node_' || printf('%064d', 1), 'sha256:' || printf('%064d', 1)),
+                (2, 2, 'node_' || printf('%064d', 2), 'sha256:' || printf('%064d', 2));
+        """
+    )
+    plan = connection.execute(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT documents.source_path, structural_nodes.node_id,
+               structural_nodes.content_hash
+        FROM structural_nodes INDEXED BY idx_nodes_node_id
+        JOIN documents USING (document_pk)
+        WHERE structural_nodes.node_id IS NOT NULL
+        ORDER BY structural_nodes.node_id
+        """
+    ).fetchall()
+    plan_details = [row[3] for row in plan]
+    assert any("USING INDEX idx_nodes_node_id" in detail for detail in plan_details)
+    assert not any("TEMP B-TREE" in detail for detail in plan_details)
+    connection.commit()
+    connection.close()
+
+    real_connect = sqlite3.connect
+
+    class CursorWithoutFetchall:
+        def __init__(self, cursor):
+            self._cursor = cursor
+
+        def __iter__(self):
+            return iter(self._cursor)
+
+        def fetchone(self):
+            return self._cursor.fetchone()
+
+    class ConnectionWithoutFetchall:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, *args, **kwargs):
+            return CursorWithoutFetchall(self._connection.execute(*args, **kwargs))
+
+        def close(self):
+            self._connection.close()
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *args, **kwargs: ConnectionWithoutFetchall(
+            real_connect(*args, **kwargs)
+        ),
+    )
+
+    # The digest is ordered by the verified unique Node ID index, not by
+    # source path. These fixtures deliberately make the two orders disagree.
+    rows = (
+        ("z-last.md", "node_" + "0" * 63 + "1", "sha256:" + "0" * 63 + "1"),
+        ("a-first.md", "node_" + "0" * 63 + "2", "sha256:" + "0" * 63 + "2"),
+    )
+    digest = hashlib.sha256()
+    digest.update(b"sfra-source-path-node-id-content-hash-inventory-v1\0")
+    digest.update(len(rows).to_bytes(8, "big"))
+    for row in rows:
+        for value in row:
+            encoded = value.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+
+    result = _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+
+    assert result == {
+        "node_count": 2,
+        "unique_node_ids": 2,
+        "sha256": "sha256:" + digest.hexdigest(),
+    }
+
+def test_node_identity_inventory_python_heap_is_bounded_for_large_row_counts(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    import tracemalloc
+
+    database = tmp_path / "large-identity.sqlite"
+    row_count = 40_000
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_nodes_node_id
+            ON structural_nodes(node_id) WHERE node_id IS NOT NULL;
+        INSERT INTO documents(document_pk, source_path) VALUES (1, 'corpus.md');
+        """
+    )
+    connection.executemany(
+        """
+        INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash)
+        VALUES (?, 1, ?, ?)
+        """,
+        (
+            (index, f"node_{index:064x}", "sha256:" + f"{index:064x}")
+            for index in range(1, row_count + 1)
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+    tracemalloc.start()
+    try:
+        result = _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result["node_count"] == row_count
+    assert result["unique_node_ids"] == row_count
+    # A list/tuple inventory or a Python-wide Node ID set would exceed this
+    # budget at 40k rows. This measures Python allocations, not SQLite RSS.
+    assert peak < 2 * 1024 * 1024
+
+def _expected_colliding_document_digest(paths: list[str]) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    digest.update(b"sfra-pilot-colliding-documents-v1\\0")
+    for path in paths:
+        encoded = path.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    digest.update(len(paths).to_bytes(8, "big"))
+    return "sha256:" + digest.hexdigest()
+
+
+def test_node_id_collision_preflight_bounds_python_heap_across_many_documents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import sys
+    import tracemalloc
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    document_count = 400
+    nodes_per_document = 64
+    markdown_files = [
+        source_root / f"document-{index:04d}.md"
+        for index in range(document_count)
+    ]
+
+    class ParsedDocument:
+        def __init__(self, relative_path: str) -> None:
+            self.nodes = [
+                SimpleNamespace(
+                    local_key=f"{relative_path}#node-{index:03d}",
+                    parent_key=None,
+                    node_type="paragraph",
+                    heading_path=(),
+                    line_start=index + 1,
+                    line_end=index + 1,
+                    byte_start=index,
+                    byte_end=index + 1,
+                    raw_text=f"synthetic node {relative_path} {index}",
+                )
+                for index in range(nodes_per_document)
+            ]
+
+        def iter_nodes(self):
+            return iter(self.nodes)
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, relative: relative
+    indexer.parse_markdown = lambda _raw, relative: ParsedDocument(relative)
+
+    def deterministic_node_id(_namespace, node):
+        # The first two nodes deliberately collide within each document. The
+        # source-address resolver disambiguates them using their source path.
+        if node.local_key.endswith("#node-000") or node.local_key.endswith("#node-001"):
+            return "node_" + "a" * 64
+        return "node_" + hashlib.sha256(node.local_key.encode("utf-8")).hexdigest()
+
+    def source_address_node_ids(namespace, parsed):
+        return {
+            node.local_key: "node_" + hashlib.sha256(
+                (namespace + "/" + node.local_key).encode("utf-8")
+            ).hexdigest()
+            for node in parsed.nodes
+        }
+
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = deterministic_node_id
+    indexer.source_address_node_ids = source_address_node_ids
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    tracemalloc.start()
+    try:
+        result = _RUNNER_NAMESPACE["scan_node_id_collisions"](
+            source_root,
+            markdown_files,
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result["documents"] == document_count
+    assert result["nodes"] == document_count * nodes_per_document
+    assert result["base_address_duplicate_count"] == document_count * 2
+    assert result["disambiguated_node_count"] == document_count * 2
+    assert result["colliding_documents"] == [
+        path.name for path in markdown_files
+    ]
+    assert result["colliding_document_count"] == document_count
+    assert result["colliding_documents_truncated"] is False
+    assert result["colliding_documents_sha256"] == _expected_colliding_document_digest(
+        [path.name for path in markdown_files]
+    )
+    assert "final_unique_node_ids" not in result
+    assert "collisions" not in result
+    # A global set of 25,600 final IDs or a per-node collision report would
+    # exceed this Python-heap budget. Per-document parse maps are released
+    # before the next source document is inspected.
+    assert peak < 1 * 1024 * 1024
+
+def test_scan_node_id_collisions_rejects_line_explosion_before_markdown_parse(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "overlong.md"
+    source_file.write_text("synthetic", encoding="utf-8")
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, _relative: (
+        "\n" * (_RUNNER_NAMESPACE["_MAX_MARKDOWN_LINES_PER_DOCUMENT"] + 1)
+    )
+
+    def unexpected_parse(*_args, **_kwargs):
+        raise AssertionError("line-count limit must run before Markdown parsing")
+
+    indexer.parse_markdown = unexpected_parse
+    indexer.source_address_node_ids = unexpected_parse
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_parse
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    with pytest.raises(PilotFailure, match="line-count limit"):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+def test_scan_node_id_collisions_caps_nodes_in_one_document_before_identity_maps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "many-nodes.md"
+    source_file.write_text("# bounded\n", encoding="utf-8")
+    node_limit = _RUNNER_NAMESPACE["_MAX_NODES_PER_DOCUMENT"]
+    observed = {"yielded": 0}
+
+    class ParsedDocument:
+        def iter_nodes(self):
+            for index in range(node_limit + 1):
+                observed["yielded"] += 1
+                yield SimpleNamespace(local_key=f"synthetic-{index}")
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, _relative: "# bounded\n"
+    indexer.parse_markdown = lambda _text, _relative: ParsedDocument()
+
+    def unexpected_identity(*_args, **_kwargs):
+        raise AssertionError("node-count limit must run before identity map construction")
+
+    indexer.source_address_node_ids = unexpected_identity
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_identity
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    with pytest.raises(PilotFailure, match="structural-node limit"):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+    assert observed["yielded"] == node_limit + 1
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_message"),
+    [
+        ("missing-index", "lacks its canonical unique Node ID index"),
+        ("wrong-index-column", "lacks its canonical unique Node ID index"),
+        ("narrow-index-predicate", "lacks its canonical unique Node ID index"),
+        ("null-node-id", "contains missing Node IDs"),
+        ("malformed-content-hash", "contains malformed values"),
+        ("malformed-node-id", "contains malformed values"),
+        ("unsafe-source-path", "contains malformed values"),
+        ("drive-prefixed-source-path", "contains malformed values"),
+        ("nul-source-path", "contains malformed values"),
+        ("orphan-document", "contains unlinked or missing rows"),
+    ],
+)
+def test_node_identity_inventory_fails_closed_on_malformed_database_identity(
+    tmp_path: Path,
+    mutation: str,
+    expected_message: str,
+) -> None:
+    import sqlite3
+
+    database = tmp_path / "identity-invalid.sqlite"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE documents (
+            document_pk INTEGER PRIMARY KEY,
+            source_path TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE structural_nodes (
+            node_pk INTEGER PRIMARY KEY,
+            document_pk INTEGER NOT NULL,
+            node_id TEXT,
+            content_hash TEXT NOT NULL
+        );
+        """
+    )
+    if mutation == "wrong-index-column":
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_nodes_node_id "
+            "ON structural_nodes(document_pk) WHERE document_pk IS NOT NULL"
+        )
+    elif mutation == "narrow-index-predicate":
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_nodes_node_id "
+            "ON structural_nodes(node_id) WHERE node_id LIKE 'node_valid%'"
+        )
+    elif mutation != "missing-index":
+        connection.execute(
+            "CREATE UNIQUE INDEX idx_nodes_node_id "
+            "ON structural_nodes(node_id) WHERE node_id IS NOT NULL"
+        )
+
+    content_hash = (
+        "sha256:invalid"
+        if mutation == "malformed-content-hash"
+        else "sha256:" + "a" * 64
+    )
+    if mutation in {"wrong-index-column", "narrow-index-predicate"}:
+        connection.executemany(
+            "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
+            [(1, "first.md"), (2, "second.md")],
+        )
+        duplicate_node_id = (
+            "node_" + "a" * 64
+            if mutation == "wrong-index-column"
+            else "node_" + "b" * 64
+        )
+        connection.executemany(
+            "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (1, 1, duplicate_node_id, content_hash),
+                (2, 2, duplicate_node_id, content_hash),
+            ],
+        )
+    else:
+        source_path = {
+            "unsafe-source-path": "../outside.md",
+            "drive-prefixed-source-path": "C:/outside.md",
+            "nul-source-path": "inside\x00.md",
+        }.get(mutation, "inside.md")
+        document_pk = 999 if mutation == "orphan-document" else 1
+        connection.execute(
+            "INSERT INTO documents(document_pk, source_path) VALUES (?, ?)",
+            (1, source_path),
+        )
+        node_id = (
+            None if mutation == "null-node-id"
+            else "not-a-canonical-node-id" if mutation == "malformed-node-id"
+            else "node_" + "a" * 64
+        )
+        connection.execute(
+            "INSERT INTO structural_nodes(node_pk, document_pk, node_id, content_hash) "
+            "VALUES (1, ?, ?, ?)",
+            (document_pk, node_id, content_hash),
+        )
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(PilotFailure, match=expected_message):
+        _RUNNER_NAMESPACE["load_node_identity_inventory"](database)
+
+
+@pytest.mark.parametrize(
+    ("exception_type", "expected_code"),
+    [
+        (PilotFailure, "PILOT_VALIDATION_FAILED"),
+        (sqlite3.IntegrityError, "DATABASE_ERROR"),
+        (OSError, "FILESYSTEM_ERROR"),
+        (AttributeError, "INVALID_RUNTIME_INPUT"),
+        (KeyError, "INVALID_RUNTIME_INPUT"),
+        (TypeError, "INVALID_RUNTIME_INPUT"),
+        (ValueError, "INVALID_RUNTIME_INPUT"),
+        (RuntimeError, "UNEXPECTED_RUNTIME_ERROR"),
+    ],
+)
+def test_failure_report_never_serializes_exception_or_cause_details(
+    exception_type, expected_code
+) -> None:
+    source_marker = "SOURCE_SECRET_MARKER_DO_NOT_LOG"
+    cause_marker = "SOURCE_CAUSE_MARKER_DO_NOT_LOG"
+    error = exception_type(source_marker)
+    error.__cause__ = RuntimeError(cause_marker)
+
+    report = format_failure_report(error)
+
+    assert source_marker not in report
+    assert cause_marker not in report
+    assert json.loads(report) == {
+        "status": "failed",
+        "error_code": expected_code,
+    }
+
+
+
+@pytest.mark.parametrize(
+    ("stored_path", "stored_node_id", "stored_hash", "matches"),
+    [
+        (
+            "note.md",
+            "node_" + "a" * 64,
+            "sha256:" + __import__("hashlib").sha256(b"# note\n").hexdigest(),
+            True,
+        ),
+        (
+            "note.md",
+            "node_" + "b" * 64,
+            "sha256:" + __import__("hashlib").sha256(b"# note\n").hexdigest(),
+            False,
+        ),
+        (
+            "note.md",
+            "node_" + "a" * 64,
+            "sha256:" + "c" * 64,
+            False,
+        ),
+        (
+            "other.md",
+            "node_" + "a" * 64,
+            "sha256:" + __import__("hashlib").sha256(b"# note\n").hexdigest(),
+            False,
+        ),
+    ],
+)
+def test_source_identity_inventory_must_match_persisted_node_id_path_and_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_path: str,
+    stored_node_id: str,
+    stored_hash: str,
+    matches: bool,
+) -> None:
+    import sqlite3
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "note.md"
+    source_file.write_text("# note\n", encoding="utf-8")
+    database = tmp_path / "identity.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE documents (
+                document_pk INTEGER PRIMARY KEY,
+                source_path TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE structural_nodes (
+                node_pk INTEGER PRIMARY KEY,
+                document_pk INTEGER NOT NULL,
+                node_id TEXT,
+                content_hash TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX idx_nodes_node_id
+                ON structural_nodes(node_id) WHERE node_id IS NOT NULL;
+            INSERT INTO documents(document_pk, source_path) VALUES (1, 'PLACEHOLDER');
+            """.replace("PLACEHOLDER", stored_path)
+        )
+        connection.execute(
+            "INSERT INTO structural_nodes(document_pk, node_id, content_hash) VALUES (1, ?, ?)",
+            (stored_node_id, stored_hash),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    node = SimpleNamespace(local_key="note#root", raw_text="# note\n")
+
+    class ParsedDocument:
+        def iter_nodes(self):
+            return iter((node,))
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, _relative: "# note\n"
+    indexer.parse_markdown = lambda _text, _path: ParsedDocument()
+    indexer.source_address_node_ids = lambda _namespace, _parsed: {
+        "note#root": "node_" + "a" * 64
+    }
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+
+    verify = _RUNNER_NAMESPACE["verify_source_node_identity_inventory"]
+    if matches:
+        assert verify(database, source_root, [source_file]) == 1
+    else:
+        with pytest.raises(PilotFailure, match="persisted E1 identity does not match"):
+            verify(database, source_root, [source_file])
+
+def test_node_id_collision_report_bounds_paths_for_large_collision_sets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import sys
+    import tracemalloc
+    from types import ModuleType, SimpleNamespace
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    document_count = 20_000
+    markdown_files = [
+        source_root / f"document-{index:05d}.md"
+        for index in range(document_count)
+    ]
+
+    class ParsedDocument:
+        def __init__(self, relative_path: str) -> None:
+            self.nodes = [
+                SimpleNamespace(local_key=f"{relative_path}#node-{index}")
+                for index in range(2)
+            ]
+
+        def iter_nodes(self):
+            return iter(self.nodes)
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, relative: relative
+    indexer.parse_markdown = lambda _raw, relative: ParsedDocument(relative)
+
+    def deterministic_node_id(_namespace, _node):
+        return "node_" + "a" * 64
+
+    def source_address_node_ids(namespace, parsed):
+        return {
+            node.local_key: "node_" + hashlib.sha256(
+                (namespace + "/" + node.local_key).encode("utf-8")
+            ).hexdigest()
+            for node in parsed.nodes
+        }
+
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = deterministic_node_id
+    indexer.source_address_node_ids = source_address_node_ids
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+
+    tracemalloc.start()
+    try:
+        result = _RUNNER_NAMESPACE["scan_node_id_collisions"](
+            source_root,
+            markdown_files,
+        )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    sample_limit = _RUNNER_NAMESPACE["_MAX_COLLIDING_DOCUMENT_SAMPLES"]
+    assert sample_limit == 512
+    assert result["documents"] == document_count
+    assert result["nodes"] == document_count * 2
+    assert result["colliding_document_count"] == document_count
+    assert result["colliding_documents_truncated"] is True
+    assert result["colliding_documents"] == [
+        path.name for path in markdown_files[:sample_limit]
+    ]
+    assert result["colliding_documents_sha256"] == _expected_colliding_document_digest(
+        [path.name for path in markdown_files]
+    )
+    # The full set is represented by a streaming digest and count. Only the
+    # first fixed-size sample is retained in Python memory.
+    assert peak < 1 * 1024 * 1024
+
+
+def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    source_file = source_root / "overlong-path.md"
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("source read must not happen before the path-byte preflight")
+
+    indexer.read_vault_markdown_file = unexpected_read
+    indexer.parse_markdown = unexpected_read
+    indexer.source_address_node_ids = unexpected_read
+    identity = ModuleType("sfra_indexer.identity")
+    identity.deterministic_node_id = unexpected_read
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+    monkeypatch.setitem(sys.modules, "sfra_indexer.identity", identity)
+    monkeypatch.setitem(
+        _RUNNER_NAMESPACE,
+        "_MAX_SOURCE_PATH_BYTES",
+        8,
+    )
+
+    with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
+        _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
