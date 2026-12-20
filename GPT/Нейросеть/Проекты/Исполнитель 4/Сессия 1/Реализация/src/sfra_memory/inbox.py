@@ -653,54 +653,70 @@ def _build_inbox_plan_from_root(
             ):
                 raise InboxPlanError("inbox file changed during plan construction")
 
-        # File validation itself may take time. Recheck every containing
-        # directory after the last file stat so an entry added while that
-        # validation loop was running cannot escape the inventory snapshot.
-        try:
-            final_opened_root = os.fstat(root_descriptor)
-            final_named_root = root.lstat()
-        except OSError:
-            raise InboxPlanError("inbox root changed during plan construction") from None
-        if (
-            not stat.S_ISDIR(final_opened_root.st_mode)
-            or (final_opened_root.st_dev, final_opened_root.st_ino)
-            != expected_root_identity
-            or _filesystem_signature(final_opened_root) != expected_root_signature
-            or stat.S_ISLNK(final_named_root.st_mode)
-            or not stat.S_ISDIR(final_named_root.st_mode)
-            or (final_named_root.st_dev, final_named_root.st_ino)
-            != expected_root_identity
-            or _filesystem_signature(final_named_root) != expected_root_signature
-        ):
-            raise InboxPlanError("inbox root changed during plan construction")
-
-        for directory_name, expected_identity in directory_identities.items():
-            directory_descriptor = directory_descriptors[directory_name]
+        # File validation itself may take time. Recheck directory signatures
+        # after the final file stat. Sweep child directories twice, with the
+        # root checked after each sweep: a directory checked early in one sweep
+        # may be changed while a later sibling is being checked.
+        def verify_root_signature() -> None:
             try:
-                final_opened_directory = os.fstat(directory_descriptor)
-                final_named_directory = os.stat(
-                    directory_name,
-                    dir_fd=root_descriptor,
-                    follow_symlinks=False,
-                )
+                opened_root_now = os.fstat(root_descriptor)
+                named_root_now = root.lstat()
             except OSError:
                 raise InboxPlanError(
-                    "inbox directory changed during plan construction"
+                    "inbox root changed during plan construction"
                 ) from None
             if (
-                not stat.S_ISDIR(final_opened_directory.st_mode)
-                or (final_opened_directory.st_dev, final_opened_directory.st_ino)
-                != expected_identity
-                or _filesystem_signature(final_opened_directory)
-                != directory_signatures[directory_name]
-                or stat.S_ISLNK(final_named_directory.st_mode)
-                or not stat.S_ISDIR(final_named_directory.st_mode)
-                or (final_named_directory.st_dev, final_named_directory.st_ino)
-                != expected_identity
-                or _filesystem_signature(final_named_directory)
-                != directory_signatures[directory_name]
+                not stat.S_ISDIR(opened_root_now.st_mode)
+                or (opened_root_now.st_dev, opened_root_now.st_ino)
+                != expected_root_identity
+                or _filesystem_signature(opened_root_now) != expected_root_signature
+                or stat.S_ISLNK(named_root_now.st_mode)
+                or not stat.S_ISDIR(named_root_now.st_mode)
+                or (named_root_now.st_dev, named_root_now.st_ino)
+                != expected_root_identity
+                or _filesystem_signature(named_root_now) != expected_root_signature
             ):
-                raise InboxPlanError("inbox directory changed during plan construction")
+                raise InboxPlanError("inbox root changed during plan construction")
+
+        def verify_child_directory_signatures() -> None:
+            for directory_name, expected_identity in directory_identities.items():
+                directory_descriptor = directory_descriptors[directory_name]
+                try:
+                    opened_directory_now = os.fstat(directory_descriptor)
+                    named_directory_now = os.stat(
+                        directory_name,
+                        dir_fd=root_descriptor,
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    raise InboxPlanError(
+                        "inbox directory changed during plan construction"
+                    ) from None
+                if (
+                    not stat.S_ISDIR(opened_directory_now.st_mode)
+                    or (opened_directory_now.st_dev, opened_directory_now.st_ino)
+                    != expected_identity
+                    or _filesystem_signature(opened_directory_now)
+                    != directory_signatures[directory_name]
+                    or stat.S_ISLNK(named_directory_now.st_mode)
+                    or not stat.S_ISDIR(named_directory_now.st_mode)
+                    or (named_directory_now.st_dev, named_directory_now.st_ino)
+                    != expected_identity
+                    or _filesystem_signature(named_directory_now)
+                    != directory_signatures[directory_name]
+                ):
+                    raise InboxPlanError(
+                        "inbox directory changed during plan construction"
+                    )
+
+        verify_child_directory_signatures()
+        verify_root_signature()
+        # A first-pass check of an early child can become stale while a later
+        # child is being checked. Repeat the bounded three-directory sweep,
+        # then check the root last so additions to any previously checked
+        # namespace are detected before the plan is returned.
+        verify_child_directory_signatures()
+        verify_root_signature()
     finally:
         for directory_descriptor in directory_descriptors.values():
             os.close(directory_descriptor)
