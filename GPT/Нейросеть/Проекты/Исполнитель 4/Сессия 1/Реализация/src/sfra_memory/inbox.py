@@ -52,8 +52,12 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _read_bounded_rejection_text(path: Path) -> str:
-    """Read one rejection record with a hard byte ceiling and stable file identity."""
+def _read_bounded_rejection_text(
+    path: Path,
+    inbox_root: Path,
+    expected_root_identity: tuple[int, int],
+) -> str:
+    """Read one rejection record beneath a pinned inbox-root directory."""
     def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
         return (
             value.st_dev,
@@ -63,36 +67,91 @@ def _read_bounded_rejection_text(path: Path) -> str:
             value.st_mtime_ns,
             value.st_ctime_ns,
         )
-    if path.is_symlink() or not path.is_file():
-        raise InboxPlanError("rejection record must be a regular file")
 
-    # Anchor the read to the validated parent directory. O_NOFOLLOW on the
-    # file alone is insufficient if the rejections directory is replaced.
-    if not _OS_OPEN_SUPPORTS_DIR_FD or not _OS_STAT_SUPPORTS_DIR_FD:
+    try:
+        relative = path.relative_to(inbox_root).as_posix()
+    except ValueError:
+        raise InboxPlanError(
+            "rejection record is outside the validated inbox root"
+        ) from None
+    match = _REJECTION_RE.fullmatch(relative)
+    if match is None:
+        raise InboxPlanError("rejection record path is outside the v1 inbox layout")
+
+    if (
+        not _OS_OPEN_SUPPORTS_DIR_FD
+        or not _OS_STAT_SUPPORTS_DIR_FD
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
         raise InboxPlanError(
             "safe relative rejection reads are unavailable on this platform"
         )
-    directory_flags = os.O_RDONLY
-    directory_flags |= getattr(os, "O_DIRECTORY", 0)
-    directory_flags |= getattr(os, "O_NOFOLLOW", 0)
-    directory_flags |= getattr(os, "O_NONBLOCK", 0)
-    file_flags = os.O_RDONLY
-    file_flags |= getattr(os, "O_NOFOLLOW", 0)
-    file_flags |= getattr(os, "O_NONBLOCK", 0)
-    try:
-        parent_descriptor = os.open(path.parent, directory_flags)
-    except OSError:
-        raise InboxPlanError("rejection record directory must be a regular directory") from None
 
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_flags |= getattr(os, "O_NONBLOCK", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW
+    file_flags |= getattr(os, "O_NONBLOCK", 0)
+    root_descriptor: int | None = None
+    parent_descriptor: int | None = None
     descriptor: int | None = None
+    file_name = match.group(1) + ".json"
     try:
+        # Pin the root itself before opening any descendant. Opening the
+        # rejections path by pathname alone would still follow a replaced
+        # inbox-root symlink because O_NOFOLLOW only protects the last part.
+        try:
+            root_descriptor = os.open(inbox_root, directory_flags)
+        except OSError:
+            raise InboxPlanError(
+                "inbox root changed or is unavailable during rejection read"
+            ) from None
+        opened_root = os.fstat(root_descriptor)
+        if (
+            not stat.S_ISDIR(opened_root.st_mode)
+            or (opened_root.st_dev, opened_root.st_ino) != expected_root_identity
+        ):
+            raise InboxPlanError(
+                "inbox root changed or is unavailable during rejection read"
+            )
+        try:
+            named_root = inbox_root.lstat()
+        except OSError:
+            raise InboxPlanError(
+                "inbox root changed or is unavailable during rejection read"
+            ) from None
+        if (
+            stat.S_ISLNK(named_root.st_mode)
+            or not stat.S_ISDIR(named_root.st_mode)
+            or (named_root.st_dev, named_root.st_ino) != expected_root_identity
+        ):
+            raise InboxPlanError(
+                "inbox root changed or is unavailable during rejection read"
+            )
+
+        try:
+            parent_descriptor = os.open(
+                "rejections",
+                directory_flags,
+                dir_fd=root_descriptor,
+            )
+        except OSError:
+            raise InboxPlanError(
+                "rejection record directory must be a regular directory"
+            ) from None
         opened_parent = os.fstat(parent_descriptor)
         if not stat.S_ISDIR(opened_parent.st_mode):
             raise InboxPlanError("rejection record directory must be a regular directory")
         try:
-            named_parent = path.parent.lstat()
+            named_parent = os.stat(
+                "rejections",
+                dir_fd=root_descriptor,
+                follow_symlinks=False,
+            )
         except OSError:
-            raise InboxPlanError("rejection record directory must be a regular directory") from None
+            raise InboxPlanError(
+                "rejection record directory must be a regular directory"
+            ) from None
         if (
             stat.S_ISLNK(named_parent.st_mode)
             or not stat.S_ISDIR(named_parent.st_mode)
@@ -102,7 +161,11 @@ def _read_bounded_rejection_text(path: Path) -> str:
             raise InboxPlanError("rejection record directory must be a regular directory")
 
         try:
-            descriptor = os.open(path.name, file_flags, dir_fd=parent_descriptor)
+            descriptor = os.open(
+                file_name,
+                file_flags,
+                dir_fd=parent_descriptor,
+            )
         except OSError:
             raise InboxPlanError("rejection record must be a regular file") from None
         opened = os.fstat(descriptor)
@@ -113,10 +176,12 @@ def _read_bounded_rejection_text(path: Path) -> str:
                 "rejection record size is outside the configured limit"
             )
 
-        # Resolve the basename relative to the anchored directory without
-        # following the final component; compare it with the opened inode.
         try:
-            named = os.stat(path.name, dir_fd=parent_descriptor, follow_symlinks=False)
+            named = os.stat(
+                file_name,
+                dir_fd=parent_descriptor,
+                follow_symlinks=False,
+            )
         except OSError:
             raise InboxPlanError("rejection record must be a regular file") from None
         if (
@@ -149,33 +214,40 @@ def _read_bounded_rejection_text(path: Path) -> str:
                 "rejection record size is outside the configured limit"
             )
 
-        # Recheck the opened file, its anchored name, and the directory's
-        # configured pathname before decoding.
         try:
             opened_after = os.fstat(descriptor)
             named_after = os.stat(
-                path.name,
+                file_name,
                 dir_fd=parent_descriptor,
                 follow_symlinks=False,
             )
-            parent_named_after = path.parent.lstat()
+            parent_named_after = os.stat(
+                "rejections",
+                dir_fd=root_descriptor,
+                follow_symlinks=False,
+            )
+            root_named_after = inbox_root.lstat()
         except OSError:
             raise InboxPlanError(
-                "rejection record changed during bounded read"
+                "rejection record or inbox root changed during bounded read"
             ) from None
         if (
-            not stat.S_ISREG(named_after.st_mode)
-            or stat.S_ISLNK(named_after.st_mode)
-            or metadata_signature(opened_after) != metadata_signature(opened)
+            metadata_signature(opened_after) != metadata_signature(opened)
             or metadata_signature(named_after) != metadata_signature(opened)
+            or not stat.S_ISREG(named_after.st_mode)
+            or stat.S_ISLNK(named_after.st_mode)
             or not stat.S_ISDIR(parent_named_after.st_mode)
             or stat.S_ISLNK(parent_named_after.st_mode)
             or (parent_named_after.st_dev, parent_named_after.st_ino)
             != (opened_parent.st_dev, opened_parent.st_ino)
+            or stat.S_ISLNK(root_named_after.st_mode)
+            or not stat.S_ISDIR(root_named_after.st_mode)
+            or (root_named_after.st_dev, root_named_after.st_ino)
+            != expected_root_identity
             or len(raw) != opened.st_size
         ):
             raise InboxPlanError(
-                "rejection record changed during bounded read"
+                "rejection record or inbox root changed during bounded read"
             )
         try:
             return bytes(raw).decode("utf-8")
@@ -184,12 +256,24 @@ def _read_bounded_rejection_text(path: Path) -> str:
     finally:
         if descriptor is not None:
             os.close(descriptor)
-        os.close(parent_descriptor)
+        if parent_descriptor is not None:
+            os.close(parent_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
 
 
-def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
+def _load_rejection(
+    path: Path,
+    expected_id: str,
+    inbox_root: Path,
+    expected_root_identity: tuple[int, int],
+) -> dict[str, Any]:
     try:
-        raw = _read_bounded_rejection_text(path)
+        raw = _read_bounded_rejection_text(
+            path,
+            inbox_root,
+            expected_root_identity,
+        )
         value = json.loads(
             raw,
             object_pairs_hook=_reject_duplicate_pairs,
@@ -251,13 +335,17 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     rewrite the original request or payload. Each tombstone must name an existing
     request and a distinct replacement request that is present and not rejected.
     """
-    root = Path(inbox_root)
-    if root.is_symlink() or not root.is_dir():
-        raise InboxPlanError("inbox v1 root is missing or unsafe")
-    absolute = root.absolute()
-    for parent in (absolute, *absolute.parents):
-        if parent.exists() and parent.is_symlink():
+    root = Path(inbox_root).absolute()
+    for parent in (root, *root.parents):
+        if parent.is_symlink():
             raise InboxPlanError("inbox root path must not contain symlinks")
+    try:
+        root_metadata = root.lstat()
+    except OSError:
+        raise InboxPlanError("inbox v1 root is missing or unsafe") from None
+    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+        raise InboxPlanError("inbox v1 root is missing or unsafe")
+    expected_root_identity = (root_metadata.st_dev, root_metadata.st_ino)
 
     requests: dict[str, str] = {}
     rejection_paths: dict[str, Path] = {}
@@ -290,6 +378,17 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
                 f"{_MAX_INBOX_TREE_ENTRIES}"
             )
         tree_entries.append(path)
+
+    try:
+        root_after_walk = root.lstat()
+    except OSError:
+        raise InboxPlanError("inbox root changed during tree enumeration") from None
+    if (
+        stat.S_ISLNK(root_after_walk.st_mode)
+        or not stat.S_ISDIR(root_after_walk.st_mode)
+        or (root_after_walk.st_dev, root_after_walk.st_ino) != expected_root_identity
+    ):
+        raise InboxPlanError("inbox root changed during tree enumeration")
 
     # Bound materialization first, then sort only the bounded inventory so
     # validation errors and the resulting plan remain deterministic.
@@ -331,7 +430,12 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     for request_id, path in sorted(rejection_paths.items()):
         if request_id not in requests:
             raise InboxPlanError("rejection record points to a missing request")
-        rejection = _load_rejection(path, request_id)
+        rejection = _load_rejection(
+            path,
+            request_id,
+            root,
+            expected_root_identity,
+        )
         rejections[request_id] = rejection
 
     for request_id, rejection in rejections.items():
@@ -346,6 +450,16 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
         for request_id in sorted(requests)
         if request_id not in rejections
     )
+    try:
+        root_before_return = root.lstat()
+    except OSError:
+        raise InboxPlanError("inbox root changed during plan construction") from None
+    if (
+        stat.S_ISLNK(root_before_return.st_mode)
+        or not stat.S_ISDIR(root_before_return.st_mode)
+        or (root_before_return.st_dev, root_before_return.st_ino) != expected_root_identity
+    ):
+        raise InboxPlanError("inbox root changed during plan construction")
     return InboxPlan(
         pending_requests=pending,
         rejected_request_ids=tuple(sorted(rejections)),

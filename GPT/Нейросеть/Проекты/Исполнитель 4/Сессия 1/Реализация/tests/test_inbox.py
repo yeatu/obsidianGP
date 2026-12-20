@@ -415,3 +415,47 @@ def test_rejection_parent_directory_symlink_swap_is_rejected_before_file_open(
     assert outside.joinpath(rejection.name).read_bytes() == rejection.read_bytes()
 
 
+def test_rejection_root_symlink_swap_before_root_open_is_rejected(
+    tmp_path,
+    monkeypatch,
+):
+    import os
+    import shutil
+    from pathlib import Path
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    _write_rejection(root, "bad", "good")
+    outside = tmp_path / "outside-inbox"
+    shutil.copytree(root, outside)
+    outside_record = outside / "rejections" / "bad.json"
+    value = json.loads(outside_record.read_text(encoding="utf-8"))
+    value["reason_code"] = "not-an-allowed-reason"
+    outside_record.write_text(json.dumps(value), encoding="utf-8")
+
+    original_root = root.with_name("inbox-original")
+    original_open = os.open
+    observed_root_flags: list[int] = []
+
+    def swap_root_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        path_value = Path(file) if isinstance(file, (str, Path)) else None
+        if dir_fd is None and path_value == root:
+            root.rename(original_root)
+            root.symlink_to(outside, target_is_directory=True)
+            observed_root_flags.append(flags)
+            return original_open(file, flags, mode)
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(inbox_module.os, "open", swap_root_before_open)
+    try:
+        with pytest.raises(InboxPlanError, match="inbox root changed"):
+            build_inbox_plan(root)
+    finally:
+        if root.is_symlink():
+            root.unlink()
+        if original_root.exists():
+            original_root.rename(root)
+
+    assert len(observed_root_flags) == 1
+    assert observed_root_flags[0] & getattr(os, "O_NOFOLLOW", 0)
+    assert outside_record.read_text(encoding="utf-8") == json.dumps(value)
