@@ -1,5 +1,6 @@
 import pytest
 
+from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.facet_engine import (
     FacetValidationError,
     assignment_validity_intervals_overlap,
@@ -15,6 +16,10 @@ from sfra_memory.facet_engine import (
     validate_facet_taxonomy_continuity,
     validate_taxonomy,
 )
+
+
+def taxonomy_digest(value):
+    return content_digest(canonical_json_bytes(value))
 
 
 def taxonomy(status="active"):
@@ -2017,6 +2022,7 @@ def test_taxonomy_version_continuity_rejects_boolean_parent_version():
     from sfra_memory.facet_engine import FacetValidationError, validate_facet_taxonomy_continuity
 
     previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
     current = {
         **previous,
         "version": 2,
@@ -2024,15 +2030,16 @@ def test_taxonomy_version_continuity_rejects_boolean_parent_version():
         "parent_taxonomy": {
             "taxonomy_id": "demo",
             "version": True,
-            "sha256": "sha256:" + "a" * 64,
+            "sha256": previous_sha,
         },
     }
+    current_sha = taxonomy_digest(current)
     with pytest.raises(FacetValidationError, match="exact parent snapshot"):
         validate_facet_taxonomy_continuity(
             previous,
             current,
-            previous_sha256="sha256:" + "a" * 64,
-            current_sha256="sha256:" + "b" * 64,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
             facet_id="subject",
             assignment_value="person",
         )
@@ -2045,11 +2052,13 @@ def test_taxonomy_identity_change_is_not_version_continuity_at_same_version():
     )
 
     previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
     current = {
         **previous,
         "taxonomy_id": "other",
         "status": "review",
     }
+    current_sha = taxonomy_digest(current)
     assert current["version"] == previous["version"]
 
     with pytest.raises(
@@ -2059,8 +2068,8 @@ def test_taxonomy_identity_change_is_not_version_continuity_at_same_version():
         validate_facet_taxonomy_continuity(
             previous,
             current,
-            previous_sha256="sha256:" + "a" * 64,
-            current_sha256="sha256:" + "b" * 64,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
             facet_id="subject",
             assignment_value="person",
         )
@@ -2072,7 +2081,9 @@ def test_assignment_lineage_rejects_boolean_current_taxonomy_version():
         validate_assignment_taxonomy_lineage,
     )
 
-    digest = "sha256:" + "a" * 64
+    invalid_current = taxonomy()
+    invalid_current["version"] = True
+    digest = taxonomy_digest(invalid_current)
     predecessor = {
         "taxonomy": {
             "taxonomy_id": "demo",
@@ -2089,8 +2100,6 @@ def test_assignment_lineage_rejects_boolean_current_taxonomy_version():
             "taxonomy_sha256": digest,
         },
     }
-    invalid_current = taxonomy()
-    invalid_current["version"] = True
     with pytest.raises(FacetValidationError, match="lineage reference is invalid"):
         validate_assignment_taxonomy_lineage(
             predecessor,
@@ -2109,6 +2118,7 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
 
     # Version 1 is the root snapshot and therefore has no parent.
     previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
     current = {
         **previous,
         "version": 2,
@@ -2116,7 +2126,7 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
         "parent_taxonomy": {
             "taxonomy_id": "demo",
             "version": 1,
-            "sha256": "sha256:" + "a" * 64,
+            "sha256": previous_sha,
         },
         "facets": [
             {
@@ -2128,22 +2138,24 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
             previous["facets"][1],
         ],
     }
+    current_sha = taxonomy_digest(current)
     validate_facet_taxonomy_continuity(
         previous,
         current,
-        previous_sha256="sha256:" + "a" * 64,
-        current_sha256="sha256:" + "b" * 64,
+        previous_sha256=previous_sha,
+        current_sha256=current_sha,
         facet_id="subject",
         assignment_value="person",
     )
 
     incompatible = {**current, "facets": [dict(current["facets"][0], cardinality="one"), current["facets"][1]]}
+    incompatible_sha = taxonomy_digest(incompatible)
     with pytest.raises(FacetValidationError, match="definition changed"):
         validate_facet_taxonomy_continuity(
             previous,
             incompatible,
-            previous_sha256="sha256:" + "a" * 64,
-            current_sha256="sha256:" + "b" * 64,
+            previous_sha256=previous_sha,
+            current_sha256=incompatible_sha,
             facet_id="subject",
             assignment_value="person",
         )
@@ -2157,12 +2169,13 @@ def test_taxonomy_version_continuity_preserves_existing_facet_semantics():
             current["facets"][1],
         ],
     }
+    removed_value_sha = taxonomy_digest(removed_value)
     with pytest.raises(FacetValidationError, match="removed or changed a value"):
         validate_facet_taxonomy_continuity(
             previous,
             removed_value,
-            previous_sha256="sha256:" + "a" * 64,
-            current_sha256="sha256:" + "b" * 64,
+            previous_sha256=previous_sha,
+            current_sha256=removed_value_sha,
             facet_id="subject",
             assignment_value="person",
         )
@@ -2176,6 +2189,7 @@ def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
     )
 
     previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
     current = {
         **previous,
         "version": 2,
@@ -2183,7 +2197,7 @@ def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
         "parent_taxonomy": {
             "taxonomy_id": "demo",
             "version": 1,
-            "sha256": "sha256:" + "a" * 64,
+            "sha256": previous_sha,
         },
         "facets": [
             {
@@ -2196,6 +2210,7 @@ def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
             previous["facets"][1],
         ],
     }
+    current_sha = taxonomy_digest(current)
 
     with pytest.raises(
         FacetValidationError,
@@ -2204,8 +2219,8 @@ def test_taxonomy_continuity_rejects_changed_value_descriptor_fields() -> None:
         validate_facet_taxonomy_continuity(
             previous,
             current,
-            previous_sha256="sha256:" + "a" * 64,
-            current_sha256="sha256:" + "b" * 64,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
             facet_id="subject",
             assignment_value="person",
         )
@@ -2219,15 +2234,17 @@ def test_taxonomy_continuity_rejects_mapping_mutation_during_snapshot() -> None:
     )
 
     previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
     current = {
         **taxonomy(status="review"),
         "version": 2,
         "parent_taxonomy": {
             "taxonomy_id": "demo",
             "version": 1,
-            "sha256": "sha256:" + "a" * 64,
+            "sha256": previous_sha,
         },
     }
+    current_sha = taxonomy_digest(current)
 
     class MutatingTaxonomy(Mapping):
         def __iter__(self):
@@ -2257,8 +2274,8 @@ def test_taxonomy_continuity_rejects_mapping_mutation_during_snapshot() -> None:
         validate_facet_taxonomy_continuity(
             previous,
             MutatingTaxonomy(),
-            previous_sha256="sha256:" + "a" * 64,
-            current_sha256="sha256:" + "b" * 64,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
             facet_id="subject",
             assignment_value="person",
         )
@@ -2274,13 +2291,14 @@ def test_taxonomy_continuity_revalidates_builtin_root_after_nested_custom_mappin
     )
 
     previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
     current = {
         **taxonomy(status="review"),
         "version": 2,
         "parent_taxonomy": {
             "taxonomy_id": "demo",
             "version": 1,
-            "sha256": "sha256:" + "a" * 64,
+            "sha256": previous_sha,
         },
     }
 
@@ -2306,7 +2324,7 @@ def test_taxonomy_continuity_revalidates_builtin_root_after_nested_custom_mappin
         validate_facet_taxonomy_continuity(
             previous,
             current,
-            previous_sha256="sha256:" + "a" * 64,
+            previous_sha256=previous_sha,
             current_sha256="sha256:" + "b" * 64,
             facet_id="subject",
             assignment_value="person",
@@ -2374,15 +2392,15 @@ def test_taxonomy_activation_uses_full_review_metadata_snapshot() -> None:
 def test_taxonomy_continuity_rejects_hostile_identity_strings_before_lookup() -> None:
     previous = taxonomy(status="active")
     previous["version"] = 1
+    previous_sha = taxonomy_digest(previous)
     current = taxonomy(status="review")
     current["version"] = 2
-    previous_sha = "sha256:" + "1" * 64
-    current_sha = "sha256:" + "2" * 64
     current["parent_taxonomy"] = {
         "taxonomy_id": "demo",
         "version": 1,
         "sha256": previous_sha,
     }
+    current_sha = taxonomy_digest(current)
 
     class HostileString(str):
         def __hash__(self):
@@ -2456,6 +2474,7 @@ def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_chang
             "sha256": "sha256:" + "d" * 64,
         },
     }
+    current_sha = taxonomy_digest(current)
 
     def must_not_guess_snapshot(*_args):
         raise AssertionError("digest-less assignment must not be resolved by version alone")
@@ -2465,7 +2484,7 @@ def test_taxonomy_lineage_rejects_digestless_legacy_predecessor_on_version_chang
             predecessor,
             successor,
             current,
-            current_taxonomy_sha256="sha256:" + "c" * 64,
+            current_taxonomy_sha256=current_sha,
             load_taxonomy_snapshot=must_not_guess_snapshot,
         )
 
@@ -3889,9 +3908,8 @@ def test_public_taxonomy_validation_and_assignment_use_one_builtin_snapshot(
 
 
 def test_assignment_taxonomy_lineage_uses_current_taxonomy_snapshot_before_loader_callbacks():
-    previous_sha = "sha256:" + "a" * 64
-    current_sha = "sha256:" + "b" * 64
     previous_taxonomy = taxonomy()
+    previous_sha = taxonomy_digest(previous_taxonomy)
     current_taxonomy = taxonomy()
     current_taxonomy["version"] = 2
     current_taxonomy["parent_taxonomy"] = {
@@ -3899,6 +3917,7 @@ def test_assignment_taxonomy_lineage_uses_current_taxonomy_snapshot_before_loade
         "version": 1,
         "sha256": previous_sha,
     }
+    current_sha = taxonomy_digest(current_taxonomy)
 
     predecessor = assignment(facet_id="subject.person", value="wizard")
     predecessor["taxonomy"]["taxonomy_sha256"] = previous_sha
@@ -3929,10 +3948,8 @@ def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions
     from collections.abc import Mapping
     from sfra_memory.facet_engine import validate_assignment_taxonomy_lineage
 
-    sha1 = "sha256:" + "1" * 64
-    sha2 = "sha256:" + "2" * 64
-    sha3 = "sha256:" + "3" * 64
     taxonomy_v1 = taxonomy(status="active")
+    sha1 = taxonomy_digest(taxonomy_v1)
     taxonomy_v2 = copy.deepcopy(taxonomy_v1)
     taxonomy_v2.update(
         {
@@ -3945,6 +3962,7 @@ def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions
             },
         }
     )
+    sha2 = taxonomy_digest(taxonomy_v2)
     taxonomy_v3 = copy.deepcopy(taxonomy_v2)
     taxonomy_v3.update(
         {
@@ -3957,6 +3975,7 @@ def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions
             },
         }
     )
+    sha3 = taxonomy_digest(taxonomy_v3)
     v1_source = copy.deepcopy(taxonomy_v1)
     v2_source = copy.deepcopy(taxonomy_v2)
     v3_source = copy.deepcopy(taxonomy_v3)
@@ -4023,6 +4042,76 @@ def test_assignment_taxonomy_lineage_snapshots_inputs_and_caches_loaded_versions
     ]
     assert v3_source["status"] == "retired"
     assert v1_source["facets"][0]["definition"] == "tampered after snapshot"
+
+
+
+
+def test_taxonomy_continuity_rejects_snapshot_content_that_does_not_match_declared_digest() -> None:
+    previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": previous_sha,
+        },
+    }
+    current_sha = taxonomy_digest(current)
+    tampered_current = {
+        **current,
+        "custom_review_context": {"owner": "different-content"},
+    }
+    with pytest.raises(
+        FacetValidationError,
+        match="current taxonomy snapshot digest does not match its canonical content",
+    ):
+        validate_facet_taxonomy_continuity(
+            previous,
+            tampered_current,
+            previous_sha256=previous_sha,
+            current_sha256=current_sha,
+            facet_id="subject",
+            assignment_value="person",
+        )
+
+
+def test_assignment_lineage_rejects_loader_content_that_does_not_match_requested_digest() -> None:
+    previous = taxonomy(status="active")
+    previous_sha = taxonomy_digest(previous)
+    changed_previous = {
+        **previous,
+        "custom_review_context": {"owner": "different-content"},
+    }
+    current = {
+        **previous,
+        "version": 2,
+        "status": "review",
+        "parent_taxonomy": {
+            "taxonomy_id": "demo",
+            "version": 1,
+            "sha256": previous_sha,
+        },
+    }
+    current_sha = taxonomy_digest(current)
+    predecessor = assignment(facet_id="subject.person", value="wizard")
+    predecessor["taxonomy"].update(version=1, taxonomy_sha256=previous_sha)
+    successor = assignment(facet_id="subject.person", value="wizard")
+    successor["taxonomy"].update(version=2, taxonomy_sha256=current_sha)
+
+    with pytest.raises(
+        FacetValidationError,
+        match="predecessor taxonomy snapshot digest does not match its canonical content",
+    ):
+        validate_assignment_taxonomy_lineage(
+            predecessor,
+            successor,
+            current,
+            current_taxonomy_sha256=current_sha,
+            load_taxonomy_snapshot=lambda *_args: changed_previous,
+        )
 
 
 def test_query_taxonomy_uses_detached_values_after_custom_mapping_callbacks() -> None:

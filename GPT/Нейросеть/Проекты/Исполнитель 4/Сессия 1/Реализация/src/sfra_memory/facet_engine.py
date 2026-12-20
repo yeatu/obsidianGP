@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .canonical import canonical_json_bytes
+from .canonical import canonical_json_bytes, content_digest
 
 
 _MAX_FACET_APPLIES_TO_SCOPES = 128
@@ -363,6 +363,31 @@ def _assert_acyclic(parents: Mapping[str, Any], label: str) -> None:
 
 
 
+
+def _require_taxonomy_snapshot_digest(
+    snapshot: Mapping[str, Any],
+    expected_sha256: str,
+    *,
+    label: str,
+) -> None:
+    """Bind one detached canonical taxonomy snapshot to its content address."""
+    if (
+        type(expected_sha256) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", expected_sha256) is None
+    ):
+        raise FacetValidationError(f"{label} digest is invalid")
+    try:
+        actual_sha256 = content_digest(canonical_json_bytes(snapshot))
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        raise FacetValidationError(
+            f"{label} cannot be encoded as canonical JSON"
+        ) from None
+    if actual_sha256 != expected_sha256:
+        raise FacetValidationError(
+            f"{label} digest does not match its canonical content"
+        )
+
+
 def validate_facet_taxonomy_continuity(
     previous_taxonomy: Mapping[str, Any],
     current_taxonomy: Mapping[str, Any],
@@ -373,6 +398,15 @@ def validate_facet_taxonomy_continuity(
     assignment_value: Any,
 ) -> None:
     """Prove that a stable facet meaning survives one exact taxonomy edge."""
+    if (
+        type(previous_sha256) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha256) is None
+        or type(current_sha256) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", current_sha256) is None
+        or type(facet_id) is not str
+        or not facet_id
+    ):
+        raise FacetValidationError("assignment taxonomy continuity identity is invalid")
     previous = _snapshot_facet_taxonomy_for_continuity(
         previous_taxonomy,
         label="previous taxonomy",
@@ -381,17 +415,19 @@ def validate_facet_taxonomy_continuity(
         current_taxonomy,
         label="current taxonomy",
     )
+    _require_taxonomy_snapshot_digest(
+        previous,
+        previous_sha256,
+        label="previous taxonomy snapshot",
+    )
+    _require_taxonomy_snapshot_digest(
+        current,
+        current_sha256,
+        label="current taxonomy snapshot",
+    )
     _validate_taxonomy_and_build_index(previous)
     _validate_taxonomy_and_build_index(current)
-    if (
-        type(previous_sha256) is not str
-        or not re.fullmatch(r"sha256:[0-9a-f]{64}", previous_sha256)
-        or type(current_sha256) is not str
-        or not re.fullmatch(r"sha256:[0-9a-f]{64}", current_sha256)
-        or previous.get("taxonomy_id") != current.get("taxonomy_id")
-        or type(facet_id) is not str
-        or not facet_id
-    ):
+    if previous.get("taxonomy_id") != current.get("taxonomy_id"):
         raise FacetValidationError("assignment taxonomy continuity identity is invalid")
     old_version = previous.get("version")
     new_version = current.get("version")
@@ -487,6 +523,11 @@ def validate_assignment_taxonomy_lineage(
     except ValueError as exc:
         raise FacetValidationError(str(exc)) from None
 
+    _require_taxonomy_snapshot_digest(
+        current,
+        current_taxonomy_sha256,
+        label="current taxonomy snapshot",
+    )
     previous_ref = _mapping(predecessor.get("taxonomy"), "predecessor taxonomy")
     current_ref = _mapping(successor.get("taxonomy"), "successor taxonomy")
     taxonomy_id = previous_ref.get("taxonomy_id")
@@ -537,6 +578,11 @@ def validate_assignment_taxonomy_lineage(
         loaded = load_taxonomy_snapshot(taxonomy_id, version, digest)
         snapshot = _snapshot_facet_taxonomy_for_continuity(
             loaded,
+            label=snapshot_label,
+        )
+        _require_taxonomy_snapshot_digest(
+            snapshot,
+            digest,
             label=snapshot_label,
         )
         if (
