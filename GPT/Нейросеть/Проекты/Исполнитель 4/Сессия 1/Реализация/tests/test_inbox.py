@@ -237,8 +237,17 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
         def __getattr__(self, name):
             return getattr(self._value, name)
 
+    target_metadata = original_lstat()
+    target_identity = (target_metadata.st_dev, target_metadata.st_ino)
+
     def stale_fstat(descriptor):
-        return StaleSmallStat(original_fstat(descriptor))
+        observed = original_fstat(descriptor)
+        # Directory descriptors participate in the inbox inventory snapshot
+        # and must retain their real size/mtime/ctime metadata. Simulate stale
+        # size only for the rejection file whose bounded read is under test.
+        if (observed.st_dev, observed.st_ino) == target_identity:
+            return StaleSmallStat(observed)
+        return observed
 
     original_lstat_for = type(path).lstat
 
