@@ -435,8 +435,8 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
     def tree_entry(name, sha):
         return {"path": name, "mode": "040000", "type": "tree", "sha": sha}
 
-    parent_ids = [f"{index:040x}" for index in range(1, len(components) + 3)]
-    child_ids = [f"{index:040x}" for index in range(101, 101 + len(components) + 2)]
+    parent_ids = [f"{index:040x}" for index in range(1, len(components) + 4)]
+    child_ids = [f"{index:040x}" for index in range(101, 101 + len(components) + 3)]
 
     for identifiers in (parent_ids, child_ids):
         for depth, component in enumerate(components):
