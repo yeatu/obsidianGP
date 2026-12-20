@@ -164,6 +164,7 @@ class FakeGitDataPort:
         self.trusted_memory_commit = True
         self.trusted_catalogue_audit_attestation = True
         self.catalogue_audit_attestation_checks = []
+        self.catalogue_audit_node_reads_before_checks = []
         self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
@@ -190,6 +191,12 @@ class FakeGitDataPort:
     ):
         self.catalogue_audit_attestation_checks.append(
             (bytes(subject_bytes), request_budget)
+        )
+        self.catalogue_audit_node_reads_before_checks.append(
+            sum(
+                path.startswith(INDEX_NODE_PATH_PREFIX)
+                for _commit_sha, path, *_budgets in self.budgeted_reads
+            )
         )
         if request_budget is not None:
             request_budget.consume()
@@ -1248,6 +1255,7 @@ def test_v3_store_accepts_a_verified_exact_root_attestation_before_path_copy():
     assert port.commits == 1
     assert len(port.provenance_reads) == 1
     assert len(port.catalogue_audit_attestation_checks) == 1
+    assert port.catalogue_audit_node_reads_before_checks == [0]
     subject_bytes, api_budget = port.catalogue_audit_attestation_checks[0]
     subject = json.loads(subject_bytes.decode("utf-8"))
     assert subject["memory_commit_sha"] == original_head
@@ -1309,6 +1317,7 @@ def test_v3_store_refuses_a_missing_exact_root_audit_attestation_before_commit()
     assert port.commits == 0
     assert len(port.provenance_reads) == 1
     assert len(port.catalogue_audit_attestation_checks) == 1
+    assert port.catalogue_audit_node_reads_before_checks == [0]
     subject_bytes, _budget = port.catalogue_audit_attestation_checks[0]
     subject = json.loads(subject_bytes.decode("utf-8"))
     assert subject["memory_commit_sha"] == original_head
