@@ -2634,6 +2634,7 @@ def test_persisted_bplus_rejects_unbudgeted_network_capable_port_before_root_rea
 
 def test_persisted_bplus_rejects_streaming_read_without_shared_budgets_before_root_read() -> None:
     _values, ordered, _membership, _root, port, _reader = make_pinned_reader(17)
+    port.network_backed = True
 
     with pytest.raises(
         CatalogueIndexError,
