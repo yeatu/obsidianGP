@@ -425,6 +425,98 @@ def test_reader_honors_explicit_falsey_commit_sha_string_subclass() -> None:
 
 
 
+
+def test_catalogue_page_normalizes_hostile_family_and_cursor_before_string_operations() -> None:
+    class HostileText(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not run")
+
+    port = ReaderPort(sample_record())
+    read_calls = []
+    original_read = port.read_file
+
+    def track_read(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        return original_read(commit_sha, path)
+
+    port.read_file = track_read
+    reader = MemoryReader(port)
+
+    page = reader.read_catalogue_page(
+        HostileText("knowledge_records"),
+        limit=10,
+        commit_sha=HEAD,
+    )
+    assert page["family"] == "knowledge_records"
+    assert page["items"] == []
+
+    with pytest.raises(MemoryReadError, match="catalogue cursor is invalid"):
+        reader.read_catalogue_page(
+            "knowledge_records",
+            limit=10,
+            cursor=HostileText("not-a-valid-cursor"),
+            commit_sha=HEAD,
+        )
+    assert read_calls
+    assert all(type(commit_sha) is str for commit_sha, _path in read_calls)
+
+
+@pytest.mark.parametrize("field", ["family", "cursor"])
+def test_catalogue_page_rejects_oversized_text_before_adapter_access(field: str) -> None:
+    class OversizedText(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-controlled __str__ must not run")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled __eq__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled __bool__ must not run")
+
+    port = ReaderPort(sample_record())
+    branch_head_calls = []
+    read_calls = []
+
+    def forbidden_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        raise AssertionError("invalid page text must be rejected before branch-head lookup")
+
+    def forbidden_read_file(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        raise AssertionError("invalid page text must be rejected before adapter reads")
+
+    port.branch_head = forbidden_branch_head
+    port.read_file = forbidden_read_file
+    kwargs = {"family": "knowledge_records", "limit": 10}
+    if field == "family":
+        kwargs["family"] = OversizedText("x" * 65)
+    else:
+        kwargs["cursor"] = OversizedText("x" * 513)
+
+    with pytest.raises(MemoryReadError, match="catalogue page family or cursor is invalid"):
+        MemoryReader(port).read_catalogue_page(**kwargs)
+
+    assert branch_head_calls == []
+    assert read_calls == []
+
 def test_reader_rejects_oversized_explicit_commit_sha_before_copy(tmp_path) -> None:
     import tracemalloc
 
