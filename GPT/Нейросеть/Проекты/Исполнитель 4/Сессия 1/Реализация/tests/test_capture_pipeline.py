@@ -986,3 +986,35 @@ def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path
 
     with pytest.raises(CaptureError, match="created_at"):
         build(created_at=HostileString("2026-12-20T12:00:00Z"))
+
+
+def test_bundle_loader_rejects_manifest_paths_outside_typed_layout_before_file_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-typed-paths"
+    stage_capture_bundle(
+        bundle,
+        [_artifact("typed-path-request", "E1", "other", b"typed-path-payload")],
+    )
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifacts"][0]["request_file"] = "preview.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    original_reader = capture_pipeline._read_regular_file
+    file_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        file_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="requests/<request-id>.json"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    # The bundle root may be opened, but no manifest-declared file is read:
+    # the request path is rejected before trusting it as an input.
+    assert file_reads == ["capture-manifest.json"]
