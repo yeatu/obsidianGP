@@ -1070,6 +1070,92 @@ def test_build_capture_from_producers_rejects_hostile_e2_identity_scalars_before
     assert lookup_calls == []
 
 
+def test_bundle_loader_rejects_manifest_paths_outside_typed_layout_before_file_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-typed-paths"
+    stage_capture_bundle(
+        bundle,
+        [
+            _artifact("typed-path-request", "E1", "other", b"typed-path-payload"),
+            _artifact("valid-before-invalid", "E1", "other", b"second-payload"),
+        ],
+    )
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # The second path is malformed. The loader must preflight the whole
+    # manifest before reading the first otherwise-valid request or payload.
+    manifest["artifacts"][1]["request_file"] = "preview.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    original_reader = capture_pipeline._read_regular_file
+    file_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        file_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="content-addressed inbox layouts"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    # The bundle root may be opened, but no manifest-declared file is read:
+    # the request path is rejected before trusting it as an input.
+    assert file_reads == ["capture-manifest.json"]
+
+
+def test_bundle_loader_validates_all_request_bindings_before_payload_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-request-bindings"
+    artifacts = [
+        _artifact("request-bindings-first", "E1", "other", b"first-valid-payload"),
+        _artifact("request-bindings-second", "E2", "other", b"second-valid-payload"),
+    ]
+    stage_capture_bundle(bundle, artifacts)
+
+    manifest = json.loads(
+        (bundle / "capture-manifest.json").read_text(encoding="utf-8")
+    )
+    second_request_path = bundle / manifest["artifacts"][1]["request_file"]
+    second_request = json.loads(second_request_path.read_text(encoding="utf-8"))
+    # bool is an int subclass in Python, but it is not a valid JSON byte_size.
+    second_request["payload_ref"]["byte_size"] = True
+    second_request_path.write_text(
+        json.dumps(second_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    file_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        file_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+
+    with pytest.raises(
+        CaptureError,
+        match="payload reference is not a canonical, bounded content address",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    manifest_entries = manifest["artifacts"]
+    expected_request_reads = [
+        "capture-manifest.json",
+        *(entry["request_file"].split("/", 1)[1] for entry in manifest_entries),
+    ]
+    assert file_reads == expected_request_reads
+    assert not any(name.endswith(".bin") for name in file_reads)
+
+
 def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path) -> None:
     class HostileString(str):
         def __len__(self):
