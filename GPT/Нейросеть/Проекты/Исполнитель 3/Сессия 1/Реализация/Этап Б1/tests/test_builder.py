@@ -471,20 +471,25 @@ def test_builder_applies_excluded_paths_and_literal_markers_before_inclusion(bui
     }
 
 
-def test_builder_does_not_include_unfiltered_required_dependency(builder):
+def test_builder_applies_task_markers_to_retrieval_but_keeps_required_context(builder):
     class Snapshot:
         snapshot_id = "synthetic-filter-snapshot"
+
     class Resolver:
         def resolve_node(self, node_id, snapshot):
             assert node_id == "dependency"
             assert snapshot.snapshot_id == "synthetic-filter-snapshot"
             return make_candidate(
-                "dependency", "Semantic near match without a literal task marker.",
+                "dependency",
+                "Required explanatory context without a task marker.",
                 source_path="tasks/dependency.md",
             )
+
     parent = make_candidate(
-        "parent", "- [ ] include only with required dependency",
-        source_path="tasks/parent.md", required_with=["dependency"],
+        "parent",
+        "- [ ] include only with required dependency",
+        source_path="tasks/parent.md",
+        required_with=["dependency"],
     )
     pack = builder.build(
         make_request(literal_line_markers=("- [ ] ",)),
@@ -492,7 +497,55 @@ def test_builder_does_not_include_unfiltered_required_dependency(builder):
         dependency_resolver=Resolver(),
         snapshot=Snapshot(),
     )
+
+    included = {item["node_id"]: item for item in pack["Included"]}
+    assert set(included) == {"parent", "dependency"}
+    assert included["parent"]["inclusion_reason"] == "retrieval_candidate"
+    assert included["dependency"]["inclusion_reason"] == "required_dependency"
+    assert pack["status"] == "complete"
+    assert not any(
+        item["code"] == "dependency_candidate_filtered_by_request"
+        for item in pack["Diagnostics"]
+    )
+
+
+def test_builder_still_excludes_required_context_outside_allowlisted_paths(builder):
+    class Snapshot:
+        snapshot_id = "synthetic-filter-snapshot"
+
+    class Resolver:
+        def resolve_node(self, node_id, snapshot):
+            assert node_id == "dependency"
+            assert snapshot.snapshot_id == "synthetic-filter-snapshot"
+            return make_candidate(
+                "dependency",
+                "- [ ] this dependency has a task marker but its path is excluded",
+                source_path="tasks/excluded-dependency.md",
+            )
+
+    parent = make_candidate(
+        "parent",
+        "- [ ] include only with required dependency",
+        source_path="tasks/parent.md",
+        required_with=["dependency"],
+    )
+    pack = builder.build(
+        make_request(
+            literal_line_markers=("- [ ] ",),
+            excluded_paths=("tasks/excluded-dependency.md",),
+        ),
+        make_batch(parent),
+        dependency_resolver=Resolver(),
+        snapshot=Snapshot(),
+    )
+
     assert pack["Included"] == []
     assert pack["status"] == "partial"
-    assert any(item["code"] == "dependency_candidate_filtered_by_request" for item in pack["Diagnostics"])
-    assert any(item["reason"] == "unresolved_required_dependency" for item in pack["Deferred"])
+    assert any(
+        item["code"] == "dependency_candidate_filtered_by_request"
+        for item in pack["Diagnostics"]
+    )
+    assert any(
+        item["reason"] == "unresolved_required_dependency"
+        for item in pack["Deferred"]
+    )

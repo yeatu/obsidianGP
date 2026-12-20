@@ -646,10 +646,24 @@ def has_literal_task_marker(raw_text: str, markers: Sequence[str]) -> bool:
     return False
 
 
-def candidate_filter_reason(source_path: str, raw_text: str, request: SearchRequest) -> str | None:
+def candidate_filter_reason(
+    source_path: str,
+    raw_text: str,
+    request: SearchRequest,
+    *,
+    check_literal_markers: bool = True,
+) -> str | None:
+    """Apply path exclusions universally and task markers to retrieval hits.
+
+    Resolver-added required context is not itself a search hit. Callers may
+    disable only the marker check for those nodes; explicit source exclusions
+    remain mandatory for both retrieved candidates and resolved dependencies.
+    """
+    if type(check_literal_markers) is not bool:
+        raise ValueError("check_literal_markers must be a boolean")
     if source_path in request.excluded_paths:
         return "excluded_source_path"
-    if request.literal_line_markers and not has_literal_task_marker(
+    if check_literal_markers and request.literal_line_markers and not has_literal_task_marker(
         raw_text, request.literal_line_markers
     ):
         return "literal_task_marker_not_found"
