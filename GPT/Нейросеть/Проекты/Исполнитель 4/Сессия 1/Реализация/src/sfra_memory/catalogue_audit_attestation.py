@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Mapping
 
 from .canonical import canonical_json_bytes, content_digest
@@ -41,7 +42,10 @@ _MAX_CATALOGUE_BYTES = 512 * 1024
 
 # This profile is intentionally fixed. A change to the complete-audit
 # requirements or the resource envelope must create a new profile digest.
-CATALOGUE_AUDIT_PROFILE = {
+# Canonical bytes are the sole authority for the fixed audit profile. The
+# exported convenience mapping is recursively immutable, and executable
+# consumers receive a fresh copy from load_catalogue_audit_profile().
+CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES = canonical_json_bytes({
     "format": CATALOGUE_AUDIT_PROFILE_FORMAT,
     "schema_version": 1,
     "auditor_contract": CATALOGUE_AUDIT_CONTRACT,
@@ -68,10 +72,41 @@ CATALOGUE_AUDIT_PROFILE = {
         "api_gets": 800,
         "blob_bytes": _MAX_CATALOGUE_BYTES,
     },
-}
-CATALOGUE_AUDIT_PROFILE_SHA256 = content_digest(
-    canonical_json_bytes(CATALOGUE_AUDIT_PROFILE)
+})
+
+
+def _freeze_catalogue_audit_profile(value: Any) -> Any:
+    if type(value) is dict:
+        return MappingProxyType({
+            key: _freeze_catalogue_audit_profile(item)
+            for key, item in value.items()
+        })
+    if type(value) is list:
+        return tuple(_freeze_catalogue_audit_profile(item) for item in value)
+    return value
+
+
+CATALOGUE_AUDIT_PROFILE = _freeze_catalogue_audit_profile(
+    json.loads(CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES)
 )
+CATALOGUE_AUDIT_PROFILE_SHA256 = content_digest(
+    CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES
+)
+
+
+def load_catalogue_audit_profile() -> dict[str, Any]:
+    """Return a fresh executable profile decoded from immutable canonical bytes."""
+    try:
+        value = json.loads(CATALOGUE_AUDIT_PROFILE_CANONICAL_BYTES)
+    except (TypeError, ValueError, RecursionError):
+        raise CatalogueAuditAttestationError(
+            "fixed Catalogue audit profile bytes are invalid"
+        ) from None
+    if type(value) is not dict:
+        raise CatalogueAuditAttestationError(
+            "fixed Catalogue audit profile must decode to an object"
+        )
+    return value
 
 
 class CatalogueAuditAttestationError(ValueError):
