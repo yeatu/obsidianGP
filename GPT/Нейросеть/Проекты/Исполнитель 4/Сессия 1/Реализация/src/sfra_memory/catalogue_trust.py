@@ -66,6 +66,7 @@ TRUST_REQUIRED_AUDIT_PHASES = (
     "orphan_taxonomy_snapshots",
     "orphan_assignment_references",
     "catalogue_objects",
+    "historical_node_reachability",
 )
 
 
@@ -712,6 +713,7 @@ def verify_catalogue_pair_path_copy(
         if (
             type(path) is not str
             or not path.startswith(INDEX_NODE_PATH_PREFIX)
+            or type(status) is not str
             or status != "added"
         ):
             raise CatalogueTrustError("Catalogue index node delta contains a modification or deletion")
@@ -756,7 +758,7 @@ def verify_catalogue_pair_path_copy(
             identity = (reader.commit_sha, kind, ref.sha256)
             node = reader._read_node(ref, kind, is_root=is_root)
             path = catalogue_index_node_path(ref.sha256, sharded=True)
-            if (reader.commit_sha, path) not in counter.cache:
+            if counter.cache.get((reader.commit_sha, path)) is None:
                 raise CatalogueTrustError("V3 path-copy node was not read from its canonical shard")
             visited.add(identity)
             if len(counter.cache) > max_node_reads:
