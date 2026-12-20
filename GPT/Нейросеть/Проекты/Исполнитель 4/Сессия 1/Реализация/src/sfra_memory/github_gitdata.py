@@ -1166,18 +1166,6 @@ class GitHubGitDataPort:
         request_budget: GitHubGetRequestBudget,
     ) -> str:
         """Create and verify a signed commit off-branch before publishing memory HEAD."""
-        viewer_data = self._graphql_request(
-            "query TrustedMemoryWriterIdentity { viewer { login databaseId } }",
-            {},
-        )
-        viewer = viewer_data.get("viewer")
-        if (
-            not _safe_isinstance(viewer, dict)
-            or viewer.get("login") != GITHUB_ACTIONS_BOT_LOGIN
-            or viewer.get("databaseId") != GITHUB_ACTIONS_BOT_ID
-        ):
-            raise GitDataError("trusted memory writes require the GitHub Actions bot identity")
-
         additions: list[dict[str, str]] = []
         total_content_bytes = 0
         # Snapshot the mapping once. The request size check below includes JSON
@@ -1207,6 +1195,49 @@ class GitHubGitDataPort:
             commit_message["body"] = "\n".join(message_lines[1:])
 
         staging_branch = f"{MEMORY_BRANCH}-staging-{secrets.token_hex(16)}"
+        mutation = """
+            mutation CreateTrustedMemoryCommit($input: CreateCommitOnBranchInput!) {
+              createCommitOnBranch(input: $input) {
+                commit { oid }
+                ref { name target { oid } }
+              }
+            }
+        """
+        variables = {
+            "input": {
+                "branch": {
+                    "repositoryNameWithOwner": self.repository,
+                    "refName": staging_branch,
+                },
+                "expectedHeadOid": expected_head,
+                "message": commit_message,
+                "fileChanges": {"additions": additions},
+            }
+        }
+        # The raw-content ceiling above is only a cheap first bound. Enforce the
+        # exact UTF-8 GraphQL envelope size, including Base64 expansion, JSON
+        # framing, paths and message, before creating any temporary ref.
+        encoded_request = json.dumps(
+            {"query": mutation, "variables": variables},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(encoded_request) > MAX_TRUSTED_GRAPHQL_REQUEST_BYTES:
+            raise GitDataError(
+                "GitHub GraphQL request exceeded the configured size limit"
+            )
+
+        viewer_data = self._graphql_request(
+            "query TrustedMemoryWriterIdentity { viewer { login databaseId } }",
+            {},
+        )
+        viewer = viewer_data.get("viewer")
+        if (
+            not _safe_isinstance(viewer, dict)
+            or viewer.get("login") != GITHUB_ACTIONS_BOT_LOGIN
+            or viewer.get("databaseId") != GITHUB_ACTIONS_BOT_ID
+        ):
+            raise GitDataError("trusted memory writes require the GitHub Actions bot identity")
+
         created_staging_ref = False
         try:
             self._request(
@@ -1215,28 +1246,7 @@ class GitHubGitDataPort:
                 {"ref": f"refs/heads/{staging_branch}", "sha": expected_head},
             )
             created_staging_ref = True
-            mutation = """
-                mutation CreateTrustedMemoryCommit($input: CreateCommitOnBranchInput!) {
-                  createCommitOnBranch(input: $input) {
-                    commit { oid }
-                    ref { name target { oid } }
-                  }
-                }
-            """
-            result = self._graphql_request(
-                mutation,
-                {
-                    "input": {
-                        "branch": {
-                            "repositoryNameWithOwner": self.repository,
-                            "refName": staging_branch,
-                        },
-                        "expectedHeadOid": expected_head,
-                        "message": commit_message,
-                        "fileChanges": {"additions": additions},
-                    }
-                },
-            )
+            result = self._graphql_request(mutation, variables)
 
             mutation_result = result.get("createCommitOnBranch")
             if not _safe_isinstance(mutation_result, dict):
