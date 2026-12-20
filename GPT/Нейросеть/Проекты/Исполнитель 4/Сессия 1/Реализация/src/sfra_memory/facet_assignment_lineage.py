@@ -493,6 +493,23 @@ class FacetAssignmentLineageIndex:
             network_backed=network_backed,
         )
 
+    def _validate_snapshot_binding(self) -> None:
+        try:
+            _validate_tree_group_snapshot_binding(
+                (
+                    self.assignment_sequences,
+                    self.assignment_ids,
+                    self.reviewed_successors,
+                    self.cardinality_groups,
+                ),
+                self.commit_sha,
+                label="facet-assignment lineage index group",
+            )
+        except CatalogueIndexError:
+            raise FacetAssignmentLineageError(
+                "lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
+
     @property
     def assignment_event_count(self) -> int:
         return self.assignment_sequences.root.count
@@ -546,6 +563,7 @@ class FacetAssignmentLineageIndex:
         }
 
     def _read_reference(self, digest: str) -> FacetAssignmentLineageReference:
+        self._validate_snapshot_binding()
         _require_sha256(digest, "lineage reference digest")
         raw = self._new_references.get(digest)
         if raw is None:
@@ -621,6 +639,7 @@ class FacetAssignmentLineageIndex:
         cardinality-one value comparison. This method enforces immutable index
         identity and the single-successor edge.
         """
+        self._validate_snapshot_binding()
         _require_positive_sequence(sequence)
         _require_sha256(event_sha256, "event digest")
         _require_sha256(assignment_sha256, "assignment digest")
@@ -784,6 +803,7 @@ class FacetAssignmentLineageIndex:
         assignment_id: str,
     ) -> FacetAssignmentLineageReference:
         """Resolve one event through sequence and logical-ID roots at the pinned commit."""
+        self._validate_snapshot_binding()
         _require_positive_sequence(sequence)
         _require_sha256(event_sha256, "event digest")
         _require_sha256(assignment_sha256, "assignment digest")
@@ -825,6 +845,7 @@ class FacetAssignmentLineageIndex:
         self,
         assignment_id: str,
     ) -> FacetAssignmentLineageReference | None:
+        self._validate_snapshot_binding()
         digest = self.assignment_ids.get(facet_assignment_id_key(assignment_id))
         return None if digest is None else self._read_reference(digest)
 
@@ -832,6 +853,7 @@ class FacetAssignmentLineageIndex:
         self,
         predecessor_assignment_id: str,
     ) -> FacetAssignmentLineageReference | None:
+        self._validate_snapshot_binding()
         digest = self.reviewed_successors.get(
             facet_assignment_predecessor_key(predecessor_assignment_id)
         )
@@ -841,23 +863,29 @@ class FacetAssignmentLineageIndex:
         self,
         group_key: str,
     ) -> FacetAssignmentLineageReference | None:
+        self._validate_snapshot_binding()
         _require_sha256(group_key, "cardinality group key")
         digest = self.cardinality_groups.get(group_key)
         return None if digest is None else self._read_reference(digest)
 
     def iter_assignment_sequence_items(self) -> Iterator[tuple[str, str]]:
-        return self.assignment_sequences.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.assignment_sequences.iter_items()
 
     def iter_assignment_id_items(self) -> Iterator[tuple[str, str]]:
-        return self.assignment_ids.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.assignment_ids.iter_items()
 
     def iter_reviewed_successor_items(self) -> Iterator[tuple[str, str]]:
-        return self.reviewed_successors.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.reviewed_successors.iter_items()
 
     def iter_cardinality_group_items(self) -> Iterator[tuple[str, str]]:
-        return self.cardinality_groups.iter_items()
+        self._validate_snapshot_binding()
+        yield from self.cardinality_groups.iter_items()
 
     def root_descriptor(self) -> bytes:
+        self._validate_snapshot_binding()
         root = canonical_json_bytes(
             {
                 "assignment_event_count": self.assignment_event_count,
