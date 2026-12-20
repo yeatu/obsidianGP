@@ -882,3 +882,14 @@ def test_lineage_root_loader_rejects_invalid_budget_pair_before_node_reads(
         )
 
     assert read_calls == []
+
+
+def test_lineage_public_read_rejects_replaced_tree_object() -> None:
+    index = make_index()
+    index.assignment_ids = object()
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="exact built-in B\+ tree instances",
+    ):
+        index.root_descriptor()
