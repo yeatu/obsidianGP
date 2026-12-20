@@ -2892,3 +2892,32 @@ def test_gitdata_commit_rejects_oversized_blob_before_any_github_request(monkeyp
         )
 
     assert fake.calls == []
+
+def test_gitdata_untrusted_commit_charges_every_get_to_shared_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=50)
+    expected_head = fake.branch_head
+
+    commit_sha = port.commit_files(
+        {"memory/v1/objects/budgeted-write.json": b'{"budgeted":true}'},
+        expected_head=expected_head,
+        message="charge the entire budgeted write",
+        request_budget=budget,
+    )
+
+    actual_gets = [
+        call
+        for call in fake.calls
+        if call[0] == "GET"
+    ]
+    assert commit_sha == fake.branch_head
+    assert budget.used == len(actual_gets)
+    assert any(
+        route.endswith("/git/commits/" + expected_head)
+        for method, route, *_rest in actual_gets
+    )
+    assert any(
+        route.endswith("/git/commits/" + commit_sha)
+        for method, route, *_rest in actual_gets
+    )
