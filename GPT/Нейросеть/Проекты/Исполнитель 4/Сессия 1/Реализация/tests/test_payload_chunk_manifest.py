@@ -1731,3 +1731,114 @@ def test_manifest_v2_builder_rejects_oversized_sequence_before_iteration() -> No
             byte_size=1,
             parts=OversizedManifestParts(),
         )
+
+def test_manifest_builtin_snapshot_revalidation_does_not_invoke_hostile_replacement_key() -> None:
+    from collections.abc import Mapping
+
+    raw = v1_manifest()
+    raw["byte_size"] = 10
+    first_part = raw["parts"][0]
+    original_first = dict(first_part)
+    second_digest = digest("cd")
+    second_values = {
+        "path": payload_chunk_path("interactions", second_digest, FLAT_SHA256_V1),
+        "sha256": second_digest,
+        "byte_size": 3,
+    }
+    hostile_key_callbacks: list[str] = []
+    mutation_performed = False
+
+    class HostileReplacementKey(str):
+        def __hash__(self):
+            return str.__hash__(self)
+
+        def __eq__(self, _other):
+            hostile_key_callbacks.append("called")
+            raise AssertionError("caller-defined key equality must not run")
+
+    class MutatingPartMapping(Mapping):
+        def __iter__(self):
+            return iter(("path", "sha256", "byte_size"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            nonlocal mutation_performed
+            if not mutation_performed:
+                mutation_performed = True
+                first_part.clear()
+                for original_key, original_value in original_first.items():
+                    first_part[HostileReplacementKey(original_key)] = original_value
+            return second_values[key]
+
+    raw["parts"].append(MutatingPartMapping())
+    with pytest.raises(
+        PayloadChunkManifestError,
+        match="payload chunk part 0 changed during snapshot",
+    ):
+        parse_payload_chunk_manifest(raw, namespace="interactions")
+
+    assert mutation_performed is True
+    assert hostile_key_callbacks == []
+
+
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_error"),
+    [
+        ({"namespace": "x" * 4_000_000}, "namespace"),
+        ({"namespace": "taxonomy"}, "namespace"),
+        ({"media_type": "x" * 4_000_000}, "configured bounds"),
+        ({"media_type": ""}, "configured bounds"),
+        ({"sha256": "sha256:" + "x" * 4_000_000}, "configured bounds"),
+        ({"sha256": "sha256:" + "z" * 64}, "configured bounds"),
+        ({"byte_size": 0}, "configured bounds"),
+        (
+            {"byte_size": payload_chunk_manifest_module.MAX_PAYLOAD_MANIFEST_BYTES + 1},
+            "configured bounds",
+        ),
+        ({"expected_media_type": "x" * 4_000_000}, "expected payload media type"),
+        ({"expected_media_type": "application/json"}, "configured bounds"),
+    ],
+)
+def test_payload_manifest_builder_preflights_scalar_metadata_before_sequence_callbacks(
+    overrides: dict[str, object],
+    expected_error: str,
+) -> None:
+    valid_part = v2_part("artifacts", digest("ee"), 5, SHA256_PREFIX_2_V1)
+
+    class CallbackParts(Sequence):
+        def __init__(self) -> None:
+            self.length_calls = 0
+            self.iteration_calls = 0
+
+        def __len__(self):
+            self.length_calls += 1
+            return 1
+
+        def __iter__(self):
+            self.iteration_calls += 1
+            yield valid_part
+
+        def __getitem__(self, _index):
+            raise AssertionError("caller Sequence indexing must not run")
+
+    parts = CallbackParts()
+    arguments = {
+        "namespace": "artifacts",
+        "media_type": "application/octet-stream",
+        "sha256": digest("ee"),
+        "byte_size": 5,
+        "parts": parts,
+    }
+    arguments.update(overrides)
+
+    with pytest.raises(PayloadChunkManifestError, match=expected_error):
+        build_payload_chunk_manifest_v2(**arguments)
+
+    assert parts.length_calls == 0
+    assert parts.iteration_calls == 0
+
+

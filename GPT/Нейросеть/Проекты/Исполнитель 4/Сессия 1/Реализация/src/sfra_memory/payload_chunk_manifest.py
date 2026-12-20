@@ -284,21 +284,44 @@ def _verify_manifest_builtin_snapshots(
                 f"{label} changed during snapshot"
             )
         try:
-            for key, expected_value in expected_entries:
-                if dict.__getitem__(original, key) is not expected_value:
+            # Compare the live builtin table by object identity. A keyed lookup
+            # with an expected plain string can invoke __eq__ on a hostile
+            # replacement str subclass which has the same hash.
+            current_by_identity: dict[int, tuple[Any, Any]] = {}
+            iterator = iter(dict.items(original))
+            while True:
+                try:
+                    current_key, current_value = next(iterator)
+                except StopIteration:
+                    break
+                if len(current_by_identity) >= expected_size:
                     raise PayloadChunkManifestError(
                         f"{label} changed during snapshot"
                     )
+                current_by_identity[id(current_key)] = (current_key, current_value)
         except PayloadChunkManifestError:
             raise
         except Exception:
             raise PayloadChunkManifestError(
                 f"{label} changed during snapshot"
             ) from None
-        if dict.__len__(original) != expected_size:
+        if (
+            dict.__len__(original) != expected_size
+            or len(current_by_identity) != expected_size
+        ):
             raise PayloadChunkManifestError(
                 f"{label} changed during snapshot"
             )
+        for expected_key, expected_value in expected_entries:
+            current = current_by_identity.get(id(expected_key))
+            if (
+                current is None
+                or current[0] is not expected_key
+                or current[1] is not expected_value
+            ):
+                raise PayloadChunkManifestError(
+                    f"{label} changed during snapshot"
+                )
 
     for original, expected_items in list_guards:
         if list.__len__(original) != len(expected_items):
@@ -845,15 +868,34 @@ def build_payload_chunk_manifest_v2(
     expected_media_type: str | None = None,
 ) -> dict[str, Any]:
     """Build a v2 JSON mapping and validate it before returning."""
+    # Reject every scalar envelope field before asking a caller-owned parts
+    # Sequence for either __len__ or __iter__. Invalid metadata must not be able
+    # to trigger arbitrary callbacks before the builder fails.
     if type(namespace) is not str:
         raise PayloadChunkManifestError("payload manifest namespace must be a built-in string")
-    if type(media_type) is not str or type(sha256) is not str:
-        raise PayloadChunkManifestError("payload manifest media type and digest must be built-in strings")
+    if (
+        len(namespace) > MAX_PAYLOAD_CHUNK_NAMESPACE_CHARS
+        or namespace not in PAYLOAD_CHUNK_NAMESPACES
+    ):
+        raise PayloadChunkManifestError("payload manifest namespace is unsupported")
+    if (
+        type(media_type) is not str
+        or len(media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
+        or not media_type.strip()
+        or type(sha256) is not str
+        or len(sha256) != _SHA256_REFERENCE_CHARS
+        or _SHA256_REF_RE.fullmatch(sha256) is None
+        or type(byte_size) is not int
+        or not 1 <= byte_size <= MAX_PAYLOAD_MANIFEST_BYTES
+    ):
+        raise PayloadChunkManifestError("payload manifest is invalid or outside configured bounds")
     if expected_media_type is not None and (
         type(expected_media_type) is not str
         or len(expected_media_type) > _MAX_MANIFEST_MEDIA_TYPE_CHARS
     ):
         raise PayloadChunkManifestError("expected payload media type must be a bounded built-in string")
+    if expected_media_type is not None and media_type != expected_media_type:
+        raise PayloadChunkManifestError("payload manifest is invalid or outside configured bounds")
     raw_parts = _snapshot_manifest_part_sequence(parts)
     raw: dict[str, Any] = {
         "format": PAYLOAD_CHUNK_MANIFEST_V2_FORMAT,
