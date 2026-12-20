@@ -54,6 +54,7 @@ def _candidate_port(port=None):
         return hashlib.sha1(header + raw).hexdigest()
 
     candidate.budgeted_tree_entry_scans = []
+    candidate.namespace_inventory_gets_per_namespace = 1
 
     def iter_file_entries(
         commit_sha,
@@ -62,15 +63,19 @@ def _candidate_port(port=None):
         tree_get_budget=None,
         request_budget=None,
     ):
-        # Model each exact-prefix directory walk as one bounded Tree GET; use
+        # Model each exact-prefix directory walk as bounded Tree GETs; use
         # the in-memory snapshot only to describe returned immutable entries.
         if tree_get_budget is not None:
             if request_budget is not None:
-                assert tree_get_budget.parent is request_budget
-            tree_get_budget.consume()
+                ancestor = tree_get_budget.parent
+                while ancestor is not None and ancestor is not request_budget:
+                    ancestor = ancestor.parent
+                assert ancestor is request_budget
             candidate.budgeted_tree_entry_scans.append(
                 (commit_sha, prefix, tree_get_budget, request_budget)
             )
+            for _ in range(candidate.namespace_inventory_gets_per_namespace):
+                tree_get_budget.consume()
         elif request_budget is not None:
             raise AssertionError("an API budget requires its linked Tree budget")
         for path in candidate.iter_paths(commit_sha, prefix):
@@ -2654,7 +2659,7 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
         for _commit, _path, tree, api in port.budgeted_reads
     )
     assert all(
-        tree is tree_budget and api is api_budget
+        tree.parent is tree_budget and api is api_budget and tree.limit == 128
         for _commit, _prefix, tree, api in port.budgeted_tree_entry_scans
     )
     assert api_budget.used == 1 + len(port.budgeted_reads) + len(port.budgeted_tree_entry_scans)
@@ -2668,6 +2673,41 @@ def test_v3_store_routes_every_exact_path_and_namespace_walk_through_one_shared_
     assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
     assert any(path.startswith("memory/v1/ledger/") and path.endswith(".json") for path in budgeted_paths)
     assert any(path.startswith("memory/v1/ledger/v3/payload-chunk-locations/") for path in budgeted_paths)
+
+
+
+def test_v3_store_fails_closed_when_one_empty_namespace_exceeds_its_tree_budget() -> None:
+    port = _candidate_port()
+    port.namespace_inventory_gets_per_namespace = 129
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+    tree_budget, api_budget = _shared_get_budgets()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="empty candidate EventLedger bootstrap namespace inventory is invalid",
+    ):
+        _load_v3_writer(
+            store,
+            HEAD_1,
+            catalogue,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.head == HEAD_1
+    assert port.commits == 0
+    assert len(port.budgeted_tree_entry_scans) == 1
+    _commit_sha, _prefix, namespace_budget, observed_api_budget = port.budgeted_tree_entry_scans[0]
+    assert namespace_budget.limit == 128
+    assert namespace_budget.used == 128
+    assert namespace_budget.parent is tree_budget
+    assert tree_budget.used == 128
+    assert observed_api_budget is api_budget
+    assert api_budget.used >= 128
+    assert api_budget.used <= api_budget.limit
 
 
 def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branch_or_file_reads() -> None:
