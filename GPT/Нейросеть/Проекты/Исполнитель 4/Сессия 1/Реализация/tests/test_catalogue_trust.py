@@ -34,6 +34,20 @@ from sfra_memory.facet_assignment_lineage import (
     build_facet_assignment_lineage_head,
     facet_assignment_lineage_root_path,
 )
+from sfra_memory.event_ledger import (
+    EVENT_LEDGER_HEAD_PATH,
+    build_event_ledger_indexes,
+    event_id_key,
+    event_ledger_node_path,
+    event_ledger_root_path,
+    event_record_path,
+)
+from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FacetAssignmentLineageIndex,
+    build_facet_assignment_lineage_head,
+    facet_assignment_lineage_root_path,
+)
 from sfra_memory.github_gitdata import (
     GitDataError,
     GitHubGetRequestBudget,
@@ -482,6 +496,40 @@ def append_pair(
     port.snapshots[child_sha] = child_files
     port.commit_parents[child_sha] = parent_sha
     return child_root_bytes, changed
+
+
+def make_synthetic_event(
+    event_id: str,
+    *,
+    record_kind: str = "interaction_record",
+    sequence: int = 1,
+    previous_event_sha256: str | None = None,
+):
+    event_type = {
+        "knowledge_record": "knowledge_record_added",
+        "interaction_record": "interaction_record_added",
+        "computation_artifact": "computation_artifact_added",
+        "facet_assignment": "facet_assignment_proposed",
+    }[record_kind]
+    event = {
+        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
+        "created_at": "2026-12-20T12:00:00Z",
+        "event_id": event_id,
+        "event_type": event_type,
+        "format": "sfra.memory.event.v1",
+        "metadata": {"record_kind": record_kind},
+        "payload_sha256": content_digest(b"synthetic event payload " + str(sequence).encode("ascii")),
+        "previous_event_sha256": previous_event_sha256,
+        "schema_version": 1,
+        "sequence": sequence,
+        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+    }
+    raw = canonical_json_bytes(event)
+    return raw, {
+        "event_id": event_id,
+        "event_sha256": content_digest(raw),
+        "sequence": sequence,
+    }
 
 
 def make_synthetic_event(
