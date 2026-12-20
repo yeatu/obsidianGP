@@ -398,6 +398,7 @@ class FakeGitDataPort:
         self.snapshots: dict[str, dict[str, bytes]] = {}
         self.commit_parents: dict[str, str | None] = {}
         self.read_order: list[tuple[str, str]] = []
+        self.tree_delta_prefixes: list[str] = []
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.read_order.append((commit_sha, path))
@@ -428,6 +429,7 @@ class FakeGitDataPort:
         request_budget=None,
         max_changed_paths: int = 1024,
     ) -> dict[str, str]:
+        self.tree_delta_prefixes.append(prefix)
         parent_files = self.snapshots[parent_commit_sha]
         child_files = self.snapshots[child_commit_sha]
         changed: dict[str, str] = {}
@@ -3020,6 +3022,9 @@ def test_event_ledger_payload_delta_proves_exact_v2_manifest_insert() -> None:
     assert proof["payload_chunk_delta"]["schema_version"] == 2
     assert proof["payload_chunk_delta"]["inserted_reference_count"] == 1
     assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 1
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
 
 
 def make_event_ledger_v3_chunked_append_fixture(
@@ -3220,6 +3225,9 @@ def test_event_ledger_payload_delta_proves_v3_multi_insert_and_root_split() -> N
         event_ledger_node_path(payload_root_ref["sha256"])
     ]
     assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
 
 
 def test_event_ledger_payload_delta_proves_v3_artifact_multichunk_append() -> None:
