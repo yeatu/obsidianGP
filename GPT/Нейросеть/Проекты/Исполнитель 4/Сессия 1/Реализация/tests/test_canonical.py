@@ -421,3 +421,43 @@ def test_logical_record_id_bounds_custom_mapping_key_enumeration(
         logical_record_id(record, "record_id")
     assert record.reads == 4
     assert record.lookups == 3
+
+
+
+def test_logical_record_id_revalidation_does_not_invoke_hostile_replacement_key() -> None:
+    from collections.abc import Mapping
+
+    nested = {"state": ["before"]}
+    hostile_key_callbacks: list[str] = []
+
+    class HostileReplacementKey(str):
+        def __hash__(self):
+            return str.__hash__("state")
+
+        def __eq__(self, _other):
+            hostile_key_callbacks.append("called")
+            raise AssertionError("caller-defined key equality must not run")
+
+    class MutatingRecord(Mapping):
+        def __iter__(self):
+            return iter(("nested", "trigger"))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not be used")
+
+        def __getitem__(self, key):
+            if key == "nested":
+                return nested
+            if key == "trigger":
+                nested.clear()
+                nested[HostileReplacementKey("state")] = ["tampered"]
+                return "trigger"
+            raise KeyError(key)
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="mapping changed during canonical JSON snapshot",
+    ):
+        logical_record_id(MutatingRecord(), "record_id")
+
+    assert hostile_key_callbacks == []
