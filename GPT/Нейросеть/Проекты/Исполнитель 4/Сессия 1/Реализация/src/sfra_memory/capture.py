@@ -34,7 +34,16 @@ from .write_request import (
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:;[A-Za-z0-9=_-]+)?$")
+_ARTIFACT_KINDS = {^_.+-]+/[A-Za-z0-9!#_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+(?:;[A-Za-z0-9=_-]+)?$")
+_ARTIFACT_KINDS = {^_.+-]+(?:;[A-Za-z0-9=_-]+)?$")
+# Keep caller-supplied reference collections bounded before normalizing them.
+# The final canonical request still has the stricter byte-size limit.
+_MAX_CAPTURE_REFERENCE_ITEMS = 4096
+_MAX_NODE_ID_CHARS = 2048
+_MAX_REFERENCE_ROLE_CHARS = 128
 _ARTIFACT_KINDS = {
     "e1_index_snapshot", "e2_search_index", "entity_registry",
     "intermediate_result", "retrieval_result", "b1_context_pack",
@@ -49,8 +58,8 @@ class CaptureError(ValueError):
 def _timestamp(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str):
-        raise CaptureError("created_at must be an ISO 8601 string")
+    if not isinstance(value, str) or len(value) > 64:
+        raise CaptureError("created_at must be a bounded ISO 8601 string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -67,8 +76,12 @@ def _source_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     if set(value) - allowed or not {"repository", "branch", "commit_sha", "scope"}.issubset(value):
         raise CaptureError("source_binding fields do not match the v1 contract")
     result = dict(value)
-    if not isinstance(result["repository"], str) or not result["repository"].strip():
-        raise CaptureError("source_binding.repository must be non-empty")
+    if (
+        not isinstance(result["repository"], str)
+        or not result["repository"].strip()
+        or len(result["repository"]) > 256
+    ):
+        raise CaptureError("source_binding.repository must be a bounded non-empty string")
     if result["branch"] != "main" or result["scope"] != "ГП/":
         raise CaptureError("computation artifacts must bind to main:ГП/")
     if not isinstance(result["commit_sha"], str) or not _COMMIT_RE.fullmatch(result["commit_sha"]):
@@ -88,34 +101,65 @@ def _producer(value: Mapping[str, Any]) -> dict[str, Any]:
         raise CaptureError("producer fields do not match the v1 contract")
     result = dict(value)
     for field in ("component", "version"):
-        if not isinstance(result[field], str) or not result[field].strip():
-            raise CaptureError(f"producer.{field} must be non-empty")
+        if (
+            not isinstance(result[field], str)
+            or not result[field].strip()
+            or len(result[field]) > 128
+        ):
+            raise CaptureError(f"producer.{field} must be a bounded non-empty string")
     schema = result.get("schema_version")
-    if schema is not None and (isinstance(schema, bool) or not isinstance(schema, (str, int))):
-        raise CaptureError("producer.schema_version must be a string or integer")
+    if schema is not None and (
+        isinstance(schema, bool)
+        or not isinstance(schema, (str, int))
+        or (isinstance(schema, str) and len(schema) > 128)
+    ):
+        raise CaptureError("producer.schema_version must be a bounded string or integer")
     config_hash = result.get("configuration_sha256")
     if config_hash is not None and (not isinstance(config_hash, str) or not _SHA256_RE.fullmatch(config_hash)):
         raise CaptureError("producer.configuration_sha256 must be a SHA-256 digest")
     return result
 
 
-def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+def _bounded_reference_sequence(values: Sequence[Any], label: str) -> Sequence[Any]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        raise CaptureError("node_refs must be a sequence")
+        raise CaptureError(f"{label} must be a sequence")
+    try:
+        declared_length = len(values)
+    except Exception:
+        raise CaptureError(f"{label} length cannot be determined safely") from None
+    if declared_length > _MAX_CAPTURE_REFERENCE_ITEMS:
+        raise CaptureError(f"{label} exceeds the configured reference item limit")
+    return values
+
+
+def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    values = _bounded_reference_sequence(values, "node_refs")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str, str | None]] = set()
+    visited = 0
     for item in values:
+        visited += 1
+        if visited > _MAX_CAPTURE_REFERENCE_ITEMS:
+            raise CaptureError("node_refs exceeds the configured reference item limit")
         if not isinstance(item, Mapping) or set(item) - {"node_id", "content_hash", "role"}:
             raise CaptureError("node_ref is malformed")
         node_id = item.get("node_id")
         digest = item.get("content_hash")
         role = item.get("role")
-        if not isinstance(node_id, str) or not node_id.strip():
-            raise CaptureError("node_ref.node_id must be non-empty")
+        if (
+            not isinstance(node_id, str)
+            or not node_id.strip()
+            or len(node_id) > _MAX_NODE_ID_CHARS
+        ):
+            raise CaptureError("node_ref.node_id must be a bounded non-empty string")
         if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
             raise CaptureError("node_ref.content_hash must be a SHA-256 digest")
-        if role is not None and (not isinstance(role, str) or not role.strip()):
-            raise CaptureError("node_ref.role must be non-empty when present")
+        if role is not None and (
+            not isinstance(role, str)
+            or not role.strip()
+            or len(role) > _MAX_REFERENCE_ROLE_CHARS
+        ):
+            raise CaptureError("node_ref.role must be a bounded non-empty string when present")
         key = (node_id, digest, role)
         if key in seen:
             continue
@@ -128,14 +172,20 @@ def _node_refs(values: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
 
 
 def _digest_refs(values: Sequence[str], label: str) -> list[str]:
-    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        raise CaptureError(f"{label} must be a sequence")
+    values = _bounded_reference_sequence(values, label)
     result: list[str] = []
+    seen: set[str] = set()
+    visited = 0
     for value in values:
+        visited += 1
+        if visited > _MAX_CAPTURE_REFERENCE_ITEMS:
+            raise CaptureError(f"{label} exceeds the configured reference item limit")
         if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
             raise CaptureError(f"{label} entries must be SHA-256 references")
-        if value not in result:
-            result.append(value)
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
     return result
 
 
@@ -153,16 +203,24 @@ def build_computation_artifact_request(
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable write request and content-addressed payload reference."""
-    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
+    if (
+        not isinstance(request_id, str)
+        or len(request_id) > 128
+        or not _REQUEST_ID_RE.fullmatch(request_id)
+    ):
         raise CaptureError("request_id is invalid")
-    if artifact_kind not in _ARTIFACT_KINDS:
+    if not isinstance(artifact_kind, str) or artifact_kind not in _ARTIFACT_KINDS:
         raise CaptureError("artifact_kind is unsupported")
     if not isinstance(payload_bytes, bytes) or not payload_bytes:
         raise CaptureError("payload_bytes must be non-empty bytes")
     if len(payload_bytes) > MAX_PAYLOAD_BYTES:
         raise CaptureError("payload exceeds the configured memory writer size limit")
-    if not isinstance(media_type, str) or not _MEDIA_TYPE_RE.fullmatch(media_type):
-        raise CaptureError("media_type must be a valid type/subtype")
+    if (
+        not isinstance(media_type, str)
+        or len(media_type) > 128
+        or not _MEDIA_TYPE_RE.fullmatch(media_type)
+    ):
+        raise CaptureError("media_type must be a bounded valid type/subtype")
     timestamp = _timestamp(created_at)
     digest = content_digest(payload_bytes)
     record: dict[str, Any] = {
