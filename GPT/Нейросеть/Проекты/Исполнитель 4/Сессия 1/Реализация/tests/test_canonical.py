@@ -464,3 +464,23 @@ def test_logical_record_id_revalidation_does_not_invoke_hostile_replacement_key(
         logical_record_id(MutatingRecord(), "record_id")
 
     assert hostile_key_callbacks == []
+
+
+
+def test_canonical_json_rejects_unsupported_scalar_before_encoder_attribute_access() -> None:
+    attribute_callbacks: list[str] = []
+
+    class HostileScalar:
+        def __getattribute__(self, name):
+            if name == "__class__":
+                attribute_callbacks.append(name)
+                raise AssertionError("JSON encoder must not inspect caller __class__")
+            return object.__getattribute__(self, name)
+
+    with pytest.raises(
+        CanonicalizationError,
+        match="unsupported canonical JSON value",
+    ):
+        canonical_json_bytes({"unsupported": HostileScalar()})
+
+    assert attribute_callbacks == []
