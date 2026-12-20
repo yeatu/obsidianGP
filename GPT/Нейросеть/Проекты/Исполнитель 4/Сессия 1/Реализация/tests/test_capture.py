@@ -1452,6 +1452,55 @@ def test_e1_verifier_cannot_mutate_the_detached_pinned_snapshot(tmp_path) -> Non
     assert (state / "structure.sqlite3").read_bytes() == database
 
 
+def test_e1_verifier_cannot_replace_the_detached_snapshot_root(tmp_path) -> None:
+    import shutil
+
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    database = b"synthetic-e1-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+    parked = tmp_path / "parked-detached-e1-root"
+
+    def replacing_verifier(snapshot_root):
+        snapshot_root = Path(snapshot_root)
+        snapshot_root.rename(parked)
+        snapshot_root.mkdir()
+        # Preserve the original state/file inodes so the child signature
+        # checks alone would pass; only the outer detached root is replaced.
+        (parked / "state").rename(snapshot_root / "state")
+        return manifest
+
+    try:
+        with pytest.raises(
+            CaptureError,
+            match="changed the detached pinned manifest/database snapshot",
+        ):
+            build_e1_index_snapshot_request(
+                request_id="capture-e1-reject-verifier-root-replacement",
+                state_dir=root,
+                source_binding=_source_binding(),
+                verify_state=replacing_verifier,
+            )
+    finally:
+        if parked.exists():
+            shutil.rmtree(parked)
+
+    assert (state / "manifest.json").read_bytes() == manifest_bytes
+    assert (state / "structure.sqlite3").read_bytes() == database
+
+
 def test_e1_verifier_receives_detached_exact_manifest_and_database_snapshot(tmp_path) -> None:
     root = tmp_path / "e1-state"
     state = root / "state"
