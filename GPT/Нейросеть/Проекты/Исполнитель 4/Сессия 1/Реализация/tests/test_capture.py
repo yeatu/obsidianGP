@@ -487,3 +487,68 @@ def test_node_reference_text_fields_have_explicit_bounds() -> None:
         capture_module._node_refs([
             {"node_id": "node-1", "content_hash": digest, "role": "r" * (capture_module._MAX_REFERENCE_ROLE_CHARS + 1)}
         ])
+
+
+def test_e2_retrieval_result_rejects_oversized_result_window_before_collecting_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 1)
+    report = {
+        "runtime": "one-shot-memory",
+        "integrity": {"ok": True},
+        "search": {"results": [{}, {}]},
+    }
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module.build_e2_retrieval_result_request(
+            request_id="capture-e2-oversized-results",
+            search_report=report,
+            source_binding=_source_binding(),
+            producer_version="0.1.0",
+        )
+
+
+def test_b1_context_pack_rejects_oversized_sections_before_validator_or_reference_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+    validator_calls = []
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [{}, {}, {}],
+    }
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module.build_b1_context_pack_request(
+            request_id="capture-b1-oversized-section",
+            context_pack=pack,
+            source_binding=_source_binding(),
+            producer_version="1.0.0",
+            validate_context_pack=lambda value: validator_calls.append(value),
+        )
+    assert validator_calls == []
+
+
+def test_b1_context_pack_counts_version_change_pairs_toward_reference_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    monkeypatch.setattr(capture_module, "_MAX_CAPTURE_REFERENCE_ITEMS", 2)
+    pack = {
+        "schema_version": "sfra.context_pack.v1",
+        "Included": [],
+        "Deferred": [],
+        "Known": [],
+        "Version Changes": [{} , {}],
+    }
+    with pytest.raises(CaptureError, match="reference item limit"):
+        capture_module.build_b1_context_pack_request(
+            request_id="capture-b1-oversized-version-changes",
+            context_pack=pack,
+            source_binding=_source_binding(),
+            producer_version="1.0.0",
+            validate_context_pack=lambda value: None,
+        )
