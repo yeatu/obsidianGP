@@ -17,7 +17,7 @@ from .facet_engine import (
     validate_taxonomy,
 )
 from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
-from .entity_registry import EntityRegistryValidationError, build_entity_registry
+from .entity_registry_stream import EntityRegistryStreamAudit, EntityRegistryStreamAuditError
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -433,9 +433,14 @@ class MemoryAuditor:
         }
         verified_objects = 0
         verified_chunks = 0
-        knowledge_records: list[dict[str, Any]] = []
+        entity_registry_audit = EntityRegistryStreamAudit()
 
         for _event_sequence, _event_id, event, _event_raw in events:
+            # Taxonomy events do not load a Knowledge payload. Initialise both
+            # locals per iteration so the common end-of-event release is safe
+            # even when the first event is a taxonomy proposal/activation.
+            record = None
+            raw_record = None
             event_type = event["event_type"]
             payload_digest = event["payload_sha256"]
             target = event.get("target")
@@ -543,8 +548,16 @@ class MemoryAuditor:
             )
             verified_objects += 1
 
-            if record_kind == "knowledge_record":
-                knowledge_records.append(record)
+            if (
+                record_kind == "knowledge_record"
+                and record.get("record_kind") in {"entity", "relation"}
+            ):
+                try:
+                    entity_registry_audit.add_knowledge_record(record)
+                except EntityRegistryStreamAuditError:
+                    raise MemoryAuditError(
+                        "knowledge entity identities, revision chains or relation endpoints are invalid"
+                    ) from None
 
             if record_kind == "facet_assignment":
                 taxonomy_ref_for_assignment = record.get("taxonomy")
@@ -605,9 +618,15 @@ class MemoryAuditor:
                 )
                 expected_chunk_paths["artifacts"].update(chunk_paths)
 
+            # The Registry accumulator keeps only revision/link metadata. Release
+            # the just-audited payload and its raw bytes before the next event and
+            # before final registry validation; otherwise the last full record
+            # remains live in this frame throughout the rest of the audit.
+            del record, raw_record
+
         try:
-            build_entity_registry(knowledge_records)
-        except EntityRegistryValidationError:
+            entity_registry_audit.validate()
+        except EntityRegistryStreamAuditError:
             raise MemoryAuditError(
                 "knowledge entity identities, revision chains or relation endpoints are invalid"
             ) from None

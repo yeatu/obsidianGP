@@ -217,6 +217,33 @@ def test_relation_revision_chain_and_both_endpoints_must_resolve():
         missing_endpoint.validate()
 
 
+def test_each_relation_revision_requires_preexisting_entity_endpoints():
+    entity_a = entity_record("ordered-endpoint-a", "A")
+    entity_b = entity_record("ordered-endpoint-b", "B")
+    edge_v1 = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        label="Relation before second endpoint",
+    )
+    edge_v2 = relation_record(
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        label="Later relation revision",
+        supersedes=edge_v1["record_id"],
+    )
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(entity_a)
+    audit.add_knowledge_record(edge_v1)
+    audit.add_knowledge_record(entity_b)
+    audit.add_knowledge_record(edge_v2)
+
+    # The final snapshot has both endpoint entities and a valid relation
+    # revision chain, but the first relation event predates one endpoint.
+    with pytest.raises(EntityRegistryStreamAuditError, match="relation endpoint must appear earlier"):
+        audit.validate()
+
+
 def test_invalid_entity_identity_descriptor_is_rejected_before_metadata_is_retained():
     record = entity_record("entity-invalid", "Invalid")
     record["body"]["entity"]["entity_id"] = "ent:" + "0" * 64
@@ -517,5 +544,122 @@ def test_stream_auditor_snapshots_custom_mapping_before_non_registry_skip() -> N
 
     assert record.iteration_started
     assert record.lookup_keys == list(record.values)
+    assert audit.entity_revision_count == 0
+    assert audit.relation_revision_count == 0
+
+
+
+def test_relation_revision_requires_one_complete_linear_history():
+    entity_a = entity_record("relation-history-a", "A")
+    entity_b = entity_record("relation-history-b", "B")
+    source_id = entity_a["body"]["entity"]["entity_id"]
+    target_id = entity_b["body"]["entity"]["entity_id"]
+
+    root = relation_record(source_id, target_id, label="Root")
+    child = relation_record(
+        source_id,
+        target_id,
+        label="Child",
+        supersedes=root["record_id"],
+    )
+    fork = relation_record(
+        source_id,
+        target_id,
+        label="Fork",
+        supersedes=root["record_id"],
+    )
+    forked = EntityRegistryStreamAudit()
+    for item in (entity_a, entity_b, root, child, fork):
+        forked.add_knowledge_record(item)
+    with pytest.raises(EntityRegistryStreamAuditError, match="fork"):
+        forked.validate()
+
+    missing = relation_record(
+        source_id,
+        target_id,
+        label="Missing predecessor",
+        supersedes="sha256:" + "f" * 64,
+    )
+    missing_predecessor = EntityRegistryStreamAudit()
+    for item in (entity_a, entity_b, missing):
+        missing_predecessor.add_knowledge_record(item)
+    with pytest.raises(EntityRegistryStreamAuditError, match="predecessor is missing"):
+        missing_predecessor.validate()
+
+    root_a = relation_record(source_id, target_id, label="Independent root A")
+    root_b = relation_record(source_id, target_id, label="Independent root B")
+    multiple_roots = EntityRegistryStreamAudit()
+    for item in (entity_a, entity_b, root_a, root_b):
+        multiple_roots.add_knowledge_record(item)
+    with pytest.raises(EntityRegistryStreamAuditError, match="exactly one root"):
+        multiple_roots.validate()
+
+
+
+def test_relation_revision_limit_matches_authoritative_v1(monkeypatch):
+    entity_a = entity_record("relation-limit-a", "A")
+    entity_b = entity_record("relation-limit-b", "B")
+    source_id = entity_a["body"]["entity"]["entity_id"]
+    target_id = entity_b["body"]["entity"]["entity_id"]
+    first = relation_record(source_id, target_id, label="First")
+    second = relation_record(source_id, target_id, label="Second")
+
+    monkeypatch.setattr(stream_audit, "_MAX_RELATIONS", 1)
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(first)
+    with pytest.raises(EntityRegistryStreamAuditError, match="relation revision count exceeds"):
+        audit.add_knowledge_record(second)
+    assert audit.relation_revision_count == 1
+
+
+
+def test_stream_auditor_snapshots_builtin_dict_with_hostile_str_subclass_key_before_dispatch() -> None:
+    class HostileKey(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined key equality must not run")
+
+        __hash__ = str.__hash__
+
+    source = entity_record("hostile-dict-key", "Hostile Dict Key")
+    supplied = {
+        HostileKey(key) if key == "record_kind" else key: value
+        for key, value in source.items()
+    }
+
+    audit = EntityRegistryStreamAudit()
+    audit.add_knowledge_record(supplied)
+
+    assert audit.entity_revision_count == 1
+    assert audit._entities[0].record_id == source["record_id"]
+
+
+def test_stream_auditor_does_not_skip_duplicate_normalized_record_kind_keys() -> None:
+    class ShadowRecordKind(str):
+        def __hash__(self):
+            # Keep this key distinct from the equal builtin str key so both
+            # entries can coexist in one dict without invoking __eq__.
+            return str.__hash__(self) + 1
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined key equality must not run")
+
+    source = entity_record("duplicate-record-kind", "Duplicate Record Kind")
+    supplied = {
+        key: value
+        for key, value in source.items()
+        if key != "record_kind"
+    }
+    supplied[ShadowRecordKind("record_kind")] = "note"
+    supplied["record_kind"] = "entity"
+
+    assert len(supplied) == len(source) + 1
+
+    audit = EntityRegistryStreamAudit()
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="duplicate keys after canonical normalization",
+    ):
+        audit.add_knowledge_record(supplied)
+
     assert audit.entity_revision_count == 0
     assert audit.relation_revision_count == 0
