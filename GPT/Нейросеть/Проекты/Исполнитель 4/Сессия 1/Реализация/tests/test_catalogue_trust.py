@@ -286,9 +286,8 @@ def make_audit_evidence(subject: ExactCatalogueSubject, *, port=None):
     namespace_counts = [
         ("catalogue", 19),
         ("event_ledger", 4),
+        ("facet_lineage", lineage_node_count),
     ]
-    if lineage_head_sha256 is not None:
-        namespace_counts.append(("facet_lineage", lineage_node_count))
     total_nodes = 23 + lineage_node_count
     historical = HistoricalIndexAuditResult(
         commit_sha=subject.memory_commit_sha,
