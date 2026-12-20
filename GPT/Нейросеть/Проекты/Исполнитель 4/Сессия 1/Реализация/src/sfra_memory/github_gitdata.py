@@ -1809,15 +1809,29 @@ class GitHubGitDataPort:
         copies. A wide diff, excessive tree frontier or API/Tree budget
         exhaustion fails closed before a successor attestation can be emitted.
         """
+        parent_commit_sha = _builtin_text(
+            parent_commit_sha,
+            "parent commit SHA",
+            maximum_length=40,
+        )
+        child_commit_sha = _builtin_text(
+            child_commit_sha,
+            "child commit SHA",
+            maximum_length=40,
+        )
         for value, label in (
             (parent_commit_sha, "parent commit SHA"),
             (child_commit_sha, "child commit SHA"),
         ):
-            if type(value) is not str or not _SHA_RE.fullmatch(value):
+            if not _SHA_RE.fullmatch(value):
                 raise ValueError(f"{label} must be a full Git SHA")
+        prefix = _builtin_text(
+            prefix,
+            "tree-diff prefix",
+            maximum_length=4_096,
+        )
         if (
-            type(prefix) is not str
-            or not prefix.startswith(MEMORY_ROOT)
+            not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
             or prefix.endswith("//")
             or "\\" in prefix
