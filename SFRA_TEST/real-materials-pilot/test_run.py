@@ -1748,3 +1748,63 @@ def test_require_expected_search_content_ignores_fenced_code_when_counting_task_
         mismatch_layer + " expected 2 task bullets, got 0"
         in str(error.value)
     )
+
+
+
+def test_required_context_is_exempt_from_task_markers_but_not_path_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    package = ModuleType("sfra_context_builder")
+    package.__path__ = []
+    validation = ModuleType("sfra_context_builder.validation")
+    validation.has_literal_task_marker = lambda raw_text, markers: any(
+        line.startswith(marker)
+        for line in raw_text.splitlines()
+        for marker in markers
+    )
+    monkeypatch.setitem(sys.modules, "sfra_context_builder", package)
+    monkeypatch.setitem(sys.modules, "sfra_context_builder.validation", validation)
+
+    included = [
+        {
+            "node_id": "retrieval-node",
+            "source_path": "Проекты/Задачи.md",
+            "inclusion_reason": "retrieval_candidate",
+            "raw_text": "- [ ] Выполнить задачу",
+        },
+        {
+            "node_id": "parent-node",
+            "source_path": "Проекты/Контекст.md",
+            "inclusion_reason": "required_parent_context",
+            "raw_text": "## Родительский контекст без task-маркера",
+        },
+    ]
+    retrieval_items = _RUNNER_NAMESPACE[
+        "_retrieval_candidate_projection_items"
+    ](included)
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    markers = ("- [ ] ", "TODO:")
+
+    assert len(retrieval_items) == 1
+    assert retrieval_items[0]["node_id"] == "retrieval-node"
+    assert verify(
+        "all included paths",
+        included,
+        check_markers=False,
+    ) == 2
+    assert verify(
+        "retrieval marker filter",
+        retrieval_items,
+        literal_line_markers=markers,
+    ) == 1
+
+    with pytest.raises(PilotFailure, match="explicitly excluded path"):
+        verify(
+            "dependency path exclusion",
+            included,
+            excluded_paths=("Проекты/Контекст.md",),
+            check_markers=False,
+        )
