@@ -2913,3 +2913,43 @@ def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
             tree_get_budget=None,
             request_budget=None,
         )
+
+
+def test_event_ledger_index_delta_rejects_a_changed_payload_chunk_root():
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=8)
+    chunked_pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        fixture["parent_sha"],
+        fixture["parent_root_bytes"],
+    )
+    assert chunked_pair.append(
+        fixture["child_event"]["event_id"],
+        fixture["child_event_sha256"],
+        chunk_refs=[("interactions", digest_number(99001))],
+    )
+    changed_child_root = chunked_pair.root_descriptor()
+    changed_child_sha = content_digest(changed_child_root)
+    changed_child_path = event_ledger_root_path(changed_child_sha)
+    child_files = port.snapshots[fixture["child_sha"]]
+    child_files[changed_child_path] = changed_child_root
+    child_head = json.loads(child_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    child_head["root_path"] = changed_child_path
+    child_head["root_sha256"] = changed_child_sha
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="payload chunks",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            changed_child_root,
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
