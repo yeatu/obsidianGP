@@ -30,7 +30,14 @@ from .capture import (
     _snapshot_mapping_fields,
     _BATCH_PREVIEW_FIELDS,
     _MEDIA_TYPE_RE,
-    write_computation_artifact_to_inbox,
+    _append_computation_artifact_to_pinned_inbox,
+    _open_or_create_pinned_directory_path,
+    _open_or_create_pinned_child_directory,
+    _read_regular_file_at,
+    _stat_regular_file_at,
+    _verify_pinned_child_directory,
+    _verify_pinned_directory_path,
+    _snapshot_write_request,
 )
 from .write_request import (
     MAX_PAYLOAD_BYTES,
@@ -463,56 +470,124 @@ def submit_capture_bundle(
     bundle_root: str | Path,
     inbox_root: str | Path,
 ) -> dict[str, Any]:
-    """Append a staged bundle to a local inbox; this function never pushes or networks."""
+    """Append a staged bundle under one root FD; this function never pushes or networks."""
     artifacts, preview = _load_capture_bundle(bundle_root)
-    # Do not create the destination root or child folders through Path.mkdir().
-    # The pinned writer creates every missing path component relative to a
-    # no-follow directory descriptor once the full batch preflight has passed.
     root = Path(inbox_root).expanduser()
-    requests_dir = root / "requests"
-    payloads_dir = root / "payloads"
+    root_descriptor = _open_or_create_pinned_directory_path(root)
+    requests_descriptor = -1
+    payloads_descriptor = -1
+    try:
+        # Keep one root and two child descriptors pinned across the complete
+        # replay preflight and all appends. Reopening the pathname per artifact
+        # would allow a rename/swap to split one batch across different roots.
+        requests_descriptor = _open_or_create_pinned_child_directory(
+            root_descriptor,
+            "requests",
+        )
+        payloads_descriptor = _open_or_create_pinned_child_directory(
+            root_descriptor,
+            "payloads",
+        )
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
 
-    pending: list[tuple[dict[str, Any], bytes]] = []
-    replays = 0
-    # Preflight every existing path before the first append.
-    for request, payload in artifacts:
-        request_id = request["request_id"]
-        digest = request["payload_ref"]["sha256"].split(":", 1)[1]
-        request_path = requests_dir / f"{request_id}.json"
-        payload_path = payloads_dir / f"{digest}.bin"
-        expected_request = canonical_json_bytes(request) + b"\n"
-        if request_path.exists() or request_path.is_symlink():
-            try:
-                existing_request = _read_regular_file(
-                    request_path, root, max_bytes=MAX_REQUEST_BYTES
-                )
-            except MemoryWriteRequestError:
-                raise CaptureError("local inbox contains an unreadable or oversized request file") from None
-            if existing_request != expected_request:
-                raise CaptureError("local inbox contains a conflicting request ID")
-            try:
-                existing_payload = _read_regular_file(
-                    payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
-                )
-            except MemoryWriteRequestError:
-                raise CaptureError("local inbox replay is missing or has unreadable payload bytes") from None
-            if existing_payload != payload:
-                raise CaptureError("local inbox replay is missing its exact payload bytes")
-            replays += 1
-        else:
-            if payload_path.exists() or payload_path.is_symlink():
+        pending: list[tuple[dict[str, Any], bytes]] = []
+        replays = 0
+
+        # Preflight every existing request and payload against these same
+        # descriptors before appending any new item.
+        for request, payload in artifacts:
+            request_snapshot = _snapshot_write_request(request)
+            request_id = request_snapshot["request_id"]
+            payload_ref = request_snapshot["payload_ref"]
+            digest = payload_ref["sha256"].split(":", 1)[1]
+            request_name = f"{request_id}.json"
+            payload_name = f"{digest}.bin"
+            expected_request = canonical_json_bytes(request_snapshot) + b"\n"
+            if len(expected_request) > MAX_REQUEST_BYTES:
+                raise CaptureError("write request exceeds the configured size limit")
+
+            _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+            _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+            request_info = _stat_regular_file_at(requests_descriptor, request_name)
+            if request_info is not None:
                 try:
-                    existing_payload = _read_regular_file(
-                        payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
+                    existing_request = _read_regular_file_at(
+                        requests_descriptor,
+                        request_name,
+                        max_bytes=MAX_REQUEST_BYTES,
                     )
-                except MemoryWriteRequestError:
-                    raise CaptureError("local inbox contains an unreadable or oversized content-addressed payload") from None
+                except CaptureError:
+                    raise CaptureError(
+                        "local inbox contains an unreadable or oversized request file"
+                    ) from None
+                if existing_request != expected_request:
+                    raise CaptureError("local inbox contains a conflicting request ID")
+                payload_info = _stat_regular_file_at(payloads_descriptor, payload_name)
+                if payload_info is None:
+                    raise CaptureError(
+                        "local inbox replay is missing or has unreadable payload bytes"
+                    )
+                try:
+                    existing_payload = _read_regular_file_at(
+                        payloads_descriptor,
+                        payload_name,
+                        max_bytes=MAX_PAYLOAD_BYTES,
+                    )
+                except CaptureError:
+                    raise CaptureError(
+                        "local inbox replay is missing or has unreadable payload bytes"
+                    ) from None
                 if existing_payload != payload:
-                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
-            pending.append((dict(request), payload))
+                    raise CaptureError("local inbox replay is missing its exact payload bytes")
+                replays += 1
+            else:
+                payload_info = _stat_regular_file_at(payloads_descriptor, payload_name)
+                if payload_info is not None:
+                    try:
+                        existing_payload = _read_regular_file_at(
+                            payloads_descriptor,
+                            payload_name,
+                            max_bytes=MAX_PAYLOAD_BYTES,
+                        )
+                    except CaptureError:
+                        raise CaptureError(
+                            "local inbox contains an unreadable or oversized content-addressed payload"
+                        ) from None
+                    if existing_payload != payload:
+                        raise CaptureError(
+                            "local inbox contains a conflicting content-addressed payload"
+                        )
+                pending.append((request_snapshot, payload))
 
-    for request, payload in pending:
-        write_computation_artifact_to_inbox(root, request, payload)
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
+
+        for request, payload in pending:
+            _append_computation_artifact_to_pinned_inbox(
+                root,
+                root_descriptor,
+                requests_descriptor,
+                payloads_descriptor,
+                request,
+                payload,
+            )
+
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("local inbox could not be updated safely") from None
+    finally:
+        if payloads_descriptor >= 0:
+            os.close(payloads_descriptor)
+        if requests_descriptor >= 0:
+            os.close(requests_descriptor)
+        os.close(root_descriptor)
 
     return {
         "format": "sfra.memory.local-inbox-submit.v1",
