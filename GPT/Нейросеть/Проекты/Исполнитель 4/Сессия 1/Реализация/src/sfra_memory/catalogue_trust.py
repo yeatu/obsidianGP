@@ -1066,21 +1066,35 @@ def build_successor_predicate(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
+    child_audit_profile: Any,
+    child_audit_report: Mapping[str, Any],
+    child_historical_index_result: Any,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
     request_budget: Any | None = None,
     max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
 ) -> dict[str, Any]:
-    """Build a successor predicate from independently verified parent bytes.
+    """Build a successor predicate bound to a complete audit of the exact child commit.
 
     Both Catalogue subjects are reconstructed from their exact canonical bytes.
     The parent attestation is verified here; a caller-created
     `VerifiedCatalogueRootAttestation` object is never accepted as a capability.
-    The path-copy proof is also recomputed from the supplied exact graph inputs.
+    The Catalogue path-copy proof is recomputed from exact graph inputs, while
+    the child audit independently revalidates EventLedger, assignment lineage,
+    payload/object inventories and every required full-scan phase at the child.
     """
     parent_subject = _validated_catalogue_subject(parent_subject)
     subject = _validated_catalogue_subject(subject)
+    # A parent audit cannot be copied forward as evidence for changed EventLedger
+    # or Assignment Lineage roots. Require a complete full-scan report and
+    # Historical Index Auditor result pinned to the exact child Catalogue subject.
+    child_audit_predicate = build_bootstrap_predicate(
+        subject,
+        audit_profile=child_audit_profile,
+        audit_report=child_audit_report,
+        historical_index_result=child_historical_index_result,
+    )
     parent_attestation = verify_catalogue_root_attestation(
         parent_bundle,
         parent_subject,
@@ -1285,13 +1299,16 @@ def build_successor_predicate(
         "memory_commit_sha": subject.memory_commit_sha,
         "catalogue_current_sha256": subject.catalogue_current_sha256,
         "catalogue_family_root_sha256": dict(subject.family_root_sha256),
-        "audit_profile_sha256": parent_predicate["audit_profile_sha256"],
-        "audit_report_sha256": parent_predicate["audit_report_sha256"],
-        "audit_snapshot_sha256": parent_predicate["audit_snapshot_sha256"],
-        "completed_phases": parent_predicate["completed_phases"],
-        "required_phases": parent_predicate["required_phases"],
-        "historical_index_audit_sha256": parent_predicate["historical_index_audit_sha256"],
-        "historical_index_counts": parent_predicate["historical_index_counts"],
+        # All audit evidence belongs to the exact child commit. Parent audit
+        # digests remain linked through the parent bundle SHA, but are never
+        # represented as if they audited the child's EventLedger/Lineage state.
+        "audit_profile_sha256": child_audit_predicate["audit_profile_sha256"],
+        "audit_report_sha256": child_audit_predicate["audit_report_sha256"],
+        "audit_snapshot_sha256": child_audit_predicate["audit_snapshot_sha256"],
+        "completed_phases": child_audit_predicate["completed_phases"],
+        "required_phases": child_audit_predicate["required_phases"],
+        "historical_index_audit_sha256": child_audit_predicate["historical_index_audit_sha256"],
+        "historical_index_counts": child_audit_predicate["historical_index_counts"],
         "parent_memory_commit_sha": proof.parent_commit_sha,
         "parent_attestation_bundle_sha256": parent_attestation.bundle_sha256,
         "bootstrap_attestation_bundle_sha256": parent_attestation.bootstrap_bundle_sha256,
@@ -1314,6 +1331,9 @@ def verify_successor_attestation(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     inserted_digest: str,
+    child_audit_profile: Any,
+    child_audit_report: Mapping[str, Any],
+    child_historical_index_result: Any,
     policy: TrustedSignerPolicy,
     verifier: ArtifactAttestationVerifier,
     tree_get_budget: Any | None = None,
@@ -1337,6 +1357,9 @@ def verify_successor_attestation(
         parent_root_bytes=parent_root_bytes,
         child_root_bytes=child_root_bytes,
         inserted_digest=inserted_digest,
+        child_audit_profile=child_audit_profile,
+        child_audit_report=child_audit_report,
+        child_historical_index_result=child_historical_index_result,
         policy=policy,
         verifier=verifier,
         tree_get_budget=tree_get_budget,
