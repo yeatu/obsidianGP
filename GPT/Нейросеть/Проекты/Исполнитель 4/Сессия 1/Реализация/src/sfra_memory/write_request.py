@@ -220,12 +220,102 @@ def _verify_pinned_root(root: Path, root_descriptor: int) -> None:
         )
 
 
+def _open_pinned_child_directory(
+    root_descriptor: int,
+    name: str,
+) -> tuple[int, tuple[int, int, int, int, int, int]]:
+    """Pin one allowlisted inbox subdirectory relative to the pinned root."""
+    if name not in {"requests", "payloads"}:
+        raise MemoryWriteRequestError("inbox subdirectory name is not allowed")
+    descriptor = -1
+    try:
+        descriptor = os.open(name, _directory_flags(), dir_fd=root_descriptor)
+        opened = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=root_descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named.st_mode)
+            or stat.S_ISLNK(named.st_mode)
+            or _stat_signature(opened) != _stat_signature(named)
+        ):
+            raise MemoryWriteRequestError("inbox subdirectory changed or is unsafe")
+        result = descriptor
+        descriptor = -1
+        return result, _stat_signature(opened)
+    except MemoryWriteRequestError:
+        raise
+    except OSError:
+        raise MemoryWriteRequestError("inbox subdirectory changed or is unsafe") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _open_optional_pinned_child_directory(
+    root_descriptor: int,
+    name: str,
+) -> tuple[int, tuple[int, int, int, int, int, int]] | None:
+    """Open an optional subdirectory, rejecting non-directory entries."""
+    try:
+        named = os.stat(name, dir_fd=root_descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise MemoryWriteRequestError("inbox subdirectory cannot be inspected safely") from None
+    if not stat.S_ISDIR(named.st_mode) or stat.S_ISLNK(named.st_mode):
+        raise MemoryWriteRequestError("inbox subdirectory is not a regular directory")
+    return _open_pinned_child_directory(root_descriptor, name)
+
+
+def _verify_pinned_child_directory(
+    root_descriptor: int,
+    name: str,
+    descriptor: int,
+    expected_signature: tuple[int, int, int, int, int, int],
+) -> None:
+    """Verify both the held descriptor and lexical root entry still name the same directory."""
+    try:
+        opened = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=root_descriptor, follow_symlinks=False)
+    except OSError:
+        raise MemoryWriteRequestError("inbox subdirectory changed during the operation") from None
+    if (
+        not stat.S_ISDIR(opened.st_mode)
+        or not stat.S_ISDIR(named.st_mode)
+        or stat.S_ISLNK(named.st_mode)
+        or _stat_signature(opened) != expected_signature
+        or _stat_signature(named) != expected_signature
+    ):
+        raise MemoryWriteRequestError("inbox subdirectory changed during the operation")
+
+
+def _verify_pinned_read_directories(
+    root: Path,
+    root_descriptor: int,
+    root_signature: tuple[int, int, int, int, int, int],
+    parent_descriptors: Mapping[str, int],
+    parent_signatures: Mapping[str, tuple[int, int, int, int, int, int]],
+) -> None:
+    """Verify the pinned root and every subdirectory used by one multi-file read."""
+    if _stat_signature(os.fstat(root_descriptor)) != root_signature:
+        raise MemoryWriteRequestError("inbox root changed during the operation")
+    _verify_pinned_root(root, root_descriptor)
+    for name, descriptor in parent_descriptors.items():
+        expected = parent_signatures.get(name)
+        if expected is None:
+            raise MemoryWriteRequestError("inbox subdirectory snapshot is incomplete")
+        _verify_pinned_child_directory(root_descriptor, name, descriptor, expected)
+
+
 def _read_regular_file(
     path: Path,
     root: Path,
     *,
     max_bytes: int,
     root_descriptor: int | None = None,
+    expected_root_signature: tuple[int, int, int, int, int, int] | None = None,
+    parent_descriptors: Mapping[str, int] | None = None,
+    parent_signatures: Mapping[str, tuple[int, int, int, int, int, int]] | None = None,
 ) -> bytes:
     """Read one bounded inbox file through pinned, no-follow directory descriptors."""
     parts = _relative_inbox_parts(path, root)
@@ -240,33 +330,65 @@ def _read_regular_file(
         _verify_pinned_root(root, root_descriptor)
         root_signature = _stat_signature(os.fstat(root_descriptor))
         parent_descriptor = os.dup(root_descriptor)
+        if expected_root_signature is not None and root_signature != expected_root_signature:
+            raise MemoryWriteRequestError("inbox root changed during the operation")
         for directory_name in parts[:-1]:
-            child_descriptor = os.open(
-                directory_name,
-                _directory_flags(),
-                dir_fd=parent_descriptor,
-            )
-            try:
-                opened_directory = os.fstat(child_descriptor)
-                named_directory = os.stat(
-                    directory_name,
-                    dir_fd=parent_descriptor,
-                    follow_symlinks=False,
-                )
-                if (
-                    not stat.S_ISDIR(opened_directory.st_mode)
-                    or not stat.S_ISDIR(named_directory.st_mode)
-                    or stat.S_ISLNK(named_directory.st_mode)
-                    or (opened_directory.st_dev, opened_directory.st_ino)
-                    != (named_directory.st_dev, named_directory.st_ino)
-                ):
-                    raise MemoryWriteRequestError(
-                        "inbox input directory changed or is unsafe"
+            if parent_descriptors is not None and directory_name in parent_descriptors:
+                child_descriptor = os.dup(parent_descriptors[directory_name])
+                try:
+                    opened_directory = os.fstat(child_descriptor)
+                    named_directory = os.stat(
+                        directory_name,
+                        dir_fd=root_descriptor,
+                        follow_symlinks=False,
                     )
-                parent_signature = _stat_signature(opened_directory)
-            except Exception:
-                os.close(child_descriptor)
-                raise
+                    expected_parent = (
+                        parent_signatures.get(directory_name)
+                        if parent_signatures is not None
+                        else None
+                    )
+                    if (
+                        expected_parent is None
+                        or not stat.S_ISDIR(opened_directory.st_mode)
+                        or not stat.S_ISDIR(named_directory.st_mode)
+                        or stat.S_ISLNK(named_directory.st_mode)
+                        or _stat_signature(opened_directory) != expected_parent
+                        or _stat_signature(named_directory) != expected_parent
+                    ):
+                        raise MemoryWriteRequestError(
+                            "pinned inbox input directory changed or is unsafe"
+                        )
+                    parent_signature = expected_parent
+                except Exception:
+                    os.close(child_descriptor)
+                    raise
+            else:
+                child_descriptor = os.open(
+                    directory_name,
+                    _directory_flags(),
+                    dir_fd=parent_descriptor,
+                )
+                try:
+                    opened_directory = os.fstat(child_descriptor)
+                    named_directory = os.stat(
+                        directory_name,
+                        dir_fd=parent_descriptor,
+                        follow_symlinks=False,
+                    )
+                    if (
+                        not stat.S_ISDIR(opened_directory.st_mode)
+                        or not stat.S_ISDIR(named_directory.st_mode)
+                        or stat.S_ISLNK(named_directory.st_mode)
+                        or (opened_directory.st_dev, opened_directory.st_ino)
+                        != (named_directory.st_dev, named_directory.st_ino)
+                    ):
+                        raise MemoryWriteRequestError(
+                            "inbox input directory changed or is unsafe"
+                        )
+                    parent_signature = _stat_signature(opened_directory)
+                except Exception:
+                    os.close(child_descriptor)
+                    raise
             os.close(parent_descriptor)
             parent_descriptor = child_descriptor
 
@@ -346,6 +468,17 @@ def _read_regular_file(
         if _stat_signature(os.fstat(root_descriptor)) != root_signature:
             raise MemoryWriteRequestError("inbox root changed while the file was being read")
         _verify_pinned_root(root, root_descriptor)
+        if (
+            parent_descriptors is not None
+            and parent_signatures is not None
+            and parts[0] in parent_descriptors
+        ):
+            _verify_pinned_child_directory(
+                root_descriptor,
+                parts[0],
+                parent_descriptors[parts[0]],
+                parent_signatures[parts[0]],
+            )
         return b"".join(chunks)
     except MemoryWriteRequestError:
         raise
@@ -400,6 +533,9 @@ def _load_payload(
     inbox_root: Path,
     *,
     root_descriptor: int | None = None,
+    expected_root_signature: tuple[int, int, int, int, int, int] | None = None,
+    parent_descriptors: Mapping[str, int] | None = None,
+    parent_signatures: Mapping[str, tuple[int, int, int, int, int, int]] | None = None,
 ) -> bytes:
     relative_path = payload_ref.get("path")
     if not isinstance(relative_path, str) or not _PAYLOAD_PATH_RE.fullmatch(relative_path):
@@ -412,6 +548,9 @@ def _load_payload(
         inbox_root,
         max_bytes=MAX_PAYLOAD_BYTES,
         root_descriptor=root_descriptor,
+        expected_root_signature=expected_root_signature,
+        parent_descriptors=parent_descriptors,
+        parent_signatures=parent_signatures,
     )
     _scan_sensitive_bytes(payload)
     if len(payload) != payload_ref.get("byte_size"):
@@ -436,15 +575,35 @@ def process_write_request(
         raise MemoryWriteRequestError("memory inbox writer accepts only the repository owner")
     root = Path(inbox_root)
     root_descriptor = _open_pinned_directory(root)
+    parent_descriptors: dict[str, int] = {}
+    parent_signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
     try:
+        root_signature = _stat_signature(os.fstat(root_descriptor))
+        requests_descriptor, requests_signature = _open_pinned_child_directory(
+            root_descriptor, "requests"
+        )
+        parent_descriptors["requests"] = requests_descriptor
+        parent_signatures["requests"] = requests_signature
+        optional_payloads = _open_optional_pinned_child_directory(
+            root_descriptor, "payloads"
+        )
+        if optional_payloads is not None:
+            payloads_descriptor, payloads_signature = optional_payloads
+            parent_descriptors["payloads"] = payloads_descriptor
+            parent_signatures["payloads"] = payloads_signature
         return _process_write_request_pinned(
             request_file,
             inbox_root=root,
             root_descriptor=root_descriptor,
+            root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
             store=store,
             authenticated_actor=authenticated_actor,
         )
     finally:
+        for descriptor in parent_descriptors.values():
+            os.close(descriptor)
         os.close(root_descriptor)
 
 
@@ -453,6 +612,9 @@ def _process_write_request_pinned(
     *,
     inbox_root: Path,
     root_descriptor: int,
+    root_signature: tuple[int, int, int, int, int, int],
+    parent_descriptors: dict[str, int],
+    parent_signatures: dict[str, tuple[int, int, int, int, int, int]],
     store: MemoryStore,
     authenticated_actor: str,
 ) -> AppendResult:
@@ -471,6 +633,9 @@ def _process_write_request_pinned(
         root,
         max_bytes=MAX_REQUEST_BYTES,
         root_descriptor=root_descriptor,
+        expected_root_signature=root_signature,
+        parent_descriptors=parent_descriptors,
+        parent_signatures=parent_signatures,
     )
     request = _parse_json_object(raw, "write request")
     try:
@@ -499,10 +664,37 @@ def _process_write_request_pinned(
     if record.get("created_at") != request["created_at"]:
         raise MemoryWriteRequestError("record and request timestamps must match exactly")
     payload_ref = request.get("payload_ref")
-    payload = (
-        _load_payload(payload_ref, root, root_descriptor=root_descriptor)
-        if payload_ref is not None
-        else None
+    if payload_ref is not None:
+        if "payloads" not in parent_descriptors:
+            raise MemoryWriteRequestError(
+                "payload directory was not present when the inbox was pinned"
+            )
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
+        payload = _load_payload(
+            payload_ref,
+            root,
+            root_descriptor=root_descriptor,
+            expected_root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
+        )
+    else:
+        payload = None
+
+    # No Store dispatch is allowed until every directory used by this request
+    # still names the descriptor pinned at operation start.
+    _verify_pinned_read_directories(
+        root,
+        root_descriptor,
+        root_signature,
+        parent_descriptors,
+        parent_signatures,
     )
     record_kind = request["record_kind"]
     taxonomy_action = request.get("taxonomy_action")
