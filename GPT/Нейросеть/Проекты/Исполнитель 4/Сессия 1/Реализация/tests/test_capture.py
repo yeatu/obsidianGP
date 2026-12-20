@@ -640,6 +640,108 @@ def test_write_to_inbox_rejects_oversized_existing_content_addressed_payload(tmp
 
 
 
+
+def test_e1_snapshot_rejects_state_directory_replacement_between_file_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    database = b"synthetic-database-bytes"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+
+    original_reader = capture_module._read_regular_file
+    verifier_calls: list[Path] = []
+    parked = root / "state-original"
+    replacement = root / "replacement"
+    replacement.mkdir()
+    (replacement / "manifest.json").write_bytes(manifest_bytes)
+    (replacement / "structure.sqlite3").write_bytes(b"attacker-database")
+    swapped = False
+
+    def replace_state_after_manifest(path, read_root, **kwargs):
+        nonlocal swapped
+        result = original_reader(path, read_root, **kwargs)
+        if path.name == "manifest.json" and not swapped:
+            state.rename(parked)
+            replacement.rename(state)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(capture_module, "_read_regular_file", replace_state_after_manifest)
+    try:
+        with pytest.raises(CaptureError, match="changed"):
+            build_e1_index_snapshot_request(
+                request_id="capture-e1-pinned-state",
+                state_dir=root,
+                source_binding=_source_binding(),
+                verify_state=lambda verifier_root: verifier_calls.append(Path(verifier_root)) or manifest,
+            )
+    finally:
+        if state.exists():
+            state.rename(replacement)
+        if parked.exists():
+            parked.rename(state)
+        if replacement.exists():
+            import shutil
+            shutil.rmtree(replacement)
+
+    assert swapped is True
+    assert verifier_calls == []
+
+
+def test_e1_verifier_receives_detached_exact_manifest_and_database_snapshot(tmp_path) -> None:
+    root = tmp_path / "e1-state"
+    state = root / "state"
+    state.mkdir(parents=True)
+    database = b"synthetic-e1-database"
+    manifest = {
+        "format_version": 1,
+        "database": "state/structure.sqlite3",
+        "database_sha256": content_digest(database),
+        "source_repository": "yeatu/obsidianGP",
+        "vault_ref": "synthetic",
+        "vault_commit_sha": "b" * 40,
+        "indexer_version": "0.2.0",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    (state / "manifest.json").write_bytes(manifest_bytes)
+    (state / "structure.sqlite3").write_bytes(database)
+    observed: list[Path] = []
+
+    def verifier(snapshot_root):
+        snapshot_root = Path(snapshot_root)
+        observed.append(snapshot_root)
+        assert snapshot_root != root
+        assert (snapshot_root / "state" / "manifest.json").read_bytes() == manifest_bytes
+        assert (snapshot_root / "state" / "structure.sqlite3").read_bytes() == database
+        return json.loads((snapshot_root / "state" / "manifest.json").read_bytes())
+
+    request, payload = build_e1_index_snapshot_request(
+        request_id="capture-e1-detached-verifier",
+        state_dir=root,
+        source_binding=_source_binding(),
+        verify_state=verifier,
+    )
+
+    assert len(observed) == 1
+    assert request["record"]["artifact_kind"] == "e1_index_snapshot"
+    assert payload
+
+
+
 def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
     import sfra_memory.capture as capture_module
 
