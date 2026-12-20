@@ -310,7 +310,7 @@ class FacetAssignmentLineageIndex:
                 trees,
                 commit_sha,
                 label="facet-assignment lineage index group",
-                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, True),
+                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, assignment_sequences._read_tree_get_budget is not None),
             )
         except CatalogueIndexError:
             raise FacetAssignmentLineageError(
@@ -478,7 +478,7 @@ class FacetAssignmentLineageIndex:
                 commit_sha=commit_sha,
                 node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=True,
+                read_path_streaming=tree_get_budget is not None,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -505,7 +505,7 @@ class FacetAssignmentLineageIndex:
                 ),
                 self.commit_sha,
                 label="facet-assignment lineage index group",
-                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, True),
+                expected_path_config=(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX, True, self.assignment_sequences._read_tree_get_budget is not None),
             )
         except CatalogueIndexError:
             raise FacetAssignmentLineageError(
