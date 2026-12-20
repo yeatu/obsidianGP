@@ -291,7 +291,11 @@ class ArtifactAttestationVerifier(Protocol):
         subject_bytes: bytes,
         policy: TrustedSignerPolicy,
     ) -> VerifiedArtifactAttestation:
-        """Verify signature, transparency, subject and signer identity."def _run_bounded_attestation_verifier(
+        """Verify signature, transparency, subject and signer identity."""
+        ...
+
+
+def _run_bounded_attestation_verifier(
     command: list[str],
     *,
     popen_factory: Any,
