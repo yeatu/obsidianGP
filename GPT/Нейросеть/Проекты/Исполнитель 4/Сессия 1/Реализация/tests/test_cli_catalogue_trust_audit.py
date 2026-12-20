@@ -142,3 +142,306 @@ def test_audit_catalogue_bootstrap_cli_rejects_symlink_output_directory_before_a
     ]) == 1
     assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED"
     assert list(target.iterdir()) == []
+
+
+def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file_creation(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import os
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-read-token")
+    output_dir = tmp_path / "bootstrap-evidence"
+    moved_dir = tmp_path / "bootstrap-evidence-moved"
+    target = tmp_path / "attacker-target"
+    target.mkdir()
+
+    class FakePort:
+        def __init__(self, repository, token):
+            pass
+
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+    monkeypatch.setattr(
+        "sfra_memory.catalogue_trust_audit.build_exact_catalogue_bootstrap_audit_evidence",
+        lambda *_args, **_kwargs: _evidence(),
+    )
+
+    original_open = os.open
+    swapped = False
+
+    def swap_output_after_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        descriptor = original_open(
+            path,
+            flags,
+            mode,
+            **({"dir_fd": dir_fd} if dir_fd is not None else {}),
+        )
+        if (
+            not swapped
+            and dir_fd is not None
+            and os.fspath(path) == "current.json"
+            and flags & os.O_CREAT
+        ):
+            # Swap the public directory after the helper has verified it but
+            # immediately before its first descriptor-relative file creation.
+            # The open must remain pinned to the original empty directory.
+            os.rename(output_dir, moved_dir)
+            os.symlink(target, output_dir, target_is_directory=True)
+            swapped = True
+        return descriptor
+
+    monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+
+    assert cli.main([
+        "audit-catalogue-bootstrap",
+        "--repository", "yeatu/obsidianGP",
+        "--commit-sha", COMMIT_SHA,
+        "--evidence-dir", str(output_dir),
+    ]) == 1
+
+    assert swapped is True
+    assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_BOOTSTRAP_AUDIT_FAILED"
+    assert output_dir.is_symlink()
+    assert list(target.iterdir()) == []
+    assert moved_dir.is_dir()
+    assert list(moved_dir.iterdir()) == []
+
+    output_dir.unlink()
+    moved_dir.rmdir()
+
+
+
+def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file_creation(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import os
+
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-read-token")
+    output_dir = tmp_path / "successor-evidence"
+    moved_dir = tmp_path / "successor-evidence-moved"
+    target = tmp_path / "attacker-target"
+    target.mkdir()
+    evidence = _successor_evidence()
+    policy = SimpleNamespace(repository="yeatu/obsidianGP")
+
+    class FakePort:
+        def __init__(self, repository, token):
+            pass
+
+    class FakeVerifier:
+        def __init__(self, *, token):
+            pass
+
+    monkeypatch.setattr(
+        cli,
+        "_catalogue_trust_policy_from_environment",
+        lambda _repo: policy,
+    )
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+    monkeypatch.setattr(cli, "GhAttestationVerifier", FakeVerifier)
+    monkeypatch.setattr(
+        "sfra_memory.catalogue_trust_audit.build_exact_catalogue_successor_audit_evidence",
+        lambda *_args, **_kwargs: evidence,
+    )
+
+    original_open = os.open
+    swapped = False
+
+    def swap_output_after_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        descriptor = original_open(
+            path,
+            flags,
+            mode,
+            **({"dir_fd": dir_fd} if dir_fd is not None else {}),
+        )
+        if (
+            not swapped
+            and dir_fd is not None
+            and os.fspath(path) == "parent-current.json"
+            and flags & os.O_CREAT
+        ):
+            os.rename(output_dir, moved_dir)
+            os.symlink(target, output_dir, target_is_directory=True)
+            swapped = True
+        return descriptor
+
+    monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+
+    assert cli.main([
+        "audit-catalogue-successor",
+        "--repository", "yeatu/obsidianGP",
+        "--parent-commit-sha", "b" * 40,
+        "--commit-sha", "c" * 40,
+        "--family", "knowledge_records",
+        "--inserted-digest", "sha256:" + "3" * 64,
+        "--evidence-dir", str(output_dir),
+    ]) == 1
+
+    assert swapped is True
+    assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_SUCCESSOR_AUDIT_FAILED"
+    assert output_dir.is_symlink()
+    assert list(target.iterdir()) == []
+    assert moved_dir.is_dir()
+    assert list(moved_dir.iterdir()) == []
+
+    output_dir.unlink()
+    moved_dir.rmdir()
+
+
+def _successor_evidence():
+    parent_current = b'{"format":"sfra.memory.catalogue.v2","schema_version":2,"parent":true}'
+    current = b'{"format":"sfra.memory.catalogue.v2","schema_version":2,"parent":false}'
+    report = b'{"completion_status":"complete","child":true}'
+    predicate = b'{"attestation_kind":"path_copy","schema_version":1}'
+    return SimpleNamespace(
+        parent_subject=SimpleNamespace(
+            current_bytes=parent_current,
+            memory_commit_sha="b" * 40,
+            catalogue_current_sha256="sha256:" + "1" * 64,
+            subject_sha256="1" * 64,
+            family_root_sha256={},
+        ),
+        subject=SimpleNamespace(
+            current_bytes=current,
+            memory_commit_sha="c" * 40,
+            catalogue_current_sha256="sha256:" + "2" * 64,
+            subject_sha256="2" * 64,
+            family_root_sha256={},
+        ),
+        family="knowledge_records",
+        inserted_digest="sha256:" + "3" * 64,
+        audit_profile=SimpleNamespace(sha256="sha256:" + "4" * 64),
+        audit_report_bytes=report,
+        audit_report_sha256="sha256:" + "5" * 64,
+        predicate_bytes=predicate,
+        parent_attestation_bundle_sha256="sha256:" + "6" * 64,
+        bootstrap_attestation_bundle_sha256="sha256:" + "7" * 64,
+        path_copy_proof_sha256="sha256:" + "8" * 64,
+        event_ledger_transition_sha256="sha256:" + "9" * 64,
+        proof_api_get_attempts=17,
+        proof_tree_get_attempts=8,
+    )
+
+
+def test_audit_catalogue_successor_cli_writes_read_only_exact_child_evidence(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-read-token")
+    output_dir = tmp_path / "successor-evidence"
+    calls = {}
+    evidence = _successor_evidence()
+    policy = SimpleNamespace(repository="yeatu/obsidianGP")
+
+    class FakePort:
+        def __init__(self, repository, token):
+            calls["port"] = (repository, token)
+
+    class FakeVerifier:
+        def __init__(self, *, token):
+            calls["verifier_token"] = token
+            calls["verifier"] = self
+
+    def build(port, parent_commit_sha, child_commit_sha, **kwargs):
+        calls["build"] = (port, parent_commit_sha, child_commit_sha, kwargs)
+        return evidence
+
+    monkeypatch.setattr(cli, "_catalogue_trust_policy_from_environment", lambda _repo: policy)
+    monkeypatch.setattr(cli, "GitHubGitDataPort", FakePort)
+    monkeypatch.setattr(cli, "GhAttestationVerifier", FakeVerifier)
+    monkeypatch.setattr(
+        "sfra_memory.catalogue_trust_audit.build_exact_catalogue_successor_audit_evidence",
+        build,
+    )
+
+    assert cli.main([
+        "audit-catalogue-successor",
+        "--repository", "yeatu/obsidianGP",
+        "--parent-commit-sha", "b" * 40,
+        "--commit-sha", "c" * 40,
+        "--family", "knowledge_records",
+        "--inserted-digest", "sha256:" + "3" * 64,
+        "--evidence-dir", str(output_dir),
+        "--max-event-api-gets", "3200",
+        "--max-historical-api-gets", "800",
+        "--max-proof-api-gets", "600",
+        "--max-proof-tree-gets", "240",
+        "--max-path-node-reads", "256",
+    ]) == 0
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["status"] == "VERIFIED"
+    assert summary["parent_memory_commit_sha"] == "b" * 40
+    assert summary["memory_commit_sha"] == "c" * 40
+    assert summary["family"] == "knowledge_records"
+    assert summary["inserted_digest"] == "sha256:" + "3" * 64
+    assert summary["signing_performed"] is False
+    assert summary["proof_api_get_attempts"] == 17
+    assert summary["proof_tree_get_attempts"] == 8
+    assert summary["files"] == [
+        "audit-report.json",
+        "current.json",
+        "parent-current.json",
+        "predicate.json",
+    ]
+    assert (output_dir / "parent-current.json").read_bytes() == evidence.parent_subject.current_bytes
+    assert (output_dir / "current.json").read_bytes() == evidence.subject.current_bytes
+    assert (output_dir / "audit-report.json").read_bytes() == evidence.audit_report_bytes
+    assert (output_dir / "predicate.json").read_bytes() == evidence.predicate_bytes
+    assert calls["port"] == ("yeatu/obsidianGP", "synthetic-read-token")
+    assert calls["verifier_token"] == "synthetic-read-token"
+    assert calls["build"][1:3] == ("b" * 40, "c" * 40)
+    assert calls["build"][3] == {
+        "family": "knowledge_records",
+        "inserted_digest": "sha256:" + "3" * 64,
+        "policy": policy,
+        "verifier": calls["verifier"],
+        "parent_bundle": None,
+        "repository": "yeatu/obsidianGP",
+        "max_event_api_gets": 3200,
+        "max_historical_api_gets": 800,
+        "max_proof_api_gets": 600,
+        "max_proof_tree_gets": 240,
+        "max_path_node_reads": 256,
+    }
+
+
+def test_audit_catalogue_successor_cli_requires_pinned_policy_before_github_reads(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-read-token")
+    output_dir = tmp_path / "should-not-exist"
+    calls = []
+
+    def unexpected(*_args, **_kwargs):
+        calls.append(True)
+        raise AssertionError("an unconfigured signer policy must fail before GitHub access")
+
+    monkeypatch.setattr(cli, "_catalogue_trust_policy_from_environment", lambda _repo: None)
+    monkeypatch.setattr(cli, "GitHubGitDataPort", unexpected)
+    monkeypatch.setattr(cli, "GhAttestationVerifier", unexpected)
+    monkeypatch.setattr(
+        "sfra_memory.catalogue_trust_audit.build_exact_catalogue_successor_audit_evidence",
+        unexpected,
+    )
+
+    assert cli.main([
+        "audit-catalogue-successor",
+        "--repository", "yeatu/obsidianGP",
+        "--parent-commit-sha", "b" * 40,
+        "--commit-sha", "c" * 40,
+        "--family", "knowledge_records",
+        "--inserted-digest", "sha256:" + "3" * 64,
+        "--evidence-dir", str(output_dir),
+    ]) == 1
+    assert capsys.readouterr().err.strip() == "SFRA_MEMORY_CATALOGUE_SUCCESSOR_AUDIT_FAILED"
+    assert calls == []
+    assert not output_dir.exists()
