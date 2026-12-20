@@ -110,7 +110,7 @@ class EventLedgerV3IndexWriter:
         for tree in trees:
             if type(tree) is not PersistentBPlusTree:
                 raise EventLedgerV3WriterError(
-                    "v3 writer pair requires exact built-in B+ trees"
+                    "v3 writer pair is not bound to one exact built-in EventLedger snapshot"
                 )
             self._reject_instance_method_shadowing(
                 tree,
