@@ -2759,6 +2759,39 @@ def test_v3_writer_bootstraps_from_an_exact_empty_v2_ledger_root():
     assert writer.root_sha256 is None
 
 
+def test_v3_writer_bootstraps_from_a_verified_empty_legacy_ledger_without_v2_head() -> None:
+    port = _candidate_port()
+    snapshot = port.snapshots[HEAD_1]
+    empty_v2_head = json.loads(snapshot.pop(EVENT_LEDGER_HEAD_PATH))
+    snapshot.pop(empty_v2_head["root_path"], None)
+    for exact_path in tuple(snapshot):
+        if exact_path.startswith(v3_store_module.EVENT_LEDGER_NODE_PATH_PREFIX):
+            del snapshot[exact_path]
+
+    store = MemoryStore(port)
+    catalogue = json.loads(
+        port.read_file(HEAD_1, "memory/v1/catalogue/current.json")
+    )
+    tree_budget, api_budget = _shared_get_budgets()
+
+    writer = _load_v3_writer(
+        store,
+        HEAD_1,
+        catalogue,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert writer.commit_sha == HEAD_1
+    assert writer.event_count == 0
+    assert writer.payload_chunk_count == 0
+    assert writer.root_sha256 is None
+    assert port.commits == 0
+    assert len(port.budgeted_namespace_scopes) == 8
+    assert all(scope[2].parent is tree_budget for scope in port.budgeted_namespace_scopes)
+    assert all(scope[3] is api_budget for scope in port.budgeted_namespace_scopes)
+
+
 
 @pytest.mark.parametrize(
     "orphan_namespace",
