@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from sfra_memory import cli
 
 
