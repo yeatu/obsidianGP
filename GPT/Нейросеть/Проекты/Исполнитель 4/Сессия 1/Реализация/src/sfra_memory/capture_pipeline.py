@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import tempfile
 from pathlib import Path
 import re
-import shutil
-import tempfile
+import secrets
+import stat
 from typing import Any, Mapping, Sequence
 
 from .canonical import canonical_json_bytes, content_digest
@@ -29,12 +30,26 @@ from .capture import (
     _snapshot_artifact_batch,
     _snapshot_mapping_fields,
     _BATCH_PREVIEW_FIELDS,
-    write_computation_artifact_to_inbox,
+    _MEDIA_TYPE_RE,
+    _append_computation_artifact_to_pinned_inbox,
+    _open_or_create_pinned_directory_path,
+    _open_or_create_pinned_child_directory,
+    _pinned_directory_flags,
+    _read_regular_file_at,
+    _stat_regular_file_at,
+    _verify_pinned_child_directory,
+    _verify_pinned_directory_path,
+    _write_new_file_at,
+    _snapshot_write_request,
 )
 from .write_request import (
     MAX_PAYLOAD_BYTES,
     MAX_REQUEST_BYTES,
     MemoryWriteRequestError,
+    _open_pinned_directory,
+    _open_pinned_child_directory,
+    _stat_signature,
+    _verify_pinned_read_directories,
     _parse_json_object,
     _read_regular_file,
 )
@@ -47,7 +62,7 @@ _MANIFEST_FORMAT = "sfra.memory.capture-preview-manifest.v1"
 def _created_at(value: str | None) -> str:
     if value is None:
         return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    if not isinstance(value, str) or len(value) > 64:
+    if type(value) is not str or len(value) > 64:
         raise CaptureError("created_at must be a bounded ISO 8601 string")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -77,11 +92,11 @@ def build_capture_from_producers(
     deletes that temporary directory before returning, and never writes to an
     inbox or contacts GitHub.
     """
-    if not isinstance(query, str) or not query.strip():
+    if type(query) is not str or not query.strip():
         raise CaptureError("query must be non-empty")
-    if not isinstance(source_commit_sha, str) or not _HEX_COMMIT_RE.fullmatch(source_commit_sha):
+    if type(source_commit_sha) is not str or not _HEX_COMMIT_RE.fullmatch(source_commit_sha):
         raise CaptureError("source_commit_sha must be a 40-character Git SHA")
-    if not isinstance(request_prefix, str) or not _REQUEST_PREFIX_RE.fullmatch(request_prefix):
+    if type(request_prefix) is not str or not _REQUEST_PREFIX_RE.fullmatch(request_prefix):
         raise CaptureError("request_prefix is invalid")
     if type(budget_tokens) is not int or not 1 <= budget_tokens <= 1_000_000:
         raise CaptureError("budget_tokens must be between 1 and 1000000")
@@ -168,7 +183,7 @@ def build_capture_from_producers(
                 raise CaptureError("E2 search report contains a malformed result")
             node_id = hit.get("node_id")
             content_hash = hit.get("content_hash")
-            if not isinstance(node_id, str) or not isinstance(content_hash, str):
+            if type(node_id) is not str or type(content_hash) is not str:
                 raise CaptureError("E2 result is missing exact Node ID + Content Hash")
             source_node = get_source_node(source_db, node_id, content_hash)
             if source_node is None:
@@ -228,12 +243,157 @@ def build_capture_from_producers(
     return artifacts, preview
 
 
+_MAX_STAGING_CLEANUP_DEPTH = 32
+_MAX_STAGING_CLEANUP_ENTRIES_PER_DIRECTORY = 4096
+
+
+def _remove_pinned_directory_entry(
+    parent_descriptor: int,
+    name: str,
+    *,
+    depth: int,
+) -> None:
+    """Best-effort removal of one entry without following substituted paths.
+
+    Directories are opened relative to their pinned parent and checked against
+    the no-follow stat result before any recursive cleanup. A replaced name is
+    never traversed or removed. Files and symlinks are unlinked relative to the
+    parent descriptor, which removes a link rather than following its target.
+    """
+    if (
+        type(name) is not str
+        or not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or depth > _MAX_STAGING_CLEANUP_DEPTH
+    ):
+        return
+    try:
+        named_before = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+    except OSError:
+        return
+
+    if not stat.S_ISDIR(named_before.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_descriptor)
+        except OSError:
+            pass
+        return
+
+    child_descriptor = -1
+    try:
+        child_descriptor = os.open(
+            name,
+            _pinned_directory_flags(),
+            dir_fd=parent_descriptor,
+        )
+        opened = os.fstat(child_descriptor)
+        named_after = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named_after.st_mode)
+            or (opened.st_dev, opened.st_ino)
+            != (named_before.st_dev, named_before.st_ino)
+            or (opened.st_dev, opened.st_ino)
+            != (named_after.st_dev, named_after.st_ino)
+        ):
+            return
+        _clear_pinned_directory_contents(
+            child_descriptor,
+            depth=depth + 1,
+        )
+    except (OSError, TypeError):
+        return
+    finally:
+        if child_descriptor >= 0:
+            try:
+                os.close(child_descriptor)
+            except OSError:
+                pass
+
+    # Re-check the name after recursive work. If it now identifies anything
+    # other than the directory we opened, leave it untouched.
+    try:
+        named_after_cleanup = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            stat.S_ISDIR(named_after_cleanup.st_mode)
+            and (opened.st_dev, opened.st_ino)
+            == (named_after_cleanup.st_dev, named_after_cleanup.st_ino)
+        ):
+            os.rmdir(name, dir_fd=parent_descriptor)
+    except OSError:
+        pass
+
+
+def _clear_pinned_directory_contents(
+    directory_descriptor: int,
+    *,
+    depth: int = 0,
+) -> None:
+    """Remove bounded children from a directory held by an open descriptor."""
+    if depth > _MAX_STAGING_CLEANUP_DEPTH:
+        return
+    try:
+        with os.scandir(directory_descriptor) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _MAX_STAGING_CLEANUP_ENTRIES_PER_DIRECTORY:
+                    break
+                _remove_pinned_directory_entry(
+                    directory_descriptor,
+                    entry.name,
+                    depth=depth,
+                )
+    except (OSError, TypeError):
+        # Cleanup must not mask the original staging failure. Anything that
+        # could not be safely opened remains in the temporary directory.
+        return
+
+
+def _remove_pinned_directory_name(
+    parent_descriptor: int,
+    name: str | None,
+    directory_descriptor: int,
+) -> None:
+    """Remove a directory name only while it still refers to the pinned inode."""
+    if type(name) is not str or not name or "/" in name or name in {".", ".."}:
+        return
+    try:
+        opened = os.fstat(directory_descriptor)
+        named = os.stat(
+            name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            stat.S_ISDIR(opened.st_mode)
+            and stat.S_ISDIR(named.st_mode)
+            and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
+        ):
+            os.rmdir(name, dir_fd=parent_descriptor)
+    except OSError:
+        pass
+
+
 def stage_capture_bundle(
     bundle_root: str | Path,
     artifacts: Sequence[tuple[Mapping[str, Any], bytes]],
     preview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Atomically stage validated requests, payloads and a manifest to a new directory."""
+    """Atomically stage a validated bundle through one pinned temporary root."""
     artifacts = _snapshot_artifact_batch(artifacts)
     computed_preview = preview_computation_artifact_batch(artifacts)
     if preview is not None:
@@ -245,7 +405,9 @@ def stage_capture_bundle(
                 label="batch preview",
             )
         except CaptureError:
-            raise CaptureError("supplied batch preview does not match the bounded batch preview contract") from None
+            raise CaptureError(
+                "supplied batch preview does not match the bounded batch preview contract"
+            ) from None
         if preview_snapshot.get("format") != "sfra.memory.capture-preview-batch.v1":
             raise CaptureError("a valid batch preview report is required")
         try:
@@ -255,7 +417,8 @@ def stage_capture_bundle(
         if supplied_preview_bytes != canonical_json_bytes(computed_preview):
             raise CaptureError("supplied batch preview does not match the validated artifacts")
     preview = computed_preview
-    root = Path(bundle_root).expanduser()
+
+    root = Path(bundle_root).expanduser().absolute()
     _check_no_symlink_components(root)
     if root.exists() or root.is_symlink():
         raise CaptureError("bundle output directory already exists")
@@ -264,17 +427,96 @@ def stage_capture_bundle(
     if root.parent.is_symlink() or not root.parent.is_dir():
         raise CaptureError("bundle parent directory is unsafe")
 
-    temporary_root = Path(tempfile.mkdtemp(prefix=".sfra-capture-bundle-", dir=root.parent))
+    parent_descriptor = -1
+    temporary_descriptor = -1
+    requests_descriptor = -1
+    payloads_descriptor = -1
+    temporary_name: str | None = None
+    temporary_root: Path | None = None
+    published = False
+    entries: list[dict[str, str]] = []
+    manifest_bytes = b""
     try:
-        entries: list[dict[str, str]] = []
+        # Keep the output parent pinned from temporary-directory creation
+        # through the final descriptor-relative rename.
+        parent_descriptor = _open_pinned_directory(root.parent)
+        parent_opened = os.fstat(parent_descriptor)
+        parent_check = _open_pinned_directory(root.parent)
+        try:
+            parent_named = os.fstat(parent_check)
+        finally:
+            os.close(parent_check)
+        if (
+            (parent_opened.st_dev, parent_opened.st_ino)
+            != (parent_named.st_dev, parent_named.st_ino)
+        ):
+            raise CaptureError("bundle parent directory changed while staging")
+
+        # Create the private temporary root relative to the pinned parent.
+        for _attempt in range(128):
+            candidate_name = f".sfra-capture-bundle-{secrets.token_hex(8)}"
+            try:
+                os.mkdir(candidate_name, 0o700, dir_fd=parent_descriptor)
+                temporary_name = candidate_name
+                break
+            except FileExistsError:
+                continue
+        if temporary_name is None:
+            raise CaptureError("could not allocate a unique temporary bundle directory")
+        temporary_root = root.parent / temporary_name
+        temporary_descriptor = os.open(
+            temporary_name,
+            _pinned_directory_flags(),
+            dir_fd=parent_descriptor,
+        )
+        opened = os.fstat(temporary_descriptor)
+        named = os.stat(
+            temporary_name,
+            dir_fd=parent_descriptor,
+            follow_symlinks=False,
+        )
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(named.st_mode)
+            or stat.S_ISLNK(named.st_mode)
+            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+        ):
+            raise CaptureError("temporary capture bundle directory changed or is unsafe")
+
+        requests_descriptor = _open_or_create_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+        )
+        payloads_descriptor = _open_or_create_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_pinned_directory_path(temporary_root, temporary_descriptor)
+
         for request, payload in artifacts:
-            request_path, payload_path = write_computation_artifact_to_inbox(
-                temporary_root, request, payload
+            request_path, payload_path = _append_computation_artifact_to_pinned_inbox(
+                temporary_root,
+                temporary_descriptor,
+                requests_descriptor,
+                payloads_descriptor,
+                request,
+                payload,
             )
             entries.append({
                 "request_file": request_path.relative_to(temporary_root).as_posix(),
                 "payload_file": payload_path.relative_to(temporary_root).as_posix(),
             })
+
         manifest = {
             "format": _MANIFEST_FORMAT,
             "schema_version": 1,
@@ -282,14 +524,91 @@ def stage_capture_bundle(
         }
         manifest_bytes = canonical_json_bytes(manifest) + b"\n"
         preview_bytes = canonical_json_bytes(dict(preview)) + b"\n"
-        _write_new_file(temporary_root / "capture-manifest.json", manifest_bytes)
-        _write_new_file(temporary_root / "preview.json", preview_bytes)
-        if root.exists() or root.is_symlink():
+
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_pinned_directory_path(temporary_root, temporary_descriptor)
+        _write_new_file_at(temporary_descriptor, "capture-manifest.json", manifest_bytes)
+        _write_new_file_at(temporary_descriptor, "preview.json", preview_bytes)
+        os.fsync(temporary_descriptor)
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "requests",
+            requests_descriptor,
+        )
+        _verify_pinned_child_directory(
+            temporary_descriptor,
+            "payloads",
+            payloads_descriptor,
+        )
+        _verify_pinned_directory_path(temporary_root, temporary_descriptor)
+
+        # Revalidate the public parent path and final name immediately before
+        # atomically publishing the complete, already-fsynced temporary tree.
+        parent_check = _open_pinned_directory(root.parent)
+        try:
+            named_parent = os.fstat(parent_check)
+            if (
+                (parent_opened.st_dev, parent_opened.st_ino)
+                != (named_parent.st_dev, named_parent.st_ino)
+            ):
+                raise CaptureError("bundle parent directory changed while staging")
+        finally:
+            os.close(parent_check)
+        try:
+            os.stat(root.name, dir_fd=parent_descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
             raise CaptureError("bundle output directory appeared during staging")
-        os.rename(temporary_root, root)
+
+        os.rename(
+            temporary_name,
+            root.name,
+            src_dir_fd=parent_descriptor,
+            dst_dir_fd=parent_descriptor,
+        )
+        published = True
+        os.fsync(parent_descriptor)
+        _verify_pinned_directory_path(root, temporary_descriptor)
+        final_named = os.stat(root.name, dir_fd=parent_descriptor, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(final_named.st_mode)
+            or stat.S_ISLNK(final_named.st_mode)
+            or (opened.st_dev, opened.st_ino) != (final_named.st_dev, final_named.st_ino)
+        ):
+            raise CaptureError("published capture bundle root does not match its pinned directory")
     except Exception:
-        shutil.rmtree(temporary_root, ignore_errors=True)
+        if temporary_descriptor >= 0:
+            # Clean only through the directory descriptor we created. The
+            # pathname may have been replaced between the last verification
+            # and exception handling, so never recurse through temporary_root.
+            _clear_pinned_directory_contents(temporary_descriptor)
+            if parent_descriptor >= 0:
+                cleanup_name = root.name if published else temporary_name
+                _remove_pinned_directory_name(
+                    parent_descriptor,
+                    cleanup_name,
+                    temporary_descriptor,
+                )
         raise
+    finally:
+        if payloads_descriptor >= 0:
+            os.close(payloads_descriptor)
+        if requests_descriptor >= 0:
+            os.close(requests_descriptor)
+        if temporary_descriptor >= 0:
+            os.close(temporary_descriptor)
+        if parent_descriptor >= 0:
+            os.close(parent_descriptor)
 
     return {
         "format": "sfra.memory.capture-bundle-stage.v1",
@@ -309,123 +628,273 @@ def _load_capture_bundle(
     _check_no_symlink_components(root)
     if root.is_symlink() or not root.is_dir():
         raise CaptureError("capture bundle root must be a regular directory")
-    manifest_raw = _read_regular_file(
-        root / "capture-manifest.json", root, max_bytes=MAX_REQUEST_BYTES
-    )
-    manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
-    if (
-        set(manifest) != {"format", "schema_version", "artifacts"}
-        or manifest.get("format") != _MANIFEST_FORMAT
-        or manifest.get("schema_version") != 1
-        or not isinstance(manifest.get("artifacts"), list)
-        or not 1 <= len(manifest["artifacts"]) <= 100
-    ):
-        raise CaptureError("capture bundle manifest does not match the v1 contract")
+    try:
+        root_descriptor = _open_pinned_directory(root)
+    except MemoryWriteRequestError:
+        raise CaptureError("capture bundle root is unsafe") from None
 
-    artifacts: list[tuple[dict[str, Any], bytes]] = []
-    total_payload_bytes = 0
-    for item in manifest["artifacts"]:
-        if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
-            raise CaptureError("capture bundle manifest entry is malformed")
-        for field in ("request_file", "payload_file"):
-            value = item[field]
-            path = Path(value) if isinstance(value, str) else Path("")
-            if (
-                not isinstance(value, str)
-                or not value
-                or path.is_absolute()
-                or any(part in {"", ".", ".."} for part in path.parts)
-            ):
-                raise CaptureError("capture bundle manifest contains an unsafe path")
-        request_raw = _read_regular_file(
-            root / item["request_file"], root, max_bytes=MAX_REQUEST_BYTES
+    parent_descriptors: dict[str, int] = {}
+    parent_signatures: dict[str, tuple[int, int, int, int, int, int]] = {}
+    try:
+        root_signature = _stat_signature(os.fstat(root_descriptor))
+        for name in ("requests", "payloads"):
+            descriptor, signature = _open_pinned_child_directory(root_descriptor, name)
+            parent_descriptors[name] = descriptor
+            parent_signatures[name] = signature
+
+        manifest_raw = _read_regular_file(
+            root / "capture-manifest.json",
+            root,
+            max_bytes=MAX_REQUEST_BYTES,
+            root_descriptor=root_descriptor,
+            expected_root_signature=root_signature,
+            parent_descriptors=parent_descriptors,
+            parent_signatures=parent_signatures,
         )
-        remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
-        if remaining_payload_bytes <= 0:
-            raise CaptureError(
-                "capture bundle exceeds the aggregate payload byte limit of "
-                f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
-            )
-        try:
-            payload = _read_regular_file(
-                root / item["payload_file"],
+        manifest = _parse_json_object(manifest_raw, "capture bundle manifest")
+        if (
+            set(manifest) != {"format", "schema_version", "artifacts"}
+            or manifest.get("format") != _MANIFEST_FORMAT
+            or manifest.get("schema_version") != 1
+            or not isinstance(manifest.get("artifacts"), list)
+            or not 1 <= len(manifest["artifacts"]) <= 100
+        ):
+            raise CaptureError("capture bundle manifest does not match the v1 contract")
+
+        artifacts: list[tuple[dict[str, Any], bytes]] = []
+        seen_request_files: set[str] = set()
+        total_payload_bytes = 0
+        for item in manifest["artifacts"]:
+            if not isinstance(item, dict) or set(item) != {"request_file", "payload_file"}:
+                raise CaptureError("capture bundle manifest entry is malformed")
+            request_file = item["request_file"]
+            payload_file = item["payload_file"]
+            if (
+                type(request_file) is not str
+                or re.fullmatch(
+                    r"requests/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json",
+                    request_file,
+                ) is None
+                or type(payload_file) is not str
+                or re.fullmatch(r"payloads/[0-9a-f]{64}\.bin", payload_file) is None
+            ):
+                raise CaptureError(
+                    "capture bundle request_file and payload_file must use their content-addressed inbox layouts"
+                )
+
+            request_raw = _read_regular_file(
+                root / request_file,
                 root,
-                max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                max_bytes=MAX_REQUEST_BYTES,
+                root_descriptor=root_descriptor,
+                expected_root_signature=root_signature,
+                parent_descriptors=parent_descriptors,
+                parent_signatures=parent_signatures,
             )
-        except MemoryWriteRequestError:
-            raise CaptureError(
-                "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
-            ) from None
-        request = _parse_json_object(request_raw, "write request")
-        total_payload_bytes += len(payload)
-        artifacts.append((request, payload))
-    preview = preview_computation_artifact_batch(artifacts)
-    return artifacts, preview
+            request = _parse_json_object(request_raw, "write request")
+            request_id = request.get("request_id")
+            payload_ref = request.get("payload_ref")
+            if (
+                type(request_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", request_id) is None
+                or request_file != f"requests/{request_id}.json"
+                or request_file in seen_request_files
+                or type(payload_ref) is not dict
+                or set(payload_ref) != {"path", "sha256", "byte_size", "media_type"}
+                or payload_file != payload_ref.get("path")
+            ):
+                raise CaptureError(
+                    "capture bundle manifest paths do not match request identity and payload reference"
+                )
+            seen_request_files.add(request_file)
 
+            payload_sha256 = payload_ref.get("sha256")
+            payload_byte_size = payload_ref.get("byte_size")
+            payload_media_type = payload_ref.get("media_type")
+            if (
+                type(payload_sha256) is not str
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", payload_sha256) is None
+                or payload_file != f"payloads/{payload_sha256.split(':', 1)[1]}.bin"
+                or type(payload_byte_size) is not int
+                or not 1 <= payload_byte_size <= MAX_PAYLOAD_BYTES
+                or type(payload_media_type) is not str
+                or len(payload_media_type) > 128
+                or _MEDIA_TYPE_RE.fullmatch(payload_media_type) is None
+            ):
+                raise CaptureError(
+                    "capture bundle payload reference is not a canonical, bounded content address"
+                )
 
+            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - total_payload_bytes
+            if payload_byte_size > remaining_payload_bytes:
+                raise CaptureError(
+                    "capture bundle payload reference exceeds the remaining aggregate byte limit"
+                )
+            if remaining_payload_bytes <= 0:
+                raise CaptureError(
+                    "capture bundle exceeds the aggregate payload byte limit of "
+                    f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
+                )
+            try:
+                payload = _read_regular_file(
+                    root / payload_file,
+                    root,
+                    max_bytes=min(MAX_PAYLOAD_BYTES, remaining_payload_bytes),
+                    root_descriptor=root_descriptor,
+                    expected_root_signature=root_signature,
+                    parent_descriptors=parent_descriptors,
+                    parent_signatures=parent_signatures,
+                )
+            except MemoryWriteRequestError:
+                raise CaptureError(
+                    "capture bundle payload is unreadable, oversized or exceeds the aggregate payload byte limit"
+                ) from None
+
+            if (
+                len(payload) != payload_byte_size
+                or content_digest(payload) != payload_sha256
+            ):
+                raise CaptureError(
+                    "capture bundle payload bytes do not match their declared size and SHA-256"
+                )
+            total_payload_bytes += len(payload)
+            artifacts.append((request, payload))
+
+        preview = preview_computation_artifact_batch(artifacts)
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
+        return artifacts, preview
+    finally:
+        for descriptor in parent_descriptors.values():
+            os.close(descriptor)
+        os.close(root_descriptor)
 def submit_capture_bundle(
     bundle_root: str | Path,
     inbox_root: str | Path,
 ) -> dict[str, Any]:
-    """Append a staged bundle to a local inbox; this function never pushes or networks."""
+    """Append a staged bundle under one root FD; this function never pushes or networks."""
     artifacts, preview = _load_capture_bundle(bundle_root)
     root = Path(inbox_root).expanduser()
-    _check_no_symlink_components(root)
-    if root.exists() and (root.is_symlink() or not root.is_dir()):
-        raise CaptureError("local inbox root is unsafe")
-    root.mkdir(parents=True, exist_ok=True)
-    if root.is_symlink() or not root.is_dir():
-        raise CaptureError("local inbox root is unsafe")
+    root_descriptor = _open_or_create_pinned_directory_path(root)
+    requests_descriptor = -1
+    payloads_descriptor = -1
+    try:
+        # Keep one root and two child descriptors pinned across the complete
+        # replay preflight and all appends. Reopening the pathname per artifact
+        # would allow a rename/swap to split one batch across different roots.
+        requests_descriptor = _open_or_create_pinned_child_directory(
+            root_descriptor,
+            "requests",
+        )
+        payloads_descriptor = _open_or_create_pinned_child_directory(
+            root_descriptor,
+            "payloads",
+        )
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
 
-    requests_dir = root / "requests"
-    payloads_dir = root / "payloads"
-    for directory in (requests_dir, payloads_dir):
-        if directory.exists() and (directory.is_symlink() or not directory.is_dir()):
-            raise CaptureError("local inbox subdirectory is unsafe")
-    requests_dir.mkdir(exist_ok=True)
-    payloads_dir.mkdir(exist_ok=True)
+        pending: list[tuple[dict[str, Any], bytes]] = []
+        replays = 0
 
-    pending: list[tuple[dict[str, Any], bytes]] = []
-    replays = 0
-    # Preflight every existing path before the first append.
-    for request, payload in artifacts:
-        request_id = request["request_id"]
-        digest = request["payload_ref"]["sha256"].split(":", 1)[1]
-        request_path = requests_dir / f"{request_id}.json"
-        payload_path = payloads_dir / f"{digest}.bin"
-        expected_request = canonical_json_bytes(request) + b"\n"
-        if request_path.exists() or request_path.is_symlink():
-            try:
-                existing_request = _read_regular_file(
-                    request_path, root, max_bytes=MAX_REQUEST_BYTES
-                )
-            except MemoryWriteRequestError:
-                raise CaptureError("local inbox contains an unreadable or oversized request file") from None
-            if existing_request != expected_request:
-                raise CaptureError("local inbox contains a conflicting request ID")
-            try:
-                existing_payload = _read_regular_file(
-                    payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
-                )
-            except MemoryWriteRequestError:
-                raise CaptureError("local inbox replay is missing or has unreadable payload bytes") from None
-            if existing_payload != payload:
-                raise CaptureError("local inbox replay is missing its exact payload bytes")
-            replays += 1
-        else:
-            if payload_path.exists() or payload_path.is_symlink():
+        # Preflight every existing request and payload against these same
+        # descriptors before appending any new item.
+        for request, payload in artifacts:
+            request_snapshot = _snapshot_write_request(request)
+            request_id = request_snapshot["request_id"]
+            payload_ref = request_snapshot["payload_ref"]
+            digest = payload_ref["sha256"].split(":", 1)[1]
+            request_name = f"{request_id}.json"
+            payload_name = f"{digest}.bin"
+            expected_request = canonical_json_bytes(request_snapshot) + b"\n"
+            if len(expected_request) > MAX_REQUEST_BYTES:
+                raise CaptureError("write request exceeds the configured size limit")
+
+            _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+            _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+            request_info = _stat_regular_file_at(requests_descriptor, request_name)
+            if request_info is not None:
                 try:
-                    existing_payload = _read_regular_file(
-                        payload_path, root, max_bytes=MAX_PAYLOAD_BYTES
+                    existing_request = _read_regular_file_at(
+                        requests_descriptor,
+                        request_name,
+                        max_bytes=MAX_REQUEST_BYTES,
                     )
-                except MemoryWriteRequestError:
-                    raise CaptureError("local inbox contains an unreadable or oversized content-addressed payload") from None
+                except CaptureError:
+                    raise CaptureError(
+                        "local inbox contains an unreadable or oversized request file"
+                    ) from None
+                if existing_request != expected_request:
+                    raise CaptureError("local inbox contains a conflicting request ID")
+                payload_info = _stat_regular_file_at(payloads_descriptor, payload_name)
+                if payload_info is None:
+                    raise CaptureError(
+                        "local inbox replay is missing or has unreadable payload bytes"
+                    )
+                try:
+                    existing_payload = _read_regular_file_at(
+                        payloads_descriptor,
+                        payload_name,
+                        max_bytes=MAX_PAYLOAD_BYTES,
+                    )
+                except CaptureError:
+                    raise CaptureError(
+                        "local inbox replay is missing or has unreadable payload bytes"
+                    ) from None
                 if existing_payload != payload:
-                    raise CaptureError("local inbox contains a conflicting content-addressed payload")
-            pending.append((dict(request), payload))
+                    raise CaptureError("local inbox replay is missing its exact payload bytes")
+                replays += 1
+            else:
+                payload_info = _stat_regular_file_at(payloads_descriptor, payload_name)
+                if payload_info is not None:
+                    try:
+                        existing_payload = _read_regular_file_at(
+                            payloads_descriptor,
+                            payload_name,
+                            max_bytes=MAX_PAYLOAD_BYTES,
+                        )
+                    except CaptureError:
+                        raise CaptureError(
+                            "local inbox contains an unreadable or oversized content-addressed payload"
+                        ) from None
+                    if existing_payload != payload:
+                        raise CaptureError(
+                            "local inbox contains a conflicting content-addressed payload"
+                        )
+                pending.append((request_snapshot, payload))
 
-    for request, payload in pending:
-        write_computation_artifact_to_inbox(root, request, payload)
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
+
+        for request, payload in pending:
+            _append_computation_artifact_to_pinned_inbox(
+                root,
+                root_descriptor,
+                requests_descriptor,
+                payloads_descriptor,
+                request,
+                payload,
+            )
+
+        _verify_pinned_child_directory(root_descriptor, "requests", requests_descriptor)
+        _verify_pinned_child_directory(root_descriptor, "payloads", payloads_descriptor)
+        _verify_pinned_directory_path(root, root_descriptor)
+    except CaptureError:
+        raise
+    except OSError:
+        raise CaptureError("local inbox could not be updated safely") from None
+    finally:
+        if payloads_descriptor >= 0:
+            os.close(payloads_descriptor)
+        if requests_descriptor >= 0:
+            os.close(requests_descriptor)
+        os.close(root_descriptor)
 
     return {
         "format": "sfra.memory.local-inbox-submit.v1",

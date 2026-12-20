@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
 from sfra_memory.capture import build_computation_artifact_request
+from sfra_memory.write_request import MemoryWriteRequestError
 from sfra_memory.capture_pipeline import (
     CaptureError,
     build_capture_from_producers,
@@ -29,6 +31,248 @@ def _artifact(request_id: str, component: str, kind: str, payload: bytes):
         created_at="2026-12-09T18:30:00Z",
     )
     return request, payload
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["query", "source_commit_sha", "request_prefix", "created_at"],
+)
+def test_build_capture_from_producers_rejects_hostile_string_subclasses_before_filesystem(
+    tmp_path,
+    monkeypatch,
+    field,
+):
+    from pathlib import Path
+
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled __len__ must not run")
+
+        def strip(self):
+            raise AssertionError("caller-controlled strip must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    def unexpected_filesystem_access(_self):
+        raise AssertionError("scalar input validation must precede filesystem access")
+
+    monkeypatch.setattr(Path, "is_symlink", unexpected_filesystem_access)
+    kwargs = {
+        "query": "ordinary query",
+        "source_commit_sha": "a" * 40,
+        "request_prefix": "capture",
+        "created_at": "2026-12-20T12:00:00Z",
+    }
+    kwargs[field] = HostileString(kwargs[field])
+
+    with pytest.raises(CaptureError):
+        build_capture_from_producers(
+            e1_state_dir=tmp_path / "e1-state",
+            e2_source_database=tmp_path / "e2.sqlite3",
+            **kwargs,
+        )
+
+
+def test_stage_cleanup_removes_failed_temporary_tree_using_pinned_descriptors(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-cleanup-failure",
+        "E2",
+        "other",
+        b'{"fixture":"cleanup"}',
+    )
+
+    def fail_after_temporary_tree_is_opened(
+        _temporary_root,
+        _temporary_descriptor,
+        _requests_descriptor,
+        _payloads_descriptor,
+        _request,
+        _payload,
+    ):
+        raise CaptureError("injected append failure")
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_append_computation_artifact_to_pinned_inbox",
+        fail_after_temporary_tree_is_opened,
+    )
+    output = tmp_path / "failed-bundle"
+
+    with pytest.raises(CaptureError, match="injected append failure"):
+        stage_capture_bundle(output, [artifact])
+
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_stage_cleanup_rolls_back_bundle_when_post_publish_verification_fails(
+    tmp_path,
+    monkeypatch,
+):
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-post-publish-cleanup",
+        "E2",
+        "other",
+        b'{"fixture":"post-publish"}',
+    )
+    output = tmp_path / "post-publish-bundle"
+    original_verify = capture_pipeline._verify_pinned_directory_path
+    published_checks = []
+
+    def fail_final_published_check(path, descriptor):
+        if Path(path) == output.absolute():
+            published_checks.append(path)
+            raise CaptureError("injected post-publish verification failure")
+        return original_verify(path, descriptor)
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_verify_pinned_directory_path",
+        fail_final_published_check,
+    )
+
+    with pytest.raises(CaptureError, match="injected post-publish verification failure"):
+        stage_capture_bundle(output, [artifact])
+
+    assert len(published_checks) == 1
+    assert not output.exists()
+    assert not list(tmp_path.glob(".sfra-capture-bundle-*"))
+
+
+def test_stage_cleanup_does_not_follow_child_directory_swapped_after_stat(
+    tmp_path,
+    monkeypatch,
+):
+    import os
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-cleanup-child-swap",
+        "E2",
+        "other",
+        b'{"fixture":"child-swap"}',
+    )
+    replacement = tmp_path / "external-requests-replacement"
+    replacement.mkdir()
+    sentinel = replacement / "keep.txt"
+    sentinel.write_text("external request directory must survive", encoding="utf-8")
+    detached = []
+    observed_swap: list[bool] = []
+    original_stat = os.stat
+
+    def swap_requests_after_its_initial_stat(
+        temporary_root,
+        temporary_descriptor,
+        _requests_descriptor,
+        _payloads_descriptor,
+        _request,
+        _payload,
+    ):
+        detached_requests = tmp_path / "detached-original-requests"
+        swapped = False
+
+        def racing_stat(path, *args, **kwargs):
+            nonlocal swapped
+            result = original_stat(path, *args, **kwargs)
+            if (
+                not swapped
+                and path == "requests"
+                and kwargs.get("dir_fd") == temporary_descriptor
+                and kwargs.get("follow_symlinks") is False
+            ):
+                (temporary_root / "requests").rename(detached_requests)
+                replacement.rename(temporary_root / "requests")
+                swapped = True
+                observed_swap.append(True)
+            return result
+
+        monkeypatch.setattr(capture_pipeline.os, "stat", racing_stat)
+        detached.append(detached_requests)
+        raise CaptureError("injected requests directory swap")
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_append_computation_artifact_to_pinned_inbox",
+        swap_requests_after_its_initial_stat,
+    )
+    output = tmp_path / "child-swap-bundle"
+
+    with pytest.raises(CaptureError, match="injected requests directory swap"):
+        stage_capture_bundle(output, [artifact])
+
+    assert not output.exists()
+    assert observed_swap == [True]
+    assert detached and detached[0].is_dir()
+    assert list(detached[0].iterdir()) == []
+    # The replacement is now under the temporary root's requests name. Cleanup
+    # must leave it untouched because its inode differs from the pre-open stat.
+    replacement_at_temp_path = next(tmp_path.glob(".sfra-capture-bundle-*/requests"))
+    assert (replacement_at_temp_path / "keep.txt").read_text(encoding="utf-8") == (
+        "external request directory must survive"
+    )
+
+
+def test_stage_cleanup_never_removes_directory_replaced_at_temporary_path(
+    tmp_path,
+    monkeypatch,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    artifact = _artifact(
+        "bundle-cleanup-replaced-root",
+        "E2",
+        "other",
+        b'{"fixture":"replacement"}',
+    )
+    replacement = tmp_path / "external-replacement"
+    replacement.mkdir()
+    sentinel = replacement / "keep.txt"
+    sentinel.write_text("external data must survive", encoding="utf-8")
+    detached: list[Path] = []
+    replaced: list[Path] = []
+
+    def replace_temporary_name_then_fail(
+        temporary_root,
+        _temporary_descriptor,
+        _requests_descriptor,
+        _payloads_descriptor,
+        _request,
+        _payload,
+    ):
+        detached_root = tmp_path / "detached-original-staging-root"
+        temporary_root.rename(detached_root)
+        replacement.rename(temporary_root)
+        detached.append(detached_root)
+        replaced.append(temporary_root)
+        raise CaptureError("injected temporary root replacement")
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_append_computation_artifact_to_pinned_inbox",
+        replace_temporary_name_then_fail,
+    )
+    output = tmp_path / "replaced-bundle"
+
+    with pytest.raises(CaptureError, match="injected temporary root replacement"):
+        stage_capture_bundle(output, [artifact])
+
+    assert not output.exists()
+    assert len(detached) == 1
+    assert len(replaced) == 1
+    assert (replaced[0] / "keep.txt").read_text(encoding="utf-8") == (
+        "external data must survive"
+    )
+    assert detached[0].is_dir()
+    assert list(detached[0].iterdir()) == []
 
 
 def test_stage_and_submit_are_separate_local_append_only_steps(tmp_path):
@@ -240,10 +484,11 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     original_reader = capture_pipeline._read_regular_file
     payload_read_limits = []
 
-    def recording_reader(path, root, *, max_bytes):
+    def recording_reader(path, root, **kwargs):
+        max_bytes = kwargs["max_bytes"]
         if path.suffix == ".bin":
             payload_read_limits.append(max_bytes)
-        return original_reader(path, root, max_bytes=max_bytes)
+        return original_reader(path, root, **kwargs)
 
     monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
     with pytest.raises(CaptureError, match="aggregate payload byte limit"):
@@ -275,3 +520,471 @@ def test_bundle_loader_accepts_exact_aggregate_payload_limit(
     assert sum(len(payload) for _request, payload in loaded) == 16
     assert preview["total_payload_bytes"] == 16
 
+
+def test_bundle_loader_pins_one_root_across_manifest_request_and_payload_reads(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import shutil
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "pin-bundle-root",
+        "E1",
+        "snapshot_manifest",
+        b'{"fixture":"pinned-root"}',
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [artifact])
+    replacement = tmp_path / "bundle-replacement"
+    shutil.copytree(bundle, replacement)
+    parked = tmp_path / "bundle-original"
+    original_reader = capture_pipeline._read_regular_file
+    swapped = False
+
+    def replace_bundle_after_manifest(path, root, **kwargs):
+        nonlocal swapped
+        result = original_reader(path, root, **kwargs)
+        if path.name == "capture-manifest.json" and not swapped:
+            root.rename(parked)
+            replacement.rename(root)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_read_regular_file",
+        replace_bundle_after_manifest,
+    )
+
+    try:
+        with pytest.raises(MemoryWriteRequestError, match="root changed"):
+            capture_pipeline._load_capture_bundle(bundle)
+    finally:
+        if bundle.exists():
+            shutil.rmtree(bundle)
+        if parked.exists():
+            parked.rename(bundle)
+        if replacement.exists():
+            shutil.rmtree(replacement)
+
+    assert swapped is True
+
+
+def test_bundle_loader_rejects_request_directory_mutation_after_manifest_inventory(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifacts = [
+        _artifact("pinned-bundle-first", "E1", "snapshot_manifest", b'{"fixture":"first"}'),
+        _artifact("pinned-bundle-second", "E2", "retrieval_result", b'{"fixture":"second"}'),
+    ]
+    capture_pipeline.stage_capture_bundle(bundle, artifacts)
+    requests_directory = bundle / "requests"
+    original_reader = capture_pipeline._read_regular_file
+    mutated = False
+
+    def mutate_requests_directory_after_manifest(path, root, **kwargs):
+        nonlocal mutated
+        result = original_reader(path, root, **kwargs)
+        if path.name == "capture-manifest.json" and not mutated:
+            (requests_directory / "unexpected-after-manifest.json").write_text(
+                '{"format":"synthetic"}',
+                encoding="utf-8",
+            )
+            mutated = True
+        return result
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_read_regular_file",
+        mutate_requests_directory_after_manifest,
+    )
+
+    with pytest.raises(MemoryWriteRequestError, match="pinned inbox input directory changed"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert mutated is True
+
+
+def test_bundle_loader_rejects_swapped_request_and_payload_directories(tmp_path) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "manifest-role-swap",
+        "E1",
+        "snapshot_manifest",
+        b'{"fixture":"role-swap"}',
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [artifact])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    entry["request_file"], entry["payload_file"] = (
+        entry["payload_file"],
+        entry["request_file"],
+    )
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CaptureError, match="must use their content-addressed inbox layouts"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+
+def test_bundle_loader_binds_manifest_paths_to_request_identity_and_payload_reference(
+    tmp_path,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "manifest-identity-binding",
+        "E1",
+        "snapshot_manifest",
+        b'{"fixture":"identity-binding"}',
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [artifact])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    original_request_path = bundle / entry["request_file"]
+    original_payload_path = bundle / entry["payload_file"]
+    request_bytes = original_request_path.read_bytes()
+    payload_bytes = original_payload_path.read_bytes()
+
+    mismatched_request_path = "requests/other-request-id.json"
+    (bundle / mismatched_request_path).write_bytes(request_bytes)
+    entry["request_file"] = mismatched_request_path
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CaptureError, match="do not match request identity"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    entry["request_file"] = original_request_path.relative_to(bundle).as_posix()
+    wrong_payload_path = "payloads/" + "f" * 64 + ".bin"
+    (bundle / wrong_payload_path).write_bytes(payload_bytes)
+    entry["payload_file"] = wrong_payload_path
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CaptureError, match="do not match request identity"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("sha256", "not-a-sha256"),
+        ("byte_size", True),
+        ("byte_size", 1_000_000_000),
+        ("media_type", "not-a-media-type"),
+    ],
+)
+def test_bundle_loader_rejects_malformed_payload_reference_before_payload_read(
+    tmp_path,
+    monkeypatch,
+    field,
+    replacement,
+):
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-invalid-payload-reference"
+    request, payload = _artifact(
+        "invalid-payload-ref-test",
+        "E2",
+        "other",
+        b"invalid-payload-reference-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest = json.loads(
+        (bundle / "capture-manifest.json").read_text(encoding="utf-8")
+    )
+    request_path = bundle / manifest["artifacts"][0]["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request["payload_ref"][field] = replacement
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_reads: list[str] = []
+
+    def recording_reader(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(CaptureError, match="canonical, bounded content address"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert payload_reads == []
+
+
+def test_bundle_loader_rejects_payload_bytes_with_a_different_content_digest(
+    tmp_path,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-payload-digest-integrity"
+    request, payload = _artifact(
+        "payload-digest-integrity-check",
+        "E2",
+        "other",
+        b"payload-digest-integrity-check-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    request_path = bundle / entry["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+
+    wrong_digest = "sha256:" + "f" * 64
+    wrong_payload_path = f"payloads/{wrong_digest.split(':', 1)[1]}.bin"
+    original_payload_path = bundle / entry["payload_file"]
+    (bundle / wrong_payload_path).write_bytes(original_payload_path.read_bytes())
+    entry["payload_file"] = wrong_payload_path
+    stored_request["payload_ref"]["path"] = wrong_payload_path
+    stored_request["payload_ref"]["sha256"] = wrong_digest
+
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="payload bytes do not match their declared size and SHA-256",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+
+def test_bundle_loader_rejects_payload_bytes_that_disagree_with_declared_size_and_digest(
+    tmp_path,
+):
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-payload-integrity"
+    request, payload = _artifact(
+        "payload-integrity-check",
+        "E2",
+        "other",
+        b"payload-integrity-check-content",
+    )
+    stage_capture_bundle(bundle, [(request, payload)])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    request_path = bundle / entry["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request["payload_ref"]["byte_size"] = len(payload) + 1
+    request_path.write_text(
+        json.dumps(stored_request, separators=(",", ":"), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        CaptureError,
+        match="payload bytes do not match their declared size and SHA-256",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+
+def test_bundle_loader_rejects_mismatched_payload_path_before_opening_payload(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "manifest-early-payload-binding",
+        "E1",
+        "snapshot_manifest",
+        b'{"fixture":"early-binding"}',
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [artifact])
+    manifest_path = bundle / "capture-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["artifacts"][0]
+    request = json.loads(
+        (bundle / entry["request_file"]).read_text(encoding="utf-8")
+    )
+    original_payload = (bundle / entry["payload_file"]).read_bytes()
+    wrong_payload_path = "payloads/" + "f" * 64 + ".bin"
+    (bundle / wrong_payload_path).write_bytes(original_payload)
+    entry["payload_file"] = wrong_payload_path
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_reads: list[str] = []
+
+    def track_payload_reads(path, root, **kwargs):
+        relative = Path(path).relative_to(root).as_posix()
+        if relative.startswith("payloads/"):
+            payload_reads.append(relative)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", track_payload_reads)
+    with pytest.raises(CaptureError, match="do not match request identity"):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert request["payload_ref"]["path"] != wrong_payload_path
+    assert payload_reads == []
+
+
+
+def test_submit_bundle_rejects_symlink_inserted_during_pinned_root_creation(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture as capture_module
+
+    bundle = tmp_path / "bundle"
+    artifact = _artifact(
+        "capture-pinned-root-mkdir-race",
+        "E2",
+        "retrieval_result",
+        b'{"fixture":"root-create-race"}',
+    )
+    stage_capture_bundle(bundle, [artifact])
+
+    inbox_root = tmp_path / "inbox" / "new"
+    inbox_link = tmp_path / "inbox"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    original_mkdir = os.mkdir
+    swapped = False
+
+    def insert_symlink_before_root_mkdir(name, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if name == "inbox" and dir_fd is not None and not swapped:
+            opened_parent = os.fstat(dir_fd)
+            named_parent = os.stat(tmp_path, follow_symlinks=False)
+            if (opened_parent.st_dev, opened_parent.st_ino) == (
+                named_parent.st_dev,
+                named_parent.st_ino,
+            ):
+                os.symlink(outside, inbox_link, target_is_directory=True)
+                swapped = True
+        return original_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(capture_module.os, "mkdir", insert_symlink_before_root_mkdir)
+
+    with pytest.raises(CaptureError, match="could not be created or opened safely"):
+        submit_capture_bundle(bundle, inbox_root)
+
+    assert swapped is True
+    assert inbox_link.is_symlink()
+    assert not (outside / "new").exists()
+    assert not (outside / "requests").exists()
+    assert not (outside / "payloads").exists()
+
+
+
+def test_submit_bundle_rejects_root_replacement_after_preflight_before_first_write(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-root-swap"
+    stage_capture_bundle(
+        bundle,
+        [
+            _artifact("root-swap-first", "E1", "other", b'{"item":1}'),
+            _artifact("root-swap-second", "E2", "other", b'{"item":2}'),
+        ],
+    )
+    inbox = tmp_path / "inbox-root-swap"
+    parked = tmp_path / "inbox-root-swap-original"
+
+    original_verify = capture_pipeline._verify_pinned_directory_path
+    calls = 0
+
+    def replace_root_after_preflight(path, descriptor):
+        nonlocal calls
+        original_verify(path, descriptor)
+        calls += 1
+        if calls == 2:
+            # First call pins the newly opened root. The second runs after the
+            # complete replay/conflict preflight and immediately before writes.
+            path.rename(parked)
+            path.mkdir()
+            (path / "requests").mkdir()
+            (path / "payloads").mkdir()
+
+    monkeypatch.setattr(
+        capture_pipeline,
+        "_verify_pinned_directory_path",
+        replace_root_after_preflight,
+    )
+
+    with pytest.raises(CaptureError, match="root path changed while writing"):
+        submit_capture_bundle(bundle, inbox)
+
+    assert calls == 2
+    assert list((parked / "requests").iterdir()) == []
+    assert list((parked / "payloads").iterdir()) == []
+    assert list((inbox / "requests").iterdir()) == []
+    assert list((inbox / "payloads").iterdir()) == []
+
+
+
+def test_pipeline_rejects_hostile_scalar_subclasses_before_caller_hooks(tmp_path) -> None:
+    class HostileString(str):
+        def __len__(self):
+            raise AssertionError("caller-controlled length must not run")
+
+        def strip(self):
+            raise AssertionError("caller-controlled strip must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled replace must not run")
+
+    def build(**overrides):
+        arguments = {
+            "e1_state_dir": tmp_path / "missing-e1",
+            "e2_source_database": tmp_path / "missing-e2.sqlite3",
+            "query": "bounded query",
+            "source_commit_sha": "a" * 40,
+            "request_prefix": "capture",
+        }
+        arguments.update(overrides)
+        return build_capture_from_producers(**arguments)
+
+    with pytest.raises(CaptureError, match="query must be non-empty"):
+        build(query=HostileString("bounded query"))
+
+    with pytest.raises(CaptureError, match="source_commit_sha"):
+        build(source_commit_sha=HostileString("a" * 40))
+
+    with pytest.raises(CaptureError, match="request_prefix"):
+        build(request_prefix=HostileString("capture"))
+
+    with pytest.raises(CaptureError, match="created_at"):
+        build(created_at=HostileString("2026-12-20T12:00:00Z"))
