@@ -1709,6 +1709,8 @@ def _verify_successor_event_ledger_transition(
     parent_current: Mapping[str, Any],
     child_current: Mapping[str, Any],
     *,
+    expected_record_kind: str,
+    inserted_digest: str,
     tree_get_budget: Any | None,
     request_budget: Any | None,
 ) -> dict[str, Any]:
@@ -1797,6 +1799,14 @@ def _verify_successor_event_ledger_transition(
         "computation_artifact": {"computation_artifact_added"},
         "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
     }
+    if child_event.get("payload_sha256") != inserted_digest:
+        raise CatalogueTrustError(
+            "successor EventLedger payload digest does not match the exact Catalogue insert"
+        )
+    if record_kind != expected_record_kind:
+        raise CatalogueTrustError(
+            "successor EventLedger record kind does not match the Catalogue family"
+        )
     try:
         observed_event_id_key = event_id_key(child_event["event_id"])
     except Exception:
@@ -1942,6 +1952,16 @@ def build_successor_predicate(
     """
     parent_subject = _validated_catalogue_subject(parent_subject)
     subject = _validated_catalogue_subject(subject)
+    family_to_record_kind = {
+        "knowledge_records": "knowledge_record",
+        "interaction_records": "interaction_record",
+        "facet_assignments": "facet_assignment",
+        "computation_artifacts": "computation_artifact",
+    }
+    expected_record_kind = family_to_record_kind.get(family)
+    if expected_record_kind is None:
+        raise CatalogueTrustError("successor Catalogue family is invalid")
+    inserted_digest = _require_sha256(inserted_digest, "successor inserted object digest")
     # A parent audit is not evidence about the child commit. Require the complete
     # exact-child Auditor result before constructing any successor predicate.
     child_audit_predicate = build_bootstrap_predicate(
@@ -1990,6 +2010,8 @@ def build_successor_predicate(
         subject.memory_commit_sha,
         parent_current,
         child_current,
+        expected_record_kind=expected_record_kind,
+        inserted_digest=inserted_digest,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
