@@ -675,6 +675,36 @@ def test_e1_verifier_cannot_mutate_the_detached_pinned_snapshot(tmp_path) -> Non
     assert (state / "structure.sqlite3").read_bytes() == database
 
 
+def test_e1_snapshot_rejects_duplicate_manifest_keys_before_verifier(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    database = b"synthetic-database"
+    database_digest = content_digest(database)
+    manifest = (
+        '{"format_version":1,'
+        '"database":"state/structure.sqlite3",'
+        f'"database_sha256":"{database_digest}",'
+        f'"database_sha256":"{database_digest}",'
+        '"source_repository":"yeatu/obsidianGP",'
+        '"vault_ref":"synthetic",'
+        '"vault_commit_sha":"{"b" * 40}",'
+        '"indexer_version":"0.2.0"}'
+    )
+    (state / "manifest.json").write_text(manifest, encoding="utf-8")
+    (state / "structure.sqlite3").write_bytes(database)
+    verifier_calls = []
+
+    with pytest.raises(CaptureError, match="unique-key UTF-8 JSON"):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-duplicate-manifest-key",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(root) or {},
+        )
+
+    assert verifier_calls == []
+
+
 def test_e1_snapshot_rejects_oversized_manifest_before_verifier_or_full_read(tmp_path):
     import sfra_memory.capture as capture_module
 
