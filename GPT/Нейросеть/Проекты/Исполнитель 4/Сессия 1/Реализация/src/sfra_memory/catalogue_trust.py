@@ -555,6 +555,76 @@ class VerifiedCatalogueRootAttestation:
     bootstrap_bundle_sha256: str
 
 
+def validate_verified_catalogue_root_attestation(
+    value: object,
+    expected_subject: ExactCatalogueSubject,
+) -> bool:
+    """Rebind a verifier result to the Store's exact commit/current-root bytes.
+
+    Cryptographic verification and signer-policy validation happen in
+    `verify_catalogue_root_attestation()`. This boundary check prevents a
+    caller from returning a well-typed result for a different commit/root or
+    constructing a mutable/custom predicate that changes after verification.
+    """
+    if type(value) is not VerifiedCatalogueRootAttestation:
+        return False
+    try:
+        expected = _validated_catalogue_subject(expected_subject)
+        observed = _validated_catalogue_subject(value.subject)
+    except CatalogueTrustError:
+        return False
+    if (
+        observed.memory_commit_sha != expected.memory_commit_sha
+        or observed.catalogue_current_sha256 != expected.catalogue_current_sha256
+        or observed.current_bytes != expected.current_bytes
+        or dict(observed.family_root_sha256) != dict(expected.family_root_sha256)
+    ):
+        return False
+    if type(value.predicate) is not _MAPPING_PROXY_TYPE:
+        return False
+    if (
+        type(value.bundle_sha256) is not str
+        or not _SHA256_REF_RE.fullmatch(value.bundle_sha256)
+        or type(value.bootstrap_bundle_sha256) is not str
+        or not _SHA256_REF_RE.fullmatch(value.bootstrap_bundle_sha256)
+    ):
+        return False
+    predicate = dict(value.predicate)
+    family_roots = predicate.get("catalogue_family_root_sha256")
+    if type(family_roots) is not dict:
+        return False
+    if any(type(key) is not str or type(digest) is not str for key, digest in family_roots.items()):
+        return False
+    attestation_kind = predicate.get("attestation_kind")
+    memory_commit_sha = predicate.get("memory_commit_sha")
+    catalogue_current_sha256 = predicate.get("catalogue_current_sha256")
+    if (
+        type(predicate.get("format")) is not str
+        or predicate.get("format") != PREDICATE_FORMAT
+        or type(predicate.get("schema_version")) is not int
+        or predicate.get("schema_version") != 1
+        or type(predicate.get("auditor_protocol_version")) is not str
+        or predicate.get("auditor_protocol_version") != AUDITOR_PROTOCOL_VERSION
+        or type(attestation_kind) is not str
+        or attestation_kind not in {"bootstrap", "path_copy"}
+        or type(memory_commit_sha) is not str
+        or memory_commit_sha != expected.memory_commit_sha
+        or type(catalogue_current_sha256) is not str
+        or catalogue_current_sha256 != expected.catalogue_current_sha256
+        or family_roots != dict(expected.family_root_sha256)
+    ):
+        return False
+    for field in (
+        "audit_profile_sha256",
+        "audit_report_sha256",
+        "audit_snapshot_sha256",
+        "historical_index_audit_sha256",
+    ):
+        if type(predicate.get(field)) is not str or not _SHA256_REF_RE.fullmatch(predicate[field]):
+            return False
+    return True
+
+
 def _historical_audit_payload(result: Any) -> dict[str, Any]:
     """Accept only the immutable result type emitted by the Historical Auditor."""
     from .historical_index_audit import (
