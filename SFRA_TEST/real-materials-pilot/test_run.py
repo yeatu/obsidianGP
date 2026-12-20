@@ -1922,12 +1922,16 @@ def test_required_context_is_exempt_from_task_markers_but_not_path_exclusions(
 def test_prior_unfiltered_exclusion_requires_visibility_on_search_b1_and_w1() -> None:
     require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
     target = "Хоггвартс/Устройство Хогвартса.md"
+    identity = (target, "node_" + "a" * 64, "sha256:" + "b" * 64)
     observations = {
         "hogwarts-profile-and-faculties": {
             "query": "магический профиль ученика факультетская система распределяющая шляпа",
             "candidate_paths": (target, "other.md"),
             "b1_paths": ("other.md", target),
             "w1_paths": (target,),
+            "candidate_content_identities": (identity,),
+            "b1_content_identities": (identity,),
+            "w1_content_identities": (identity,),
             "w1_content_status": "included",
         }
     }
@@ -1943,45 +1947,89 @@ def test_prior_unfiltered_exclusion_requires_visibility_on_search_b1_and_w1() ->
 
 @pytest.mark.parametrize(
     "missing_surface",
-    ["candidate_paths", "b1_paths", "w1_paths"],
+    ["candidate_content_identities", "b1_content_identities", "w1_content_identities"],
 )
 def test_prior_unfiltered_exclusion_rejects_vacuous_visibility_on_any_surface(
     missing_surface: str,
 ) -> None:
     require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
     target = "Хоггвартс/Устройство Хогвартса.md"
+    identity = (target, "node_" + "a" * 64, "sha256:" + "b" * 64)
     observations = {
         "unfiltered": {
             "query": "same query",
             "candidate_paths": (target,),
             "b1_paths": (target,),
             "w1_paths": (target,),
+            "candidate_content_identities": (identity,),
+            "b1_content_identities": (identity,),
+            "w1_content_identities": (identity,),
             "w1_content_status": "included",
         }
     }
     observations["unfiltered"][missing_surface] = ()
 
-    with pytest.raises(PilotFailure, match="not previously visible in Search, B1 and W1"):
+    with pytest.raises(PilotFailure, match="not previously visible with identical verified content in Search, B1 and W1"):
         require("filtered", "same query", (target,), "unfiltered", observations)
 
 
 def test_prior_unfiltered_exclusion_requires_same_query_and_included_w1_content() -> None:
     require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
     target = "Хоггвартс/Устройство Хогвартса.md"
+    identity = (target, "node_" + "a" * 64, "sha256:" + "b" * 64)
     observations = {
         "unfiltered": {
             "query": "same query",
             "candidate_paths": (target,),
             "b1_paths": (target,),
             "w1_paths": (target,),
+            "candidate_content_identities": (identity,),
+            "b1_content_identities": (identity,),
+            "w1_content_identities": (identity,),
             "w1_content_status": "omitted_too_large",
         }
     }
 
     with pytest.raises(PilotFailure, match="query does not match"):
         require("filtered", "different query", (target,), "unfiltered", observations)
-    with pytest.raises(PilotFailure, match="not previously visible in Search, B1 and W1"):
+    with pytest.raises(PilotFailure, match="not previously visible with identical verified content in Search, B1 and W1"):
         require("filtered", "same query", (target,), "unfiltered", observations)
+
+
+def test_prior_unfiltered_exclusion_rejects_same_path_with_different_node_identity() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
+    target = "Хоггвартс/Устройство Хогвартса.md"
+    candidate_identity = (target, "node_" + "a" * 64, "sha256:" + "b" * 64)
+    mismatched_w1_identity = (target, "node_" + "c" * 64, "sha256:" + "d" * 64)
+    observations = {
+        "unfiltered": {
+            "query": "same query",
+            "candidate_content_identities": (candidate_identity,),
+            "b1_content_identities": (candidate_identity,),
+            "w1_content_identities": (mismatched_w1_identity,),
+            "w1_content_status": "included",
+        }
+    }
+
+    with pytest.raises(PilotFailure, match="not previously visible with identical verified content"):
+        require("filtered", "same query", (target,), "unfiltered", observations)
+
+
+def test_verified_content_identity_requires_raw_text_to_match_digest() -> None:
+    verified = _RUNNER_NAMESPACE["_verified_content_identities"]
+    target = "Хоггвартс/Устройство Хогвартса.md"
+    raw_text = "verified source text"
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    valid = {
+        "source_path": target,
+        "node_id": "node_" + "a" * 64,
+        "content_hash": digest,
+        "raw_text": raw_text,
+    }
+    stale = dict(valid, raw_text="different text")
+
+    assert verified([valid]) == ((target, valid["node_id"], digest),)
+    assert verified([stale]) == ()
 
 
 def test_selected_node_projection_rejects_mismatched_content_hash() -> None:
