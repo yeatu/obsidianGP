@@ -151,10 +151,25 @@ class FakeGitDataPort:
         self.commits = 0
         self.force_used = False
         self.budgeted_reads = []
+        self.provenance_reads = []
+        self.trusted_memory_commit = True
+        self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
         return self.head
+
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha,
+        *,
+        expected_parent_sha=None,
+        request_budget=None,
+    ):
+        self.provenance_reads.append((commit_sha, expected_parent_sha, request_budget))
+        if request_budget is not None:
+            request_budget.consume()
+        return self.trusted_memory_commit
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
@@ -184,11 +199,26 @@ class FakeGitDataPort:
             if path.startswith(prefix):
                 yield path
 
-    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        require_trusted_memory_commit=False,
+        request_budget=None,
+    ):
         assert branch == BRANCH
         if expected_head != self.head:
             raise BranchConflict("stale")
         next_sha = f"{self.commits + 1:040x}"
+        if require_trusted_memory_commit:
+            assert self.trusted_memory_commit is True
+            self.trusted_commit_publications += 1
+            self.provenance_reads.append((next_sha, expected_head, request_budget))
+            if request_budget is not None:
+                request_budget.consume()
         current = dict(self.snapshots[self.head])
         current.update(updates)
         self.snapshots[next_sha] = current
@@ -1155,6 +1185,32 @@ def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
                 assert "height" not in node
 
 
+def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
+    port = make_v2_fake_port()
+    port.trusted_memory_commit = False
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="verified single-parent GitHub Actions commit",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-untrusted-parent-provenance",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.provenance_reads) == 1
+    assert port.provenance_reads[0][0] == original_head
+    assert port.trusted_commit_publications == 0
+
+
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     port = make_v2_fake_port()
     calls = []
@@ -1188,7 +1244,9 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
     assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
     assert tree_budget.parent is api_budget
-    assert api_budget.used == len(port.budgeted_reads)
+    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert len(port.provenance_reads) == 2
+    assert port.trusted_commit_publications == 1
 
 
 def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
@@ -1381,7 +1439,16 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             super().__init__()
             self.fail_once = True
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            require_trusted_memory_commit=False,
+            request_budget=None,
+        ):
             if self.fail_once:
                 self.fail_once = False
                 raise BranchConflict("synthetic expected-head race")
@@ -1390,6 +1457,8 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                require_trusted_memory_commit=require_trusted_memory_commit,
+                request_budget=request_budget,
             )
 
     port = make_v2_fake_port(ConflictOncePort())
@@ -1410,7 +1479,8 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     assert len(tree_budgets) == 1
     assert len(api_budgets) == 1
     api_budget = next(iter(api_budgets.values()))
-    assert api_budget.used == len(port.budgeted_reads)
+    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert port.trusted_commit_publications == 1
 
 
 @pytest.mark.parametrize(
