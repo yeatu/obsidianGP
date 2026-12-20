@@ -12,7 +12,6 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_
 from sfra_memory.catalogue_trust import (
     AUDITOR_PROTOCOL_VERSION,
     PREDICATE_FORMAT,
-    ExactCatalogueSubject,
     VerifiedCatalogueRootAttestation,
 )
 from sfra_memory.catalogue_index import (
