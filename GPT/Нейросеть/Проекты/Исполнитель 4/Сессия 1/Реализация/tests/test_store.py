@@ -1337,6 +1337,19 @@ def test_catalogue_audit_profile_binds_all_historical_auditor_default_limits():
         (None, "a" * 40),
     ],
 )
+def test_catalogue_audit_subject_rejects_malformed_repository_and_commit_identity(
+    repository,
+    commit_sha: str,
+):
+    port = make_v2_fake_port()
+    with pytest.raises(CatalogueAuditAttestationError):
+        build_catalogue_audit_subject(
+            repository,
+            commit_sha,
+            port.snapshots[port.head][CATALOGUE],
+        )
+
+
 def test_catalogue_audit_subject_rejects_noncanonical_current_catalogue_bytes():
     port = make_v2_fake_port()
     catalogue_bytes = port.snapshots[port.head][CATALOGUE]
