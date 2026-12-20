@@ -590,8 +590,25 @@ class MemoryReader:
         *,
         allow_v2: bool = False,
     ) -> tuple[str, dict[str, Any]]:
-        head = commit_sha or self.port.branch_head(MEMORY_BRANCH)
-        if not isinstance(head, str) or not _GIT_SHA_RE.fullmatch(head):
+        # Only None means "use the current branch head". An explicitly supplied
+        # falsey value (notably an empty SHA) must fail closed instead of silently
+        # switching the read to a different snapshot.
+        head = (
+            self.port.branch_head(MEMORY_BRANCH)
+            if commit_sha is None
+            else commit_sha
+        )
+        if not isinstance(head, str):
+            raise MemoryReadError("memory commit identity is invalid")
+        # A Git commit identity is exactly 40 hexadecimal characters. Check
+        # the caller-owned string before making a builtin copy so an oversized
+        # str subclass cannot force a large allocation before rejection.
+        if str.__len__(head) != 40:
+            raise MemoryReadError("memory commit identity is invalid")
+        # Bypass caller-controlled str-subclass conversion hooks before the
+        # exact SHA check and before using the value in adapter reads.
+        head = str.__str__(head)
+        if not _GIT_SHA_RE.fullmatch(head):
             raise MemoryReadError("memory commit identity is invalid")
         raw = self._read_exact_file(head, f"{MEMORY_ROOT}catalogue/current.json")
         if raw is None:
