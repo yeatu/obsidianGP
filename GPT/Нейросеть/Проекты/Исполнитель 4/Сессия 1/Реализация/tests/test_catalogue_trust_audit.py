@@ -576,7 +576,8 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
     assert observed["parent_root_bytes"] == build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
     assert observed["child_root_bytes"] == build_catalogue_indexes([], leaf_capacity=2, fanout=3)[2]
     assert port.provenance_calls == [(CHILD_COMMIT_SHA, PARENT_COMMIT_SHA)]
-    assert evidence.proof_api_get_attempts >= 1
+    assert observed["request_budget"].used >= trust_audit.MAX_SUCCESSOR_PROOF_API_GETS * 0 + 8
+    assert evidence.proof_api_get_attempts == observed["request_budget"].used
     assert evidence.proof_tree_get_attempts >= 1
 
 
