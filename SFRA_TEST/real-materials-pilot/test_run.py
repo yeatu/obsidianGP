@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import runpy
@@ -1227,4 +1228,146 @@ def test_scan_node_id_collisions_rejects_overlong_path_before_source_read(
 
     with pytest.raises(PilotFailure, match="source path exceeds the configured byte limit"):
         _RUNNER_NAMESPACE["scan_node_id_collisions"](source_root, [source_file])
+
+
+def test_find_candidate_requires_expected_path_heading_and_content() -> None:
+    find_candidate = _RUNNER_NAMESPACE["find_candidate"]
+    expected = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("7. Что установлено и что ещё требует решения",),
+        raw_text="Приобретённые привычки и практические навыки.",
+        node_id="expected-node",
+    )
+    sibling = SimpleNamespace(
+        source_path=expected.source_path,
+        heading_path=("3. Социальные последствия",),
+        raw_text=expected.raw_text,
+        node_id="sibling-node",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[sibling, expected]))
+    selected, count = find_candidate(
+        result, expected.source_path,
+        expected_heading="7. Что установлено и что ещё требует решения",
+        expected_content_terms=("приобретённые привычки", "практические навыки"),
+    )
+    assert selected is expected
+    assert count == 2
+
+
+def test_find_candidate_rejects_wrong_heading_and_content() -> None:
+    find_candidate = _RUNNER_NAMESPACE["find_candidate"]
+    unrelated = SimpleNamespace(
+        source_path="Хогвартс/Состояние учеников.md",
+        heading_path=("3. Социальные последствия",),
+        raw_text="Социальные последствия.",
+        node_id="unrelated-node",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[unrelated]))
+    with pytest.raises(PilotFailure, match="expected path and heading and expected content"):
+        find_candidate(
+            result, unrelated.source_path,
+            expected_heading="7. Что установлено и что ещё требует решения",
+            expected_content_terms=("приобретённые привычки",),
+        )
+
+
+def test_require_target_in_search_pack_requires_exact_selected_node() -> None:
+    require = _RUNNER_NAMESPACE["require_target_in_search_pack"]
+    candidate = SimpleNamespace(node_id="selected", source_path="Хогвартс/Состояние учеников.md", content_hash="sha256:selected")
+    selected = {"node_id": "selected", "source_path": candidate.source_path, "content_hash": candidate.content_hash}
+    sibling = {"node_id": "sibling", "source_path": candidate.source_path, "content_hash": "sha256:sibling"}
+    assert require("same-file", candidate, [selected], [selected], "included") == (selected, selected)
+    with pytest.raises(PilotFailure, match="selected node"):
+        require("same-file-sibling", candidate, [sibling], [sibling], "included")
+
+
+def test_require_expected_search_content_checks_complete_b1_and_w1_task_list() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = "#### 7.1. Магическая система и факультеты" + chr(10) + "- task one" + chr(10) + "#### 7.2. Кубок" + chr(10) + "- task two" + chr(10)
+    candidate = SimpleNamespace(node_id="register", source_path="Хогвартс/Устройство Хогвартса.md", content_hash="sha256:register", heading_path=(heading,), raw_text=raw_text)
+    projection = {"node_id":candidate.node_id,"source_path":candidate.source_path,"content_hash":candidate.content_hash,"heading_path":[heading],"raw_text":raw_text}
+    result = require("synthetic-register",candidate,[projection],[projection],expected_heading=heading,expected_bullet_count=2,expected_subheadings=("7.1. Магическая система и факультеты","7.2. Кубок"))
+    assert result["task_bullet_count"] == 2
+
+
+def test_require_expected_search_content_rejects_truncated_b1_and_w1() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = "#### 7.1. Alpha" + chr(10) + "- first" + chr(10) + "- second" + chr(10)
+    candidate = SimpleNamespace(node_id="register",source_path="Хогвартс/Устройство Хогвартса.md",content_hash="sha256:register",heading_path=(heading,),raw_text=raw_text)
+    complete = {"node_id":"register","source_path":candidate.source_path,"content_hash":candidate.content_hash,"heading_path":[heading],"raw_text":raw_text}
+    truncated = dict(complete,raw_text="#### 7.1. Alpha" + chr(10) + "- first" + chr(10))
+    with pytest.raises(PilotFailure,match="B1 did not expose the complete task list"):
+        require("truncated-b1",candidate,[truncated],[complete],expected_bullet_count=2)
+    with pytest.raises(PilotFailure,match="W1 did not expose the complete task list"):
+        require("truncated-w1",candidate,[complete],[truncated],expected_bullet_count=2)
+
+
+def test_require_expected_search_content_rejects_sibling_node_projection() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    candidate = SimpleNamespace(node_id="selected",source_path="Хогвартс/Состояние учеников.md",content_hash="sha256:selected",heading_path=(heading,),raw_text="Приобретённые привычки и практические навыки.")
+    sibling = {"node_id":"sibling","source_path":candidate.source_path,"content_hash":"sha256:sibling","heading_path":[heading],"raw_text":"Приобретённые привычки и практические навыки."}
+    with pytest.raises(PilotFailure,match="W1 omitted the selected content node"):
+        require("sibling",candidate,[sibling],[sibling],expected_content_terms=("привычки",))
+
+
+def test_require_expected_search_content_checks_student_memory_intervention_terms() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Что установлено и что ещё требует решения"
+    raw_text = "Сохраняются ли приобретённые привычки, автоматические реакции и практические навыки; какой объём учебных знаний остаётся доступен; нормально ли запоминаются события после пробуждения."
+    terms = ("приобретённые привычки","практические навыки","учебных знаний","после пробуждения")
+    candidate = SimpleNamespace(node_id="student-memory",source_path="Хогвартс/Состояние учеников.md",content_hash="sha256:student",heading_path=(heading,),raw_text=raw_text)
+    projection = {"node_id":candidate.node_id,"source_path":candidate.source_path,"content_hash":candidate.content_hash,"heading_path":[heading],"raw_text":raw_text}
+    result = require("student-memory",candidate,[projection],[projection],expected_heading=heading,expected_content_terms=terms)
+    assert result["content_terms"] == list(terms)
+
+
+def test_build_search_vault_payload_preserves_typed_filters() -> None:
+    build = _RUNNER_NAMESPACE["build_search_vault_payload"]
+    spec = {"label":"typed-filter","query":"query prose without encoded filters","search_budget_tokens":4500,"excluded_paths":["Хогвартс/Устройство Хогвартса.md"],"literal_line_markers":["- [ ] ","TODO:"]}
+    payload = build(spec)
+    assert payload["excluded_paths"] == spec["excluded_paths"]
+    assert payload["literal_line_markers"] == spec["literal_line_markers"]
+    assert payload["query"] == spec["query"]
+    assert payload["budget_tokens"] == 4500
+
+
+def test_structured_filter_projection_requires_nonempty_marker_results() -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure,match="no positive matching results"):
+        verify("empty",[],literal_line_markers=("- [ ] ",),require_non_empty=True)
+    items=[{"source_path":"Проекты/Очередь.md","raw_text":"## Tasks"+chr(10)+"- [ ] Проверить интеграцию"+chr(10)}]
+    assert verify("positive",items,literal_line_markers=("- [ ] ",),require_non_empty=True)==1
+
+
+@pytest.mark.parametrize(
+    ("item","expected"),
+    [
+        ({"source_path":"","raw_text":"- [ ] task"},"canonical source path"),
+        ({"source_path":"/absolute/note.md","raw_text":"- [ ] task"},"canonical source path"),
+        ({"source_path":"../outside.md","raw_text":"- [ ] task"},"canonical source path"),
+        ({"source_path":"folder\\note.md","raw_text":"- [ ] task"},"canonical source path"),
+        ({"source_path":"folder//note.md","raw_text":"- [ ] task"},"canonical source path"),
+        ({"source_path":"C:/outside.md","raw_text":"- [ ] task"},"canonical source path"),
+        ({"source_path":"excluded.md","raw_text":"- [ ] task"},"explicitly excluded path"),
+        ({"source_path":"ordinary.md","raw_text":"- not a task"},"literal task marker"),
+    ],
+)
+def test_structured_filter_projection_rejects_noncanonical_or_false_positive_results(item,expected) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure,match=expected):
+        verify("synthetic",[item],excluded_paths=("excluded.md",),literal_line_markers=("- [ ] ","TODO:"))
+
+
+def test_prior_filtered_case_requires_same_query_unfiltered_hit_on_all_surfaces() -> None:
+    require = _RUNNER_NAMESPACE["require_prior_unfiltered_hit"]
+    observations = {"unfiltered":{"query":"same query","candidate_paths":["Хогвартс/Устройство Хогвартса.md"],"b1_paths":["Хогвартс/Устройство Хогвартса.md"],"w1_paths":["Хогвартс/Устройство Хогвартса.md"],"w1_content_status":"included"}}
+    assert require("excluded","same query",("Хогвартс/Устройство Хогвартса.md",),"unfiltered",observations) == "Хогвартс/Устройство Хогвартса.md"
+    with pytest.raises(PilotFailure,match="query does not match"):
+        require("excluded","different query",("Хогвартс/Устройство Хогвартса.md",),"unfiltered",observations)
+    observations["unfiltered"]["w1_paths"]=[]
+    with pytest.raises(PilotFailure,match="not previously visible"):
+        require("excluded","same query",("Хогвартс/Устройство Хогвартса.md",),"unfiltered",observations)
 
