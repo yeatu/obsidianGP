@@ -2467,6 +2467,1196 @@ def _load_exact_lineage_head(
     return head, raw, root_raw, head["lineage_root_sha256"], root_digests
 
 
+
+
+def _verify_lineage_namespace_noop(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    *,
+    parent_lineage_head_raw: bytes | None,
+    child_lineage_head_raw: bytes | None,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> None:
+    """Reject any Lineage node/root/reference mutation for a non-assignment event."""
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError(
+            "Lineage continuity requires exact Git tree-delta enumeration"
+        )
+    for prefix in (
+        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+        FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX,
+        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+    ):
+        try:
+            changed = compare_trees(
+                parent_commit_sha,
+                child_commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                max_changed_paths=MAX_CHANGED_NODE_PATHS,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "Lineage exact namespace delta could not be enumerated"
+            ) from None
+        if changed != {}:
+            raise CatalogueTrustError(
+                "non-assignment successor changed the exact Lineage node/root/reference namespace"
+            )
+    try:
+        changed_head = compare_trees(
+            parent_commit_sha,
+            child_commit_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=1,
+        )
+    except Exception:
+        raise CatalogueTrustError("Lineage HEAD delta could not be enumerated") from None
+    if parent_lineage_head_raw is None and child_lineage_head_raw is None:
+        expected_head_delta: dict[str, str] = {}
+    elif parent_lineage_head_raw is not None and child_lineage_head_raw is not None:
+        if parent_lineage_head_raw == child_lineage_head_raw:
+            raise CatalogueTrustError(
+                "successor did not re-anchor the Lineage HEAD to its new EventLedger root"
+            )
+        expected_head_delta = {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: "modified"}
+    else:
+        raise CatalogueTrustError(
+            "non-assignment successor changed Lineage sidecar presence"
+        )
+    if changed_head != expected_head_delta:
+        raise CatalogueTrustError(
+            "non-assignment successor Lineage HEAD tree delta is unexpected"
+        )
+
+
+def _verify_facet_assignment_lineage_index_append_delta(
+    port: Any,
+    parent_commit_sha: str,
+    child_commit_sha: str,
+    parent_lineage_root_bytes: bytes | None,
+    child_lineage_root_bytes: bytes,
+    child_event: Mapping[str, Any],
+    child_event_sha256: str,
+    payload_record: Mapping[str, Any],
+    parent_current: Mapping[str, Any],
+    *,
+    parent_lineage_head_raw: bytes | None,
+    child_lineage_head_raw: bytes,
+    tree_get_budget: Any | None,
+    request_budget: Any | None,
+) -> dict[str, Any]:
+    """Prove the exact bounded four-root Lineage append for one assignment event."""
+    parent_sha = _require_git_sha(parent_commit_sha, "Lineage delta parent commit")
+    child_sha = _require_git_sha(child_commit_sha, "Lineage delta child commit")
+    if type(child_lineage_root_bytes) is not bytes or not child_lineage_root_bytes:
+        raise CatalogueTrustError("child Lineage append root descriptor is missing")
+    child_root_descriptor = _strict_json_object(
+        child_lineage_root_bytes,
+        "child Lineage append root descriptor",
+    )
+    if parent_lineage_root_bytes is None:
+        try:
+            old_index = FacetAssignmentLineageIndex.create_empty(
+                leaf_capacity=child_root_descriptor.get("leaf_capacity"),
+                fanout=child_root_descriptor.get("fanout"),
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "canonical empty parent Lineage index cannot be reconstructed"
+            ) from None
+    else:
+        try:
+            old_index = FacetAssignmentLineageIndex.from_root_descriptor(
+                port,
+                parent_sha,
+                parent_lineage_root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        except FacetAssignmentLineageError:
+            raise CatalogueTrustError(
+                "exact parent Lineage index group cannot be opened"
+            ) from None
+    try:
+        new_index = FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            child_sha,
+            child_lineage_root_bytes,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    except FacetAssignmentLineageError:
+        raise CatalogueTrustError(
+            "exact child Lineage index group cannot be opened"
+        ) from None
+
+    sequence = child_event.get("sequence")
+    event_sha = _require_sha256(child_event_sha256, "facet-assignment event digest")
+    assignment_sha = _require_sha256(
+        child_event.get("payload_sha256"),
+        "facet-assignment payload digest",
+    )
+    if (
+        type(sequence) is not int
+        or sequence < 1
+        or new_index.assignment_event_count != old_index.assignment_event_count + 1
+        or new_index.last_assignment_event_sequence != sequence
+    ):
+        raise CatalogueTrustError(
+            "facet-assignment Lineage root does not append exactly the child event sequence"
+        )
+    if (
+        old_index.assignment_sequences.leaf_capacity
+        != new_index.assignment_sequences.leaf_capacity
+        or old_index.assignment_sequences.fanout != new_index.assignment_sequences.fanout
+    ):
+        raise CatalogueTrustError("Lineage append changed its configured B+ tree geometry")
+
+    assignment_id = payload_record.get("assignment_id")
+    try:
+        derived_assignment_id = logical_record_id(payload_record, "assignment_id")
+    except Exception:
+        raise CatalogueTrustError("facet-assignment logical ID cannot be derived") from None
+    if (
+        type(assignment_id) is not str
+        or _SHA256_RE.fullmatch(assignment_id) is None
+        or assignment_id != derived_assignment_id
+    ):
+        raise CatalogueTrustError(
+            "facet-assignment payload logical ID is not bound to its exact object"
+        )
+
+    taxonomy_pointer = parent_current.get("taxonomy")
+    if type(taxonomy_pointer) is not dict:
+        raise CatalogueTrustError("parent Catalogue taxonomy pointer is malformed")
+    taxonomy_id = taxonomy_pointer.get("taxonomy_id")
+    taxonomy_version = taxonomy_pointer.get("version")
+    taxonomy_status = taxonomy_pointer.get("status")
+    taxonomy_path = taxonomy_pointer.get("path")
+    taxonomy_sha = taxonomy_pointer.get("sha256")
+    if (
+        type(taxonomy_id) is not str
+        or not taxonomy_id
+        or type(taxonomy_version) is not int
+        or taxonomy_version < 1
+        or taxonomy_status not in {"draft", "review", "active", "retired"}
+        or type(taxonomy_path) is not str
+        or not taxonomy_path.startswith("memory/v1/taxonomy/")
+        or ".." in taxonomy_path.split("/")
+        or type(taxonomy_sha) is not str
+        or _SHA256_REF_RE.fullmatch(taxonomy_sha) is None
+    ):
+        raise CatalogueTrustError(
+            "parent Catalogue taxonomy pointer cannot anchor the assignment event"
+        )
+    taxonomy_raw = _read_exact_commit_file(
+        port,
+        parent_sha,
+        taxonomy_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if type(taxonomy_raw) is not bytes or content_digest(taxonomy_raw) != taxonomy_sha:
+        raise CatalogueTrustError(
+            "event-time taxonomy snapshot is missing or corrupt at the exact parent commit"
+        )
+    taxonomy = _strict_json_object(taxonomy_raw, "exact event-time taxonomy snapshot")
+    if (
+        taxonomy.get("taxonomy_id") != taxonomy_id
+        or type(taxonomy.get("version")) is not int
+        or taxonomy["version"] != taxonomy_version
+        or taxonomy.get("status") != taxonomy_status
+    ):
+        raise CatalogueTrustError(
+            "exact event-time taxonomy snapshot disagrees with the parent Catalogue pointer"
+        )
+    assignment_taxonomy = payload_record.get("taxonomy")
+    if (
+        type(assignment_taxonomy) is not dict
+        or assignment_taxonomy.get("taxonomy_id") != taxonomy_id
+        or assignment_taxonomy.get("version") != taxonomy_version
+        or assignment_taxonomy.get("taxonomy_sha256") != taxonomy_sha
+    ):
+        raise CatalogueTrustError(
+            "facet-assignment payload is not bound to the exact event-time taxonomy"
+        )
+    try:
+        validate_taxonomy(taxonomy)
+        validate_facet_assignment(payload_record, taxonomy)
+    except FacetValidationError:
+        raise CatalogueTrustError(
+            "facet-assignment payload fails exact taxonomy validation"
+        ) from None
+    facet_id = payload_record.get("facet_id")
+    facet = next(
+        (
+            item for item in taxonomy.get("facets", [])
+            if type(item) is dict and item.get("facet_id") == facet_id
+        ),
+        None,
+    )
+    if type(facet) is not dict:
+        raise CatalogueTrustError("facet-assignment payload references an unknown taxonomy facet")
+    cardinality_one = facet.get("cardinality") == "one"
+
+    sequence_key = facet_assignment_sequence_key(sequence)
+    old_sequence_value = old_index.assignment_sequences.get(sequence_key)
+    child_reference_sha = new_index.assignment_sequences.get(sequence_key)
+    if old_sequence_value is not None or (
+        type(child_reference_sha) is not str
+        or _SHA256_RE.fullmatch(child_reference_sha) is None
+    ):
+        raise CatalogueTrustError(
+            "facet-assignment sequence root does not contain one new exact reference"
+        )
+    reference_path = facet_assignment_lineage_reference_path(child_reference_sha)
+    reference_raw = _read_exact_commit_file(
+        port,
+        child_sha,
+        reference_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if (
+        type(reference_raw) is not bytes
+        or content_digest(reference_raw) != child_reference_sha
+    ):
+        raise CatalogueTrustError(
+            "child facet-assignment reference blob is missing or corrupt"
+        )
+    try:
+        reference = FacetAssignmentLineageReference.from_bytes(reference_raw)
+    except FacetAssignmentLineageError:
+        raise CatalogueTrustError(
+            "child facet-assignment reference blob is malformed"
+        ) from None
+    if (
+        reference.sequence != sequence
+        or reference.event_sha256 != event_sha
+        or reference.assignment_sha256 != assignment_sha
+    ):
+        raise CatalogueTrustError(
+            "child facet-assignment reference is not bound to its exact event and payload"
+        )
+    parent_reference_raw = _read_exact_commit_file(
+        port,
+        parent_sha,
+        reference_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if parent_reference_raw is not None:
+        raise CatalogueTrustError(
+            "new facet-assignment reference unexpectedly exists in the exact parent commit"
+        )
+
+    def read_assignment_object(commit_sha: str, digest: str) -> dict[str, Any]:
+        _require_sha256(digest, "lineage assignment payload digest")
+        raw = _read_exact_commit_file(
+            port,
+            commit_sha,
+            event_payload_object_path(digest),
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if type(raw) is not bytes or content_digest(raw) != digest:
+            raise CatalogueTrustError(
+                "referenced facet-assignment immutable object is missing or corrupt"
+            )
+        return _strict_json_object(raw, "referenced facet-assignment immutable object")
+
+    assignment_id_key = facet_assignment_id_key(assignment_id)
+    old_assignment_reference = old_index.get_assignment_reference(assignment_id)
+    if old_assignment_reference is None:
+        assignment_id_entry: tuple[str, str] | None = (
+            assignment_id_key,
+            child_reference_sha,
+        )
+        if new_index.assignment_ids.get(assignment_id_key) != child_reference_sha:
+            raise CatalogueTrustError(
+                "child assignment-ID root does not add the first immutable assignment reference"
+            )
+    else:
+        if (
+            old_assignment_reference.assignment_sha256 != assignment_sha
+            or old_assignment_reference.sequence >= sequence
+            or new_index.get_assignment_reference(assignment_id) != old_assignment_reference
+        ):
+            raise CatalogueTrustError(
+                "child assignment-ID root changed an existing immutable logical assignment"
+            )
+        assignment_id_entry = None
+
+    reviewed_states = {"confirmed", "rejected", "disputed"}
+    assignment_state = payload_record.get("state")
+    reviewed_successor_entry: tuple[str, str] | None = None
+    if assignment_state in reviewed_states:
+        predecessor_id = payload_record.get("supersedes")
+        if type(predecessor_id) is not str or _SHA256_RE.fullmatch(predecessor_id) is None:
+            raise CatalogueTrustError("reviewed facet assignment has no valid predecessor ID")
+        predecessor_reference = old_index.get_assignment_reference(predecessor_id)
+        if predecessor_reference is None or predecessor_reference.sequence >= sequence:
+            raise CatalogueTrustError(
+                "reviewed facet assignment predecessor is missing or not earlier than its event"
+            )
+        predecessor = read_assignment_object(parent_sha, predecessor_reference.assignment_sha256)
+        if predecessor.get("assignment_id") != predecessor_id:
+            raise CatalogueTrustError(
+                "reviewed facet assignment predecessor object has a different logical ID"
+            )
+        actor = child_event.get("actor")
+        if type(actor) is not dict:
+            raise CatalogueTrustError("reviewed facet assignment event actor is malformed")
+        try:
+            validate_assignment_review_transition(
+                payload_record,
+                [predecessor],
+                actor_type=actor.get("actor_type"),
+                actor_id=actor.get("actor_id"),
+                event_created_at=child_event.get("created_at"),
+            )
+        except FacetValidationError:
+            raise CatalogueTrustError(
+                "reviewed facet assignment does not validly supersede its exact predecessor"
+            ) from None
+        predecessor_key = facet_assignment_predecessor_key(predecessor_id)
+        if old_index.get_reviewed_successor_reference(predecessor_id) is not None:
+            raise CatalogueTrustError(
+                "reviewed facet assignment predecessor already has a successor"
+            )
+        if new_index.get_reviewed_successor_reference(predecessor_id) != reference:
+            raise CatalogueTrustError(
+                "child reviewed-successor root does not point to the exact appended reference"
+            )
+        reviewed_successor_entry = (predecessor_key, child_reference_sha)
+    elif new_index.reviewed_successors.root != old_index.reviewed_successors.root:
+        raise CatalogueTrustError(
+            "non-review facet assignment changed the reviewed-successor index"
+        )
+
+    group_key = cardinality_group_key_for_assignment(
+        payload_record,
+        cardinality_one=cardinality_one,
+    )
+    cardinality_group_entry: tuple[str, str] | None = None
+    if group_key is not None:
+        try:
+            validate_cardinality_one_assignment(
+                old_index,
+                payload_record,
+                cardinality_one=True,
+                load_assignment=lambda digest: read_assignment_object(parent_sha, digest),
+            )
+        except FacetAssignmentLineageError:
+            raise CatalogueTrustError(
+                "facet-assignment conflicts with its prior exact cardinality representative"
+            ) from None
+        old_group_reference = old_index.get_cardinality_representative(group_key)
+        if old_group_reference is None:
+            if new_index.get_cardinality_representative(group_key) != reference:
+                raise CatalogueTrustError(
+                    "child cardinality-group root does not add the exact new representative"
+                )
+            cardinality_group_entry = (group_key, child_reference_sha)
+        elif new_index.get_cardinality_representative(group_key) != old_group_reference:
+            raise CatalogueTrustError(
+                "child cardinality-group root changed an existing representative"
+            )
+    elif new_index.cardinality_groups.root != old_index.cardinality_groups.root:
+        raise CatalogueTrustError(
+            "non-cardinality-one facet assignment changed the cardinality-group index"
+        )
+
+    compare_trees = getattr(port, "compare_commit_tree_paths", None)
+    if not callable(compare_trees):
+        raise CatalogueTrustError(
+            "Lineage append delta requires exact Git tree-delta enumeration"
+        )
+
+    def exact_namespace_delta(prefix: str, expected: set[str]) -> None:
+        try:
+            changed = compare_trees(
+                parent_sha,
+                child_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                max_changed_paths=MAX_CHANGED_NODE_PATHS,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "Lineage exact namespace delta could not be enumerated"
+            ) from None
+        if (
+            type(changed) is not dict
+            or len(changed) > MAX_CHANGED_NODE_PATHS
+            or any(
+                type(path) is not str
+                or not path.startswith(prefix)
+                or status != "added"
+                for path, status in changed.items()
+            )
+            or set(changed) != expected
+        ):
+            raise CatalogueTrustError(
+                "Lineage namespace delta contains an unexpected addition, modification or deletion"
+            )
+
+    try:
+        changed_head = compare_trees(
+            parent_sha,
+            child_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=1,
+        )
+    except Exception:
+        raise CatalogueTrustError("Lineage HEAD delta could not be enumerated") from None
+    expected_head_status = (
+        "added" if parent_lineage_head_raw is None else "modified"
+    )
+    if changed_head != {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: expected_head_status}:
+        raise CatalogueTrustError(
+            "Lineage HEAD tree delta is not one exact sidecar update"
+        )
+
+    expected_trees = (
+        (
+            "assignment_event_sequence",
+            old_index.assignment_sequences,
+            new_index.assignment_sequences,
+            (sequence_key, child_reference_sha),
+        ),
+        (
+            "assignment_id",
+            old_index.assignment_ids,
+            new_index.assignment_ids,
+            assignment_id_entry,
+        ),
+        (
+            "reviewed_successor",
+            old_index.reviewed_successors,
+            new_index.reviewed_successors,
+            reviewed_successor_entry,
+        ),
+        (
+            "cardinality_group",
+            old_index.cardinality_groups,
+            new_index.cardinality_groups,
+            cardinality_group_entry,
+        ),
+    )
+    tree_proofs: dict[str, Any] = {}
+    child_node_candidates: set[str] = set()
+    node_reads_used = 0
+
+    def prove_mapping_tree_append(
+        old_tree: Any,
+        new_tree: Any,
+        expected_entry: tuple[str, str] | None,
+        *,
+        max_node_reads: int,
+    ) -> dict[str, Any]:
+        old_virtual_empty = (
+            old_tree._read_port is None
+            and old_tree._read_commit_sha is None
+            and old_tree.root.count == 0
+        )
+        if (
+            type(old_tree) is not PersistentBPlusTree
+            or type(new_tree) is not PersistentBPlusTree
+            or (not old_virtual_empty and (
+                old_tree._read_commit_sha != parent_sha
+                or old_tree._read_port is not port
+            ))
+            or new_tree._read_commit_sha != child_sha
+            or new_tree._read_port is not port
+            or old_tree.kind != "mapping"
+            or new_tree.kind != "mapping"
+            or old_tree.leaf_capacity != new_tree.leaf_capacity
+            or old_tree.fanout != new_tree.fanout
+            or type(max_node_reads) is not int
+            or (expected_entry is not None and not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS)
+        ):
+            raise CatalogueTrustError(
+                "Lineage append tree is not bound to its exact shared commit snapshot"
+            )
+        if expected_entry is None:
+            if old_tree.root != new_tree.root:
+                raise CatalogueTrustError(
+                    "Lineage mapping root changed without its expected logical insertion"
+                )
+            return {
+                "added_node_candidates": [],
+                "node_reads": 0,
+                "unchanged_sibling_refs": 0,
+                "old_root_sha256": old_tree.root.sha256,
+                "new_root_sha256": new_tree.root.sha256,
+                "old_count": old_tree.root.count,
+                "new_count": new_tree.root.count,
+                "old_height": 0,
+                "new_height": 0,
+            }
+        expected_key, expected_value = expected_entry
+        if (
+            type(expected_key) is not str
+            or _SHA256_RE.fullmatch(expected_key) is None
+            or type(expected_value) is not str
+            or _SHA256_RE.fullmatch(expected_value) is None
+            or old_tree.root == new_tree.root
+        ):
+            raise CatalogueTrustError("Lineage mapping insertion descriptor is malformed")
+
+        visited: set[tuple[str | None, str, str]] = set()
+        child_paths: set[str] = set()
+        sibling_refs = 0
+
+        def read_node(tree: Any, ref: NodeRef, *, is_root: bool) -> dict[str, Any]:
+            commit_sha = getattr(tree, "_read_commit_sha", None)
+            node = tree._load(ref, is_root=is_root)
+            visited.add((commit_sha, tree.kind, ref.sha256))
+            if commit_sha == child_sha:
+                child_paths.add(facet_assignment_lineage_node_path(ref.sha256))
+            if len(visited) > max_node_reads:
+                raise CatalogueTrustError(
+                    "Lineage append proof exceeded its B+ node-read ceiling"
+                )
+            return node
+
+        def parse_ref(value: Any) -> NodeRef:
+            try:
+                return PersistentCatalogueIndexReader._parse_ref(
+                    value,
+                    "Lineage append child",
+                )
+            except CatalogueIndexError:
+                raise CatalogueTrustError(
+                    "Lineage append child reference is malformed"
+                ) from None
+
+        def tree_height(tree: Any) -> int:
+            ref = tree.root
+            depth = 0
+            is_root = True
+            while True:
+                node = read_node(tree, ref, is_root=is_root)
+                if node["leaf"] is True:
+                    return depth
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "Lineage append tree contains an empty internal node"
+                    )
+                ref = parse_ref(children[0])
+                depth += 1
+                is_root = False
+                if depth > MAX_INDEX_TREE_HEIGHT:
+                    raise CatalogueTrustError(
+                        "Lineage append tree exceeds the configured height limit"
+                    )
+
+        def prove_node(
+            old_ref: NodeRef,
+            new_refs: list[NodeRef],
+            *,
+            old_is_root: bool,
+            new_refs_are_root: bool,
+            depth: int,
+        ) -> None:
+            nonlocal sibling_refs
+            if depth > MAX_INDEX_TREE_HEIGHT or not 1 <= len(new_refs) <= 2:
+                raise CatalogueTrustError(
+                    "Lineage append path-copy replacement exceeds its structural bound"
+                )
+            old_node = read_node(old_tree, old_ref, is_root=old_is_root)
+            new_nodes = [
+                read_node(
+                    new_tree,
+                    ref,
+                    is_root=new_refs_are_root and len(new_refs) == 1,
+                )
+                for ref in new_refs
+            ]
+            if type(old_node.get("leaf")) is not bool or any(
+                type(node.get("leaf")) is not bool for node in new_nodes
+            ):
+                raise CatalogueTrustError("Lineage append node leaf marker is malformed")
+            if old_node["leaf"] is True:
+                if any(node["leaf"] is not True for node in new_nodes):
+                    raise CatalogueTrustError(
+                        "Lineage append leaf was replaced by an internal node"
+                    )
+                old_entries = old_node.get("entries")
+                if type(old_entries) is not list:
+                    raise CatalogueTrustError(
+                        "parent Lineage append leaf entries are malformed"
+                    )
+                new_entries = [
+                    entry
+                    for node in new_nodes
+                    for entry in node.get("entries", [])
+                ]
+                expected_entries = sorted(
+                    list(old_entries) + [[expected_key, expected_value]],
+                    key=lambda entry: entry[0],
+                )
+                if new_entries != expected_entries:
+                    raise CatalogueTrustError(
+                        "Lineage append leaf is not exactly one expected insertion"
+                    )
+                return
+            if any(node["leaf"] is not False for node in new_nodes):
+                raise CatalogueTrustError(
+                    "Lineage append internal node was replaced by a leaf"
+                )
+            old_children = old_node.get("children")
+            if type(old_children) is not list or not old_children:
+                raise CatalogueTrustError(
+                    "parent Lineage append child list is malformed"
+                )
+            new_children: list[dict[str, Any]] = []
+            for node in new_nodes:
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "child Lineage append child list is malformed"
+                    )
+                new_children.extend(children)
+            replacements: list[tuple[int, int]] = []
+            for index in range(len(old_children)):
+                for replacement_length in (1, 2):
+                    if len(new_children) != len(old_children) - 1 + replacement_length:
+                        continue
+                    if (
+                        new_children[:index] == old_children[:index]
+                        and new_children[index + replacement_length:]
+                        == old_children[index + 1:]
+                    ):
+                        replacements.append((index, replacement_length))
+            if len(replacements) != 1:
+                raise CatalogueTrustError(
+                    "Lineage append changed an untouched sibling reference or has an ambiguous path"
+                )
+            index, replacement_length = replacements[0]
+            sibling_refs += len(old_children) - 1
+            old_changed = parse_ref(old_children[index])
+            new_changed = [
+                parse_ref(value)
+                for value in new_children[index:index + replacement_length]
+            ]
+            prove_node(
+                old_changed,
+                new_changed,
+                old_is_root=False,
+                new_refs_are_root=False,
+                depth=depth + 1,
+            )
+
+        old_height = tree_height(old_tree)
+        new_height = tree_height(new_tree)
+        if new_height == old_height:
+            prove_node(
+                old_tree.root,
+                [new_tree.root],
+                old_is_root=True,
+                new_refs_are_root=True,
+                depth=0,
+            )
+        elif new_height == old_height + 1:
+            root_node = read_node(new_tree, new_tree.root, is_root=True)
+            root_children = root_node.get("children")
+            if (
+                root_node.get("leaf") is not False
+                or type(root_children) is not list
+                or len(root_children) != 2
+            ):
+                raise CatalogueTrustError(
+                    "Lineage append root split must contain exactly two children"
+                )
+            prove_node(
+                old_tree.root,
+                [parse_ref(value) for value in root_children],
+                old_is_root=True,
+                new_refs_are_root=False,
+                depth=0,
+            )
+        else:
+            raise CatalogueTrustError("Lineage append changed B+ height by more than one")
+        return {
+            "added_node_candidates": sorted(child_paths),
+            "node_reads": len(visited),
+            "unchanged_sibling_refs": sibling_refs,
+            "old_root_sha256": old_tree.root.sha256,
+            "new_root_sha256": new_tree.root.sha256,
+            "old_count": old_tree.root.count,
+            "new_count": new_tree.root.count,
+            "old_height": old_height,
+            "new_height": new_height,
+        }
+
+    for name, old_tree, new_tree, expected_entry in expected_trees:
+        remaining = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS - node_reads_used
+        try:
+            proof = prove_mapping_tree_append(
+                old_tree,
+                new_tree,
+                expected_entry,
+                max_node_reads=remaining,
+            )
+        except CatalogueTrustError:
+            raise
+        except (CatalogueIndexError, FacetAssignmentLineageError, ValueError, TypeError, KeyError):
+            raise CatalogueTrustError(
+                "Lineage append path-copy proof failed strict node validation"
+            ) from None
+        tree_proofs[name] = proof
+        node_reads_used += proof["node_reads"]
+        child_node_candidates.update(proof["added_node_candidates"])
+
+    def exact_namespace_delta(prefix: str, expected: set[str]) -> None:
+        try:
+            changed = compare_trees(
+                parent_sha,
+                child_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                max_changed_paths=MAX_CHANGED_NODE_PATHS,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "Lineage exact namespace delta could not be enumerated"
+            ) from None
+        if (
+            type(changed) is not dict
+            or len(changed) > MAX_CHANGED_NODE_PATHS
+            or any(
+                type(path) is not str
+                or not path.startswith(prefix)
+                or status != "added"
+                for path, status in changed.items()
+            )
+            or set(changed) != expected
+        ):
+            raise CatalogueTrustError(
+                "Lineage namespace delta contains an unexpected addition, modification or deletion"
+            )
+
+    try:
+        changed_head = compare_trees(
+            parent_sha,
+            child_sha,
+            FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+            max_changed_paths=1,
+        )
+    except Exception:
+        raise CatalogueTrustError("Lineage HEAD delta could not be enumerated") from None
+    expected_head_status = (
+        "added" if parent_lineage_head_raw is None else "modified"
+    )
+    if changed_head != {FACET_ASSIGNMENT_LINEAGE_HEAD_PATH: expected_head_status}:
+        raise CatalogueTrustError(
+            "Lineage HEAD tree delta is not one exact sidecar update"
+        )
+
+    expected_trees = (
+        (
+            "assignment_event_sequence",
+            old_index.assignment_sequences,
+            new_index.assignment_sequences,
+            (sequence_key, child_reference_sha),
+        ),
+        (
+            "assignment_id",
+            old_index.assignment_ids,
+            new_index.assignment_ids,
+            assignment_id_entry,
+        ),
+        (
+            "reviewed_successor",
+            old_index.reviewed_successors,
+            new_index.reviewed_successors,
+            reviewed_successor_entry,
+        ),
+        (
+            "cardinality_group",
+            old_index.cardinality_groups,
+            new_index.cardinality_groups,
+            cardinality_group_entry,
+        ),
+    )
+    tree_proofs: dict[str, Any] = {}
+    child_node_candidates: set[str] = set()
+    node_reads_used = 0
+
+    def prove_mapping_tree_append(
+        old_tree: Any,
+        new_tree: Any,
+        expected_entry: tuple[str, str] | None,
+        *,
+        max_node_reads: int,
+    ) -> dict[str, Any]:
+        old_virtual_empty = (
+            old_tree._read_port is None
+            and old_tree._read_commit_sha is None
+            and old_tree.root.count == 0
+        )
+        if (
+            type(old_tree) is not PersistentBPlusTree
+            or type(new_tree) is not PersistentBPlusTree
+            or (not old_virtual_empty and (
+                old_tree._read_commit_sha != parent_sha
+                or old_tree._read_port is not port
+            ))
+            or new_tree._read_commit_sha != child_sha
+            or new_tree._read_port is not port
+            or old_tree.kind != "mapping"
+            or new_tree.kind != "mapping"
+            or old_tree.leaf_capacity != new_tree.leaf_capacity
+            or old_tree.fanout != new_tree.fanout
+            or type(max_node_reads) is not int
+            or (expected_entry is not None and not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS)
+        ):
+            raise CatalogueTrustError(
+                "Lineage append tree is not bound to its exact shared commit snapshot"
+            )
+        if expected_entry is None:
+            if old_tree.root != new_tree.root:
+                raise CatalogueTrustError(
+                    "Lineage mapping root changed without its expected logical insertion"
+                )
+            return {
+                "added_node_candidates": [],
+                "node_reads": 0,
+                "unchanged_sibling_refs": 0,
+                "old_root_sha256": old_tree.root.sha256,
+                "new_root_sha256": new_tree.root.sha256,
+                "old_count": old_tree.root.count,
+                "new_count": new_tree.root.count,
+                "old_height": 0,
+                "new_height": 0,
+            }
+        expected_key, expected_value = expected_entry
+        if (
+            type(expected_key) is not str
+            or _SHA256_RE.fullmatch(expected_key) is None
+            or type(expected_value) is not str
+            or _SHA256_RE.fullmatch(expected_value) is None
+            or old_tree.root == new_tree.root
+        ):
+            raise CatalogueTrustError("Lineage mapping insertion descriptor is malformed")
+
+        visited: set[tuple[str | None, str, str]] = set()
+        child_paths: set[str] = set()
+        sibling_refs = 0
+
+        def read_node(tree: Any, ref: NodeRef, *, is_root: bool) -> dict[str, Any]:
+            commit_sha = getattr(tree, "_read_commit_sha", None)
+            node = tree._load(ref, is_root=is_root)
+            visited.add((commit_sha, tree.kind, ref.sha256))
+            if commit_sha == child_sha:
+                child_paths.add(facet_assignment_lineage_node_path(ref.sha256))
+            if len(visited) > max_node_reads:
+                raise CatalogueTrustError(
+                    "Lineage append proof exceeded its B+ node-read ceiling"
+                )
+            return node
+
+        def parse_ref(value: Any) -> NodeRef:
+            try:
+                return PersistentCatalogueIndexReader._parse_ref(
+                    value,
+                    "Lineage append child",
+                )
+            except CatalogueIndexError:
+                raise CatalogueTrustError(
+                    "Lineage append child reference is malformed"
+                ) from None
+
+        def tree_height(tree: Any) -> int:
+            ref = tree.root
+            depth = 0
+            is_root = True
+            while True:
+                node = read_node(tree, ref, is_root=is_root)
+                if node["leaf"] is True:
+                    return depth
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "Lineage append tree contains an empty internal node"
+                    )
+                ref = parse_ref(children[0])
+                depth += 1
+                is_root = False
+                if depth > MAX_INDEX_TREE_HEIGHT:
+                    raise CatalogueTrustError(
+                        "Lineage append tree exceeds the configured height limit"
+                    )
+
+        def prove_node(
+            old_ref: NodeRef,
+            new_refs: list[NodeRef],
+            *,
+            old_is_root: bool,
+            new_refs_are_root: bool,
+            depth: int,
+        ) -> None:
+            nonlocal sibling_refs
+            if depth > MAX_INDEX_TREE_HEIGHT or not 1 <= len(new_refs) <= 2:
+                raise CatalogueTrustError(
+                    "Lineage append path-copy replacement exceeds its structural bound"
+                )
+            old_node = read_node(old_tree, old_ref, is_root=old_is_root)
+            new_nodes = [
+                read_node(
+                    new_tree,
+                    ref,
+                    is_root=new_refs_are_root and len(new_refs) == 1,
+                )
+                for ref in new_refs
+            ]
+            if type(old_node.get("leaf")) is not bool or any(
+                type(node.get("leaf")) is not bool for node in new_nodes
+            ):
+                raise CatalogueTrustError("Lineage append node leaf marker is malformed")
+            if old_node["leaf"] is True:
+                if any(node["leaf"] is not True for node in new_nodes):
+                    raise CatalogueTrustError(
+                        "Lineage append leaf was replaced by an internal node"
+                    )
+                old_entries = old_node.get("entries")
+                if type(old_entries) is not list:
+                    raise CatalogueTrustError(
+                        "parent Lineage append leaf entries are malformed"
+                    )
+                new_entries = [
+                    entry
+                    for node in new_nodes
+                    for entry in node.get("entries", [])
+                ]
+                expected_entries = sorted(
+                    list(old_entries) + [[expected_key, expected_value]],
+                    key=lambda entry: entry[0],
+                )
+                if new_entries != expected_entries:
+                    raise CatalogueTrustError(
+                        "Lineage append leaf is not exactly one expected insertion"
+                    )
+                return
+            if any(node["leaf"] is not False for node in new_nodes):
+                raise CatalogueTrustError(
+                    "Lineage append internal node was replaced by a leaf"
+                )
+            old_children = old_node.get("children")
+            if type(old_children) is not list or not old_children:
+                raise CatalogueTrustError(
+                    "parent Lineage append child list is malformed"
+                )
+            new_children: list[dict[str, Any]] = []
+            for node in new_nodes:
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "child Lineage append child list is malformed"
+                    )
+                new_children.extend(children)
+            replacements: list[tuple[int, int]] = []
+            for index in range(len(old_children)):
+                for replacement_length in (1, 2):
+                    if len(new_children) != len(old_children) - 1 + replacement_length:
+                        continue
+                    if (
+                        new_children[:index] == old_children[:index]
+                        and new_children[index + replacement_length:]
+                        == old_children[index + 1:]
+                    ):
+                        replacements.append((index, replacement_length))
+            if len(replacements) != 1:
+                raise CatalogueTrustError(
+                    "Lineage append changed an untouched sibling reference or has an ambiguous path"
+                )
+            index, replacement_length = replacements[0]
+            sibling_refs += len(old_children) - 1
+            old_changed = parse_ref(old_children[index])
+            new_changed = [
+                parse_ref(value)
+                for value in new_children[index:index + replacement_length]
+            ]
+            prove_node(
+                old_changed,
+                new_changed,
+                old_is_root=False,
+                new_refs_are_root=False,
+                depth=depth + 1,
+            )
+
+        old_height = tree_height(old_tree)
+        new_height = tree_height(new_tree)
+        if new_height == old_height:
+            prove_node(
+                old_tree.root,
+                [new_tree.root],
+                old_is_root=True,
+                new_refs_are_root=True,
+                depth=0,
+            )
+        elif new_height == old_height + 1:
+            root_node = read_node(new_tree, new_tree.root, is_root=True)
+            root_children = root_node.get("children")
+            if (
+                root_node.get("leaf") is not False
+                or type(root_children) is not list
+                or len(root_children) != 2
+            ):
+                raise CatalogueTrustError(
+                    "Lineage append root split must contain exactly two children"
+                )
+            prove_node(
+                old_tree.root,
+                [parse_ref(value) for value in root_children],
+                old_is_root=True,
+                new_refs_are_root=False,
+                depth=0,
+            )
+        else:
+            raise CatalogueTrustError("Lineage append changed B+ height by more than one")
+        return {
+            "added_node_candidates": sorted(child_paths),
+            "node_reads": len(visited),
+            "unchanged_sibling_refs": sibling_refs,
+            "old_root_sha256": old_tree.root.sha256,
+            "new_root_sha256": new_tree.root.sha256,
+            "old_count": old_tree.root.count,
+            "new_count": new_tree.root.count,
+            "old_height": old_height,
+            "new_height": new_height,
+        }
+
+    for name, old_tree, new_tree, expected_entry in expected_trees:
+        remaining = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS - node_reads_used
+        try:
+            proof = prove_mapping_tree_append(
+                old_tree,
+                new_tree,
+                expected_entry,
+                max_node_reads=remaining,
+            )
+        except CatalogueTrustError:
+            raise
+        except (CatalogueIndexError, FacetAssignmentLineageError, ValueError, TypeError, KeyError):
+            raise CatalogueTrustError(
+                "Lineage append path-copy proof failed strict node validation"
+            ) from None
+        tree_proofs[name] = proof
+        node_reads_used += proof["node_reads"]
+        child_node_candidates.update(proof["added_node_candidates"])
+
+    def exact_namespace_delta(prefix: str, expected: set[str]) -> None:
+        try:
+            changed = compare_trees(
+                parent_sha,
+                child_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                max_changed_paths=MAX_CHANGED_NODE_PATHS,
+            )
+        except Exception:
+            raise CatalogueTrustError(
+                "Lineage exact namespace delta could not be enumerated"
+            ) from None
+        if (
+            type(changed) is not dict
+            or len(changed) > MAX_CHANGED_NODE_PATHS
+            or any(
+                type(path) is not str
+                or not path.startswith(prefix)
+                or status != "added"
+                for path, status in changed.items()
+            )
+            or set(changed) != expected
+        ):
+            raise CatalogueTrustError(
+                "Lineage namespace delta contains an unexpected addition, modification or deletion"
+            )
+
+    expected_node_additions: set[str] = set()
+    for node_path in child_node_candidates:
+        child_raw = _read_exact_commit_file(
+            port,
+            child_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        parent_raw = _read_exact_commit_file(
+            port,
+            parent_sha,
+            node_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+        if type(child_raw) is not bytes:
+            raise CatalogueTrustError("child Lineage append node is missing")
+        if parent_raw is None:
+            expected_node_additions.add(node_path)
+        elif parent_raw != child_raw:
+            raise CatalogueTrustError(
+                "content-addressed Lineage append node changed immutable bytes"
+            )
+    exact_namespace_delta(
+        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+        expected_node_additions,
+    )
+    child_root_path = facet_assignment_lineage_root_path(
+        content_digest(child_lineage_root_bytes)
+    )
+    exact_namespace_delta(
+        FACET_ASSIGNMENT_LINEAGE_ROOT_PATH_PREFIX,
+        {child_root_path},
+    )
+    exact_namespace_delta(
+        FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
+        {reference_path},
+    )
+    proof_payload = {
+        "assignment_id": assignment_id,
+        "assignment_sha256": assignment_sha,
+        "child_commit_sha": child_sha,
+        "child_lineage_root_sha256": content_digest(child_lineage_root_bytes),
+        "event_sequence": sequence,
+        "event_sha256": event_sha,
+        "parent_commit_sha": parent_sha,
+        "parent_lineage_root_sha256": (
+            None if parent_lineage_root_bytes is None
+            else content_digest(parent_lineage_root_bytes)
+        ),
+        "reference_sha256": child_reference_sha,
+        "taxonomy_sha256": taxonomy_sha,
+        "tree_proofs": tree_proofs,
+    }
+    return {
+        "sha256": content_digest(canonical_json_bytes(proof_payload)),
+        "node_reads": sum(item["node_reads"] for item in tree_proofs.values()),
+        "unchanged_sibling_refs": sum(
+            item["unchanged_sibling_refs"] for item in tree_proofs.values()
+        ),
+        "tree_proofs": tree_proofs,
+        "reference_sha256": child_reference_sha,
+    }
+
+
 def _verify_successor_event_ledger_transition(
     port: Any,
     parent_commit_sha: str,
