@@ -21,6 +21,7 @@ from sfra_memory.capture import (
     _digest_refs,
     _node_refs,
     _snapshot_write_request,
+    _snapshot_artifact_batch,
 )
 from sfra_memory.canonical import canonical_json_bytes, content_digest
 
@@ -938,3 +939,47 @@ def test_write_request_snapshot_detaches_nested_record_before_later_mapping_call
     assert snapshot["record"]["nested"]["state"] == ["before"]
     assert snapshot["record"] is not original_record
     assert snapshot["payload_ref"] is not original_payload_ref
+
+
+
+def test_artifact_batch_detaches_each_request_before_later_sequence_callbacks() -> None:
+    from collections.abc import Sequence
+
+    payload = b'{"batch":"snapshot"}'
+    request = build_computation_artifact_request(
+        request_id="capture-batch-before-callback",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+    request["record"]["capture_marker"] = "before"
+
+    second_request = build_computation_artifact_request(
+        request_id="capture-batch-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/json",
+    )
+
+    class MutatingBatch(Sequence):
+        def __len__(self):
+            return 2
+
+        def __iter__(self):
+            yield (request, payload)
+            # This callback occurs only after the first item has been yielded.
+            request["record"]["capture_marker"] = "after"
+            yield (second_request, payload)
+
+        def __getitem__(self, _index):
+            raise AssertionError("bounded batch traversal must use one iterator")
+
+    snapshot = _snapshot_artifact_batch(MutatingBatch())
+
+    assert request["record"]["capture_marker"] == "after"
+    assert snapshot[0][0]["record"]["capture_marker"] == "before"
+    assert snapshot[0][0] is not request
