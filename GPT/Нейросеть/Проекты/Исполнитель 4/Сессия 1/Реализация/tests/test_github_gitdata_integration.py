@@ -33,6 +33,7 @@ from sfra_memory.github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    MAX_BLOB_BYTES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
 )
