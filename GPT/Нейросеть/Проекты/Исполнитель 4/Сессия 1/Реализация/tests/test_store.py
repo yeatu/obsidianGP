@@ -231,7 +231,7 @@ class FakeGitDataPort:
                 "f" * 40,
                 subject.current_bytes,
             )
-        files = self.snapshots[attested_subject.memory_commit_sha]
+        files = self.snapshots[subject.memory_commit_sha]
         event_head_raw = files[EVENT_LEDGER_HEAD_PATH]
         event_head = json.loads(event_head_raw.decode("utf-8"))
         event_head_sha256 = content_digest(event_head_raw)
@@ -3761,8 +3761,8 @@ def _seed_empty_lineage_sidecar(port):
 @pytest.mark.parametrize(
     ("mutation", "expected_error"),
     [
-        ("event_head", "candidate EventLedger HEAD does not match"),
-        ("event_root", "v2 event-ledger root descriptor is missing or corrupt"),
+        ("event_head", "V3 EventLedger/Lineage sidecar bytes do not match"),
+        ("event_root", "V3 EventLedger/Lineage sidecar bytes do not match"),
     ],
 )
 def test_v3_store_rejects_event_ledger_mutation_after_attestation_before_node_reads(
@@ -3844,7 +3844,7 @@ def test_v3_store_rejects_valid_but_wrong_attested_event_ledger_root_digest() ->
 
     with pytest.raises(
         MemoryStoreError,
-        match="candidate EventLedger root does not match the exact-root audit attestation",
+        match="V3 EventLedger/Lineage sidecar bytes do not match",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -3870,7 +3870,7 @@ def test_v3_store_rejects_valid_but_wrong_attested_lineage_root_digest() -> None
 
     with pytest.raises(
         MemoryStoreError,
-        match="candidate Lineage roots do not match the exact-root audit attestation",
+        match="V3 EventLedger/Lineage sidecar bytes do not match",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -3925,7 +3925,7 @@ def test_v3_store_rejects_lineage_head_mutation_after_attestation_before_node_re
     port.after_catalogue_attestation = mutate
     with pytest.raises(
         MemoryStoreError,
-        match="candidate Lineage HEAD does not match the exact-root audit attestation",
+        match="V3 EventLedger/Lineage sidecar bytes do not match",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -3955,7 +3955,7 @@ def test_v3_store_rejects_missing_or_mismatched_trust_attestation_before_commit(
 
     with pytest.raises(
         MemoryStoreError,
-        match="verified attestation for the exact parent commit and family roots",
+        match="sealed attestation for the exact parent commit and family roots",
     ):
         MemoryStore(port).append_record_v2(
             sample_interaction(),
@@ -4021,7 +4021,7 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
 
     with pytest.raises(
         MemoryStoreError,
-        match="verified attestation for the exact parent commit and family roots",
+        match="sealed attestation for the exact parent commit and family roots",
     ):
         store.append_record_v2(
             sample_interaction("second append cannot inherit parent trust"),
