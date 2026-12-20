@@ -1813,6 +1813,7 @@ def _verify_event_ledger_index_append_delta(
     parent_root_bytes: bytes,
     child_root_bytes: bytes,
     child_event: Mapping[str, Any],
+    child_event_sha256: str,
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
@@ -1833,11 +1834,11 @@ def _verify_event_ledger_index_append_delta(
         request_budget=request_budget,
     )
     if (
-        not isinstance(parent_root_bytes, bytes)
+        type(parent_root_bytes) is not bytes
         or not parent_root_bytes
-        or content_digest(parent_root_bytes) == content_digest(child_root_bytes)
-        or not isinstance(child_root_bytes, bytes)
+        or type(child_root_bytes) is not bytes
         or not child_root_bytes
+        or content_digest(parent_root_bytes) == content_digest(child_root_bytes)
     ):
         raise CatalogueTrustError("EventLedger append delta root descriptors are invalid")
     compare_trees = getattr(port, "compare_commit_tree_paths", None)
@@ -1876,15 +1877,15 @@ def _verify_event_ledger_index_append_delta(
         or old_pair.event_ids.leaf_capacity != new_pair.event_ids.leaf_capacity
         or old_pair.event_ids.fanout != new_pair.event_ids.fanout
         or old_pair.event_digests.leaf_capacity != new_pair.event_digests.leaf_capacity
-        or old_pair.event_digests.fanout != new_pair.event_digout.fanout
+        or old_pair.event_digests.fanout != new_pair.event_digests.fanout
     ):
         raise CatalogueTrustError(
             "EventLedger append delta changed index geometry, payload chunks or event count unexpectedly"
         )
 
-    event_sha = content_digest(canonical_json_bytes(dict(child_event)))
+    event_sha = _require_sha256(child_event_sha256, "EventLedger appended event digest")
     event_id_digest = event_id_key(child_event.get("event_id"))
-    sequence_digest = event_sequence_key(child_pair.event_count)
+    sequence_digest = event_sequence_key(new_pair.event_count)
 
     def parse_child_ref(value: Any) -> NodeRef:
         try:
@@ -2226,7 +2227,22 @@ def _verify_event_ledger_index_append_delta(
         raise CatalogueTrustError(
             "successor EventLedger payload object is missing or corrupt"
         )
-    exact_namespace_delta(EVENT_OBJECT_PATH_PREFIX, {payload_object_path})
+    parent_payload_object_raw = _read_exact_commit_file(
+        port,
+        parent_sha,
+        payload_object_path,
+        tree_get_budget=tree_get_budget,
+        request_budget=request_budget,
+    )
+    if parent_payload_object_raw is None:
+        expected_payload_object_delta = {payload_object_path}
+    elif parent_payload_object_raw == payload_object_raw:
+        expected_payload_object_delta = set()
+    else:
+        raise CatalogueTrustError(
+            "content-addressed EventLedger payload object changed immutable bytes"
+        )
+    exact_namespace_delta(EVENT_OBJECT_PATH_PREFIX, expected_payload_object_delta)
     for namespace in ("interactions", "artifacts"):
         exact_namespace_delta(f"memory/v1/{namespace}/chunks/", set())
 
@@ -2525,6 +2541,7 @@ def _verify_successor_event_ledger_transition(
         parent_event_root_raw,
         child_event_root_raw,
         child_event,
+        child_head["event_sha256"],
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
