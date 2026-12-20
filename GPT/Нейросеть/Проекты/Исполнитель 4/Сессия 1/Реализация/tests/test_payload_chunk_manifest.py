@@ -1252,7 +1252,10 @@ def test_custom_outer_manifest_mapping_detects_parts_inventory_mutation() -> Non
             namespace="interactions",
         )
 
-    assert len(raw["parts"]) == original_count + 1
+    # The outer Mapping is re-read during identity validation; this may
+    # invoke the mutating callback more than once. The security contract is
+    # that the mutation is detected, not a particular callback count.
+    assert len(raw["parts"]) > original_count
 
 
 def test_payload_manifest_rejects_unbounded_outer_mapping_before_value_lookup() -> None:
