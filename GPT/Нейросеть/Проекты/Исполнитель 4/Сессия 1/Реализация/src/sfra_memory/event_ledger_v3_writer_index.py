@@ -60,11 +60,37 @@ class EventLedgerV3IndexWriter:
     """
 
     def __init__(self, pair: EventLedgerIndexPair) -> None:
-        if not isinstance(pair, EventLedgerIndexPair):
-            raise EventLedgerV3WriterError("v3 writer requires an EventLedger index pair")
-        if not isinstance(pair.commit_sha, str) or not GIT_SHA_RE.fullmatch(pair.commit_sha):
-            raise EventLedgerV3WriterError("v3 writer pair must be pinned to an exact memory commit")
+        if type(pair) is not EventLedgerIndexPair:
+            raise EventLedgerV3WriterError(
+                "v3 writer requires an exact built-in EventLedger index pair"
+            )
         self._pair = pair
+        self._validate_pair()
+
+    def _validate_pair(self) -> None:
+        """Revalidate the exact EventLedger pair before every public operation."""
+        pair = getattr(self, "_pair", None)
+        if type(pair) is not EventLedgerIndexPair:
+            raise EventLedgerV3WriterError(
+                "v3 writer requires an exact built-in EventLedger index pair"
+            )
+        commit_sha = pair.commit_sha
+        if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
+            raise EventLedgerV3WriterError(
+                "v3 writer pair must be pinned to an exact memory commit"
+            )
+        if pair.root_sha is not None and (
+            type(pair.root_sha) is not str or not SHA256_REF_RE.fullmatch(pair.root_sha)
+        ):
+            raise EventLedgerV3WriterError(
+                "v3 writer pair root anchor is malformed"
+            )
+        try:
+            pair._validate_snapshot_binding()
+        except EventLedgerIndexError as exc:
+            raise EventLedgerV3WriterError(
+                "v3 writer pair is not bound to one exact built-in EventLedger snapshot"
+            ) from exc
 
     @classmethod
     def empty_for_commit(
@@ -152,23 +178,28 @@ class EventLedgerV3IndexWriter:
 
     @property
     def commit_sha(self) -> str:
+        self._validate_pair()
         return self._pair.commit_sha
 
     @property
     def root_sha256(self) -> str | None:
+        self._validate_pair()
         return self._pair.root_sha
 
     @property
     def event_count(self) -> int:
+        self._validate_pair()
         return self._pair.event_count
 
     @property
     def payload_chunk_count(self) -> int:
+        self._validate_pair()
         return self._pair.payload_chunk_count
 
     @property
     def tail_event_sha256(self) -> str | None:
         """Return the last indexed event digest from this exact-commit draft."""
+        self._validate_pair()
         if self._pair.event_count == 0:
             return None
         try:
@@ -179,6 +210,7 @@ class EventLedgerV3IndexWriter:
     @property
     def penultimate_event_sha256(self) -> str | None:
         """Return the digest immediately before the indexed tail, if one exists."""
+        self._validate_pair()
         if self._pair.event_count < 2:
             return None
         try:
@@ -195,6 +227,7 @@ class EventLedgerV3IndexWriter:
 
     def event_digest_for_id(self, event_id: str) -> str | None:
         """Resolve an event ID through the exact-commit ID index."""
+        self._validate_pair()
         try:
             return self._pair.event_ids.get(_event_id_key(event_id))
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
@@ -202,6 +235,7 @@ class EventLedgerV3IndexWriter:
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
         """Verify an event identity and sequence against all three EventLedger roots."""
+        self._validate_pair()
         try:
             self._pair.verify_event(event_id, event_sha256, sequence)
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
@@ -209,6 +243,7 @@ class EventLedgerV3IndexWriter:
 
     def location_descriptor_sha256(self, namespace: str, chunk_sha256: str) -> str | None:
         """Return the immutable descriptor reference for one namespace-qualified chunk."""
+        self._validate_pair()
         try:
             return self._pair.payload_chunks.get(payload_chunk_key(namespace, chunk_sha256))
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
@@ -268,6 +303,7 @@ class EventLedgerV3IndexWriter:
         failed call must be discarded with this draft; no repository write has
         occurred. Returns False only for an exact event-ID/digest replay.
         """
+        self._validate_pair()
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerV3WriterError("event digest must be a full SHA-256 reference")
         locations = self._normalize_location_refs(chunk_locations)
@@ -317,6 +353,7 @@ class EventLedgerV3IndexWriter:
 
     def root_descriptor(self) -> bytes:
         """Serialize the canonical v3 root while preserving the four B+ roots."""
+        self._validate_pair()
         try:
             root = json.loads(self._pair.root_descriptor().decode("utf-8", errors="strict"))
             root["format"] = EVENT_LEDGER_V3_FORMAT
@@ -338,6 +375,7 @@ class EventLedgerV3IndexWriter:
 
     def pending_updates(self) -> dict[str, bytes]:
         """Return changed immutable B+ nodes and the v3 root, without publishing HEAD."""
+        self._validate_pair()
         try:
             updates = dict(self._pair.pending_updates())
             v2_root = self._pair.root_descriptor()
