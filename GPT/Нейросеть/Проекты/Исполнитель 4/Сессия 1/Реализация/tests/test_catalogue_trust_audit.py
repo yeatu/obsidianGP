@@ -16,6 +16,7 @@ from sfra_memory.canonical import canonical_json_bytes, content_digest
 from sfra_memory.catalogue_index import build_catalogue_indexes
 from sfra_memory.catalogue_trust import (
     CATALOGUE_FAMILIES,
+    MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS,
     PREDICATE_TYPE,
     TRUST_REQUIRED_AUDIT_PHASES,
     CatalogueTrustError,
@@ -525,7 +526,7 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
         # The real build_successor_predicate reserves the bounded online
         # parent-attestation lookup once, before invoking its verifier.
         if parent_bundle is None:
-            for _ in range(trust_audit.MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
+            for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
                 kwargs["request_budget"].consume()
         return {
             "format": "sfra.catalogue-root-trust.v1",
@@ -590,7 +591,7 @@ def test_successor_audit_evidence_binds_exact_parent_child_and_signed_path_proof
     assert all(budget is observed["request_budget"] for budget in port.read_budgets)
     assert port.provenance_budgets == [observed["request_budget"]]
     assert observed["request_budget"].used == (
-        trust_audit.MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+        MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
         + len(port.reads)
         + len(port.provenance_calls)
     )
