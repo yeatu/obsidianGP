@@ -411,6 +411,58 @@ def test_bundle_loader_rejects_payload_path_not_bound_by_request_before_payload_
 
 
 
+@pytest.mark.parametrize(
+    ("payload_field", "replacement"),
+    [
+        ("sha256", "sha256:" + "f" * 64),
+        ("byte_size", 20 * 1024 * 1024 + 1),
+        ("byte_size", True),
+    ],
+)
+def test_bundle_loader_rejects_noncanonical_payload_reference_before_payload_read(
+    tmp_path,
+    monkeypatch,
+    payload_field,
+    replacement,
+) -> None:
+    import sfra_memory.capture_pipeline as capture_pipeline
+
+    bundle = tmp_path / "bundle-invalid-payload-reference"
+    request, payload = _artifact(
+        "invalid-payload-ref-test",
+        "E2",
+        "other",
+        b"invalid-payload-reference-content",
+    )
+    capture_pipeline.stage_capture_bundle(bundle, [(request, payload)])
+    manifest = json.loads(
+        (bundle / "capture-manifest.json").read_text(encoding="utf-8")
+    )
+    request_path = bundle / manifest["artifacts"][0]["request_file"]
+    stored_request = json.loads(request_path.read_text(encoding="utf-8"))
+    stored_request["payload_ref"][payload_field] = replacement
+    request_path.write_text(
+        json.dumps(stored_request, sort_keys=True),
+        encoding="utf-8",
+    )
+
+    original_reader = capture_pipeline._read_regular_file
+    payload_reads = []
+
+    def recording_reader(path, root, **kwargs):
+        if path.suffix == ".bin":
+            payload_reads.append(path.name)
+        return original_reader(path, root, **kwargs)
+
+    monkeypatch.setattr(capture_pipeline, "_read_regular_file", recording_reader)
+    with pytest.raises(
+        CaptureError,
+        match="canonical, bounded content address",
+    ):
+        capture_pipeline._load_capture_bundle(bundle)
+
+    assert payload_reads == []
+
 def test_bundle_loader_rejects_request_directory_mutation_after_manifest_inventory(
     tmp_path,
     monkeypatch,
