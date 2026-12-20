@@ -1395,6 +1395,7 @@ def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
 
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     port = make_v2_fake_port()
+    _seed_empty_lineage_sidecar(port)
     calls = []
     original_read_file = port.read_file
 
@@ -1431,6 +1432,10 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     assert EVENT_LEDGER_HEAD_PATH in budgeted_paths
     assert event_head["root_path"] in budgeted_paths
     assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in budgeted_paths
+    lineage_head = json.loads(
+        port.snapshots[HEAD_1][FACET_ASSIGNMENT_LINEAGE_HEAD_PATH].decode("utf-8")
+    )
+    assert lineage_head["lineage_root_path"] in budgeted_paths
     assert api_budget.used == (
         len(port.budgeted_reads)
         + len(port.provenance_reads)
@@ -4088,3 +4093,35 @@ def test_v3_store_rejects_mixed_family_root_formats_before_any_index_node_reads(
     assert port.index_node_reads == []
     assert port.catalogue_root_descriptor_reads
     assert len(port.catalogue_root_descriptor_reads) == 4
+
+def test_verified_catalogue_attestation_deep_freezes_nested_predicate_aliases() -> None:
+    port = make_v2_fake_port()
+    subject = ExactCatalogueSubject.capture(
+        HEAD_1,
+        port.snapshots[HEAD_1][CATALOGUE],
+    )
+    nested_phases = ["events", "index_reconciliation"]
+    nested = {"completed_phases": nested_phases}
+    source = {"audit": nested}
+    verified = VerifiedCatalogueRootAttestation(
+        subject=subject,
+        predicate=MappingProxyType(source),
+        bundle_sha256="sha256:" + "a" * 64,
+        bootstrap_bundle_sha256="sha256:" + "a" * 64,
+        _verification_seal=_VERIFIED_ROOT_ATTESTATION_SEAL,
+    )
+
+    nested_phases.append("tampered-after-verification")
+    nested["injected"] = True
+    source["late"] = {"mutable": True}
+
+    assert verified.predicate["audit"]["completed_phases"] == (
+        "events",
+        "index_reconciliation",
+    )
+    assert "injected" not in verified.predicate["audit"]
+    assert "late" not in verified.predicate
+    with pytest.raises(TypeError):
+        verified.predicate["audit"]["late"] = True
+    with pytest.raises(AttributeError):
+        verified.predicate["audit"]["completed_phases"].append("mutable")
