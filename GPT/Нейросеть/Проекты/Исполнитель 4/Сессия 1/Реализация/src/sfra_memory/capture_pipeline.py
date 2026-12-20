@@ -25,6 +25,7 @@ from .capture import (
     build_e2_index_snapshot_request,
     build_e2_retrieval_result_request,
     preview_computation_artifact_batch,
+    _snapshot_artifact_batch,
     write_computation_artifact_to_inbox,
 )
 from .write_request import (
@@ -225,6 +226,7 @@ def stage_capture_bundle(
     preview: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically stage validated requests, payloads and a manifest to a new directory."""
+    artifacts = _snapshot_artifact_batch(artifacts)
     computed_preview = preview_computation_artifact_batch(artifacts)
     if preview is not None:
         if not isinstance(preview, Mapping) or preview.get("format") != "sfra.memory.capture-preview-batch.v1":
