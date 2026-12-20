@@ -1669,6 +1669,11 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         expected_head=base_head,
         message="Synthetic v2 catalogue and empty legacy event-head fixture",
         branch=MEMORY_BRANCH,
+        require_trusted_memory_commit=True,
+        request_budget=GitHubGetRequestBudget(
+            limit=4,
+            purpose="synthetic v2 catalogue seed commit",
+        ),
     )
 
     # The complete Store -> catalogue indexes -> four event roots -> chunk
@@ -1905,6 +1910,11 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         expected_head=port.branch_head(),
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
         branch=MEMORY_BRANCH,
+        require_trusted_memory_commit=True,
+        request_budget=GitHubGetRequestBudget(
+            limit=4,
+            purpose="synthetic facet-lineage seed commit",
+        ),
     )
 
     monkeypatch.setattr(
