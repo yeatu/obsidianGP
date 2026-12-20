@@ -2303,3 +2303,45 @@ def test_markdown_scanners_do_not_open_fences_inside_html_comments() -> None:
     assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
         "- actual task bullet",
     )
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "../outside.md",
+        "C:/outside.md",
+        "folder/" + chr(0x7F) + "note.md",
+        "x" * 4097,
+        "folder/" + chr(0xD800) + "note.md",
+    ],
+)
+def test_source_identity_inventory_rejects_noncanonical_path_before_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative_path: str,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    source_root = tmp_path / "ГП"
+    source_root.mkdir()
+    database = tmp_path / "identity.sqlite"
+    database.touch()
+    reader_calls: list[str] = []
+
+    indexer = ModuleType("sfra_indexer")
+    indexer.__path__ = []
+    indexer.read_vault_markdown_file = lambda _root, path: reader_calls.append(path)
+    indexer.parse_markdown = lambda *_args, **_kwargs: None
+    indexer.source_address_node_ids = lambda *_args, **_kwargs: {}
+    monkeypatch.setitem(sys.modules, "sfra_indexer", indexer)
+
+    verify = _RUNNER_NAMESPACE["verify_source_node_identity_inventory"]
+    with pytest.raises(PilotFailure, match="source path|source Markdown path"):
+        verify(
+            database,
+            source_root,
+            [source_root / relative_path],
+        )
+
+    assert reader_calls == []
