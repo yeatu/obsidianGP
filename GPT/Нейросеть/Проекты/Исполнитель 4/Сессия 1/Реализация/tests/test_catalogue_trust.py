@@ -512,6 +512,16 @@ def make_synthetic_event(
         payload_object_bytes = (
             b"synthetic event payload " + str(sequence).encode("ascii")
         )
+    target = {"target_id": "synthetic-target", "target_type": "interaction"}
+    if record_kind == "facet_assignment":
+        try:
+            assignment_payload = json.loads(payload_object_bytes.decode("utf-8", errors="strict"))
+            target = {
+                "target_id": assignment_payload["assignment_id"],
+                "target_type": "facet_assignment",
+            }
+        except Exception as exc:
+            raise ValueError("synthetic facet-assignment payload requires a logical assignment ID") from exc
     event = {
         "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
         "created_at": "2026-12-20T12:00:00Z",
@@ -523,7 +533,7 @@ def make_synthetic_event(
         "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
         "sequence": sequence,
-        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+        "target": target,
     }
     raw = canonical_json_bytes(event)
     return raw, {
@@ -2653,7 +2663,7 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
                 "kind": "classification",
                 "value_type": "string",
                 "values": [],
-                "applies_to": ["interaction"],
+                "applies_to": ["entity"],
                 "cardinality": "one",
             }
         ],
@@ -2703,10 +2713,21 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
             "version": 1,
             "taxonomy_sha256": taxonomy_sha,
         },
-        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+        "target": {
+            "target_type": "entity",
+            "target_id": "synthetic-target",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
         "facet_id": "role",
         "state": "proposed",
-        "origin": "assistant",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-20T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-fixture"}],
         "review": None,
         "value": "author",
     }
@@ -2737,7 +2758,7 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
     assignment_id = assignment["assignment_id"]
     assignment_sha = content_digest(assignment_raw)
     group_key = facet_assignment_cardinality_group_key(
-        "interaction",
+        "entity",
         "synthetic-target",
         "role",
     )
