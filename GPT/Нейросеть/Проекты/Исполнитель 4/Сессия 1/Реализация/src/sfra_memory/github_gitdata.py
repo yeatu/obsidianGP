@@ -527,10 +527,13 @@ class GitHubGitDataPort:
         verifier = self._catalogue_attestation_verifier
         if policy is None or verifier is None:
             return None
-        if request_budget is not None:
-            if not _safe_isinstance(request_budget, GitHubGetRequestBudget):
-                raise GitDataError("Catalogue attestation request budget is invalid")
-            from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
+        if request_budget is None:
+            raise GitDataError(
+                "online Catalogue attestation verification requires a shared GET request budget"
+            )
+        if not _safe_isinstance(request_budget, GitHubGetRequestBudget):
+            raise GitDataError("Catalogue attestation request budget is invalid")
+        from .catalogue_trust import MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS
 
             for _ in range(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS):
                 request_budget.consume()
