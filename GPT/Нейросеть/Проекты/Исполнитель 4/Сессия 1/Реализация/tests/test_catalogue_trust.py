@@ -559,7 +559,14 @@ def store_catalogue_subject(
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
     include_empty_lineage: bool = True,
 ) -> None:
-    """Materialize exact Catalogue, EventLedger and optional empty Lineage roots in a fake commit."""
+    """Materialize a fake immutable commit with exact Catalogue and EventLedger roots.
+
+    By default, add a valid empty four-root Lineage sidecar bound to the
+    EventLedger root. Set include_empty_lineage=False only for regressions
+    that model a genuinely legacy commit without the Lineage HEAD or namespace
+    objects. Equal empty mapping roots deliberately share one content-addressed
+    node blob; audit fixtures must count physical node files, not root refs.
+    """
     files = port.snapshots[subject.memory_commit_sha]
     current = json.loads(subject.current_bytes)
     files["memory/v1/catalogue/current.json"] = subject.current_bytes
