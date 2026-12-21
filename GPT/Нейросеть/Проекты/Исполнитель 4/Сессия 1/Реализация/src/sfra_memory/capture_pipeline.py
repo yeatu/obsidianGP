@@ -41,6 +41,7 @@ from .capture import (
     _verify_pinned_directory_path,
     _write_new_file_at,
     _snapshot_write_request,
+    _preflight_computation_artifact_request,
 )
 from .write_request import (
     MAX_PAYLOAD_BYTES,
@@ -655,6 +656,7 @@ def _load_capture_bundle(
         if (
             set(manifest) != {"format", "schema_version", "artifacts"}
             or manifest.get("format") != _MANIFEST_FORMAT
+            or type(manifest.get("schema_version")) is not int
             or manifest.get("schema_version") != 1
             or not isinstance(manifest.get("artifacts"), list)
             or not 1 <= len(manifest["artifacts"]) <= 100
@@ -688,11 +690,16 @@ def _load_capture_bundle(
             manifest_request_files.add(request_file)
             manifest_entries.append((item, request_file, payload_file))
 
-        # Resolve every request record and validate its payload reference before
-        # opening any payload file. A malformed later request must not cause
-        # earlier payload bytes to be consumed.
-        request_bindings: list[tuple[dict[str, Any], str, str, int]] = []
+        # Phase one reads and validates every bounded request document and its
+        # payload reference. No payload body is opened until all request IDs,
+        # content addresses, media types, per-payload sizes, and the declared
+        # aggregate byte total have passed preflight.
+        preflight_entries: list[tuple[dict[str, Any], str, int, str]] = []
         seen_request_files: set[str] = set()
+        # One content-addressed path can be referenced by multiple requests,
+        # but every reference must declare the same physical byte length.
+        # Reject inconsistent aliases during preflight, before opening any body.
+        seen_payload_sizes: dict[str, int] = {}
         declared_payload_bytes = 0
         for _item, request_file, payload_file in manifest_entries:
             request_raw = _read_regular_file(
@@ -738,31 +745,66 @@ def _load_capture_bundle(
                     "capture bundle payload reference is not a canonical, bounded content address"
                 )
 
-            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - declared_payload_bytes
-            if payload_byte_size > remaining_payload_bytes:
+            prior_payload_size = seen_payload_sizes.get(payload_file)
+            if prior_payload_size is not None and prior_payload_size != payload_byte_size:
+                raise CaptureError(
+                    "capture bundle repeats a content-addressed payload with conflicting declared byte sizes"
+                )
+            seen_payload_sizes[payload_file] = payload_byte_size
+
+            remaining_declared_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - declared_payload_bytes
+            if payload_byte_size > remaining_declared_bytes:
                 raise CaptureError(
                     "capture bundle payload reference exceeds the remaining aggregate byte limit"
                 )
-            if remaining_payload_bytes <= 0:
+            if remaining_declared_bytes <= 0:
                 raise CaptureError(
                     "capture bundle exceeds the aggregate payload byte limit of "
                     f"{MAX_CAPTURE_BATCH_PAYLOAD_BYTES}"
                 )
+            # Validate the complete write-request contract, including source
+            # binding, producer metadata and artifact semantics, while only
+            # request JSON is resident. Payload bodies remain unopened.
+            (
+                request,
+                _binding,
+                _producer,
+                _artifact_kind,
+                _media_type,
+                _request_bytes,
+            ) = _preflight_computation_artifact_request(request)
+
             declared_payload_bytes += payload_byte_size
-            request_bindings.append(
-                (request, payload_file, payload_sha256, payload_byte_size)
+            preflight_entries.append(
+                (request, payload_file, payload_byte_size, payload_sha256)
             )
 
-        # Only after every request binding and the complete aggregate size are
-        # accepted do we read payload bytes from the pinned payload directory.
+        # Revalidate the pinned directories after every request document has
+        # been consumed. A directory mutation during preflight must fail before
+        # the first payload body is opened.
+        _verify_pinned_read_directories(
+            root,
+            root_descriptor,
+            root_signature,
+            parent_descriptors,
+            parent_signatures,
+        )
+
+        # Phase two reads payload bytes only after the entire request set has
+        # passed identity/reference and aggregate-size preflight.
         artifacts: list[tuple[dict[str, Any], bytes]] = []
-        total_payload_bytes = 0
-        for request, payload_file, payload_sha256, payload_byte_size in request_bindings:
+        loaded_payload_bytes = 0
+        for request, payload_file, payload_byte_size, payload_sha256 in preflight_entries:
+            remaining_payload_bytes = MAX_CAPTURE_BATCH_PAYLOAD_BYTES - loaded_payload_bytes
             try:
                 payload = _read_regular_file(
                     root / payload_file,
                     root,
-                    max_bytes=payload_byte_size,
+                    max_bytes=min(
+                        MAX_PAYLOAD_BYTES,
+                        remaining_payload_bytes,
+                        payload_byte_size,
+                    ),
                     root_descriptor=root_descriptor,
                     expected_root_signature=root_signature,
                     parent_descriptors=parent_descriptors,
@@ -780,7 +822,7 @@ def _load_capture_bundle(
                 raise CaptureError(
                     "capture bundle payload bytes do not match their declared size and SHA-256"
                 )
-            total_payload_bytes += len(payload)
+            loaded_payload_bytes += len(payload)
             artifacts.append((request, payload))
 
         preview = preview_computation_artifact_batch(artifacts)
