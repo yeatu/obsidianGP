@@ -363,7 +363,7 @@ jobs:
               exit 1
             fi
           done
-          sparse_paths="$(git sparse-checkout list)"
+          sparse_paths="$(git -c core.quotePath=false sparse-checkout list)"
           printf 'HARNESS_SPARSE_CHECKOUT_PATHS<<EOF\n%s\nEOF\n' "$sparse_paths"
           for expected in \
             ".github" \
