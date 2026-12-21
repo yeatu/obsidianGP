@@ -3065,10 +3065,6 @@ class MemoryStore:
                         self.port,
                         head,
                         root_bytes,
-                        read_path_streaming=(
-                            callable(getattr(self.port, "read_file_streaming", None))
-                            or callable(getattr(self.port, "read_file_streaming_with_budget", None))
-                        ),
                         tree_get_budget=index_tree_get_budget,
                         request_budget=index_api_get_budget,
                     )
