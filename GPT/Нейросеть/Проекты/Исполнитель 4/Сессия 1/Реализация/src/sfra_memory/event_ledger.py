@@ -446,6 +446,7 @@ class EventLedgerIndexPair:
         commit_sha: str,
         root_bytes: bytes,
         *,
+        read_path_streaming: bool | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
@@ -458,6 +459,14 @@ class EventLedgerIndexPair:
             ) from None
         from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 
+        if read_path_streaming is None:
+            read_path_streaming = tree_get_budget is not None
+        elif type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError("event-ledger streaming-read flag must be boolean")
+        if tree_get_budget is not None and not read_path_streaming:
+            raise EventLedgerIndexError(
+                "event-ledger linked Tree/API budgets require streaming persisted reads"
+            )
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
@@ -537,7 +546,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -550,7 +559,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -563,7 +572,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -576,7 +585,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=read_path_streaming,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
