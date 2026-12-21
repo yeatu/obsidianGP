@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 
+import pytest
+
 from sfra_context_builder.validation import validate_context_pack
 from conftest import make_batch, make_candidate, make_request
 
@@ -551,3 +553,89 @@ def test_builder_still_excludes_required_context_outside_allowlisted_paths(build
         item["reason"] == "unresolved_required_dependency"
         for item in pack["Deferred"]
     )
+
+
+@pytest.mark.parametrize(
+    "surface",
+    ["Included", "Deferred", "Parallel Sources"],
+)
+@pytest.mark.parametrize(
+    "source_path",
+    [
+        "../outside.md",
+        "/absolute.md",
+        "C:outside.md",
+        "C:/outside.md",
+        "folder\\\\outside.md",
+        "folder//note.md",
+        "./note.md",
+        " folder/note.md",
+        "folder/note.md ",
+        "folder/\\x7f.md",
+        "x" * 4097,
+        "\\ud800/note.md",
+    ],
+)
+def test_context_pack_rejects_noncanonical_provenance_paths(
+    builder,
+    surface,
+    source_path,
+):
+    if surface == "Included":
+        pack = builder.build(make_request(), make_batch(make_candidate("n1", "text")))
+        target = pack["Included"][0]
+    elif surface == "Deferred":
+        required = make_candidate(
+            "A", "one two three four", preservation="required", required_with=["B"]
+        )
+        dependency = make_candidate("B", "five six seven eight")
+        pack = builder.build(
+            make_request(budget_tokens=1),
+            make_batch(required, dependency),
+        )
+        target = pack["Deferred"][0]
+    else:
+        first = make_candidate("a", "source A", source_path="one/Shared.md")
+        second = make_candidate("b", "source B", source_path="two/Shared.md")
+        pack = builder.build(make_request(), make_batch(first, second))
+        target = pack["Parallel Sources"][0]["sources"][0]
+
+    target["source_path"] = source_path
+    with pytest.raises(
+        ContractValidationError,
+        match="canonical relative POSIX source path",
+    ):
+        validate_context_pack(pack)
+
+
+@pytest.mark.parametrize(
+    "surface",
+    ["Included", "Deferred", "Parallel Sources"],
+)
+@pytest.mark.parametrize("source_path", ["1:notes.md", "_:notes.md", "é:notes.md"])
+def test_context_pack_accepts_canonical_non_drive_colon_paths(
+    builder,
+    surface,
+    source_path,
+):
+    if surface == "Included":
+        pack = builder.build(make_request(), make_batch(make_candidate("n1", "text")))
+        target = pack["Included"][0]
+    elif surface == "Deferred":
+        required = make_candidate(
+            "A", "one two three four", preservation="required", required_with=["B"]
+        )
+        dependency = make_candidate("B", "five six seven eight")
+        pack = builder.build(
+            make_request(budget_tokens=1),
+            make_batch(required, dependency),
+        )
+        target = pack["Deferred"][0]
+    else:
+        first = make_candidate("a", "source A", source_path="one/Shared.md")
+        second = make_candidate("b", "source B", source_path="two/Shared.md")
+        pack = builder.build(make_request(), make_batch(first, second))
+        target = pack["Parallel Sources"][0]["sources"][0]
+
+    target["source_path"] = source_path
+    validate_context_pack(pack)
