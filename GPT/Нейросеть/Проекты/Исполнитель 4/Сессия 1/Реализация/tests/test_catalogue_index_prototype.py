@@ -1121,6 +1121,23 @@ def make_persisted_index_port(
     return port, ordered, membership, root_bytes
 
 
+def test_catalogue_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
+    _values, _ordered, _membership, root_bytes, port, _reader = make_pinned_reader(17)
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        CatalogueIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            root_bytes,
+        )
+
+    assert port.calls == []
+
+
 def test_lazy_pair_append_reads_only_touched_paths_and_emits_only_new_nodes():
     values = [digest_for(number) for number in range(10_000)]
     port, old_ordered, old_membership, old_root = make_persisted_index_port(values)

@@ -21,7 +21,12 @@ from sfra_memory.event_ledger_payload_index import (
     EventLedgerPayloadChunkIndex,
     payload_chunk_location_object_path,
 )
-from sfra_memory.github_gitdata import GitDataError, GitHubGitDataPort, GitTreeRequestBudget
+from sfra_memory.github_gitdata import (
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from sfra_memory.payload_chunks import (
     FLAT_SHA256_V1,
     SHA256_PREFIX_2_V1,
@@ -190,10 +195,18 @@ def test_v3_payload_index_reads_nodes_and_location_blobs_through_real_exact_comm
 
     # The fake exposes only exact commit/tree/blob endpoints; any ref lookup
     # fails immediately, and every successful read below is pinned to COMMIT_SHA.
+    api_budget = GitHubGetRequestBudget(128, purpose="synthetic exact-commit v3 payload reads")
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="synthetic exact-commit v3 payload tree reads",
+        parent=api_budget,
+    )
     index = EventLedgerPayloadChunkIndex.from_root_descriptor(
         port,
         COMMIT_SHA,
         root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
     )
 
     expected = [

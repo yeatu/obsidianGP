@@ -614,13 +614,19 @@ class NetworkPathOnlyFixturePort(FixturePort):
 
 def test_audit_catalogue_objects_share_invocation_tree_budget_with_blob_walk() -> None:
     port = BudgetedBlobEntryFixturePort(populated_fixture().files)
-    budget = GitTreeRequestBudget(128, purpose="synthetic catalogue object audit")
+    api_budget = GitHubGetRequestBudget(128, purpose="synthetic catalogue API audit")
+    budget = GitTreeRequestBudget(
+        128,
+        purpose="synthetic catalogue object audit",
+        parent=api_budget,
+    )
 
     result = audit_catalogue_object_files(
         port,
         PINNED_COMMIT,
         page_size=2,
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     assert result.complete is True
@@ -629,6 +635,11 @@ def test_audit_catalogue_objects_share_invocation_tree_budget_with_blob_walk() -
     assert port.walk_budgets[0] is budget
     assert port.read_budgets
     assert all(item is budget for item in port.read_budgets)
+    assert port.api_walk_budgets == [api_budget]
+    assert all(item is api_budget for item in port.api_read_budgets)
+    assert len(port.api_blob_budgets) == 8
+    assert all(item is api_budget for item in port.api_blob_budgets)
+    assert api_budget.used == budget.used + len(port.api_blob_budgets)
     assert budget.used > len(port.walk_budgets)
 
 
