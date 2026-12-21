@@ -2274,6 +2274,53 @@ def test_markdown_heading_and_bullet_scanners_ignore_multiline_html_comments() -
     )
 
 
+def test_markdown_scanners_ignore_block_syntax_inside_multiline_inline_code_spans() -> None:
+    raw_text = (
+        "\`example <!-- this is literal code, not an HTML comment\n"
+        "#### 7.1. Hidden code heading\n"
+        "- [ ] hidden code task\n"
+        "closing\`\n"
+        "#### 7.1. Actual heading\n"
+        "- [ ] actual task\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] actual task",
+    )
+
+
+def test_markdown_scanners_preserve_comment_tokens_inside_single_line_code_spans() -> None:
+    raw_text = (
+        "#### 7.1. Actual heading \`<!-- literal code -->\`\n"
+        "- [ ] actual task \`<!-- literal code -->\`\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading \`<!-- literal code -->\`"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] actual task \`<!-- literal code -->\`",
+    )
+
+
+def test_markdown_scanners_treat_unmatched_backticks_as_literal_text() -> None:
+    raw_text = (
+        "\`unmatched opening delimiter\n"
+        "#### 7.1. Actual heading\n"
+        "- [ ] actual task\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Actual heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] actual task",
+    )
+
+
 def test_markdown_scanners_preserve_visible_content_around_inline_html_comments() -> None:
     raw_text = "#### Actual heading <!-- not a heading -->\n- actual task <!-- not another task -->\n"
 

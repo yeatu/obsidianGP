@@ -845,15 +845,38 @@ def require_target_in_search_pack(
     return b1_matches[0], w1_matches[0]
 
 
+def _has_matching_backtick_run(lines, line_index, position, delimiter_length):
+    """Check for a same-length inline-code closer before a paragraph/block boundary."""
+    for candidate_index in range(line_index, len(lines)):
+        candidate = lines[candidate_index]
+        if candidate_index > line_index:
+            if not candidate.strip() or re.match(r"^ {0,3}(\`{3,}|~{3,})", candidate):
+                return False
+        cursor = position if candidate_index == line_index else 0
+        while cursor < len(candidate):
+            if candidate[cursor] != "\`":
+                cursor += 1
+                continue
+            run_end = cursor + 1
+            while run_end < len(candidate) and candidate[run_end] == "\`":
+                run_end += 1
+            if run_end - cursor == delimiter_length:
+                return True
+            cursor = run_end
+    return False
+
+
 def _markdown_lines_outside_fenced_blocks(raw_text):
-    """Return Markdown lines outside fenced code and multiline HTML comments."""
+    """Return Markdown lines outside fenced blocks, inline code spans and HTML comments."""
+    lines = re.split(r"\r\n|\r|\n", raw_text)
     visible_lines = []
     fence_char = None
     fence_length = 0
     in_html_comment = False
-    for line in re.split(r"\r\n|\r|\n", raw_text):
+    inline_code_length = None
+    for line_index, line in enumerate(lines):
         if fence_char is not None:
-            closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
+            closing = re.match(r"^ {0,3}(\`+|~+)[ \t]*$", line)
             if (
                 closing is not None
                 and closing.group(1)[0] == fence_char
@@ -863,14 +886,44 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_length = 0
             continue
 
-        # Remove HTML comments, but do not promote text following a leading
-        # comment to the beginning of a Markdown line. A block comment is not
-        # whitespace: `<!-- -->#### heading` is not an ATX heading, and the
-        # same applies to task-list markers after the comment.
+        opening = re.match(r"^ {0,3}(\`{3,}|~{3,})(.*)$", line)
+        if (
+            not in_html_comment
+            and inline_code_length is None
+            and opening is not None
+        ):
+            marker = opening.group(1)
+            info = opening.group(2)
+            if marker[0] != "\`" or "\`" not in info:
+                fence_char = marker[0]
+                fence_length = len(marker)
+                continue
+
+        # A matched inline code span takes precedence over comment-like text.
+        # Its continuation lines are not independent Markdown blocks, even
+        # when they begin with text that resembles a heading or task bullet.
         visible_parts = []
         position = 0
         commented_prefix = False
+        if inline_code_length is not None:
+            visible_parts.append("\x00")
+
         while position < len(line):
+            if inline_code_length is not None:
+                if line[position] != "\`":
+                    visible_parts.append(line[position])
+                    position += 1
+                    continue
+                run_end = position + 1
+                while run_end < len(line) and line[run_end] == "\`":
+                    run_end += 1
+                run_length = run_end - position
+                visible_parts.append(line[position:run_end])
+                if run_length == inline_code_length:
+                    inline_code_length = None
+                position = run_end
+                continue
+
             if in_html_comment:
                 if not "".join(visible_parts).strip():
                     commented_prefix = True
@@ -881,32 +934,42 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 in_html_comment = False
                 position = closing_index + 3
                 continue
-            opening_index = line.find("<!--", position)
-            if opening_index < 0:
-                visible_parts.append(line[position:])
-                break
-            visible_parts.append(line[position:opening_index])
-            if not "".join(visible_parts).strip():
-                commented_prefix = True
-            closing_index = line.find("-->", opening_index + 4)
-            if closing_index < 0:
-                in_html_comment = True
-                position = len(line)
-                break
-            position = closing_index + 3
+
+            if line.startswith("<!--", position):
+                if not "".join(visible_parts).strip():
+                    commented_prefix = True
+                closing_index = line.find("-->", position + 4)
+                if closing_index < 0:
+                    in_html_comment = True
+                    position = len(line)
+                    break
+                position = closing_index + 3
+                continue
+
+            if line[position] == "\`":
+                run_end = position + 1
+                while run_end < len(line) and line[run_end] == "\`":
+                    run_end += 1
+                run_length = run_end - position
+                if _has_matching_backtick_run(lines, line_index, run_end, run_length):
+                    visible_parts.append(line[position:run_end])
+                    inline_code_length = run_length
+                    position = run_end
+                    continue
+                # CommonMark leaves an unmatched delimiter run as literal text.
+                visible_parts.append(line[position:run_end])
+                position = run_end
+                continue
+
+            visible_parts.append(line[position])
+            position += 1
+
         visible_line = "".join(visible_parts)
         if commented_prefix:
             visible_line = "\x00" + visible_line
-        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", visible_line)
-        if opening is not None:
-            marker = opening.group(1)
-            info = opening.group(2)
-            if marker[0] != "\x60" or "\x60" not in info:
-                fence_char = marker[0]
-                fence_length = len(marker)
-                continue
         visible_lines.append(visible_line)
     return visible_lines
+
 
 def _markdown_bullet_inventory(raw_text):
     """Return exact top-level Markdown task bullets outside fenced examples."""
