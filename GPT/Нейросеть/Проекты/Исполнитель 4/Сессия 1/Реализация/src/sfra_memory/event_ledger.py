@@ -1023,12 +1023,17 @@ def _prepare_payload_chunk_refs(
             raise EventLedgerIndexError(
                 "payload chunk reuse requires the exact linked Tree/API GET budget pair and budgeted reader"
             )
-        read_exact = lambda exact_path: budgeted_reader(
-            expected_head_sha,
-            exact_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
+        def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
+            if exact_commit_sha != expected_head_sha:
+                raise EventLedgerIndexError(
+                    "payload chunk reuse attempted to leave the exact EventLedger commit"
+                )
+            return budgeted_reader(
+                exact_commit_sha,
+                exact_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
     else:
         streaming_reader = (
             getattr(read_port, "read_file_streaming", None)
