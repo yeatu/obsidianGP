@@ -27,6 +27,8 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 
 class ExactInventoryPort:
     def __init__(self, files: dict[str, bytes]) -> None:
+        # In-memory fixture: budgeted methods model local accounting, not HTTP.
+        self.network_backed = False
         self.files = dict(files)
         self.read_calls: list[tuple[str, str]] = []
         self.entry_scans: list[tuple[str, str]] = []
