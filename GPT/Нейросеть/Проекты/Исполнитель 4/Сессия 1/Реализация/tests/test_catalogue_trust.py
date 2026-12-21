@@ -215,8 +215,14 @@ def make_subject(
     )
 
 
-def make_audit_evidence(subject: ExactCatalogueSubject, *, port=None):
-    profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
+def make_audit_evidence(
+    subject: ExactCatalogueSubject,
+    *,
+    port=None,
+    profile: AuditProfile | None = None,
+):
+    if profile is None:
+        profile = AuditProfile(required_phases=SUPPORTED_AUDIT_PHASES)
 
     if port is None:
         def commit_digest(label: str) -> str:
@@ -534,8 +540,9 @@ def store_catalogue_subject(
     root_bytes_by_family: dict[str, bytes],
     *,
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
+    include_empty_lineage: bool = True,
 ) -> None:
-    """Materialize exact Catalogue and EventLedger roots in a fake commit."""
+    """Materialize exact Catalogue, EventLedger and optional empty Lineage roots in a fake commit."""
     files = port.snapshots[subject.memory_commit_sha]
     current = json.loads(subject.current_bytes)
     files["memory/v1/catalogue/current.json"] = subject.current_bytes
@@ -611,14 +618,37 @@ def store_catalogue_subject(
         "sequence": generation,
     })
 
+    if type(include_empty_lineage) is not bool:
+        raise AssertionError("include_empty_lineage must be a boolean")
+    if include_empty_lineage:
+        lineage = FacetAssignmentLineageIndex.create_empty(
+            leaf_capacity=2,
+            fanout=3,
+        )
+        lineage_root_bytes = lineage.root_descriptor()
+        lineage_root_sha256 = content_digest(lineage_root_bytes)
+        for node_sha256, node_bytes in lineage.created_nodes.items():
+            files[facet_assignment_lineage_node_path(node_sha256)] = node_bytes
+        files[facet_assignment_lineage_root_path(lineage_root_sha256)] = lineage_root_bytes
+        files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = build_facet_assignment_lineage_head(
+            event_count=generation,
+            event_ledger_root_sha256=event_root_sha,
+            lineage_root_bytes=lineage_root_bytes,
+        )
+
 
 def make_bootstrap(
     subject: ExactCatalogueSubject,
     verifier: FakeAttestationVerifier,
     *,
     port=None,
+    profile: AuditProfile | None = None,
 ):
-    profile, report, historical = make_audit_evidence(subject, port=port)
+    profile, report, historical = make_audit_evidence(
+        subject,
+        port=port,
+        profile=profile,
+    )
     predicate = build_bootstrap_predicate(
         subject,
         expected_repository="yeatu/obsidianGP",
@@ -2469,11 +2499,24 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         [digest_number(index) for index in range(1, 5)],
     )
     parent_subject = make_subject(parent_sha, selected_root=parent_root, selected_count=4)
-    store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    store_catalogue_subject(
+        port,
+        parent_subject,
+        {"knowledge_records": parent_root},
+        include_empty_lineage=False,
+    )
+    legacy_profile = AuditProfile(
+        required_phases=tuple(
+            phase
+            for phase in SUPPORTED_AUDIT_PHASES
+            if phase != "orphan_assignment_references"
+        )
+    )
     policy, parent_bundle, _parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
         port=port,
+        profile=legacy_profile,
     )
 
     child_root, _changed = append_pair(
@@ -2500,6 +2543,7 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
+        include_empty_lineage=False,
     )
 
     lineage = FacetAssignmentLineageIndex.create_empty(
@@ -2521,7 +2565,11 @@ def test_successor_rejects_a_new_lineage_sidecar_without_a_facet_assignment_even
             lineage_root_bytes=lineage_root_bytes,
         )
     )
-    profile, report, historical = make_audit_evidence(child_subject, port=port)
+    profile, report, historical = make_audit_evidence(
+        child_subject,
+        port=port,
+        profile=legacy_profile,
+    )
 
     with pytest.raises(
         CatalogueTrustError,
@@ -2593,6 +2641,7 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         child_subject,
         {"knowledge_records": child_root},
         event_record_bytes=child_event_bytes,
+        include_empty_lineage=False,
     )
 
     assignment_id = digest_number(91001)
