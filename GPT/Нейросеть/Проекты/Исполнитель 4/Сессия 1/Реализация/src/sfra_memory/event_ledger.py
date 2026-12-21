@@ -998,10 +998,38 @@ def _prepare_payload_chunk_refs(
             raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
 
     read_port = pair.payload_chunks._read_port
-    streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
-    read_exact = streaming_reader if callable(streaming_reader) else (
-        read_port.read_file if read_port is not None else None
+    tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
+    request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
+    budgeted_reader = (
+        getattr(read_port, "read_file_streaming_with_budget", None)
+        if read_port is not None
+        else None
     )
+    if tree_get_budget is not None:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+            or not callable(budgeted_reader)
+        ):
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair and budgeted reader"
+            )
+        read_exact = lambda exact_path: budgeted_reader(
+            expected_head_sha,
+            exact_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+    else:
+        streaming_reader = (
+            getattr(read_port, "read_file_streaming", None)
+            if read_port is not None
+            else None
+        )
+        read_exact = streaming_reader if callable(streaming_reader) else (
+            read_port.read_file if read_port is not None else None
+        )
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
@@ -5007,4 +5035,21 @@ def empty_event_ledger_pair_for_commit(
     pair._sidecar_read_port = port
     pair._sidecar_read_tree_get_budget = tree_get_budget
     pair._sidecar_read_request_budget = request_budget
+    read_path_streaming = (
+        callable(getattr(port, "read_file_streaming", None))
+        or callable(getattr(port, "read_file_streaming_with_budget", None))
+    )
+    for tree in (
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+    ):
+        tree._read_port = port
+        tree._read_commit_sha = commit_sha
+        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
+        tree._read_node_path_sharded = True
+        tree._read_path_streaming = read_path_streaming
+        tree._read_tree_get_budget = tree_get_budget
+        tree._read_api_request_budget = request_budget
     return pair
