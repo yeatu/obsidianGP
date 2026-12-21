@@ -209,7 +209,7 @@ def test_pilot_workflow_sparse_checkouts_keep_source_out_of_harness_checkout() -
         assert path in code_step
 
     assert 'test ! -e "ГП"' in workflow
-    assert 'git sparse-checkout list' in workflow
+    assert 'git -c core.quotePath=false sparse-checkout list' in workflow
 
     harness_job_start = workflow.index("  harness-tests:")
     harness_checkout_start = workflow.index(
