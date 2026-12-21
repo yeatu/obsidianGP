@@ -474,6 +474,10 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "network-backed event-ledger reads require linked Tree/API GET budgets"
             )
+        if tree_get_budget is not None and read_path_streaming is False:
+            raise EventLedgerIndexError(
+                "linked Tree/API GET budgets require streaming persisted reads"
+            )
         streaming_reads = read_path_streaming is True or tree_get_budget is not None
 
         if tree_get_budget is None:
