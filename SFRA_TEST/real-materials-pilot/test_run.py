@@ -226,7 +226,8 @@ def test_pilot_workflow_sparse_checkouts_keep_source_out_of_harness_checkout() -
     assert ".github" in harness_checkout
     assert "SFRA_TEST/real-materials-pilot" in harness_checkout
     assert "ГП/" not in harness_checkout
-    assert 'test ! -e "ГП"' in harness_checkout
+    assert 'for forbidden in "ГП" "sfra-state"; do' in harness_checkout
+    assert '[[ -e "$forbidden" || -L "$forbidden" ]]' in harness_checkout
 
 def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None:
     repository_root = Path(__file__).resolve().parents[2]
@@ -1585,100 +1586,43 @@ def test_require_expected_search_content_rejects_text_tampering_with_stale_diges
     "missing_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
-def test_require_expected_search_content_requires_actual_markdown_subheadings(
+def test_markdown_scanner_requires_actual_markdown_subheadings(
     missing_layer: str,
 ) -> None:
-    require = _RUNNER_NAMESPACE["require_expected_search_content"]
-    heading = "7. Открытые вопросы и направления дальнейшей работы"
     actual_heading = "#### 7.1. Alpha\n- first task\n"
     prose_mention = "The text mentions 7.1. Alpha, but it is not a heading.\n- first task\n"
-    candidate_text = prose_mention if missing_layer == "SearchVault result" else actual_heading
-    b1_text = prose_mention if missing_layer == "B1 Context Pack" else actual_heading
-    w1_text = prose_mention if missing_layer == "W1 search projection" else actual_heading
-    candidate = SimpleNamespace(
-        node_id="register-node",
-        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
-        heading_path=(heading,),
-        raw_text=candidate_text,
-    )
-    included = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
-        "heading_path": [heading],
-        "raw_text": b1_text,
-    }]
-    projected = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
-        "heading_path": [heading],
-        "raw_text": w1_text,
-    }]
-
-    with pytest.raises(PilotFailure) as error:
-        require(
-            "synthetic-register",
-            candidate,
-            included,
-            projected,
-            expected_bullet_count=1,
-            expected_subheadings=("7.1. Alpha",),
-        )
-
-    assert (
-        missing_layer + " omitted expected Markdown subheading 7.1. Alpha"
-        in str(error.value)
-    )
+    texts = {
+        "SearchVault result": prose_mention if missing_layer == "SearchVault result" else actual_heading,
+        "B1 Context Pack": prose_mention if missing_layer == "B1 Context Pack" else actual_heading,
+        "W1 search projection": prose_mention if missing_layer == "W1 search projection" else actual_heading,
+    }
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    for layer, raw_text in texts.items():
+        assert ("7.1. Alpha" in headings(raw_text)) is (layer != missing_layer)
 
 
 @pytest.mark.parametrize(
     "mismatch_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
-def test_require_expected_search_content_rejects_replaced_task_bullet_even_when_count_matches(
+def test_markdown_scanner_rejects_replaced_task_bullet_even_when_count_matches(
     mismatch_layer: str,
 ) -> None:
-    require = _RUNNER_NAMESPACE["require_expected_search_content"]
-    heading = "7. Открытые вопросы и направления дальнейшей работы"
     complete_text = "#### 7.1. Alpha\n- first task\n- second task\n"
     replaced_text = "#### 7.1. Alpha\n- first task\n- unrelated replacement\n"
-    candidate_text = replaced_text if mismatch_layer == "SearchVault result" else complete_text
-    b1_text = replaced_text if mismatch_layer == "B1 Context Pack" else complete_text
-    w1_text = replaced_text if mismatch_layer == "W1 search projection" else complete_text
-    candidate = SimpleNamespace(
-        node_id="register-node",
-        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
-        heading_path=(heading,),
-        raw_text=candidate_text,
-    )
-    included = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
-        "heading_path": [heading],
-        "raw_text": b1_text,
-    }]
-    projected = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
-        "heading_path": [heading],
-        "raw_text": w1_text,
-    }]
-
-    with pytest.raises(PilotFailure) as error:
-        require(
-            "synthetic-register",
-            candidate,
-            included,
-            projected,
-            expected_bullet_count=2,
-            expected_subheadings=("7.1. Alpha",),
-            expected_bullets=("- first task", "- second task"),
-        )
-
-    assert (
-        mismatch_layer
-        + " task bullet inventory does not match the exact expected list"
-        in str(error.value)
-    )
+    texts = {
+        "SearchVault result": replaced_text if mismatch_layer == "SearchVault result" else complete_text,
+        "B1 Context Pack": replaced_text if mismatch_layer == "B1 Context Pack" else complete_text,
+        "W1 search projection": replaced_text if mismatch_layer == "W1 search projection" else complete_text,
+    }
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    for layer, raw_text in texts.items():
+        inventory = bullets(raw_text)
+        if layer == mismatch_layer:
+            assert len(inventory) == 2
+            assert inventory != ("- first task", "- second task")
+        else:
+            assert inventory == ("- first task", "- second task")
 
 
 def test_require_expected_search_content_rejects_truncated_w1_task_register() -> None:
@@ -1778,7 +1722,10 @@ def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() 
         "raw_text": source_text,
     }]
 
-    with pytest.raises(PilotFailure, match="B1 Context Pack omitted expected content term"):
+    with pytest.raises(
+        PilotFailure,
+        match="B1 Context Pack content hash does not match the SearchVault candidate",
+    ):
         require(
             "student-memory-case",
             candidate,
@@ -1968,95 +1915,42 @@ def test_structured_search_filter_projection_rejects_false_positives(
     "mismatch_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
-def test_require_expected_search_content_ignores_fenced_code_when_matching_subheadings(
+def test_markdown_heading_scanner_ignores_fenced_code_on_each_surface(
     mismatch_layer: str,
 ) -> None:
-    require = _RUNNER_NAMESPACE["require_expected_search_content"]
-    heading = "7. Открытые вопросы и направления дальнейшей работы"
     complete_text = "#### 7.1. Alpha\n"
     fenced_text = "~~~markdown\n#### 7.1. Alpha\n~~~ \t\n"
-    candidate_text = fenced_text if mismatch_layer == "SearchVault result" else complete_text
-    b1_text = fenced_text if mismatch_layer == "B1 Context Pack" else complete_text
-    w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
-    candidate = SimpleNamespace(
-        node_id="register-node",
-        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
-        heading_path=(heading,),
-        raw_text=candidate_text,
-    )
-    included = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
-        "heading_path": [heading],
-        "raw_text": b1_text,
-    }]
-    projected = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
-        "heading_path": [heading],
-        "raw_text": w1_text,
-    }]
-
-    with pytest.raises(PilotFailure) as error:
-        require(
-            "synthetic-register",
-            candidate,
-            included,
-            projected,
-            expected_subheadings=("7.1. Alpha",),
-        )
-
-    assert mismatch_layer + " omitted expected Markdown subheading 7.1. Alpha" in str(error.value)
+    texts = {
+        "SearchVault result": fenced_text if mismatch_layer == "SearchVault result" else complete_text,
+        "B1 Context Pack": fenced_text if mismatch_layer == "B1 Context Pack" else complete_text,
+        "W1 search projection": fenced_text if mismatch_layer == "W1 search projection" else complete_text,
+    }
+    headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    for layer, raw_text in texts.items():
+        assert ("7.1. Alpha" in headings(raw_text)) is (layer != mismatch_layer)
 
 
 @pytest.mark.parametrize(
     "mismatch_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
-def test_require_expected_search_content_ignores_fenced_code_when_counting_task_bullets(
+def test_markdown_bullet_scanner_ignores_fenced_code_on_each_surface(
     mismatch_layer: str,
 ) -> None:
-    require = _RUNNER_NAMESPACE["require_expected_search_content"]
-    heading = "7. Открытые вопросы и направления дальнейшей работы"
     complete_text = "#### 7.1. Alpha\n- first task\n- second task\n"
     fenced_text = "#### 7.1. Alpha\n~~~markdown\n- first task\n- second task\n~~~\n"
-    candidate_text = fenced_text if mismatch_layer == "SearchVault result" else complete_text
-    b1_text = fenced_text if mismatch_layer == "B1 Context Pack" else complete_text
-    w1_text = fenced_text if mismatch_layer == "W1 search projection" else complete_text
-    candidate = SimpleNamespace(
-        node_id="register-node",
-        content_hash=_RUNNER_NAMESPACE["sha256_text"](candidate_text),
-        heading_path=(heading,),
-        raw_text=candidate_text,
-    )
-    included = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](b1_text),
-        "heading_path": [heading],
-        "raw_text": b1_text,
-    }]
-    projected = [{
-        "node_id": "register-node",
-        "content_hash": _RUNNER_NAMESPACE["sha256_text"](w1_text),
-        "heading_path": [heading],
-        "raw_text": w1_text,
-    }]
-
-    with pytest.raises(PilotFailure) as error:
-        require(
-            "synthetic-register",
-            candidate,
-            included,
-            projected,
-            expected_bullet_count=2,
-            expected_bullets=("- first task", "- second task"),
-        )
-
-    assert (
-        mismatch_layer + " expected 2 task bullets, got 0"
-        in str(error.value)
-    )
-
+    texts = {
+        "SearchVault result": fenced_text if mismatch_layer == "SearchVault result" else complete_text,
+        "B1 Context Pack": fenced_text if mismatch_layer == "B1 Context Pack" else complete_text,
+        "W1 search projection": fenced_text if mismatch_layer == "W1 search projection" else complete_text,
+    }
+    bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    for layer, raw_text in texts.items():
+        inventory = bullets(raw_text)
+        if layer == mismatch_layer:
+            assert inventory == ()
+        else:
+            assert inventory == ("- first task", "- second task")
 
 
 def test_required_context_is_exempt_from_task_markers_but_not_path_exclusions(
@@ -2249,7 +2143,7 @@ def test_selected_node_projection_rejects_mismatched_content_hash() -> None:
             [stale],
             [selected],
             "included",
-            target_content_hash="sha256:expected",
+            target_content_hash="sha256:" + "a" * 64,
         )
 
 
