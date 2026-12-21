@@ -320,6 +320,8 @@ def test_source_path_rejects_non_posix_or_traversal(index):
     "bad_path",
     [
         "C:/outside.md",
+        "C:relative.md",
+        "c:relative.md",
         " leading.md",
         "trailing.md ",
         "folder/" + chr(1) + "note.md",
