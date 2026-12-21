@@ -494,9 +494,9 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     with pytest.raises(CaptureError, match="aggregate.*byte limit"):
         capture_pipeline._load_capture_bundle(bundle)
 
-    # Both request documents are validated before the loader opens any payload.
-    # The second request pushes the declared aggregate above the cap, so the
-    # bundle is rejected while the payload read list is still empty.
+    # The loader validates every request binding and the aggregate declared
+    # payload size before opening any payload body. The second request pushes
+    # the batch over the limit, so neither .bin file may be read.
     assert payload_read_limits == []
 
 
