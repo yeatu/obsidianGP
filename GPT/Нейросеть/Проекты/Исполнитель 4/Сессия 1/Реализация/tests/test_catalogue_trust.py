@@ -269,7 +269,20 @@ def make_audit_evidence(
             }
 
     lineage_descriptor_count = 4 if lineage_head_sha256 is not None else 0
-    lineage_node_count = 4 if lineage_head_sha256 is not None else 0
+    if lineage_head_sha256 is None:
+        lineage_node_count = 0
+    elif port is None:
+        # The no-port helper synthesizes four distinct root digests for
+        # report-contract tests and has no physical tree to inventory.
+        lineage_node_count = 4
+    else:
+        # Physical files are content-addressed and shared by equal roots.
+        # Count unique files, not the four root references. Four empty
+        # mapping trees all share one canonical empty-leaf blob.
+        lineage_node_count = sum(
+            exact_path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+            for exact_path in files
+        )
     snapshot = AuditSnapshot(
         repository="yeatu/obsidianGP",
         memory_commit_sha=subject.memory_commit_sha,
@@ -670,16 +683,33 @@ def test_store_catalogue_subject_materializes_an_exact_empty_lineage_sidecar() -
     }
     assert set(lineage_root) >= root_fields
     assert len(root_fields) == 4
+    lineage_node_paths = {
+        exact_path
+        for exact_path in files
+        if exact_path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+    }
+    assert len(lineage_node_paths) == 1
     for field in root_fields:
         root_ref = lineage_root[field]
         assert root_ref["count"] == 0
         node_path = facet_assignment_lineage_node_path(root_ref["sha256"])
+        assert node_path in lineage_node_paths
         node_raw = files[node_path]
         node = json.loads(node_raw.decode("utf-8"))
         assert content_digest(node_raw) == root_ref["sha256"]
         assert node["kind"] == "mapping"
         assert node["leaf"] is True
         assert node["entries"] == []
+
+    _profile, _report, historical = make_audit_evidence(subject, port=port)
+    assert historical.facet_lineage_root_descriptor_count == 4
+    assert historical.namespace_node_counts == (
+        ("catalogue", 19),
+        ("event_ledger", 4),
+        ("facet_lineage", 1),
+    )
+    assert historical.node_file_count == 24
+    assert historical.reachable_node_count == 24
 
 
 def test_store_catalogue_subject_can_preserve_a_legacy_snapshot_without_lineage() -> None:
