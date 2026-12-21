@@ -60,12 +60,16 @@ class EventLedgerV3IndexWriter:
     """
 
     def __init__(self, pair: EventLedgerIndexPair) -> None:
+        if type(self) is not EventLedgerV3IndexWriter:
+            raise EventLedgerV3WriterError(
+                "v3 writer requires an exact built-in writer instance"
+            )
         if type(pair) is not EventLedgerIndexPair:
             raise EventLedgerV3WriterError(
                 "v3 writer requires an exact built-in EventLedger index pair"
             )
         self._pair = pair
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
 
     @staticmethod
     def _reject_instance_method_shadowing(instance: Any, owner_type: type, label: str) -> None:
@@ -90,13 +94,22 @@ class EventLedgerV3IndexWriter:
                 )
 
     def _validate_pair(self) -> None:
-        """Revalidate exact pair/tree types, methods and snapshot binding."""
+        """Revalidate the writer, exact pair/tree methods and snapshot binding."""
+        if type(self) is not EventLedgerV3IndexWriter:
+            raise EventLedgerV3WriterError(
+                "v3 writer requires an exact built-in writer instance"
+            )
+        EventLedgerV3IndexWriter._reject_instance_method_shadowing(
+            self,
+            EventLedgerV3IndexWriter,
+            "writer",
+        )
         pair = getattr(self, "_pair", None)
         if type(pair) is not EventLedgerIndexPair:
             raise EventLedgerV3WriterError(
                 "v3 writer requires an exact built-in EventLedger index pair"
             )
-        self._reject_instance_method_shadowing(
+        EventLedgerV3IndexWriter._reject_instance_method_shadowing(
             pair,
             EventLedgerIndexPair,
             "EventLedger pair",
@@ -112,7 +125,7 @@ class EventLedgerV3IndexWriter:
                 raise EventLedgerV3WriterError(
                     "v3 writer pair is not bound to one exact built-in EventLedger snapshot"
                 )
-            self._reject_instance_method_shadowing(
+            EventLedgerV3IndexWriter._reject_instance_method_shadowing(
                 tree,
                 PersistentBPlusTree,
                 "EventLedger B+ tree",
@@ -221,28 +234,28 @@ class EventLedgerV3IndexWriter:
 
     @property
     def commit_sha(self) -> str:
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         return self._pair.commit_sha
 
     @property
     def root_sha256(self) -> str | None:
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         return self._pair.root_sha
 
     @property
     def event_count(self) -> int:
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         return self._pair.event_count
 
     @property
     def payload_chunk_count(self) -> int:
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         return self._pair.payload_chunk_count
 
     @property
     def tail_event_sha256(self) -> str | None:
         """Return the last indexed event digest from this exact-commit draft."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         if self._pair.event_count == 0:
             return None
         try:
@@ -253,7 +266,7 @@ class EventLedgerV3IndexWriter:
     @property
     def penultimate_event_sha256(self) -> str | None:
         """Return the digest immediately before the indexed tail, if one exists."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         if self._pair.event_count < 2:
             return None
         try:
@@ -270,7 +283,7 @@ class EventLedgerV3IndexWriter:
 
     def event_digest_for_id(self, event_id: str) -> str | None:
         """Resolve an event ID through the exact-commit ID index."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         try:
             return self._pair.event_ids.get(_event_id_key(event_id))
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
@@ -278,7 +291,7 @@ class EventLedgerV3IndexWriter:
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
         """Verify an event identity and sequence against all three EventLedger roots."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         try:
             self._pair.verify_event(event_id, event_sha256, sequence)
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
@@ -286,7 +299,7 @@ class EventLedgerV3IndexWriter:
 
     def location_descriptor_sha256(self, namespace: str, chunk_sha256: str) -> str | None:
         """Return the immutable descriptor reference for one namespace-qualified chunk."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         try:
             return self._pair.payload_chunks.get(payload_chunk_key(namespace, chunk_sha256))
         except (CatalogueIndexError, EventLedgerIndexError) as exc:
@@ -346,13 +359,13 @@ class EventLedgerV3IndexWriter:
         failed call must be discarded with this draft; no repository write has
         occurred. Returns False only for an exact event-ID/digest replay.
         """
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerV3WriterError("event digest must be a full SHA-256 reference")
         locations = self._normalize_location_refs(chunk_locations)
         # Caller-controlled Sequence/record objects can run callbacks while
         # locations are normalized. Revalidate the writer boundary afterward.
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
 
         # Preflight every existing map value before mutating any B+ root.
         try:
@@ -399,7 +412,7 @@ class EventLedgerV3IndexWriter:
 
     def root_descriptor(self) -> bytes:
         """Serialize the canonical v3 root while preserving the four B+ roots."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         try:
             root = json.loads(self._pair.root_descriptor().decode("utf-8", errors="strict"))
             root["format"] = EVENT_LEDGER_V3_FORMAT
@@ -421,7 +434,7 @@ class EventLedgerV3IndexWriter:
 
     def pending_updates(self) -> dict[str, bytes]:
         """Return changed immutable B+ nodes and the v3 root, without publishing HEAD."""
-        self._validate_pair()
+        EventLedgerV3IndexWriter._validate_pair(self)
         try:
             updates = dict(self._pair.pending_updates())
             v2_root = self._pair.root_descriptor()
