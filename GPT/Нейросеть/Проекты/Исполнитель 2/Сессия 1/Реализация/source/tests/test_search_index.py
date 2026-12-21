@@ -333,6 +333,21 @@ def test_source_path_rejects_drive_prefix_edge_whitespace_and_control_characters
         index.import_nodes([node("bad-path", bad_path, "x")])
 
 
+@pytest.mark.parametrize(
+    "valid_path",
+    [
+        "1:notes.md",
+        "_:notes.md",
+        "я:notes.md",
+        "notes/1:chapter.md",
+    ],
+)
+def test_source_path_accepts_posix_colons_without_drive_letter_prefix(index, valid_path):
+    index.import_nodes([node("colon-path", valid_path, "x")])
+
+    assert index.get_node("colon-path")["source_path"] == valid_path
+
+
 def test_source_path_rejects_str_subclasses_before_calling_overrides(index):
     class HostilePath(str):
         def strip(self):

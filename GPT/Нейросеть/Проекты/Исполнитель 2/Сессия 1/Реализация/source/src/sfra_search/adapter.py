@@ -44,7 +44,11 @@ def validate_source_path(value: Any) -> str:
             raise ImportValidationError("source_path must not exceed 4096 UTF-8 bytes")
     if value != value.strip():
         raise ImportValidationError("source_path must not have leading or trailing whitespace")
-    if value[:2].endswith(":"):
+    if (
+        len(value) >= 2
+        and value[1] == ":"
+        and ("A" <= value[0] <= "Z" or "a" <= value[0] <= "z")
+    ):
         raise ImportValidationError("source_path must not use a drive-letter prefix")
     if "\\" in value:
         raise ImportValidationError("source_path must use POSIX '/' separators")
