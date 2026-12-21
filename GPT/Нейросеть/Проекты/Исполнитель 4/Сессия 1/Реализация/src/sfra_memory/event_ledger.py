@@ -56,6 +56,7 @@ from .entity_registry_stream import (
 )
 from .facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
@@ -1975,12 +1976,13 @@ def audit_event_ledger_stream(
     intentionally leaves that phase incomplete; a separate Historical Index
     Auditor must complete it against the same immutable commit snapshot.
     """
-    if (
-        type(scan_catalogue_objects) is not bool
-        or type(include_historical_index_reachability) is not bool
-    ):
+    if type(scan_catalogue_objects) is not bool:
         raise EventLedgerStreamAuditError(
-            "catalogue object and historical reachability scan flags must be booleans"
+            "catalogue object scan flag must be a boolean"
+        )
+    if type(include_historical_index_reachability) is not bool:
+        raise EventLedgerStreamAuditError(
+            "historical reachability scan flag must be a boolean"
         )
     try:
         commit_sha = _normalize_commit_sha(commit_sha)

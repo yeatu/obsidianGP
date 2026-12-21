@@ -26,6 +26,8 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 
 
 class ExactInventoryPort:
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         # In-memory fixture: budgeted methods model local accounting, not HTTP.
         self.network_backed = False
