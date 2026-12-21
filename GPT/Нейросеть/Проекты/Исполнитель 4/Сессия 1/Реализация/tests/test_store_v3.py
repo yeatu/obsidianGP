@@ -380,6 +380,44 @@ def test_v3_writer_rejects_pair_instance_shadowing_snapshot_validator():
         _ = writer.event_count
 
 
+def test_v3_writer_rejects_shadowing_its_own_snapshot_validator():
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    writer._validate_pair = lambda: None
+    writer._pair.ordered.get = lambda *_args, **_kwargs: "sha256:" + "f" * 64
+
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="writer shadows a built-in method or property",
+    ):
+        _ = writer.tail_event_sha256
+
+
+def test_v3_writer_rejects_subclassed_writer_instances():
+    class ForgedWriter(EventLedgerV3IndexWriter):
+        pass
+
+    port = _candidate_port()
+    tree_budget, api_budget = _shared_get_budgets()
+    pair_writer = EventLedgerV3IndexWriter.empty_for_commit(
+        port,
+        HEAD_1,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    with pytest.raises(
+        EventLedgerV3WriterError,
+        match="exact built-in writer instance",
+    ):
+        ForgedWriter(pair_writer._pair)
+
+
 def test_v3_writer_rejects_bplus_instance_shadowing_direct_get():
     port = _candidate_port()
     tree_budget, api_budget = _shared_get_budgets()
