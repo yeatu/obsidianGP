@@ -1484,7 +1484,23 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     assert observed_head == empty_head
     root_doc = port.read_file(snapshot_head, event_ledger_root_path(empty_root_sha))
     assert root_doc == empty_root
-    loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
+    api_budget = GitHubGetRequestBudget(
+        limit=128,
+        purpose="synthetic exact-commit EventLedger reader",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="synthetic exact-commit EventLedger Tree reads",
+        parent=api_budget,
+    )
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        snapshot_head,
+        root_doc,
+        read_path_streaming=True,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
 
     transcript = canonical_json_bytes(
         [{
