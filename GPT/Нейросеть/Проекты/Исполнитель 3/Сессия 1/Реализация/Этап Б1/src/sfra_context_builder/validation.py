@@ -1028,6 +1028,14 @@ def validate_context_pack(value: Mapping[str, Any]) -> None:
         "node_id", "source_path", "heading_path", "line_start", "line_end", "content_hash"
     }
 
+    def validate_source_path(value: Any, name: str) -> str:
+        return _relative_path_tuple(
+            (value,),
+            name,
+            max_path_length=MAX_CANDIDATE_SOURCE_PATH_LENGTH,
+            max_utf8_bytes=MAX_CANDIDATE_SOURCE_PATH_UTF8_BYTES,
+        )[0]
+
     def validate_provenance(item: Mapping[str, Any], name: str) -> None:
         missing_fields = provenance_required - set(item)
         if missing_fields:
@@ -1035,7 +1043,7 @@ def validate_context_pack(value: Mapping[str, Any]) -> None:
                 f"{name} is missing provenance fields: {', '.join(sorted(missing_fields))}"
             )
         _string(item["node_id"], f"{name}.node_id")
-        _string(item["source_path"], f"{name}.source_path")
+        validate_source_path(item["source_path"], f"{name}.source_path")
         _string_tuple(item["heading_path"], f"{name}.heading_path")
         _integer(item["line_start"], f"{name}.line_start", minimum=1)
         line_end = _integer(item["line_end"], f"{name}.line_end", minimum=1)
@@ -1120,9 +1128,18 @@ def validate_context_pack(value: Mapping[str, Any]) -> None:
             raise ContractValidationError(f"Parallel Sources[{index}].sources must contain at least two items")
         for source_index, source_raw in enumerate(sources):
             source = _mapping(source_raw, f"Parallel Sources[{index}].sources[{source_index}]")
-            for field_name in ("node_id", "source_path", "content_hash"):
-                _string(source.get(field_name), f"Parallel Sources[{index}].sources[{source_index}].{field_name}")
-            _hash(source["content_hash"], f"Parallel Sources[{index}].sources[{source_index}].content_hash")
+            _string(
+                source.get("node_id"),
+                f"Parallel Sources[{index}].sources[{source_index}].node_id",
+            )
+            validate_source_path(
+                source.get("source_path"),
+                f"Parallel Sources[{index}].sources[{source_index}].source_path",
+            )
+            _hash(
+                source["content_hash"],
+                f"Parallel Sources[{index}].sources[{source_index}].content_hash",
+            )
 
     for index, raw in enumerate(obj["Known"]):
         item = _mapping(raw, f"Known[{index}]")
