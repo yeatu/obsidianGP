@@ -48,6 +48,8 @@ HEAD_1 = "0" * 40
 
 
 class FakeGitDataPort:
+    network_backed = False
+
     def __init__(self):
         self.head = HEAD_1
         self.snapshots = {
