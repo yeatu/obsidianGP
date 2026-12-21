@@ -1041,8 +1041,18 @@ def test_public_auditor_rejects_duplicate_v3_chunk_at_unindexed_flat_location() 
 def _enable_synthetic_blob_entry_capability(port) -> None:
     """Expose exact snapshot blobs without simulating network Tree GETs."""
     port.blob_reads = []
+    # These snapshot fixtures enumerate in-memory blobs, not network Trees.
+    port.network_backed = False
 
-    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None):
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        if tree_get_budget is not None or request_budget is not None:
+            raise AssertionError("synthetic blob inventory must not consume network GET budgets")
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
