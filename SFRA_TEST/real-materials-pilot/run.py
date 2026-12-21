@@ -850,15 +850,15 @@ def _has_matching_backtick_run(lines, line_index, position, delimiter_length):
     for candidate_index in range(line_index, len(lines)):
         candidate = lines[candidate_index]
         if candidate_index > line_index:
-            if not candidate.strip() or re.match(r"^ {0,3}(\`{3,}|~{3,})", candidate):
+            if not candidate.strip() or re.match(r"^ {0,3}(`{3,}|~{3,})", candidate):
                 return False
         cursor = position if candidate_index == line_index else 0
         while cursor < len(candidate):
-            if candidate[cursor] != "\`":
+            if candidate[cursor] != "`":
                 cursor += 1
                 continue
             run_end = cursor + 1
-            while run_end < len(candidate) and candidate[run_end] == "\`":
+            while run_end < len(candidate) and candidate[run_end] == "`":
                 run_end += 1
             if run_end - cursor == delimiter_length:
                 return True
@@ -876,7 +876,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     inline_code_length = None
     for line_index, line in enumerate(lines):
         if fence_char is not None:
-            closing = re.match(r"^ {0,3}(\`+|~+)[ \t]*$", line)
+            closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
             if (
                 closing is not None
                 and closing.group(1)[0] == fence_char
@@ -886,7 +886,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 fence_length = 0
             continue
 
-        opening = re.match(r"^ {0,3}(\`{3,}|~{3,})(.*)$", line)
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         if (
             not in_html_comment
             and inline_code_length is None
@@ -894,7 +894,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         ):
             marker = opening.group(1)
             info = opening.group(2)
-            if marker[0] != "\`" or "\`" not in info:
+            if marker[0] != "`" or "`" not in info:
                 fence_char = marker[0]
                 fence_length = len(marker)
                 continue
@@ -910,12 +910,12 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
 
         while position < len(line):
             if inline_code_length is not None:
-                if line[position] != "\`":
+                if line[position] != "`":
                     visible_parts.append(line[position])
                     position += 1
                     continue
                 run_end = position + 1
-                while run_end < len(line) and line[run_end] == "\`":
+                while run_end < len(line) and line[run_end] == "`":
                     run_end += 1
                 run_length = run_end - position
                 visible_parts.append(line[position:run_end])
@@ -946,9 +946,9 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
                 position = closing_index + 3
                 continue
 
-            if line[position] == "\`":
+            if line[position] == "`":
                 run_end = position + 1
-                while run_end < len(line) and line[run_end] == "\`":
+                while run_end < len(line) and line[run_end] == "`":
                     run_end += 1
                 run_length = run_end - position
                 if _has_matching_backtick_run(lines, line_index, run_end, run_length):
