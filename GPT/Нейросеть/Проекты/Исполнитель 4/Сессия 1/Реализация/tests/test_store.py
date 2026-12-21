@@ -2892,6 +2892,7 @@ def test_v2_idempotent_replay_requires_identical_event_metadata():
 
 def test_v2_writer_appends_assignment_proposal_and_review_with_bounded_lineage() -> None:
     from sfra_memory.facet_assignment_lineage import (
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
         FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
         FacetAssignmentLineageIndex,
     )
