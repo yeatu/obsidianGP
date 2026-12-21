@@ -637,6 +637,68 @@ def store_catalogue_subject(
         )
 
 
+def test_store_catalogue_subject_materializes_an_exact_empty_lineage_sidecar() -> None:
+    port = FakeGitDataPort()
+    commit_sha = "f" * 40
+    subject = make_subject(commit_sha)
+    port.snapshots[commit_sha] = {}
+
+    store_catalogue_subject(port, subject, {})
+    files = port.snapshots[commit_sha]
+
+    event_head = json.loads(files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    lineage_head_raw = files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH]
+    lineage_head = json.loads(lineage_head_raw.decode("utf-8"))
+    lineage_root_path = lineage_head["lineage_root_path"]
+    lineage_root_raw = files[lineage_root_path]
+    lineage_root = json.loads(lineage_root_raw.decode("utf-8"))
+
+    assert lineage_head["event_count"] == 0
+    assert lineage_head["assignment_event_count"] == 0
+    assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
+    assert lineage_head["lineage_root_sha256"] == content_digest(lineage_root_raw)
+    assert lineage_root["assignment_event_count"] == 0
+    assert lineage_root["last_assignment_event_sequence"] is None
+
+    root_fields = (
+        "assignment_event_sequence_root",
+        "assignment_id_root",
+        "reviewed_successor_root",
+        "cardinality_group_root",
+    )
+    assert len(root_fields) == 4
+    for field in root_fields:
+        root_ref = lineage_root[field]
+        assert root_ref["count"] == 0
+        node_path = facet_assignment_lineage_node_path(root_ref["sha256"])
+        node_raw = files[node_path]
+        node = json.loads(node_raw.decode("utf-8"))
+        assert content_digest(node_raw) == root_ref["sha256"]
+        assert node["kind"] == "mapping"
+        assert node["leaf"] is True
+        assert node["entries"] == []
+
+
+def test_store_catalogue_subject_can_preserve_a_legacy_snapshot_without_lineage() -> None:
+    port = FakeGitDataPort()
+    commit_sha = "e" * 40
+    subject = make_subject(commit_sha)
+    port.snapshots[commit_sha] = {}
+
+    store_catalogue_subject(port, subject, {}, include_empty_lineage=False)
+
+    files = port.snapshots[commit_sha]
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH not in files
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX)
+        for path in files
+    )
+    assert not any(
+        path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
+        for path in files
+    )
+
+
 def make_bootstrap(
     subject: ExactCatalogueSubject,
     verifier: FakeAttestationVerifier,
