@@ -995,13 +995,19 @@ def _prepare_payload_chunk_refs(
             "atomic chunk update set must contain exactly the newly referenced payload chunks"
         )
 
-    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
+    read_port = getattr(pair, "_sidecar_read_port", None)
+    if read_port is None:
+        read_port = pair.payload_chunks._read_port
+    if read_port is None or pair.commit_sha != expected_head_sha:
         if parts:
             raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
 
-    read_port = pair.payload_chunks._read_port
-    tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
-    request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
+    tree_get_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+    if tree_get_budget is None:
+        tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
+    request_budget = getattr(pair, "_sidecar_read_request_budget", None)
+    if request_budget is None:
+        request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
     budgeted_reader = (
         getattr(read_port, "read_file_streaming_with_budget", None)
         if read_port is not None
@@ -5037,21 +5043,7 @@ def empty_event_ledger_pair_for_commit(
     pair._sidecar_read_port = port
     pair._sidecar_read_tree_get_budget = tree_get_budget
     pair._sidecar_read_request_budget = request_budget
-    read_path_streaming = (
-        callable(getattr(port, "read_file_streaming", None))
-        or callable(getattr(port, "read_file_streaming_with_budget", None))
-    )
-    for tree in (
-        pair.ordered,
-        pair.event_ids,
-        pair.event_digests,
-        pair.payload_chunks,
-    ):
-        tree._read_port = port
-        tree._read_commit_sha = commit_sha
-        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
-        tree._read_node_path_sharded = True
-        tree._read_path_streaming = read_path_streaming
-        tree._read_tree_get_budget = tree_get_budget
-        tree._read_api_request_budget = request_budget
+    # Keep an empty bootstrap pair purely in-memory until publication. The
+    # exact read port belongs only to the sidecar reuse path, not to the four
+    # unpublished B+ trees.
     return pair
