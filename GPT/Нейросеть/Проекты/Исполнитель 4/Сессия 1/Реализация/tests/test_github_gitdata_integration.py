@@ -25,6 +25,7 @@ from sfra_memory.event_ledger import (
 )
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FacetAssignmentLineageIndex,
 )
 from sfra_memory.github_gitdata import (
