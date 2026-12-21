@@ -26,7 +26,11 @@ from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
 
 
 class ExactInventoryPort:
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
+        # In-memory fixture: budgeted methods model local accounting, not HTTP.
+        self.network_backed = False
         self.files = dict(files)
         self.read_calls: list[tuple[str, str]] = []
         self.entry_scans: list[tuple[str, str]] = []
@@ -69,7 +73,12 @@ class ExactInventoryPort:
         prefix: str,
         *,
         tree_get_budget=None,
+        request_budget=None,
     ):
+        if request_budget is not None and (
+            tree_get_budget is None or tree_get_budget.parent is not request_budget
+        ):
+            raise AssertionError("v3 inventory scan received an unlinked API GET budget")
         if commit_sha != COMMIT_SHA:
             raise AssertionError("v3 inventory blob scan escaped its exact commit")
         self.entry_scans.append((commit_sha, prefix))

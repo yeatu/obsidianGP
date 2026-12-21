@@ -42,6 +42,7 @@ from sfra_memory.github_gitdata import (
 from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
     FacetAssignmentLineageIndex,
     validate_facet_assignment_lineage_head,
 )
@@ -7682,6 +7683,42 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
             pair.payload_chunks,
             commit_sha="d" * 40,
         )
+
+
+def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        read_path_streaming=True,
+    )
+
+    assert loaded.ordered._read_path_streaming is True
+    assert loaded.event_ids._read_path_streaming is True
+    assert loaded.event_digests._read_path_streaming is True
+    assert loaded.payload_chunks._read_path_streaming is True
+
+
+def test_event_ledger_root_loader_does_not_let_local_streaming_flag_bypass_network_budgets() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    port = LedgerPort(persist_all_nodes(source_pair))
+    port.network_backed = True
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="network-backed event-ledger reads require linked Tree/API GET budgets",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+            read_path_streaming=True,
+        )
+
+    assert port.calls == []
 
 
 def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:

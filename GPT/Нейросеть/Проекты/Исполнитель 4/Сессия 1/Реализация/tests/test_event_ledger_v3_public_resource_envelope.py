@@ -40,6 +40,7 @@ class StreamingPublicAuditPort:
     __slots__ = (
         "_commit_sha",
         "_files",
+        "network_backed",
         "_paths",
         "_invocation_budget",
         "_walk_budgets",
@@ -54,6 +55,8 @@ class StreamingPublicAuditPort:
     def __init__(self, commit_sha: str, files: dict[str, bytes]) -> None:
         self._commit_sha = commit_sha
         self._files = files
+        # Exact reads are against immutable in-memory bytes, never the network.
+        self.network_backed = False
         self._paths = tuple(sorted(files))
         self._invocation_budget: GitTreeRequestBudget | None = None
         self._walk_budgets: dict[str, GitTreeRequestBudget] = {}
