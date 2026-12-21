@@ -404,9 +404,10 @@ class EventLedgerIndexPair:
                     ordered._read_tree_get_budget is not None,
                 ),
             )
-        except CatalogueIndexError:
+        except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
-                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
             ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
@@ -434,9 +435,10 @@ class EventLedgerIndexPair:
                     self.ordered._read_tree_get_budget is not None,
                 ),
             )
-        except CatalogueIndexError:
+        except CatalogueIndexError as exc:
             raise EventLedgerIndexError(
-                "event-ledger indexes are not pinned to one exact shared memory snapshot"
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
             ) from None
 
     @classmethod
