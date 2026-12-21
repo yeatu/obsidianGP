@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from sfra_context_builder.validation import validate_context_pack
+from sfra_context_builder.validation import ContractValidationError, validate_context_pack
 from conftest import make_batch, make_candidate, make_request
 
 
