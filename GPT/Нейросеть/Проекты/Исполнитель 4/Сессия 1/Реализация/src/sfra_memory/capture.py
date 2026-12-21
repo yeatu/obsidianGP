@@ -419,7 +419,19 @@ def _preflight_computation_artifact_request(
     payload_ref = normalized.get("payload_ref")
     if not isinstance(record, Mapping) or not isinstance(payload_ref, Mapping):
         raise CaptureError("computation request record or payload reference is invalid")
-    if record.get("format") != "sfra.computation-artifact.v1" or record.get("schema_version") != 1:
+    if (
+        type(normalized.get("record_kind")) is not str
+        or normalized["record_kind"] != "computation_artifact"
+        or type(normalized.get("target_type")) is not str
+        or normalized["target_type"] != "artifact"
+    ):
+        raise CaptureError("request is not a computation-artifact request")
+    if (
+        type(record.get("format")) is not str
+        or record["format"] != "sfra.computation-artifact.v1"
+        or type(record.get("schema_version")) is not int
+        or record["schema_version"] != 1
+    ):
         raise CaptureError("request record is not a computation-artifact v1 object")
     if record.get("created_at") != normalized.get("created_at"):
         raise CaptureError("request and artifact timestamps differ")
