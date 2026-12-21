@@ -298,12 +298,14 @@ def make_audit_evidence(
         snapshot,
         completed_phases=profile.required_phases,
     )
+    # The audit contract always reports all three physical namespaces.
+    # A legacy snapshot without a Lineage sidecar has a zero count, not a
+    # missing namespace entry.
     namespace_counts = [
         ("catalogue", 19),
         ("event_ledger", 4),
+        ("facet_lineage", lineage_node_count),
     ]
-    if lineage_head_sha256 is not None:
-        namespace_counts.append(("facet_lineage", lineage_node_count))
     total_nodes = 23 + lineage_node_count
     historical = HistoricalIndexAuditResult(
         commit_sha=subject.memory_commit_sha,
@@ -729,6 +731,24 @@ def test_store_catalogue_subject_can_preserve_a_legacy_snapshot_without_lineage(
     assert not any(
         path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX)
         for path in files
+    )
+    legacy_profile = AuditProfile(
+        required_phases=tuple(
+            phase
+            for phase in SUPPORTED_AUDIT_PHASES
+            if phase != "orphan_assignment_references"
+        )
+    )
+    _profile, _report, historical = make_audit_evidence(
+        subject,
+        port=port,
+        profile=legacy_profile,
+    )
+    assert historical.facet_lineage_root_descriptor_count == 0
+    assert historical.namespace_node_counts == (
+        ("catalogue", 19),
+        ("event_ledger", 4),
+        ("facet_lineage", 0),
     )
 
 
