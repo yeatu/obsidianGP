@@ -33,6 +33,8 @@ from sfra_memory.event_ledger import (
 )
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+    FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX,
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
     facet_assignment_cardinality_group_key,
@@ -660,12 +662,13 @@ def test_store_catalogue_subject_materializes_an_exact_empty_lineage_sidecar() -
     assert lineage_root["assignment_event_count"] == 0
     assert lineage_root["last_assignment_event_sequence"] is None
 
-    root_fields = (
+    root_fields = {
         "assignment_event_sequence_root",
         "assignment_id_root",
         "reviewed_successor_root",
         "cardinality_group_root",
-    )
+    }
+    assert set(lineage_root) >= root_fields
     assert len(root_fields) == 4
     for field in root_fields:
         root_ref = lineage_root[field]
