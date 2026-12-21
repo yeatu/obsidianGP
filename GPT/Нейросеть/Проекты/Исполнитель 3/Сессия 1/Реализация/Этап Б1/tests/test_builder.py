@@ -566,14 +566,14 @@ def test_builder_still_excludes_required_context_outside_allowlisted_paths(build
         "/absolute.md",
         "C:outside.md",
         "C:/outside.md",
-        "folder\\\\outside.md",
+        "folder\\outside.md",
         "folder//note.md",
         "./note.md",
         " folder/note.md",
         "folder/note.md ",
-        "folder/\\x7f.md",
+        "folder/\x7f.md",
         "x" * 4097,
-        "\\ud800/note.md",
+        "\ud800/note.md",
     ],
 )
 def test_context_pack_rejects_noncanonical_provenance_paths(
