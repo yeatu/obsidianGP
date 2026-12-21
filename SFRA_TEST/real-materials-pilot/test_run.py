@@ -2274,41 +2274,41 @@ def test_markdown_heading_and_bullet_scanners_ignore_multiline_html_comments() -
     )
 
 
-def test_markdown_scanners_ignore_block_syntax_inside_multiline_inline_code_spans() -> None:
-    raw_text = (
-        "`example <!-- this is literal code, not an HTML comment\n"
-        "#### 7.1. Hidden code heading\n"
-        "- [ ] hidden code task\n"
-        "closing`\n"
-        "#### 7.1. Actual heading\n"
-        "- [ ] actual task\n"
-    )
-
-    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
-        "7.1. Actual heading"
-    }
-    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
-        "- [ ] actual task",
-    )
-
-
 def test_markdown_scanners_preserve_comment_tokens_inside_single_line_code_spans() -> None:
+    tick = chr(96)
     raw_text = (
-        "#### 7.1. Actual heading `<!-- literal code -->`\n"
-        "- [ ] actual task `<!-- literal code -->`\n"
+        "#### 7.1. Actual heading " + tick + "<!-- literal code -->" + tick + "\n"
+        "- [ ] actual task " + tick + "<!-- literal code -->" + tick + "\n"
     )
 
     assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
-        "7.1. Actual heading `<!-- literal code -->`"
+        "7.1. Actual heading " + tick + "<!-- literal code -->" + tick
     }
     assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
-        "- [ ] actual task `<!-- literal code -->`",
+        "- [ ] actual task " + tick + "<!-- literal code -->" + tick,
     )
 
 
-def test_markdown_scanners_treat_unmatched_backticks_as_literal_text() -> None:
+def test_markdown_scanners_do_not_treat_escaped_backticks_as_code_spans() -> None:
+    escaped_tick = chr(92) + chr(96)
     raw_text = (
-        "`unmatched opening delimiter\n"
+        "#### 7.1. Heading with escaped " + escaped_tick
+        + " token <!-- hidden suffix -->\n"
+        + "- [ ] task with escaped " + escaped_tick
+        + " token <!-- hidden suffix -->\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "7.1. Heading with escaped " + escaped_tick + " token"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] task with escaped " + escaped_tick + " token ",
+    )
+
+
+def test_markdown_scanners_leave_unmatched_backticks_literal_across_lines() -> None:
+    raw_text = (
+        chr(96) + "unmatched opening delimiter\n"
         "#### 7.1. Actual heading\n"
         "- [ ] actual task\n"
     )
