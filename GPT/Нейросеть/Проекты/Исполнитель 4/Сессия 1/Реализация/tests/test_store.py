@@ -68,6 +68,9 @@ HEAD_1 = "0" * 40
 
 class FakeGitDataPort:
     def __init__(self):
+        # This port is an in-memory test adapter. Network-backed simulations
+        # opt in explicitly in the individual test that exercises that gate.
+        self.network_backed = False
         self.head = HEAD_1
         self.snapshots = {
             HEAD_1: {
