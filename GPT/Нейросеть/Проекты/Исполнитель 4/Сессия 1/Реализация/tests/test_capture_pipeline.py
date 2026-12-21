@@ -494,10 +494,10 @@ def test_bundle_loader_enforces_aggregate_payload_cap_before_next_read(
     with pytest.raises(CaptureError, match="aggregate.*byte limit"):
         capture_pipeline._load_capture_bundle(bundle)
 
-    # The first payload body is read with the complete remaining allowance.
-    # The second request JSON declares an 8-byte payload while only seven bytes
-    # remain, so the loader rejects the reference before opening its .bin file.
-    assert payload_read_limits == [16]
+    # The loader validates every request binding and the aggregate declared
+    # payload size before opening any payload body. The second request pushes
+    # the batch over the limit, so neither .bin file may be read.
+    assert payload_read_limits == []
 
 
 
