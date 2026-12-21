@@ -7707,6 +7707,26 @@ def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -
     assert port.calls == []
 
 
+def test_event_ledger_root_loader_rejects_network_port_before_node_reads_without_budgets() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1))],
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    port.network_backed = True
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            "a" * 40,
+            descriptor,
+        )
+
+    assert port.calls == []
+
+
 def test_event_ledger_public_read_rejects_replaced_tree_object() -> None:
     pair, _descriptor = build_event_ledger_indexes([])
     pair.event_ids = object()
