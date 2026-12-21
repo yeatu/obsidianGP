@@ -69,7 +69,12 @@ class ExactInventoryPort:
         prefix: str,
         *,
         tree_get_budget=None,
+        request_budget=None,
     ):
+        if request_budget is not None and (
+            tree_get_budget is None or tree_get_budget.parent is not request_budget
+        ):
+            raise AssertionError("v3 inventory scan received an unlinked API GET budget")
         if commit_sha != COMMIT_SHA:
             raise AssertionError("v3 inventory blob scan escaped its exact commit")
         self.entry_scans.append((commit_sha, prefix))
