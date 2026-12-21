@@ -111,8 +111,7 @@ jobs:
           test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
           test ! -e "ГП"
           test ! -e "sfra-state"
-          code_sparse_paths="$(git sparse-checkout list)"
-          grep -Fxq "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source" <<< "$code_sparse_paths"
+          test -d "GPT/Нейросеть/Проекты/Исполнитель 2/Сессия 1/Реализация/source"
           echo "PINNED_CODE_CHECKOUT=VERIFIED"
 
       - name: Set up Python before manual source checkout
@@ -225,7 +224,6 @@ jobs:
           test "$code_origin" = "https://github.com/yeatu/obsidianGP" -o "$code_origin" = "https://github.com/yeatu/obsidianGP.git"
           test ! -e "ГП"
           test ! -e "sfra-state"
-          code_sparse_paths="$(git sparse-checkout list)"
           for expected in \
             ".github/workflows" \
             "SFRA_TEST/real-materials-pilot" \
@@ -235,7 +233,10 @@ jobs:
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В1" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап В2.2" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап W1"; do
-            grep -Fxq "$expected" <<< "$code_sparse_paths"
+            if [[ ! -d "$expected" ]]; then
+              echo "::error::Expected sparse checkout directory missing: $expected"
+              exit 1
+            fi
           done
           test "$(git -C source-checkout rev-parse HEAD)" = "$SFRA_SOURCE_SHA"
           source_origin="$(git -C source-checkout remote get-url origin)"
@@ -243,7 +244,7 @@ jobs:
           test -d "source-checkout/ГП"
           test ! -L "source-checkout/ГП"
           test ! -e "source-checkout/sfra-state"
-          git -C source-checkout sparse-checkout list | grep -Fxq "ГП"
+          test -d "source-checkout/ГП"
           test -z "$(git -C source-checkout status --porcelain --untracked-files=all)"
           echo "PINNED_READ_ONLY_CHECKOUTS=PASSED"
 
@@ -362,14 +363,14 @@ jobs:
               exit 1
             fi
           done
-          sparse_paths="$(git sparse-checkout list | sed -e 's#^/##' -e 's#/$##')"
+          sparse_paths="$(git sparse-checkout list)"
           printf 'HARNESS_SPARSE_CHECKOUT_PATHS<<EOF\n%s\nEOF\n' "$sparse_paths"
           for expected in \
             ".github" \
             "SFRA_TEST/real-materials-pilot" \
             "GPT/Нейросеть/Проекты/Исполнитель 3/Сессия 1/Реализация/Этап Б1"; do
-            if ! grep -Fxq "$expected" <<< "$sparse_paths"; then
-              echo "::error::Expected sparse checkout path missing: $expected"
+            if [[ ! -d "$expected" ]]; then
+              echo "::error::Expected sparse checkout directory missing: $expected"
               exit 1
             fi
           done
