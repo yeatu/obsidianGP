@@ -59,6 +59,7 @@ class _Client:
         self.current_issue_number = issue_number
         self.number_sequence: list[int] = []
         self.title_sequence: list[str] = []
+        self.body_sequence: list[str] = []
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
         assert issue_number == self.issue_number
@@ -73,11 +74,12 @@ class _Client:
             if self.number_sequence
             else self.current_issue_number
         )
+        body = self.body_sequence.pop(0) if self.body_sequence else BODY
         return {
             "number": current_number,
             "title": title,
             "user": {"login": "yeatu"},
-            "body": BODY,
+            "body": body,
         }
 
     def list_comments(self, issue_number: int) -> list[dict[str, object]]:
@@ -444,6 +446,78 @@ def test_reserved_synthetic_retitle_at_core_issue_read_is_rejected(monkeypatch):
     assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
     assert client.comment_writes == 2
     assert '"error_code":"wrong_title_prefix"' in client.comments[-1]["body"]
+
+
+def test_body_changed_at_core_issue_read_is_rejected_before_application_call(monkeypatch):
+    client = _Client(44)
+    tampered_body = BODY.replace(
+        "synthetic delivery recovery",
+        "tampered after the final preflight",
+    )
+    assert tampered_body != BODY
+    # The first GET is the early preflight, the second is the execution-edge
+    # worker guard, and only the third is consumed by IssueWorkerCore itself.
+    client.body_sequence = [BODY, BODY, tampered_body]
+    snapshot_ref = SnapshotRef(
+        vault_commit_sha=SOURCE_SHA,
+        sidecar_commit_sha="c" * 40,
+        manifest_sha256="sha256:" + "d" * 64,
+    )
+    snapshot = SimpleNamespace(ref=snapshot_ref, verify_current=lambda: None)
+
+    class ForbiddenApplication:
+        calls = 0
+
+        def search(self, request):
+            self.calls += 1
+            raise AssertionError("changed live body must not reach SearchVault")
+
+        def read(self, request):
+            self.calls += 1
+            raise AssertionError("changed live body must not reach ReadSource")
+
+    application = ForbiddenApplication()
+    status_store = None
+
+    def build(**kwargs):
+        nonlocal status_store
+        from sfra_web_adapter.ports import GitHubCommentStatusStore
+
+        status_store = GitHubCommentStatusStore(client)
+        worker = IssueWorkerCore(
+            issue_reader=kwargs["issue_reader"],
+            status_store=status_store,
+            search_application=application,
+            read_source_application=application,
+        )
+        return SimpleNamespace(
+            snapshot=snapshot,
+            worker=worker,
+            project_response=lambda operation: None,
+        )
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+
+    result = _run(
+        client,
+        44,
+        workspace="/synthetic/runner-temp/44-core-reader-body-change",
+    )
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id == snapshot_ref.snapshot_id
+    assert client.issue_reads == 3
+    assert status_store is not None
+    status = status_store.get_status(44)
+    assert status is not None
+    assert status.transport_status == "REJECTED"
+    assert status.error_code == "request_body_changed"
+    assert application.calls == 0
+    markers = authenticated_markers(44, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert markers[0].body_sha256 == markers[1].body_sha256
+    assert client.comment_writes == 2
+    assert '"error_code":"request_body_changed"' in client.comments[-1]["body"]
 
 
 def test_failed_terminal_marker_is_not_retried_or_rebuilt(monkeypatch):
