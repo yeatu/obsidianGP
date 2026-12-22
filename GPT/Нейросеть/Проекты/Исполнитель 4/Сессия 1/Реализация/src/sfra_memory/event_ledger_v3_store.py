@@ -107,6 +107,46 @@ class _PreparedPayload:
     has_decisions: bool = False
 
 
+class _CapturedV3StorePort:
+    """Forward one V3 append through a stable snapshot of adapter capabilities."""
+
+    __slots__ = (
+        "_delegate",
+        "_capabilities",
+        "network_backed",
+        "is_network_backed",
+    )
+
+    def __init__(
+        self,
+        delegate: Any,
+        capabilities: Mapping[str, Any],
+        network_backed: bool,
+    ) -> None:
+        self._delegate = delegate
+        self._capabilities = capabilities
+        self.network_backed = network_backed
+        self.is_network_backed = network_backed
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._capabilities:
+            return self._capabilities[name]
+        return getattr(self._delegate, name)
+
+
+class _CapturedV3Store:
+    """Store facade whose port resolves to one append-scoped capability snapshot."""
+
+    __slots__ = ("_delegate", "port")
+
+    def __init__(self, delegate: Any, port: _CapturedV3StorePort) -> None:
+        self._delegate = delegate
+        self.port = port
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
 def _read_exact(
     store: Any,
     commit_sha: str,
@@ -1229,39 +1269,49 @@ def append_record_v3(
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
     try:
-        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
-        branch_head_reader = getattr(store.port, "branch_head_with_budget", None)
-    except Exception:
-        raise MemoryStoreError(
-            "candidate v3 adapter capability lookup failed"
-        ) from None
-    marker_lookup_failed = False
-    try:
         marker_values = (
             getattr(store.port, "network_backed", None),
             getattr(store.port, "is_network_backed", None),
         )
+        captured_capabilities = {
+            "read_file_streaming_with_budget": getattr(
+                store.port, "read_file_streaming_with_budget", None
+            ),
+            "branch_head_with_budget": getattr(
+                store.port, "branch_head_with_budget", None
+            ),
+            "iter_file_entries": getattr(store.port, "iter_file_entries", None),
+            "read_blob_entry": getattr(store.port, "read_blob_entry", None),
+            "read_file_streaming": getattr(store.port, "read_file_streaming", None),
+            "read_file": getattr(store.port, "read_file", None),
+            "branch_head": getattr(store.port, "branch_head", None),
+        }
     except Exception:
-        marker_values = (None, None)
-        marker_lookup_failed = True
-    capability_lookup_failed = False
-    try:
-        capability_values = (
-            budgeted_reader,
-            branch_head_reader,
-            getattr(store.port, "iter_file_entries", None),
-            getattr(store.port, "read_blob_entry", None),
-        )
-    except Exception:
-        capability_values = (None, None, None, None)
-        capability_lookup_failed = True
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
+    budgeted_reader = captured_capabilities["read_file_streaming_with_budget"]
+    branch_head_reader = captured_capabilities["branch_head_with_budget"]
+    capability_values = (
+        budgeted_reader,
+        branch_head_reader,
+        captured_capabilities["iter_file_entries"],
+        captured_capabilities["read_blob_entry"],
+    )
     network_backed = is_network_backed_gitdata_port(
         store.port,
         marker_values=marker_values,
         capability_values=capability_values,
-        marker_lookup_failed=marker_lookup_failed,
-        capability_lookup_failed=capability_lookup_failed,
     )
+    # Every nested exact-path reader and empty-namespace preflight receives
+    # this proxy. A stateful property cannot return a callable for preflight
+    # and then change or disappear during a later blob/path read.
+    captured_port = _CapturedV3StorePort(
+        store.port,
+        captured_capabilities,
+        network_backed,
+    )
+    store = _CapturedV3Store(store, captured_port)
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
             "network-backed candidate v3 writes require read_file_streaming_with_budget()"
@@ -1306,7 +1356,15 @@ def append_record_v3(
                     "candidate v3 branch head could not be read within the shared GET budget"
                 ) from None
         else:
-            head = store.port.branch_head(MEMORY_BRANCH)
+            local_branch_head = captured_capabilities["branch_head"]
+            if not callable(local_branch_head):
+                raise MemoryStoreError(
+                    "candidate v3 local adapter does not expose a callable branch_head()"
+                )
+            try:
+                head = local_branch_head(MEMORY_BRANCH)
+            except Exception:
+                raise MemoryStoreError("candidate v3 branch head read failed") from None
         store._schema_validate(
             head,
             schema_name,
