@@ -7693,6 +7693,43 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
         )
 
 
+def test_event_ledger_root_loader_accepts_nested_tree_budget_with_exact_api_ancestor() -> None:
+    source_pair, descriptor = build_event_ledger_indexes(
+        [(synthetic_id(1), event_sha(1)), (synthetic_id(2), event_sha(2))]
+    )
+    port = LedgerPort(persist_all_nodes(source_pair))
+    api_budget = GitHubGetRequestBudget(256)
+    invocation_tree_budget = GitTreeRequestBudget(128, parent=api_budget)
+    namespace_tree_budget = invocation_tree_budget.child(
+        64,
+        purpose="synthetic EventLedger root namespace reads",
+    )
+    exact_path_tree_budget = namespace_tree_budget.child(
+        32,
+        purpose="synthetic EventLedger exact root reads",
+    )
+
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        tree_get_budget=exact_path_tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert loaded.commit_sha == "a" * 40
+    assert loaded.event_count == 2
+    assert loaded.event_ids == source_pair.event_ids
+    assert loaded.event_digests == source_pair.event_digests
+    assert loaded.payload_chunks == source_pair.payload_chunks
+    assert port.calls
+    assert all(call[0] == "a" * 40 for call in port.calls)
+    assert exact_path_tree_budget.used == 0
+    assert namespace_tree_budget.used == 0
+    assert invocation_tree_budget.used == 0
+    assert api_budget.used == 0
+
+
 def test_event_ledger_root_loader_rejects_unlinked_budgets_before_node_reads() -> None:
     source_pair, descriptor = build_event_ledger_indexes([])
     port = LedgerPort(persist_all_nodes(source_pair))
