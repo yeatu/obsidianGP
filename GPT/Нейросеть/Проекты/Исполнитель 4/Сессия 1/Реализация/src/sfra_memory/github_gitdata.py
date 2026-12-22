@@ -196,11 +196,16 @@ def _validate_api_request_budget_chain(
 ) -> None:
     """Reject mutable API-budget chains containing overridable consume methods."""
     current: GitHubGetRequestBudget | None = request_budget
+    seen: set[int] = set()
     while current is not None:
         if type(current) is not GitHubGetRequestBudget:
             raise ValueError(
                 "GitHub GET budget chain must contain exact built-in API budgets"
             )
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("GitHub GET budget chain contains a cycle")
+        seen.add(identity)
         current = current.parent
 
 
@@ -211,11 +216,16 @@ def _validate_tree_request_budget_chain(
     """Validate every Tree/API ancestor and require the supplied invocation budget."""
     current: GitTreeRequestBudget = tree_get_budget
     api_parent: GitHubGetRequestBudget | None = None
+    seen: set[int] = set()
     while True:
         if type(current) is not GitTreeRequestBudget:
             raise ValueError(
                 "Git tree budget chain must contain exact built-in Tree budgets"
             )
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("Git tree budget chain contains a cycle")
+        seen.add(identity)
         parent = current.parent
         if parent is None:
             break
