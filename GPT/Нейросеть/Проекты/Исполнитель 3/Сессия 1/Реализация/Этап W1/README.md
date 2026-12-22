@@ -359,3 +359,8 @@ Current PR #1640 HEAD is `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`:
 - Regressions cover production rejection before ledger access, explicit synthetic preparation through the handler, and static confinement of the synthetic parser/preparer away from the production worker.
 - Exact-head W1 synthetic round-trip [#50987629947](https://github.com/yeatu/obsidianGP/actions/runs/50987629947) and Web-adapter fixture [#50987629779](https://github.com/yeatu/obsidianGP/actions/runs/50987629779) are **PENDING**. Read-only harness [#50987629818](https://github.com/yeatu/obsidianGP/actions/runs/50987629818) is **QUEUED**; the actual `real-materials-pilot` job is **SKIPPED** on the PR event.
 - No exact-head pass, live-source acceptance, production worker execution or Gateway implementation is claimed.
+
+
+### Latest W1 exact-head validation status — 22 December 2026
+
+PR #1640 advanced to exact HEAD `bf932e7a888b0027c486cc6fcb216b0168380246` after adding a ledger-access sentinel to the production rejection regression. The test now fails if a reserved synthetic title reaches either `list_comments()` or `create_comment()`. Exact-head run #50988011148 (synthetic round-trip) and #50988011249 (fixture suite) are **PENDING**; #50988011304 (read-only pilot harness) is **QUEUED** and skips its real-materials job for a pull-request event. No exact-head success or live-source acceptance is claimed.
