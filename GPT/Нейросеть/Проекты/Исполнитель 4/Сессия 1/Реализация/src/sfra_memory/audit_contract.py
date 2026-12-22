@@ -1286,5 +1286,5 @@ def serialize_audit_report(report: Mapping[str, Any]) -> bytes:
     normalized = _snapshot_validated_audit_report(report)
     try:
         return canonical_json_bytes(normalized)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise AuditContractError("report cannot be serialized as canonical JSON") from exc
