@@ -135,6 +135,16 @@ class _CapturedV3StorePort:
         return getattr(self._delegate, name)
 
 
+def _require_exact_branch_head(raw: Any) -> str:
+    from .store import MemoryStoreError
+
+    if type(raw) is not str or re.fullmatch(r"[0-9a-f]{40}", raw) is None:
+        raise MemoryStoreError(
+            "candidate v3 branch-head read did not return an exact commit SHA"
+        )
+    return raw
+
+
 def _read_exact(
     store: Any,
     commit_sha: str,
@@ -1342,7 +1352,7 @@ def append_record_v3(
     for _attempt in range(store.max_retries):
         if api_get_budget is not None:
             try:
-                head = branch_head_reader(
+                observed_head = branch_head_reader(
                     MEMORY_BRANCH,
                     request_budget=api_get_budget,
                 )
@@ -1357,9 +1367,10 @@ def append_record_v3(
                     "candidate v3 local adapter does not expose a callable branch_head()"
                 )
             try:
-                head = local_branch_head(MEMORY_BRANCH)
+                observed_head = local_branch_head(MEMORY_BRANCH)
             except Exception:
                 raise MemoryStoreError("candidate v3 branch head read failed") from None
+        head = _require_exact_branch_head(observed_head)
         store._schema_validate(
             head,
             schema_name,
