@@ -3034,6 +3034,8 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
             schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            if canonical_json_bytes(schema) != schema_bytes:
+                raise ValueError("taxonomy schema bytes are not canonical JSON")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
@@ -3049,6 +3051,8 @@ def audit_event_ledger_stream(
             initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
             if not isinstance(initial, dict):
                 raise ValueError("taxonomy snapshot must be an object")
+            if canonical_json_bytes(initial) != initial_bytes:
+                raise ValueError("taxonomy snapshot bytes are not canonical JSON")
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError):
@@ -3100,6 +3104,8 @@ def audit_event_ledger_stream(
             snapshot = json.loads(raw.decode("utf-8", errors="strict"))
             if not isinstance(snapshot, dict):
                 raise ValueError("taxonomy snapshot must be an object")
+            if canonical_json_bytes(snapshot) != raw:
+                raise ValueError("taxonomy snapshot bytes are not canonical JSON")
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
