@@ -91,6 +91,113 @@ def sample_record():
     return body
 
 
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"value":1,"value":2}',
+            id="duplicate-object-key",
+        ),
+    ],
+)
+def test_memory_reader_json_object_rejects_ambiguous_or_over_bound_json(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_catalogue_schema_loader_normalizes_recursive_schema_walker(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class PackagedResource:
+        def read_bytes(self):
+            return b'{"type":"object"}'
+
+    class PackagedFiles:
+        def joinpath(self, *_parts):
+            return PackagedResource()
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic catalogue schema recursion overflow")
+
+    monkeypatch.setattr(reader_module, "files", lambda _package: PackagedFiles())
+    monkeypatch.setattr(
+        reader_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+def test_memory_reader_catalogue_schema_loader_rejects_duplicate_schema_keys(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class PackagedResource:
+        def read_bytes(self):
+            return b'{"type":"object","type":"array"}'
+
+    class PackagedFiles:
+        def joinpath(self, *_parts):
+            return PackagedResource()
+
+    monkeypatch.setattr(reader_module, "files", lambda _package: PackagedFiles())
+    reader_module._catalogue_v2_validator.cache_clear()
+    try:
+        with pytest.raises(
+            MemoryReadError,
+            match="packaged v2 catalogue schema is missing or invalid",
+        ):
+            reader_module._catalogue_v2_validator()
+    finally:
+        reader_module._catalogue_v2_validator.cache_clear()
+
+
+def test_memory_reader_catalogue_validator_normalizes_recursive_validation(
+    monkeypatch,
+) -> None:
+    import sfra_memory.reader as reader_module
+
+    class RecursiveValidator:
+        @staticmethod
+        def validate(_catalogue):
+            raise RecursionError("synthetic catalogue validation recursion overflow")
+
+    monkeypatch.setattr(
+        reader_module,
+        "_catalogue_v2_validator",
+        lambda: RecursiveValidator(),
+    )
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 catalogue failed strict schema validation",
+    ):
+        reader_module._validate_catalogue_v2({})
+
+
+
 def test_reader_restores_full_transcript_and_compact_context():
     port = ReaderPort(sample_record())
     reader = MemoryReader(port)
