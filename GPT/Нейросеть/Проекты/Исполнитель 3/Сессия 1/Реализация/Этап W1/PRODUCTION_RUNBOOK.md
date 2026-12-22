@@ -165,3 +165,15 @@ This addendum supersedes older W1 candidate-head and check-status snapshots in S
 - The workflow's production variable and effective Actions retention settings remain unverified. No current-main/source-SHA manual read-only pilot has been evidenced. Do not treat a PR harness pass or skipped live pilot as source acceptance.
 
 All queued, running, skipped and successful states above refer to their exact named commits/runs. This addendum does not alter workflow triggers or permissions and does not activate the production worker.
+
+
+## Synthetic admission and isolated probe correction — 22 December 2026
+
+The default W1 parser now rejects the reserved `[SFRA] [SYNTHETIC-TEST]` title, but the synthetic Issue harness must retain its own reserved test envelope. The first unconditional parser change made the synthetic harness fail because it reused the production parser. Exact intermediate run [#50986699280](https://github.com/yeatu/obsidianGP/actions/runs/50986699280) on `caf09eefc274d813b712c0e7231ab5d73c4ea6e4` failed 12 tests (197 passed). Do not carry this failed run forward as evidence for the corrected implementation.
+
+Current PR #1640 exact HEAD: `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`.
+- Production uses `parse_opened_issue_event()` and `prepare_opened_event()`; these reject the synthetic prefix before comment-ledger access.
+- The synthetic probe uses `parse_synthetic_probe_issue_event()` and `prepare_synthetic_probe_opened_event()`, then passes an explicitly tagged `PreparedOpenedEvent` to the same status/handler machinery. The probe still validates its own exact title prefix and exact request body allowlist before executing.
+- `github_worker.py` has no reference to the synthetic parser or preparer; a contract test enforces this isolation.
+- Exact-head runs [#50987629947](https://github.com/yeatu/obsidianGP/actions/runs/50987629947) (synthetic round-trip) and [#50987629779](https://github.com/yeatu/obsidianGP/actions/runs/50987629779) (fixture suite) are **PENDING**; [#50987629818](https://github.com/yeatu/obsidianGP/actions/runs/50987629818) is **QUEUED** and correctly skips its actual real-materials job for a PR event.
+- The production worker remains dormant unless its existing gate is satisfied. No setting change, manual source read, Vault mutation or Gateway work has been performed.
