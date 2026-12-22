@@ -2038,6 +2038,18 @@ def format_w1_offline_summary_row(item):
     )
 
 
+def count_completed_search_read_pairs(results):
+    """Count only W1 cases that completed both search and source read."""
+    return sum(
+        1
+        for item in results
+        if (
+            item.get("search_outcome") == "COMPLETED"
+            and item.get("read_outcome") == "COMPLETED"
+        )
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-git-root", type=Path, required=True)
@@ -2320,7 +2332,11 @@ def main():
             "w1_offline": {
                 "network_requests": 0,
                 "github_issue_comments_written": 0,
-                "completed_search_and_read_pairs": len(w1_results),
+                "completed_search_and_read_pairs": count_completed_search_read_pairs(w1_results),
+                "filter_only_search_cases": sum(
+                    1 for item in w1_results
+                    if item.get("read_outcome") == "NOT_RUN_FILTER_ONLY"
+                ),
                 "cases": w1_results,
             },
             "read_only": {
