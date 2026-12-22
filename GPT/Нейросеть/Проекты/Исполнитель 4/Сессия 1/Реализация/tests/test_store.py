@@ -3659,6 +3659,14 @@ def test_v2_public_event_ledger_auditor_rejects_typed_assignment_with_wrong_revi
     )
 
     assert target.object_sha256 != assignment["target"]["content_hash"]
+    from sfra_memory.reader import MemoryReadError, MemoryReader
+
+    with pytest.raises(
+        MemoryReadError,
+        match="v2 entity facet assignment content hash does not match an exact Registry revision",
+    ):
+        MemoryReader(port).list_entity_registry(commit_sha=appended.commit_sha)
+
     with pytest.raises(
         EventLedgerStreamAuditError,
         match="facet assignment entity target content hash does not match a prior Entity Registry revision",
