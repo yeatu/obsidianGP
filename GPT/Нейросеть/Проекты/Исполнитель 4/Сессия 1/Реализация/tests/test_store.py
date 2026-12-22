@@ -4365,3 +4365,51 @@ def test_v2_writer_uses_canonical_classifier_for_unmarked_tree_blob_ports_before
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+
+def test_v2_writer_normalizes_local_exact_reader_capability_getter_failure() -> None:
+    delegate = make_v2_fake_port()
+
+    class UnreadableFallbackReadPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                return None
+            if name == "read_file_streaming":
+                raise RuntimeError("untrusted local streaming-reader capability getter")
+            return getattr(delegate, name)
+
+    payload = canonical_json_bytes([])
+    digest = content_digest(payload)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        f"{digest.split(':', 1)[1]}.bin"
+    )
+    record = sample_interaction()
+    record["entries"] = []
+    record["transcript_payload"] = {
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": digest,
+            "byte_size": len(payload),
+        }],
+    }
+
+    with pytest.raises(MemoryStoreError, match="candidate exact-path read failed") as exc:
+        MemoryStore(UnreadableFallbackReadPort()).append_record_v2(
+            record,
+            record_kind="interaction_record",
+            event_id="session-v2-unreadable-local-reader",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert delegate.commits == 0
