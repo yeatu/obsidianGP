@@ -132,9 +132,14 @@ def _read_exact(
         except Exception:
             marker_lookup_failed = True
             break
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     known_network_backed = (
         issubclass(type(store.port), GitHubGitDataPort)
         or marker_lookup_failed
+        or marker_values_invalid
         or any(value is True for value in marker_values)
     )
     explicitly_local = (
@@ -355,12 +360,23 @@ def _verify_empty_ledger_namespace_inventory(
                 "empty candidate EventLedger namespace inventory requires the exact linked Tree/API GET budget pair"
             )
     else:
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(store.port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
+        )
         network_backed = (
             issubclass(type(store.port), GitHubGitDataPort)
-            or any(
-                getattr(store.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
-            )
+            or marker_lookup_failed
+            or marker_values_invalid
+            or any(value is True for value in marker_values)
             or callable(getattr(store.port, "read_file_streaming_with_budget", None))
             or callable(getattr(store.port, "branch_head_with_budget", None))
         )
