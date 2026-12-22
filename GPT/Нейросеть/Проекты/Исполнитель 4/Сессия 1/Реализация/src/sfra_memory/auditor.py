@@ -430,7 +430,7 @@ class MemoryAuditor:
             )
         except MemoryAuditError:
             raise
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise MemoryAuditError(f"{label} is not valid UTF-8 JSON") from None
         if not isinstance(value, dict):
             raise MemoryAuditError(f"{label} must be a JSON object")
@@ -438,7 +438,7 @@ class MemoryAuditor:
             try:
                 if canonical_json_bytes(value) != raw:
                     raise MemoryAuditError(f"{label} is not stored in canonical JSON form")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise MemoryAuditError(f"{label} cannot be represented as canonical JSON") from None
         return value
 
@@ -608,12 +608,18 @@ class MemoryAuditor:
                 )
             except MemoryAuditError:
                 raise
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            try:
+                canonical_entries = canonical_json_bytes(entries)
+            except (TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                ) from None
             if (
                 not isinstance(entries, list)
                 or any(not isinstance(item, dict) for item in entries)
-                or canonical_json_bytes(entries) != combined
+                or canonical_entries != combined
             ):
                 raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
