@@ -139,11 +139,19 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=reject_duplicate_keys,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         raise FacetAssignmentLineageError(
             f"{label} is not valid unambiguous UTF-8 JSON"
         ) from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+    if not isinstance(value, dict):
+        raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (TypeError, ValueError, RecursionError):
+        raise FacetAssignmentLineageError(
+            f"{label} is not a canonical JSON object"
+        ) from None
+    if canonical != raw:
         raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
     return value
 
