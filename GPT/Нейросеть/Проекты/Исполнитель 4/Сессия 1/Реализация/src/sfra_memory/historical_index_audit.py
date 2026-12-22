@@ -426,10 +426,9 @@ def _iter_exact_files(
             tree_get_budget=tree_get_budget,
         )
     else:
-        if "read_file_streaming" in capabilities.lookup_errors:
-            raise HistoricalIndexAuditError(
-                f"{label} adapter capability lookup failed"
-            ) from None
+        # A local streaming reader is optional. Its lookup may fail or return
+        # None; in either case use the already captured exact read_file()
+        # capability. Only an unreadable/missing direct reader is fatal.
         reader = capabilities.read_file_streaming
         if reader is None:
             if "read_file" in capabilities.lookup_errors:
@@ -935,10 +934,8 @@ def _read_exact(
                     "network-backed historical root-anchor reads require "
                     "read_file_streaming_with_budget()"
                 )
-            if "read_file_streaming" in capabilities.lookup_errors:
-                raise HistoricalIndexAuditError(
-                    "historical exact-commit root-anchor adapter capability lookup failed"
-                ) from None
+            # Optional local streaming may be absent or unreadable; use
+            # the exact reader captured during the same adapter snapshot.
             reader = capabilities.read_file_streaming
             if reader is None:
                 if "read_file" in capabilities.lookup_errors:
