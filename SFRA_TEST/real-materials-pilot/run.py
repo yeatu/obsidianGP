@@ -443,7 +443,7 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                     )
                     or (
                         property_name == "opacity"
-                        and re.fullmatch(r"(?:0+(?:\\.0*)?|\\.0+)(?:%)?", property_value)
+                        and re.fullmatch(r"(?:0+(?:\.0*)?|\.0+)(?:%)?", property_value)
                         is not None
                     )
                 ):
