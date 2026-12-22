@@ -1116,10 +1116,23 @@ def append_record_v3(
         _prepare_bounded_record_payload,
     )
 
-    if (
-        isinstance(store.port, GitHubGitDataPort)
-        or getattr(store.port, "candidate_v3_write_enabled", False) is not True
-    ):
+    if isinstance(store.port, GitHubGitDataPort):
+        raise MemoryStoreError(
+            "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
+            "the explicit synthetic candidate capability; the configured real GitHub adapter "
+            "targets the authoritative sfra-memory branch"
+        )
+    try:
+        candidate_write_enabled = getattr(
+            store.port,
+            "candidate_v3_write_enabled",
+            False,
+        )
+    except Exception:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        ) from None
+    if candidate_write_enabled is not True:
         raise MemoryStoreError(
             "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
