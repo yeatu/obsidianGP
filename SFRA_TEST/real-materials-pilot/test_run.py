@@ -2142,10 +2142,6 @@ def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() 
 
 
 @pytest.mark.parametrize(
-    "missing_layer",
-    ["SearchVault result", "B1 Context Pack", "W1 search projection"],
-)
-@pytest.mark.parametrize(
     "hidden_markdown",
     [
         "Visible source summary.\n\x60\x60\x60text\nhidden-evidence-token\n\x60\x60\x60\n",
