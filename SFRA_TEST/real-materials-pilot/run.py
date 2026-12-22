@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -1073,6 +1074,55 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     return visible_lines
 
 
+
+class _VisibleSemanticHTMLParser(HTMLParser):
+    """Collect Markdown prose while excluding non-visible raw HTML sections."""
+
+    _HIDDEN_TAGS = frozenset({
+        "head",
+        "iframe",
+        "noframes",
+        "noscript",
+        "pre",
+        "script",
+        "style",
+        "template",
+        "textarea",
+        "title",
+    })
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._hidden_tags: list[str] = []
+        self._visible_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in self._HIDDEN_TAGS:
+            self._hidden_tags.append(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._hidden_tags) - 1, -1, -1):
+            if self._hidden_tags[index] == tag:
+                del self._hidden_tags[index:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        if not self._hidden_tags:
+            self._visible_parts.append(data)
+
+    def visible_text(self) -> str:
+        return "".join(self._visible_parts)
+
+
+def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
+    """Project reader-facing Markdown text, excluding fences, comments and hidden HTML."""
+    visible_markdown = "\n".join(_markdown_lines_outside_fenced_blocks(raw_text))
+    parser = _VisibleSemanticHTMLParser()
+    parser.feed(visible_markdown)
+    parser.close()
+    return parser.visible_text()
+
+
 def _markdown_bullet_inventory(raw_text):
     """Return exact top-level Markdown task bullets outside fenced examples."""
     return tuple(
@@ -1227,7 +1277,7 @@ def require_expected_search_content(
             # Semantic evidence must be visible Markdown, not text hidden in a
             # fenced example or an HTML comment. Reuse the same bounded scanner
             # used for headings and task bullets on every retrieval surface.
-            visible_text = "\n".join(_markdown_lines_outside_fenced_blocks(raw_text))
+            visible_text = _visible_markdown_text_for_semantic_checks(raw_text)
             if folded not in visible_text.casefold():
                 raise PilotFailure(
                     case_label + ": " + label + " omitted expected visible content term " + term
