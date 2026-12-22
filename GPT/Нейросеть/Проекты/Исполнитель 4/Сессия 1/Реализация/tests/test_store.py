@@ -3745,3 +3745,9 @@ def test_v2_reader_keeps_hashless_legacy_typed_assignment_on_latest_registry_rev
     assert query["total_matches"] == 1
     assert query["results"][0]["record"]["record_id"] == entity_v2["record_id"]
     assert query["results"][0]["facet_assignments"] == [assignment]
+
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(port, appended.commit_sha, page_size=1)
+    assert audited.complete is True
+    assert audited.facet_assignment_events_verified == 1
