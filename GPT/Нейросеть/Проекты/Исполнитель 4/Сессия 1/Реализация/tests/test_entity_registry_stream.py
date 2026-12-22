@@ -702,8 +702,8 @@ def test_entity_registry_stream_normalizes_hostile_string_subclass_without_insta
             raise AssertionError("caller-controlled string __class__ must not be read")
 
     source = entity_record("hostile-instance-class-string", "Hostile Text")
-    source[HostileText("record_kind")] = HostileText("entity")
     del source["record_kind"]
+    source[HostileText("record_kind")] = HostileText("entity")
 
     audit = EntityRegistryStreamAudit()
     audit.add_knowledge_record(source)
