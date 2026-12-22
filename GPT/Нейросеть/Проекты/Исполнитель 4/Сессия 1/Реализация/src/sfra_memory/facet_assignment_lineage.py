@@ -994,11 +994,12 @@ def validate_cardinality_one_assignment(
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
 ) -> bool:
-    """Check one cardinality-one value and report whether its representative must be replaced.
+    """Check all active group members and request a fresh representative on append.
 
-    A rejected review successor releases the previous proposal's target+facet
-    slot. The next active proposal becomes the new representative so later
-    writes cannot keep consulting an obsolete rejected proposal.
+    The cardinality-group root is a group-presence/representative index, not a
+    complete history index. Resolve the bounded assignment-ID tree so rejected
+    proposals and older non-overlapping validity windows cannot hide or falsely
+    block another active value.
     """
     group_key = cardinality_group_key_for_assignment(
         assignment,
@@ -1006,42 +1007,84 @@ def validate_cardinality_one_assignment(
     )
     if group_key is None:
         return False
-    representative = index.get_cardinality_representative(group_key)
-    if representative is None:
+    if index.get_cardinality_representative(group_key) is None:
         return False
-    prior = load_assignment(representative.assignment_sha256)
-    if not isinstance(prior, Mapping):
-        raise FacetAssignmentLineageError("cardinality representative object is invalid")
-    prior_id = prior.get("assignment_id")
-    current_id = assignment.get("assignment_id")
 
-    if prior.get("state") in {"rejected", "superseded"}:
-        return True
-
-    successor_reference = (
-        index.get_reviewed_successor_reference(prior_id)
-        if isinstance(prior_id, str)
-        else None
-    )
-    if successor_reference is not None:
-        successor = load_assignment(successor_reference.assignment_sha256)
-        if not isinstance(successor, Mapping):
-            raise FacetAssignmentLineageError("cardinality review successor object is invalid")
-        successor_state = successor.get("state")
-        if successor_state in {"rejected", "superseded"}:
-            return True
-        if successor_state not in {"confirmed", "disputed"}:
-            raise FacetAssignmentLineageError(
-                "cardinality review successor has an unsupported terminal state"
-            )
-        prior = successor
-
-    if prior.get("state") not in _ACTIVE_CARDINALITY_STATES:
+    assignment_count = index.assignment_id_count
+    if assignment_count > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
         raise FacetAssignmentLineageError(
-            "cardinality representative is neither active nor released by review"
+            "cardinality assignment history exceeds the configured scan limit"
         )
-    if prior_id != current_id and prior.get("value") != assignment.get("value"):
-        raise FacetAssignmentLineageConflict(
-            "single-cardinality facet already has a different active value"
+
+    current_id = assignment.get("assignment_id")
+    observed = 0
+    for _assignment_key, reference_sha in index.iter_assignment_id_items():
+        observed += 1
+        if observed > _MAX_CARDINALITY_ASSIGNMENT_SCAN:
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history exceeds the configured scan limit"
+            )
+        reference = index.read_reference(reference_sha)
+        prior = load_assignment(reference.assignment_sha256)
+        if not isinstance(prior, Mapping):
+            raise FacetAssignmentLineageError(
+                "cardinality assignment history contains an invalid object"
+            )
+        prior_id = prior.get("assignment_id")
+        if (
+            cardinality_group_key_for_assignment(
+                prior,
+                cardinality_one=True,
+            ) != group_key
+            or prior_id == current_id
+            or prior.get("state") not in _ACTIVE_CARDINALITY_STATES
+        ):
+            continue
+
+        # A reviewed successor consumes its proposed predecessor. Verify that
+        # the indexed successor is a real review record; its own assignment-ID
+        # entry is checked separately during this same bounded scan.
+        if prior.get("state") == "proposed":
+            successor_reference = index.get_reviewed_successor_reference(prior_id)
+            if successor_reference is not None:
+                successor = load_assignment(successor_reference.assignment_sha256)
+                if (
+                    not isinstance(successor, Mapping)
+                    or successor.get("state") not in _REVIEWED_STATES
+                    or successor.get("supersedes") != prior_id
+                ):
+                    raise FacetAssignmentLineageError(
+                        "cardinality review successor does not resolve to its proposed predecessor"
+                    )
+                successor_id = successor.get("assignment_id")
+                indexed_successor = (
+                    index.get_assignment_reference(successor_id)
+                    if isinstance(successor_id, str)
+                    else None
+                )
+                if (
+                    indexed_successor is None
+                    or indexed_successor.assignment_sha256
+                    != successor_reference.assignment_sha256
+                ):
+                    raise FacetAssignmentLineageError(
+                        "cardinality review successor is missing from the assignment-ID index"
+                    )
+                continue
+
+        if (
+            prior.get("value") != assignment.get("value")
+            and assignment_validity_intervals_overlap(prior, assignment)
+        ):
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet already has a different active value"
+            )
+
+    if observed != assignment_count:
+        raise FacetAssignmentLineageError(
+            "cardinality assignment history does not match the lineage ID count"
         )
-    return False
+
+    # Keep the representative near the latest active append. The full bounded
+    # ID scan above remains authoritative for temporal overlap decisions.
+    return True
