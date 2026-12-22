@@ -4992,6 +4992,41 @@ def test_store_json_object_rejects_non_finite_json_numbers() -> None:
 
 
 
+def test_store_exact_read_skips_unused_network_capabilities_for_explicit_local_port() -> None:
+    delegate = FakeGitDataPort()
+
+    class ExplicitLocalPortWithUnavailableNetworkReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+            self.streaming_reader_getter_reads = 0
+            self.read_paths: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_reader_getter_reads += 1
+            raise AssertionError("unavailable optional local streaming reader must fall back")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_paths.append((commit_sha, exact_path))
+            return delegate.read_file(commit_sha, exact_path)
+
+    port = ExplicitLocalPortWithUnavailableNetworkReaders()
+    raw = MemoryStore(port)._read_exact_candidate_file(HEAD_1, CATALOGUE)
+
+    assert raw == delegate.read_file(HEAD_1, CATALOGUE)
+    assert type(raw) is bytes
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.streaming_reader_getter_reads == 1
+    assert port.read_paths == [(HEAD_1, CATALOGUE)]
+
+
 def test_store_rejects_hostile_bytes_subclass_from_direct_adapter_read() -> None:
     class HostileBytes(bytes):
         def __len__(self):
