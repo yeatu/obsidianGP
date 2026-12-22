@@ -880,6 +880,119 @@ def test_gitdata_permission_403_with_only_reset_header_is_not_rate_limited(monke
     assert sleeps == []
 
 
+def _seed_fake_memory_commit(fake, commit_sha, tree_sha, file_map):
+    fake.commits[commit_sha] = {
+        "tree": tree_sha,
+        "parent": "0" * 40,
+    }
+    fake.trees[tree_sha] = dict(file_map)
+
+
+def _fake_git_blob_sha(content):
+    header = f"blob {len(content)}\x00".encode("ascii")
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def test_gitdata_budgeted_exact_path_reader_forwards_shared_api_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    content = b'{"value":"budgeted exact path"}'
+    blob_sha = _fake_git_blob_sha(content)
+    fake.blobs[blob_sha] = content
+    fake.trees[fake.initial_tree] = {
+        "memory/v1/catalogue/current.json": blob_sha,
+    }
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=16)
+    tree_budget = GitTreeRequestBudget(limit=16, parent=api_budget)
+
+    result = port.read_file_streaming_with_budget(
+        fake.branch_head,
+        "memory/v1/catalogue/current.json",
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert result == content
+    assert api_budget.used == 6  # commit, four Tree reads, and blob
+    assert tree_budget.used == 4
+    assert sum(
+        1 for method, route, *_ in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ) == 4
+
+
+def test_gitdata_budgeted_prefix_iterator_forwards_shared_api_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    blob_sha = "7" * 40
+    fake.trees[fake.initial_tree] = {
+        "memory/v1/catalogue/current.json": blob_sha,
+    }
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=16)
+    tree_budget = GitTreeRequestBudget(limit=16, parent=api_budget)
+
+    entries = list(
+        port.iter_file_entries(
+            fake.branch_head,
+            "memory/v1/catalogue/",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    )
+
+    assert [entry.path for entry in entries] == [
+        "memory/v1/catalogue/current.json"
+    ]
+    assert api_budget.used == 5  # commit and four uncached Tree reads
+    assert tree_budget.used == 4
+    assert sum(
+        1 for method, route, *_ in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ) == 4
+
+
+def test_gitdata_budgeted_tree_diff_forwards_shared_api_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    parent_commit = "3" * 40
+    child_commit = "4" * 40
+    parent_tree = "5" * 40
+    child_tree = "6" * 40
+    _seed_fake_memory_commit(
+        fake,
+        parent_commit,
+        parent_tree,
+        {"memory/v1/catalogue/old.json": "7" * 40},
+    )
+    _seed_fake_memory_commit(
+        fake,
+        child_commit,
+        child_tree,
+        {"memory/v1/catalogue/new.json": "8" * 40},
+    )
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=32)
+    tree_budget = GitTreeRequestBudget(limit=32, parent=api_budget)
+
+    changes = port.compare_commit_tree_paths(
+        parent_commit,
+        child_commit,
+        "memory/v1/catalogue/",
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert changes == {
+        "memory/v1/catalogue/new.json": "added",
+        "memory/v1/catalogue/old.json": "removed",
+    }
+    assert api_budget.used == 10  # two commit reads plus eight Tree reads
+    assert tree_budget.used == 8
+    assert sum(
+        1 for method, route, *_ in fake.calls
+        if method == "GET" and "/git/trees/" in route
+    ) == 8
+
+
 def test_gitdata_prefix_iterator_rejects_incomplete_api_budget_before_http(monkeypatch):
     import sfra_memory.github_gitdata as module
 
@@ -3245,7 +3358,7 @@ def make_tree_diff_port(monkeypatch):
     def commit_tree_sha(commit_sha, *, request_budget=None):
         return commit_trees[commit_sha]
 
-    def read_tree(tree_sha, *, tree_get_budget=None):
+    def read_tree(tree_sha, *, tree_get_budget=None, request_budget=None):
         tree_reads.append(tree_sha)
         return list(trees[tree_sha])
 
@@ -3328,7 +3441,7 @@ def test_gitdata_compare_commit_tree_paths_bounds_pending_directory_frontier(
         def _commit_tree_sha(self, commit_sha, *, request_budget=None):
             return parent_ids[0] if commit_sha == parent_commit else child_ids[0]
 
-        def _tree_entries(self, tree_sha, *, tree_get_budget=None):
+        def _tree_entries(self, tree_sha, *, tree_get_budget=None, request_budget=None):
             reads.append(tree_sha)
             return list(trees[tree_sha])
 
@@ -3404,9 +3517,13 @@ def test_gitdata_compare_commit_tree_paths_rejects_hostile_or_unlinked_budgets_b
         commit_reads.append((commit_sha, request_budget))
         return original_commit_tree(commit_sha, request_budget=request_budget)
 
-    def counted_tree_entries(tree_sha, *, tree_get_budget=None):
-        observed_tree_budgets.append(tree_get_budget)
-        return original_tree_entries(tree_sha, tree_get_budget=tree_get_budget)
+    def counted_tree_entries(tree_sha, *, tree_get_budget=None, request_budget=None):
+        observed_tree_budgets.append((tree_get_budget, request_budget))
+        return original_tree_entries(
+            tree_sha,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
 
     monkeypatch.setattr(port, "_commit_tree_sha", counted_commit_tree)
     monkeypatch.setattr(port, "_tree_entries", counted_tree_entries)
@@ -3499,7 +3616,10 @@ def test_gitdata_compare_commit_tree_paths_rejects_hostile_or_unlinked_budgets_b
         (child_commit, shared_api_budget),
     ]
     assert observed_tree_budgets
-    assert all(value is shared_tree_budget for value in observed_tree_budgets)
+    assert all(
+        tree_value is shared_tree_budget and api_value is shared_api_budget
+        for tree_value, api_value in observed_tree_budgets
+    )
 
 
 def test_gitdata_compare_commit_tree_paths_snapshots_hostile_string_inputs_before_methods(
