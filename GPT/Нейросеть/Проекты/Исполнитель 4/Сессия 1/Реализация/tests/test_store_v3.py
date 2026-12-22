@@ -79,7 +79,7 @@ def test_event_ledger_strict_json_parser_enforces_stable_bounds() -> None:
     try:
         # The parser's 4,300-digit contract must not depend on CPython's
         # process-wide safety setting.
-        sys.set_int_max_str_digits(0)
+        sys.set_int_max_str_digits(640)
         accepted_integer = b'{"value":' + b"9" * 4300 + b"}"
         parsed = _strict_json_object(accepted_integer, "synthetic event")
         assert parsed["value"] == int("9" * 4300)
