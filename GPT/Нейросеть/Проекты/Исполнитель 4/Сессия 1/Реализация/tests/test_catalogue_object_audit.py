@@ -218,6 +218,75 @@ def populated_fixture() -> FixturePort:
     })
 
 
+@pytest.mark.parametrize("malformed_tree", ["ordered", "membership"])
+def test_audit_rejects_mixed_leaf_depths_in_legacy_v2_indexes(
+    malformed_tree: str,
+) -> None:
+    family = CATALOGUE_FAMILIES[0]
+    objects = [object_bytes(family, number) for number in range(3)]
+    digests = [content_digest(raw) for raw in objects]
+    port = build_fixture({family: objects})
+
+    def mixed_depth_tree(kind: str) -> PersistentBPlusTree:
+        tree = PersistentBPlusTree(kind, leaf_capacity=2, fanout=3)
+        if kind == "ordered":
+            shallow_entries = [(0, digests[0])]
+            deep_left_entries = [(1, digests[1])]
+            deep_right_entries = [(2, digests[2])]
+        else:
+            sorted_digests = sorted(digests)
+            shallow_entries = [sorted_digests[0]]
+            deep_left_entries = [sorted_digests[1]]
+            deep_right_entries = [sorted_digests[2]]
+        shallow = tree._store_leaf(shallow_entries)
+        deep_left = tree._store_leaf(deep_left_entries)
+        deep_right = tree._store_leaf(deep_right_entries)
+        deep_branch = tree._store_internal([deep_left, deep_right])
+        tree.root = tree._store_internal([shallow, deep_branch], is_root=True)
+        return tree
+
+    if malformed_tree == "ordered":
+        ordered = mixed_depth_tree("ordered")
+        membership = PersistentBPlusTree.bulk_load(
+            "membership",
+            ((digest, digest) for digest in sorted(digests)),
+            leaf_capacity=2,
+            fanout=3,
+        )
+    else:
+        ordered = PersistentBPlusTree.bulk_load(
+            "ordered",
+            enumerate(digests),
+            leaf_capacity=2,
+            fanout=3,
+        )
+        membership = mixed_depth_tree("membership")
+
+    pair = CatalogueIndexPair(ordered, membership)
+    port.files.update(pair.created_node_paths)
+    root_bytes = pair.root_descriptor()
+    root_digest = content_digest(root_bytes)
+    root_path = (
+        f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/"
+        f"{root_digest.split(':', 1)[1]}.json"
+    )
+    port.files[root_path] = root_bytes
+
+    catalogue = json.loads(port.files[CATALOGUE_PATH])
+    catalogue["catalogue_indexes"][family] = {
+        "count": len(digests),
+        "path": root_path,
+        "sha256": root_digest,
+    }
+    port.files[CATALOGUE_PATH] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="candidate v2 catalogue B\\+ index traversal failed",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+
 def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() -> None:
     port = populated_fixture()
 
@@ -236,7 +305,12 @@ def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() 
 
 
 def test_audit_catalogue_objects_normalizes_lazy_bplus_read_failures(monkeypatch) -> None:
-    def fail_lazy_iteration(self, *, clear_cache_after_node: bool = False):
+    def fail_lazy_iteration(
+        self,
+        *,
+        clear_cache_after_node: bool = False,
+        require_uniform_depth: bool = False,
+    ):
         raise CatalogueIndexError("simulated late child-node read failure")
 
     monkeypatch.setattr(PersistentBPlusTree, "iter_items", fail_lazy_iteration)
