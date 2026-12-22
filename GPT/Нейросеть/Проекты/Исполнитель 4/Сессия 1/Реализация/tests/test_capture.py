@@ -146,6 +146,10 @@ def test_e1_snapshot_adapter_bundles_verified_manifest_and_database(tmp_path):
             b'{"format_version":1,"format_version":1}',
             id="duplicate-json-key",
         ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
     ],
 )
 def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
