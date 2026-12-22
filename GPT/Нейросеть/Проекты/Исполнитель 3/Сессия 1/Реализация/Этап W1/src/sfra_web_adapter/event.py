@@ -7,6 +7,7 @@ from typing import Mapping
 EXPECTED_REPOSITORY = "yeatu/obsidianGP"
 EXPECTED_AUTHOR = "yeatu"
 TITLE_PREFIX = "[SFRA]"
+SYNTHETIC_TEST_TITLE_PREFIX = "[SFRA] [SYNTHETIC-TEST]"
 MAX_BODY_BYTES = 32 * 1024
 
 class EventRejection(ValueError):
@@ -41,6 +42,8 @@ def parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
     title = issue.get("title")
     if not isinstance(title, str) or not title.startswith(TITLE_PREFIX):
         raise EventRejection("wrong_title_prefix")
+    if title.startswith(SYNTHETIC_TEST_TITLE_PREFIX):
+        raise EventRejection("synthetic_issue_not_allowed")
     user = issue.get("user")
     if not isinstance(user, Mapping) or user.get("login") != allowed_author:
         raise EventRejection("author_not_allowed")
