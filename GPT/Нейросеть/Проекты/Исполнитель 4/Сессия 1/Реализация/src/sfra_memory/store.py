@@ -3223,12 +3223,68 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across all exact-path reads and fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        network_backed = is_network_backed_gitdata_port(self.port)
-        budgeted_file_reader = (
-            self._read_port_capability("read_file_streaming_with_budget")
-            if network_backed
-            else None
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(self.port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+
+        known_network_backed = (
+            issubclass(type(self.port), GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
         )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        capability_lookup_failed = False
+
+        def capture_network_capability(name: str) -> Any:
+            nonlocal capability_lookup_failed
+            try:
+                return getattr(self.port, name, None)
+            except Exception:
+                capability_lookup_failed = True
+                return None
+
+        if explicitly_local:
+            # Do not touch optional REST/Tree capabilities on an adapter that
+            # has explicitly opted into the trusted local path.
+            budgeted_file_reader = None
+            branch_head_reader = None
+            iter_entries_reader = None
+            blob_entry_reader = None
+            network_backed = False
+        else:
+            # Capture every capability participating in network classification
+            # exactly once, then classify those captured values. Calling the
+            # generic classifier first would resolve dynamic getters twice.
+            budgeted_file_reader = capture_network_capability(
+                "read_file_streaming_with_budget"
+            )
+            branch_head_reader = capture_network_capability(
+                "branch_head_with_budget"
+            )
+            iter_entries_reader = capture_network_capability("iter_file_entries")
+            blob_entry_reader = capture_network_capability("read_blob_entry")
+            network_backed = (
+                known_network_backed
+                or capability_lookup_failed
+                or any(
+                    callable(capability)
+                    for capability in (
+                        budgeted_file_reader,
+                        branch_head_reader,
+                        iter_entries_reader,
+                        blob_entry_reader,
+                    )
+                )
+            )
+
         if network_backed:
             streaming_file_reader = None
         else:
@@ -3258,9 +3314,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             if index_api_get_budget is not None:
-                budgeted_branch_head = self._read_port_capability(
-                    "branch_head_with_budget"
-                )
+                budgeted_branch_head = branch_head_reader
                 if not callable(budgeted_branch_head):
                     raise MemoryStoreError(
                         "budgeted candidate index reads require branch_head_with_budget()"
