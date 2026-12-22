@@ -380,12 +380,30 @@ class MemoryReader:
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one exact-commit blob and require immutable builtin bytes from the adapter."""
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        """Read one exact-commit blob and normalize all adapter boundary failures."""
+        try:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+        except Exception:
+            raise MemoryReadError(
+                "exact-commit memory reader capability lookup failed"
+            ) from None
         if callable(streaming_reader):
-            raw = streaming_reader(commit_sha, path)
+            reader = streaming_reader
         else:
-            raw = self.port.read_file(commit_sha, path)
+            try:
+                reader = getattr(self.port, "read_file", None)
+            except Exception:
+                raise MemoryReadError(
+                    "exact-commit memory reader capability lookup failed"
+                ) from None
+            if not callable(reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose an exact-commit file reader"
+                )
+        try:
+            raw = reader(commit_sha, path)
+        except Exception:
+            raise MemoryReadError("exact-commit memory read failed") from None
         if raw is not None and type(raw) is not bytes:
             raise MemoryReadError("exact-commit memory read did not return exact bytes")
         return raw
