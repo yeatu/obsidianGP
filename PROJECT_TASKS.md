@@ -51,6 +51,18 @@ These later candidates were also flagged with PR-level coordination comments. Th
 
 ---
 
+### Later exact-head and dependency refresh — 22 December 2026, 13:56 UTC
+
+The following PRs were verified after the primary status pass. Their status is tied to the exact refs below; queued runs are not passes.
+
+- **Auditor combined local inventory + chunked Interaction validation:** [PR #2018](https://github.com/yeatu/obsidianGP/pull/2018) is Draft at HEAD `2e3794f2543732a5574b8a261b9c8db857c46fd2`, based on [PR #1984](https://github.com/yeatu/obsidianGP/pull/1984) exact HEAD `8e1e29f7e676dcb24c69c7adfdf5645252b11d8a`. It changes only `auditor.py` and `test_auditor.py`. Foundation #51074757704 and Producer Integration #51074757554 were queued.
+- **Candidate V3 append GET budget:** [PR #2019](https://github.com/yeatu/obsidianGP/pull/2019) is Draft at HEAD `19a107efdc08437dd825fe3f6877647a3828c708`, based on [PR #1969](https://github.com/yeatu/obsidianGP/pull/1969) exact HEAD `15d9d8768a01c5da9c877657cc5ffb2593fc8714`. It changes four Store/V3 paths and tests, establishing one per-append ceiling of 256 GitHub GET attempts (including retries), with at most 192 Git Tree GET attempts. Foundation #51075229359 and Producer Integration #51075229533 were queued. This remains candidate/synthetic only; it does not enable the real GitHub writer.
+- **Historical index root reconciliation:** [PR #2020](https://github.com/yeatu/obsidianGP/pull/2020) is Draft at HEAD `682d25fe7ddda6615c9e0384c9a85a716e83aed5`, based on [PR #1548](https://github.com/yeatu/obsidianGP/pull/1548) exact HEAD `dd5c1fb489f66cce320ed39daad2a651ebf8711f`. It changes four audit/contract/test paths. Foundation #51075478576 and Producer Integration #51075478647 were queued.
+- **Generic Knowledge writer test:** [PR #2014](https://github.com/yeatu/obsidianGP/pull/2014) is Draft at HEAD `5895e1d48a89231d46973d054876bdf71716633b`; its recorded base is #1985 HEAD `f9586665d37fe0b3b8aaab70c68c25a17147b15b`, but current #1985 HEAD is now `4504926574fcef6da48a755fa6a526ab2c8a45fb`. It is therefore a stale child and must be restacked before its checks can support integration. Its Foundation #51069600289 and Producer Integration #51069600158 were queued on the older base.
+- **Catalogue B+ height-cap parent:** [PR #1548](https://github.com/yeatu/obsidianGP/pull/1548) remains Draft with 19 changed files. Its recorded `main` base is `ed94b9c95603aa927c16c2efbf20c5d82fd73628`, while the verified current `main` is `bd68603d3d55cd3251801f52befb602355ea154a`. Synchronize this parent before integrating it or child #2020.
+
+No exact-head pass is claimed for #2018/#2019/#2020/#2014. Preserve their parent-child ordering. Gateway implementation remains explicitly out of scope. The authoritative memory v1 and production boundaries remain unchanged.
+
 ## Historical snapshot — 2026-12-20 (superseded by the 2026-12-22 live override)
 
 **Main:** `ed94b9c95603aa927c16c2efbf20c5d82fd73628`.  
