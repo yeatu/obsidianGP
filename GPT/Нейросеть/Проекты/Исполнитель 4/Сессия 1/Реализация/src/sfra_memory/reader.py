@@ -288,7 +288,7 @@ def _catalogue_v2_validator() -> Draft202012Validator:
         raw = files("sfra_memory").joinpath("schemas", "catalogue-v2.schema.json").read_bytes()
         schema = json.loads(raw.decode("utf-8", errors="strict"))
         Draft202012Validator.check_schema(schema)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError, RecursionError):
         raise MemoryReadError("packaged v2 catalogue schema is missing or invalid") from None
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
