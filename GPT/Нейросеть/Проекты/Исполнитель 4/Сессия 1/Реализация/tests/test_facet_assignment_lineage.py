@@ -1088,3 +1088,49 @@ def test_lineage_reference_loader_rejects_hostile_adapter_bytes_before_size_or_h
             assignment_sha256=assignment_sha,
             assignment_id=assignment_id,
         )
+
+
+def test_lineage_public_byte_parsers_reject_hostile_bytes_before_any_byte_hook():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile lineage bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile lineage bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile lineage bytes decode executed")
+
+    port = MemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, port)
+    event_root_sha = sha(b"synthetic-event-ledger-root")
+
+    with pytest.raises(FacetAssignmentLineageError, match="not valid unambiguous UTF-8 JSON"):
+        _strict_json_object(HostileBytes(root_bytes), "hostile lineage root")
+
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            HostileBytes(root_bytes),
+        )
+
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        build_facet_assignment_lineage_head(
+            event_count=0,
+            event_ledger_root_sha256=event_root_sha,
+            lineage_root_bytes=HostileBytes(root_bytes),
+        )
+
+    valid_head = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_root_sha,
+        lineage_root_bytes=root_bytes,
+    )
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        validate_facet_assignment_lineage_head(
+            HostileBytes(valid_head),
+            expected_event_count=0,
+            expected_event_ledger_root_sha256=event_root_sha,
+        )
