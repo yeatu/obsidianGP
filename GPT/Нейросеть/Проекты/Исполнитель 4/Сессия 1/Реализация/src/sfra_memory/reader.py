@@ -1127,6 +1127,9 @@ class MemoryReader:
     def _assignment_targets_record(
         assignment: Mapping[str, Any],
         record: Mapping[str, Any],
+        *,
+        object_sha256: str | None = None,
+        legacy_latest_object_sha256: str | None = None,
     ) -> bool:
         target = assignment.get("target")
         if not isinstance(target, Mapping):
@@ -1136,17 +1139,35 @@ class MemoryReader:
         body = record.get("body")
         if record_kind == "entity":
             entity = body.get("entity") if isinstance(body, Mapping) else None
+            target_content_hash = target.get("content_hash")
             return (
                 target.get("target_type") == "entity"
                 and isinstance(entity, Mapping)
                 and target.get("target_id") == entity.get("entity_id")
+                and (
+                    target_content_hash == object_sha256
+                    if target_content_hash is not None
+                    else (
+                        legacy_latest_object_sha256 is None
+                        or object_sha256 == legacy_latest_object_sha256
+                    )
+                )
             )
         if record_kind == "relation":
             relation = body.get("relation") if isinstance(body, Mapping) else None
+            target_content_hash = target.get("content_hash")
             return (
                 target.get("target_type") == "relation"
                 and isinstance(relation, Mapping)
                 and target.get("target_id") == relation.get("relation_id")
+                and (
+                    target_content_hash == object_sha256
+                    if target_content_hash is not None
+                    else (
+                        legacy_latest_object_sha256 is None
+                        or object_sha256 == legacy_latest_object_sha256
+                    )
+                )
             )
 
         # Registry IDs are not generic Knowledge record IDs. A typed target
@@ -1340,9 +1361,70 @@ class MemoryReader:
                 assignment = catalogue_assignments.get(assignment_digest)
                 if assignment is None:
                     raise MemoryReadError("knowledge record references a facet assignment outside the catalogue")
-                if not self._assignment_targets_record(assignment, record):
-                    raise MemoryReadError("facet assignment target does not match its knowledge record")
             loaded_records.append((digest, record))
+
+        try:
+            entity_registry = build_entity_registry(
+                [record for _digest, record in loaded_records]
+            )
+        except EntityRegistryValidationError:
+            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
+        typed_record_digests = {
+            record["record_id"]: digest
+            for digest, record in loaded_records
+            if record.get("record_kind") in {"entity", "relation"}
+        }
+        legacy_latest_revision_digests: dict[tuple[str, str], str] = {}
+        for target_type, family_name in (
+            ("entity", "entities"),
+            ("relation", "relations"),
+        ):
+            latest_records = entity_registry.get(family_name)
+            if not isinstance(latest_records, Mapping):
+                raise MemoryReadError("typed Entity Registry latest revision projection is malformed")
+            for target_id, latest_record in latest_records.items():
+                record_id = (
+                    latest_record.get("record_id")
+                    if isinstance(latest_record, Mapping)
+                    else None
+                )
+                latest_digest = (
+                    typed_record_digests.get(record_id)
+                    if isinstance(record_id, str)
+                    else None
+                )
+                if not isinstance(latest_digest, str) or not _SHA256_RE.fullmatch(latest_digest):
+                    raise MemoryReadError(
+                        f"{target_type} latest Registry revision has no exact immutable object binding"
+                    )
+                legacy_latest_revision_digests[(target_type, target_id)] = latest_digest
+
+        def legacy_latest_digest_for_assignment(assignment: Mapping[str, Any]) -> str | None:
+            target = assignment.get("target")
+            if (
+                not isinstance(target, Mapping)
+                or target.get("target_type") not in {"entity", "relation"}
+                or target.get("content_hash") is not None
+            ):
+                return None
+            target_type = target.get("target_type")
+            target_id = target.get("target_id")
+            if not isinstance(target_type, str) or not isinstance(target_id, str):
+                return None
+            return legacy_latest_revision_digests.get((target_type, target_id))
+
+        # Validate record-embedded references against the exact object. A
+        # hashless typed reference is valid on a historical immutable record,
+        # but its assignment is projected only onto the latest stable revision.
+        for digest, record in loaded_records:
+            for assignment_digest in record.get("facet_assignments", []):
+                assignment = catalogue_assignments[assignment_digest]
+                if not self._assignment_targets_record(
+                    assignment,
+                    record,
+                    object_sha256=digest,
+                ):
+                    raise MemoryReadError("facet assignment target does not match its knowledge record")
 
         result_by_digest: dict[str, list[dict[str, Any]]] = {}
         matched_assignment_owners: dict[str, str] = {}
@@ -1374,7 +1456,12 @@ class MemoryReader:
                 for assignment_digest, assignment in assignments_by_target_id.get(target_id, []):
                     if assignment_digest in seen_assignment_digests:
                         continue
-                    if not self._assignment_targets_record(assignment, record):
+                    if not self._assignment_targets_record(
+                        assignment,
+                        record,
+                        object_sha256=digest,
+                        legacy_latest_object_sha256=legacy_latest_digest_for_assignment(assignment),
+                    ):
                         continue
                     previous_owner = matched_assignment_owners.get(assignment_digest)
                     if previous_owner is not None and previous_owner != digest:
@@ -1384,7 +1471,16 @@ class MemoryReader:
                     attached.append((assignment_digest, assignment))
             attached.sort(key=lambda item: assignment_order[item[0]])
             raw_refs = set(record.get("facet_assignments", []))
-            if not raw_refs.issubset(seen_assignment_digests):
+            refs_requiring_record_attachment = {
+                assignment_digest
+                for assignment_digest in raw_refs
+                if not (
+                    catalogue_assignments[assignment_digest]["target"]["target_type"]
+                    in {"entity", "relation"}
+                    and catalogue_assignments[assignment_digest]["target"].get("content_hash") is None
+                )
+            }
+            if not refs_requiring_record_attachment.issubset(seen_assignment_digests):
                 raise MemoryReadError("knowledge record references a facet assignment that is not target-matched")
             result_by_digest[digest] = [assignment for _assignment_digest, assignment in attached]
 
@@ -1408,10 +1504,6 @@ class MemoryReader:
             }
             for digest, record in loaded_records
         ]
-        try:
-            build_entity_registry([item["record"] for item in result])
-        except EntityRegistryValidationError:
-            raise MemoryReadError("knowledge records contain an invalid entity registry or relation link") from None
         return result[-limit:] if limit is not None else result
 
     def _candidate_v2_entity_registry_snapshot(

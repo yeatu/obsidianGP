@@ -739,3 +739,241 @@ def test_reader_rejects_hostile_bytes_subclasses_before_any_byte_hooks() -> None
         match="exact-commit memory reader returned non-exact bytes",
     ):
         MemoryReader(port)._read_exact_file(HEAD, CATALOGUE)
+
+def _typed_entity_revision_reader_port():
+    from sfra_memory.entity_registry import entity_id_for
+
+    files = {}
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "typed-entities",
+        "version": 1,
+        "status": "review",
+        "facets": [{
+            "facet_id": "entity.kind",
+            "parent_id": None,
+            "label": "Entity kind",
+            "definition": "Classification of a stable entity identity.",
+            "kind": "classification",
+            "value_type": "controlled",
+            "values": [{"value_id": "person", "label": "Person"}],
+            "applies_to": ["entity"],
+            "cardinality": "many",
+        }],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/typed-entities-v1.json"
+    files[taxonomy_path] = taxonomy_raw
+
+    identity = {
+        "namespace": "sfra",
+        "entity_type": "person",
+        "identity_key": "fixture/person/ada",
+    }
+    entity_id = entity_id_for(**identity)
+
+    def entity_record(label, created_at, supersedes=None):
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "entity",
+            "created_at": created_at,
+            "source": None,
+            "body": {
+                "label": label,
+                "content": "Synthetic entity description.",
+                "entity": {
+                    "entity_id": entity_id,
+                    **identity,
+                    "preferred_label": label,
+                    "aliases": [],
+                },
+            },
+            "facet_assignments": [],
+            "provenance": [{"origin": "synthetic_fixture"}],
+        }
+        if supersedes is not None:
+            record["supersedes"] = supersedes
+        record["record_id"] = logical_record_id(record, "record_id")
+        return record
+
+    first = entity_record("Ada", "2026-12-09T12:00:00Z")
+    legacy = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "entity",
+            "target_id": entity_id,
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {
+            "taxonomy_id": "typed-entities",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_digest,
+        },
+        "facet_id": "entity.kind",
+        "value": "person",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-11T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-legacy-revision-test"}],
+        "review": None,
+    }
+    legacy["assignment_id"] = logical_record_id(legacy, "assignment_id")
+
+    def add_object(value):
+        raw = canonical_json_bytes(value)
+        digest = content_digest(raw)
+        files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
+        return digest
+
+    legacy_digest = add_object(legacy)
+    # The old immutable record may retain a hashless assignment reference.
+    # Its stable identity remains valid, while the assignment is surfaced on
+    # the latest revision in the Reader projection.
+    first["facet_assignments"] = [legacy_digest]
+    first.pop("record_id")
+    first["record_id"] = logical_record_id(first, "record_id")
+    latest = entity_record(
+        "Ada Lovelace",
+        "2026-12-10T12:00:00Z",
+        supersedes=first["record_id"],
+    )
+    first_digest = add_object(first)
+    latest_digest = add_object(latest)
+
+    exact = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "target": {
+            "target_type": "entity",
+            "target_id": entity_id,
+            "content_hash": first_digest,
+            "source_commit_sha": None,
+        },
+        "taxonomy": {
+            "taxonomy_id": "typed-entities",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_digest,
+        },
+        "facet_id": "entity.kind",
+        "value": "person",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-11T12:00:01Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"evidence_type": "rule", "reference": "synthetic-exact-revision-test"}],
+        "review": None,
+    }
+    exact["assignment_id"] = logical_record_id(exact, "assignment_id")
+    exact_digest = add_object(exact)
+
+    head = "2" * 40
+    files[CATALOGUE] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 4,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": "typed-entities",
+            "version": 1,
+            "path": taxonomy_path,
+            "sha256": taxonomy_digest,
+            "status": "review",
+        },
+        "source_snapshots": [],
+        "computation_artifacts": [],
+        "knowledge_records": [first_digest, latest_digest],
+        "interaction_records": [],
+        "facet_assignments": [legacy_digest, exact_digest],
+        "event_head": {
+            "sequence": 4,
+            "event_id": "typed-entity-revision",
+            "event_sha256": "sha256:" + "d" * 64,
+        },
+        "updated_at": "2026-12-11T12:00:00Z",
+    })
+
+    class Port:
+        def branch_head(self, branch="sfra-memory"):
+            assert branch == BRANCH
+            return head
+
+        def read_file(self, commit_sha, path):
+            assert commit_sha == head
+            return files.get(path)
+
+    return Port(), first["record_id"], latest["record_id"], exact, legacy
+
+
+def test_typed_entity_assignments_resolve_exact_and_legacy_revision_targets():
+    port, first_id, latest_id, exact, legacy = _typed_entity_revision_reader_port()
+
+    records = MemoryReader(port).list_knowledge_records()
+
+    assert [item["record"]["record_id"] for item in records] == [
+        first_id,
+        latest_id,
+    ]
+    assert records[0]["facet_assignments"] == [exact]
+    assert records[1]["facet_assignments"] == [legacy]
+
+
+def test_typed_relation_assignments_resolve_exact_and_legacy_revision_targets():
+    relation_id = "rel:synthetic-stable"
+    prior = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "1" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+    latest = {
+        "record_kind": "relation",
+        "record_id": "sha256:" + "2" * 64,
+        "body": {"relation": {"relation_id": relation_id}},
+    }
+    legacy_assignment = {
+        "target": {"target_type": "relation", "target_id": relation_id, "content_hash": None}
+    }
+    exact_assignment = {
+        "target": {
+            "target_type": "relation",
+            "target_id": relation_id,
+            "content_hash": "sha256:" + "1" * 64,
+        }
+    }
+
+    assert not MemoryReader._assignment_targets_record(
+        legacy_assignment,
+        prior,
+        object_sha256="sha256:" + "1" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+    assert MemoryReader._assignment_targets_record(
+        legacy_assignment,
+        latest,
+        object_sha256="sha256:" + "2" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+    assert MemoryReader._assignment_targets_record(
+        exact_assignment,
+        prior,
+        object_sha256="sha256:" + "1" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
+    assert not MemoryReader._assignment_targets_record(
+        exact_assignment,
+        latest,
+        object_sha256="sha256:" + "2" * 64,
+        legacy_latest_object_sha256="sha256:" + "2" * 64,
+    )
