@@ -20,7 +20,7 @@ from sfra_memory.audit_contract import (
     SUPPORTED_AUDIT_PHASES,
     build_audit_report,
 )
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     build_event_ledger_indexes,
@@ -31,6 +31,12 @@ from sfra_memory.event_ledger import (
     EventLedgerIndexPair,
     event_payload_object_path,
 )
+from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter
+from sfra_memory.payload_chunk_location_objects import (
+    PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX,
+    build_payload_chunk_location_object,
+)
+from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1
 from sfra_memory.facet_assignment_lineage import (
     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
@@ -523,25 +529,59 @@ def make_synthetic_event(
     record_kind: str = "interaction_record",
     sequence: int = 1,
     previous_event_sha256: str | None = None,
+    payload_bytes: bytes | None = None,
+    actor_type: str | None = None,
+    actor_id: str | None = None,
 ):
+    payload_raw = (
+        payload_bytes
+        if payload_bytes is not None
+        else b"synthetic event payload " + str(sequence).encode("ascii")
+    )
     event_type = {
         "knowledge_record": "knowledge_record_added",
         "interaction_record": "interaction_record_added",
         "computation_artifact": "computation_artifact_added",
         "facet_assignment": "facet_assignment_proposed",
     }[record_kind]
+    payload_record = None
+    if payload_bytes is not None:
+        try:
+            payload_record = json.loads(payload_raw.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("synthetic event payload bytes must be UTF-8 JSON") from None
+    if record_kind == "facet_assignment" and type(payload_record) is dict:
+        assignment_state = payload_record.get("state")
+        if assignment_state in {"confirmed", "rejected", "disputed"}:
+            event_type = "facet_assignment_reviewed"
+        target = {
+            "target_id": payload_record.get("assignment_id"),
+            "target_type": "facet_assignment",
+        }
+        created_at = payload_record.get("created_at", "2026-12-20T12:00:00Z")
+    else:
+        target = {"target_id": "synthetic-target", "target_type": "interaction"}
+        created_at = (
+            payload_record.get("created_at", "2026-12-20T12:00:00Z")
+            if type(payload_record) is dict
+            else "2026-12-20T12:00:00Z"
+        )
+    if actor_type is None:
+        actor_type = "assistant"
+    if actor_id is None:
+        actor_id = "synthetic-runner"
     event = {
-        "actor": {"actor_id": "synthetic-runner", "actor_type": "assistant"},
-        "created_at": "2026-12-20T12:00:00Z",
+        "actor": {"actor_id": actor_id, "actor_type": actor_type},
+        "created_at": created_at,
         "event_id": event_id,
         "event_type": event_type,
         "format": "sfra.memory.event.v1",
         "metadata": {"record_kind": record_kind},
-        "payload_sha256": content_digest(b"synthetic event payload " + str(sequence).encode("ascii")),
+        "payload_sha256": content_digest(payload_raw),
         "previous_event_sha256": previous_event_sha256,
         "schema_version": 1,
         "sequence": sequence,
-        "target": {"target_id": "synthetic-target", "target_type": "interaction"},
+        "target": target,
     }
     raw = canonical_json_bytes(event)
     return raw, {
@@ -549,7 +589,6 @@ def make_synthetic_event(
         "event_sha256": content_digest(raw),
         "sequence": sequence,
     }
-
 
 def store_catalogue_subject(
     port: FakeGitDataPort,
@@ -3084,3 +3123,1001 @@ def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
             tree_get_budget=None,
             request_budget=None,
         )
+
+
+def test_event_ledger_index_delta_rejects_a_changed_payload_chunk_root():
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(port, prior_event_count=8)
+    chunked_pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        fixture["parent_sha"],
+        fixture["parent_root_bytes"],
+    )
+    assert chunked_pair.append(
+        fixture["child_event"]["event_id"],
+        fixture["child_event_sha256"],
+        chunk_refs=[("interactions", digest_number(99001))],
+    )
+    changed_child_root = chunked_pair.root_descriptor()
+    changed_child_sha = content_digest(changed_child_root)
+    changed_child_path = event_ledger_root_path(changed_child_sha)
+    child_files = port.snapshots[fixture["child_sha"]]
+    child_files[changed_child_path] = changed_child_root
+    child_head = json.loads(child_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    child_head["root_path"] = changed_child_path
+    child_head["root_sha256"] = changed_child_sha
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="payload chunks",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            changed_child_root,
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_event_ledger_payload_delta_proves_exact_v2_manifest_insert() -> None:
+    port = FakeGitDataPort()
+    chunk_raw = canonical_json_bytes([{"role": "user", "content": "bounded v2 chunk"}])
+    chunk_sha = content_digest(chunk_raw)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + chunk_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": chunk_sha,
+            "byte_size": len(chunk_raw),
+            "parts": [{
+                "path": chunk_path,
+                "sha256": chunk_sha,
+                "byte_size": len(chunk_raw),
+            }],
+        },
+    }
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=8,
+        child_payload_object_bytes=canonical_json_bytes(record),
+        chunk_refs=[("interactions", chunk_sha)],
+        chunk_files={chunk_path: chunk_raw},
+    )
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 2
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 1
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 1
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def make_event_ledger_v3_chunked_append_fixture(
+    port: FakeGitDataPort,
+    *,
+    corrupt_aggregate_digest: bool = False,
+    namespace: str = "interactions",
+):
+    base = make_event_ledger_append_delta_fixture(port, prior_event_count=8)
+    parent_sha = base["parent_sha"]
+    child_sha = base["child_sha"]
+    parent_files = port.snapshots[parent_sha]
+
+    parent_root_v2 = base["parent_root_bytes"]
+    parent_root_value = json.loads(parent_root_v2.decode("utf-8"))
+    parent_root_value["format"] = "sfra.memory.event-ledger-index.v3"
+    parent_root_value["schema_version"] = 3
+    parent_root_value["payload_chunk_value"] = (
+        "sha256-reference-to-sfra.memory.payload-chunk-location.v1"
+    )
+    parent_root_v3 = canonical_json_bytes(parent_root_value)
+    old_root_path = event_ledger_root_path(content_digest(parent_root_v2))
+    parent_files.pop(old_root_path, None)
+    parent_root_sha = content_digest(parent_root_v3)
+    parent_root_path = event_ledger_root_path(parent_root_sha)
+    parent_files[parent_root_path] = parent_root_v3
+    parent_head = json.loads(parent_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    parent_head["root_path"] = parent_root_path
+    parent_head["root_sha256"] = parent_root_sha
+    parent_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(parent_head)
+    port.snapshots[parent_sha] = parent_files
+
+    if namespace not in {"interactions", "artifacts"}:
+        raise ValueError("synthetic v3 fixture namespace is unsupported")
+    record_kind = (
+        "interaction_record"
+        if namespace == "interactions"
+        else "computation_artifact"
+    )
+    manifest_key = (
+        "transcript_payload"
+        if namespace == "interactions"
+        else "payload"
+    )
+    transcript_bytes = canonical_json_bytes([
+        {"role": "user", "content": "bounded multi-chunk v3 payload"}
+    ])
+    chunk_count = 3
+    chunks = [
+        transcript_bytes[index * len(transcript_bytes) // chunk_count:
+                         (index + 1) * len(transcript_bytes) // chunk_count]
+        for index in range(chunk_count)
+    ]
+    parts = []
+    locations = []
+    chunk_files = {}
+    for chunk in chunks:
+        chunk_sha = content_digest(chunk)
+        location = build_payload_chunk_location_object(
+            namespace,
+            chunk_sha,
+            SHA256_PREFIX_2_V1,
+        )
+        locations.append(location)
+        parts.append({
+            "path": location.location.path,
+            "sha256": chunk_sha,
+            "byte_size": len(chunk),
+        })
+        chunk_files[location.location.path] = chunk
+
+    manifest_value = {
+        "format": "sfra.memory.payload-chunk-manifest.v2",
+        "schema_version": 2,
+        "sha256": (
+            content_digest(b"incorrect aggregate digest")
+            if corrupt_aggregate_digest
+            else content_digest(transcript_bytes)
+        ),
+        "byte_size": len(transcript_bytes),
+        "parts": [
+            {
+                "path": part["path"],
+                "sha256": part["sha256"],
+                "byte_size": part["byte_size"],
+                "path_scheme": SHA256_PREFIX_2_V1,
+            }
+            for part in parts
+        ],
+    }
+    manifest_value["media_type"] = (
+        "application/vnd.sfra.interaction-entries+json"
+        if namespace == "interactions"
+        else "application/octet-stream"
+    )
+    record = {manifest_key: manifest_value}
+    if namespace == "interactions":
+        record["entries"] = []
+    payload_object_raw = canonical_json_bytes(record)
+    parent_event_sha = parent_head["event_sha256"]
+    child_event_raw, child_event_head = make_synthetic_event(
+        "synthetic-v3-chunked-event",
+        record_kind=record_kind,
+        sequence=parent_head["event_count"] + 1,
+        previous_event_sha256=parent_event_sha,
+        payload_bytes=payload_object_raw,
+    )
+    child_event = json.loads(child_event_raw.decode("utf-8"))
+    writer = EventLedgerV3IndexWriter.from_root_descriptor(
+        port,
+        parent_sha,
+        parent_root_v3,
+    )
+    writer.append_event(
+        child_event["event_id"],
+        child_event_head["event_sha256"],
+        chunk_locations=[
+            (namespace, part["sha256"], location.sha256)
+            for part, location in zip(parts, locations, strict=True)
+        ],
+    )
+    updates = writer.pending_updates()
+    child_root_v3 = writer.root_descriptor()
+    child_root_sha = content_digest(child_root_v3)
+    child_root_path = event_ledger_root_path(child_root_sha)
+    child_files = dict(parent_files)
+    child_files.update(updates)
+    child_files[child_root_path] = child_root_v3
+    child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
+    child_files[event_payload_object_path(child_event["payload_sha256"])] = payload_object_raw
+    for location in locations:
+        child_files[location.path] = location.raw
+    child_files.update(chunk_files)
+    child_head = dict(parent_head)
+    child_head.update({
+        "event_count": parent_head["event_count"] + 1,
+        "event_id_key": event_id_key(child_event["event_id"]),
+        "event_sha256": child_event_head["event_sha256"],
+        "previous_event_sha256": parent_event_sha,
+        "root_path": child_root_path,
+        "root_sha256": child_root_sha,
+        "sequence": parent_head["event_count"] + 1,
+    })
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+    port.snapshots[child_sha] = child_files
+    port.commit_parents[child_sha] = parent_sha
+    return {
+        "parent_sha": parent_sha,
+        "child_sha": child_sha,
+        "parent_root_bytes": parent_root_v3,
+        "child_root_bytes": child_root_v3,
+        "child_event": child_event,
+        "child_event_sha256": child_event_head["event_sha256"],
+    }
+
+
+def make_event_ledger_v3_reused_chunk_append_fixture(port: FakeGitDataPort):
+    first = make_event_ledger_v3_chunked_append_fixture(port)
+    parent_sha = first["child_sha"]
+    child_sha = "9" * 40
+    parent_files = port.snapshots[parent_sha]
+    parent_head = json.loads(parent_files[EVENT_LEDGER_HEAD_PATH].decode("utf-8"))
+    parent_root_bytes = first["child_root_bytes"]
+    payload_object_raw = parent_files[
+        event_payload_object_path(first["child_event"]["payload_sha256"])
+    ]
+    payload_record = json.loads(payload_object_raw.decode("utf-8"))
+    manifest = payload_record["transcript_payload"]
+    chunk_locations = []
+    for part in manifest["parts"]:
+        location = build_payload_chunk_location_object(
+            "interactions",
+            part["sha256"],
+            SHA256_PREFIX_2_V1,
+        )
+        assert parent_files[location.path] == location.raw
+        assert type(parent_files.get(location.location.path)) is bytes
+        chunk_locations.append(
+            ("interactions", part["sha256"], location.sha256)
+        )
+
+    child_event_raw, child_event_head = make_synthetic_event(
+        "synthetic-v3-reused-chunk-event",
+        record_kind="interaction_record",
+        sequence=parent_head["event_count"] + 1,
+        previous_event_sha256=parent_head["event_sha256"],
+        payload_bytes=payload_object_raw,
+    )
+    child_event = json.loads(child_event_raw.decode("utf-8"))
+    writer = EventLedgerV3IndexWriter.from_root_descriptor(
+        port,
+        parent_sha,
+        parent_root_bytes,
+    )
+    writer.append_event(
+        child_event["event_id"],
+        child_event_head["event_sha256"],
+        chunk_locations=chunk_locations,
+    )
+    child_root_bytes = writer.root_descriptor()
+    child_root_sha = content_digest(child_root_bytes)
+    child_files = dict(parent_files)
+    child_files.update(writer.pending_updates())
+    child_files[event_ledger_root_path(child_root_sha)] = child_root_bytes
+    child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
+    child_files[event_payload_object_path(child_event["payload_sha256"])] = payload_object_raw
+    child_head = dict(parent_head)
+    child_head.update({
+        "event_count": parent_head["event_count"] + 1,
+        "event_id_key": event_id_key(child_event["event_id"]),
+        "event_sha256": child_event_head["event_sha256"],
+        "previous_event_sha256": parent_head["event_sha256"],
+        "root_path": event_ledger_root_path(child_root_sha),
+        "root_sha256": child_root_sha,
+        "sequence": parent_head["event_count"] + 1,
+    })
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes(child_head)
+    port.snapshots[child_sha] = child_files
+    port.commit_parents[child_sha] = parent_sha
+    return {
+        "parent_sha": parent_sha,
+        "child_sha": child_sha,
+        "parent_root_bytes": parent_root_bytes,
+        "child_root_bytes": child_root_bytes,
+        "child_event": child_event,
+        "child_event_sha256": child_event_head["event_sha256"],
+    }
+
+
+def test_event_ledger_payload_delta_proves_v3_reused_immutable_chunks() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_reused_chunk_append_fixture(port)
+
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    assert parent_root["payload_chunk_root"] == child_root["payload_chunk_root"]
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 0
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 0
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 0
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def test_event_ledger_payload_delta_proves_v3_multi_insert_and_root_split() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+
+    parent_head, _, parent_root = trust_module._load_exact_event_ledger_head(
+        port,
+        fixture["parent_sha"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+    child_head, _, child_root = trust_module._load_exact_event_ledger_head(
+        port,
+        fixture["child_sha"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+    assert parent_head["event_count"] + 1 == child_head["event_count"]
+    assert json.loads(parent_root.decode("utf-8"))["schema_version"] == 3
+    assert json.loads(child_root.decode("utf-8"))["schema_version"] == 3
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
+    assert proof["payload_chunk_delta"]["node_reads"] < 100
+    child_root_value = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    payload_root_ref = child_root_value["payload_chunk_root"]
+    payload_root_raw = port.snapshots[fixture["child_sha"]][
+        event_ledger_node_path(payload_root_ref["sha256"])
+    ]
+    assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
+
+
+def test_event_ledger_payload_delta_proves_v3_artifact_multichunk_append() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(
+        port,
+        namespace="artifacts",
+    )
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
+
+
+def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_digest() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(
+        port,
+        corrupt_aggregate_digest=True,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="payload manifest parts or aggregate bytes are invalid",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+
+
+@pytest.mark.parametrize("namespace", ["interactions", "artifacts"])
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_physical_chunk(
+    namespace: str,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+    orphan_raw = b"orphan physical payload chunk without a location descriptor"
+    orphan_sha = content_digest(orphan_raw)
+    orphan_path = (
+        f"memory/v1/{namespace}/chunks/"
+        + orphan_sha.split(":", 1)[1]
+        + ".bin"
+    )
+    port.snapshots[fixture["child_sha"]][orphan_path] = orphan_raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_event_ledger_payload_delta_rejects_an_unreferenced_v3_location_object() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_chunked_append_fixture(port)
+    orphan = build_payload_chunk_location_object(
+        "artifacts",
+        content_digest(b"orphan payload chunk"),
+        FLAT_SHA256_V1,
+    )
+    port.snapshots[fixture["child_sha"]][orphan.path] = orphan.raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def make_lineage_index_append_delta_fixture(
+    port: FakeGitDataPort,
+    *,
+    reviewed_successor: bool = False,
+    reviewer_mismatch: bool = False,
+):
+    parent_sha = "7" * 40
+    child_sha = "8" * 40
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-20T11:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic exact taxonomy for Lineage path-copy tests.",
+        "facets": [
+            {
+                "facet_id": "role",
+                "parent_id": None,
+                "label": "Role",
+                "definition": "A synthetic assignment role.",
+                "kind": "classification",
+                "value_type": "string",
+                "values": [],
+                "applies_to": ["entity"],
+                "cardinality": "one",
+            }
+        ],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy_pointer = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "draft",
+    }
+
+    def make_assignment(number: int) -> tuple[dict[str, Any], bytes]:
+        record: dict[str, Any] = {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "assignment_id": "placeholder",
+            "taxonomy": {
+                "taxonomy_id": "sfra.core",
+                "version": 1,
+                "taxonomy_sha256": taxonomy_sha,
+            },
+            "target": {
+                "target_type": "entity",
+                "target_id": f"entity-{number}",
+                "content_hash": None,
+                "source_commit_sha": None,
+            },
+            "facet_id": "role",
+            "state": "proposed",
+            "origin": "model",
+            "confidence": 0.9,
+            "created_at": "2026-12-20T12:00:00Z",
+            "valid_from": None,
+            "valid_until": None,
+            "supersedes": None,
+            "evidence": [{"kind": "synthetic-fixture"}],
+            "review": None,
+            "value": "author",
+        }
+        record["assignment_id"] = logical_record_id(record, "assignment_id")
+        return record, canonical_json_bytes(record)
+
+    parent_records: list[dict[str, Any]] = []
+    parent_payloads: list[bytes] = []
+    parent_event_records: list[bytes] = []
+    parent_events: list[tuple[str, str]] = []
+    previous_event_sha: str | None = None
+    for sequence in (1, 2):
+        record, payload_raw = make_assignment(sequence)
+        event_raw, event_head = make_synthetic_event(
+            f"synthetic-lineage-parent-{sequence}",
+            record_kind="facet_assignment",
+            sequence=sequence,
+            previous_event_sha256=previous_event_sha,
+            payload_bytes=payload_raw,
+        )
+        parent_records.append(record)
+        parent_payloads.append(payload_raw)
+        parent_event_records.append(event_raw)
+        parent_events.append((event_head["event_id"], event_head["event_sha256"]))
+        previous_event_sha = event_head["event_sha256"]
+
+    event_pair, parent_event_root_bytes = build_event_ledger_indexes(
+        parent_events,
+        leaf_capacity=2,
+        fanout=3,
+    )
+    parent_files: dict[str, bytes] = {taxonomy_path: taxonomy_raw}
+    for digest, raw in event_pair.created_nodes.items():
+        parent_files[event_ledger_node_path(digest)] = raw
+    parent_event_root_sha = content_digest(parent_event_root_bytes)
+    parent_event_root_path = event_ledger_root_path(parent_event_root_sha)
+    parent_files[parent_event_root_path] = parent_event_root_bytes
+    for event_raw, payload_raw in zip(parent_event_records, parent_payloads):
+        event = json.loads(event_raw.decode("utf-8"))
+        event_sha = content_digest(event_raw)
+        parent_files[event_record_path(event_sha)] = event_raw
+        parent_files[event_payload_object_path(event["payload_sha256"])] = payload_raw
+    parent_tail = json.loads(parent_event_records[-1].decode("utf-8"))
+    parent_event_head_raw = canonical_json_bytes({
+        "event_count": 2,
+        "event_id_key": event_id_key(parent_tail["event_id"]),
+        "event_sha256": content_digest(parent_event_records[-1]),
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": parent_tail["previous_event_sha256"],
+        "root_path": parent_event_root_path,
+        "root_sha256": parent_event_root_sha,
+        "schema_version": 2,
+        "sequence": 2,
+    })
+    parent_files[EVENT_LEDGER_HEAD_PATH] = parent_event_head_raw
+
+    parent_lineage = FacetAssignmentLineageIndex.create_empty(
+        leaf_capacity=2,
+        fanout=3,
+    )
+    for sequence, (record, event_raw) in enumerate(
+        zip(parent_records, parent_event_records),
+        start=1,
+    ):
+        event = json.loads(event_raw.decode("utf-8"))
+        group_key = facet_assignment_cardinality_group_key(
+            "entity",
+            record["target"]["target_id"],
+            "role",
+        )
+        assert parent_lineage.append_assignment_event(
+            sequence=sequence,
+            event_sha256=content_digest(event_raw),
+            assignment_sha256=event["payload_sha256"],
+            assignment_id=record["assignment_id"],
+            cardinality_group_key=group_key,
+        )
+    parent_lineage_root_bytes = parent_lineage.root_descriptor()
+    parent_lineage_root_sha = content_digest(parent_lineage_root_bytes)
+    for digest, raw in parent_lineage.created_nodes.items():
+        parent_files[facet_assignment_lineage_node_path(digest)] = raw
+    parent_files.update(parent_lineage.reference_blobs)
+    parent_files[facet_assignment_lineage_root_path(parent_lineage_root_sha)] = (
+        parent_lineage_root_bytes
+    )
+    parent_lineage_head_raw = build_facet_assignment_lineage_head(
+        event_count=2,
+        event_ledger_root_sha256=parent_event_root_sha,
+        lineage_root_bytes=parent_lineage_root_bytes,
+    )
+    parent_files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = parent_lineage_head_raw
+    port.snapshots[parent_sha] = parent_files
+    port.commit_parents[parent_sha] = None
+
+    child_record, child_payload_raw = make_assignment(3)
+    predecessor_assignment_id = None
+    child_actor_type = "assistant"
+    child_actor_id = "synthetic-runner"
+    if reviewed_successor:
+        predecessor = parent_records[0]
+        child_record["target"] = dict(predecessor["target"])
+        child_record["taxonomy"] = dict(predecessor["taxonomy"])
+        child_record["facet_id"] = predecessor["facet_id"]
+        child_record["value"] = predecessor["value"]
+        child_record["state"] = "rejected"
+        child_record["origin"] = "reviewer"
+        child_record["supersedes"] = predecessor["assignment_id"]
+        child_record["created_at"] = "2026-12-20T12:30:00Z"
+        child_record["review"] = {
+            "reviewer": "someone-else" if reviewer_mismatch else "synthetic-reviewer",
+            "reviewed_at": child_record["created_at"],
+            "outcome": "rejected",
+        }
+        child_record["assignment_id"] = "placeholder"
+        child_record["assignment_id"] = logical_record_id(child_record, "assignment_id")
+        child_payload_raw = canonical_json_bytes(child_record)
+        predecessor_assignment_id = predecessor["assignment_id"]
+        child_actor_type = "user"
+        child_actor_id = "synthetic-reviewer"
+    child_event_raw, child_event_head = make_synthetic_event(
+        "synthetic-lineage-child-3",
+        record_kind="facet_assignment",
+        sequence=3,
+        previous_event_sha256=content_digest(parent_event_records[-1]),
+        payload_bytes=child_payload_raw,
+        actor_type=child_actor_type,
+        actor_id=child_actor_id,
+    )
+    child_event = json.loads(child_event_raw.decode("utf-8"))
+    event_pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        parent_sha,
+        parent_event_root_bytes,
+    )
+    assert event_pair.append(
+        child_event_head["event_id"],
+        child_event_head["event_sha256"],
+    )
+    child_event_root_bytes = event_pair.root_descriptor()
+    child_event_root_sha = content_digest(child_event_root_bytes)
+    child_event_root_path = event_ledger_root_path(child_event_root_sha)
+    child_files = dict(parent_files)
+    for digest, raw in event_pair.created_nodes.items():
+        child_files[event_ledger_node_path(digest)] = raw
+    child_files[child_event_root_path] = child_event_root_bytes
+    child_files[event_record_path(child_event_head["event_sha256"])] = child_event_raw
+    child_files[event_payload_object_path(child_event["payload_sha256"])] = child_payload_raw
+    child_files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 3,
+        "event_id_key": event_id_key(child_event["event_id"]),
+        "event_sha256": child_event_head["event_sha256"],
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": child_event["previous_event_sha256"],
+        "root_path": child_event_root_path,
+        "root_sha256": child_event_root_sha,
+        "schema_version": 2,
+        "sequence": 3,
+    })
+    port.snapshots[child_sha] = child_files
+    port.commit_parents[child_sha] = parent_sha
+
+    child_lineage = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        parent_sha,
+        parent_lineage_root_bytes,
+    )
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        child_record["target"]["target_id"],
+        "role",
+    )
+    assert child_lineage.append_assignment_event(
+        sequence=3,
+        event_sha256=child_event_head["event_sha256"],
+        assignment_sha256=child_event["payload_sha256"],
+        assignment_id=child_record["assignment_id"],
+        predecessor_assignment_id=predecessor_assignment_id,
+        cardinality_group_key=group_key,
+    )
+    child_lineage_root_bytes = child_lineage.root_descriptor()
+    child_lineage_root_sha = content_digest(child_lineage_root_bytes)
+    for digest, raw in child_lineage.created_nodes.items():
+        child_files[facet_assignment_lineage_node_path(digest)] = raw
+    child_files.update(child_lineage.reference_blobs)
+    child_files[facet_assignment_lineage_root_path(child_lineage_root_sha)] = (
+        child_lineage_root_bytes
+    )
+    child_lineage_head_raw = build_facet_assignment_lineage_head(
+        event_count=3,
+        event_ledger_root_sha256=child_event_root_sha,
+        lineage_root_bytes=child_lineage_root_bytes,
+    )
+    child_files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = child_lineage_head_raw
+
+    return {
+        "parent_sha": parent_sha,
+        "child_sha": child_sha,
+        "parent_lineage_root_bytes": parent_lineage_root_bytes,
+        "child_lineage_root_bytes": child_lineage_root_bytes,
+        "parent_lineage_head_raw": parent_lineage_head_raw,
+        "child_lineage_head_raw": child_lineage_head_raw,
+        "child_event": child_event,
+        "child_event_sha256": child_event_head["event_sha256"],
+        "child_payload_record": child_record,
+        "parent_current": {"taxonomy": taxonomy_pointer},
+    }
+
+
+def test_lineage_append_delta_proves_bounded_four_root_path_copy_and_splits():
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(port)
+
+    proof = trust_module._verify_facet_assignment_lineage_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_lineage_root_bytes"],
+        fixture["child_lineage_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        fixture["child_payload_record"],
+        fixture["parent_current"],
+        parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+        child_lineage_head_raw=fixture["child_lineage_head_raw"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["node_reads"] < 100
+    assert proof["unchanged_sibling_refs"] > 0
+    assert proof["tree_proofs"]["assignment_event_sequence"]["new_height"] == 1
+    assert proof["tree_proofs"]["assignment_id"]["new_height"] == 1
+    assert proof["tree_proofs"]["cardinality_group"]["new_height"] == 1
+    assert proof["tree_proofs"]["reviewed_successor"]["old_root_sha256"] == (
+        proof["tree_proofs"]["reviewed_successor"]["new_root_sha256"]
+    )
+
+
+def test_lineage_append_delta_rejects_unreferenced_added_node_blob():
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(port)
+    orphan_raw = canonical_json_bytes({"format": "synthetic-unreferenced-lineage-node"})
+    orphan_path = facet_assignment_lineage_node_path(content_digest(orphan_raw))
+    port.snapshots[fixture["child_sha"]][orphan_path] = orphan_raw
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="Lineage namespace delta contains an unexpected addition",
+    ):
+        trust_module._verify_facet_assignment_lineage_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_lineage_root_bytes"],
+            fixture["child_lineage_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            fixture["child_payload_record"],
+            fixture["parent_current"],
+            parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+            child_lineage_head_raw=fixture["child_lineage_head_raw"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_lineage_noop_delta_allows_only_head_reanchor_and_rejects_orphan_nodes():
+    port = FakeGitDataPort()
+    fixture = make_lineage_index_append_delta_fixture(port)
+    non_assignment_child_sha = "9" * 40
+    child_files = dict(port.snapshots[fixture["parent_sha"]])
+    child_lineage_head = build_facet_assignment_lineage_head(
+        event_count=3,
+        event_ledger_root_sha256=digest_number(99001),
+        lineage_root_bytes=fixture["parent_lineage_root_bytes"],
+    )
+    child_files[FACET_ASSIGNMENT_LINEAGE_HEAD_PATH] = child_lineage_head
+    port.snapshots[non_assignment_child_sha] = child_files
+    port.commit_parents[non_assignment_child_sha] = fixture["parent_sha"]
+
+    trust_module._verify_lineage_namespace_noop(
+        port,
+        fixture["parent_sha"],
+        non_assignment_child_sha,
+        parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+        child_lineage_head_raw=child_lineage_head,
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    orphan_raw = canonical_json_bytes({"format": "synthetic-unreferenced-lineage-node"})
+    orphan_path = facet_assignment_lineage_node_path(content_digest(orphan_raw))
+    child_files[orphan_path] = orphan_raw
+    with pytest.raises(
+        CatalogueTrustError,
+        match="non-assignment successor changed the exact Lineage node/root/reference namespace",
+    ):
+        trust_module._verify_lineage_namespace_noop(
+            port,
+            fixture["parent_sha"],
+            non_assignment_child_sha,
+            parent_lineage_head_raw=fixture["parent_lineage_head_raw"],
+            child_lineage_head_raw=child_lineage_head,
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+
+def test_catalogue_path_copy_rejects_budget_pair_without_budgeted_reader_before_reads() -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="path-copy adapter capability regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="path-copy adapter capability regression",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="3" * 40,
+            child_commit_sha="4" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(5),
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.read_order == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+
+
+def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before_reads() -> None:
+    port = FakeGitDataPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=64,
+        purpose="exact commit adapter capability regression",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="exact commit adapter capability regression",
+        parent=api_budget,
+    )
+
+    with pytest.raises(
+        CatalogueTrustError,
+        match="budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget",
+    ):
+        trust_module._read_exact_commit_file(
+            port,
+            "5" * 40,
+            "memory/v1/events/example.json",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert port.read_order == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+
+
+def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -> None:
+    class BudgetCapableFixturePort(FakeGitDataPort):
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha: str,
+            exact_path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ) -> bytes | None:
+            raise AssertionError("budget-capable adapter must not be called without budgets")
+
+    port = BudgetCapableFixturePort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="6" * 40,
+            child_commit_sha="7" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(8),
+        )
+
+    assert port.read_order == []
+
+
+def test_catalogue_path_copy_rejects_branch_budget_capability_without_file_budget_reader() -> None:
+    class BranchBudgetOnlyPort(FakeGitDataPort):
+        def branch_head_with_budget(self, branch: str, *, request_budget):
+            raise AssertionError("branch-budget-only adapter must fail before branch reads")
+
+    port = BranchBudgetOnlyPort()
+    with pytest.raises(
+        CatalogueTrustError,
+        match="network-backed Catalogue transitions require shared API and Tree GET budgets",
+    ):
+        verify_catalogue_pair_path_copy(
+            port,
+            family="knowledge_records",
+            parent_commit_sha="8" * 40,
+            child_commit_sha="9" * 40,
+            parent_root_bytes=b"{}",
+            child_root_bytes=b"{}",
+            inserted_digest=digest_number(10),
+        )
+    assert port.read_order == []

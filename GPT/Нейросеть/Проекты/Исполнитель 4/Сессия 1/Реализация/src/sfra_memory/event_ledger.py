@@ -449,15 +449,37 @@ class EventLedgerIndexPair:
         *,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
+        read_path_streaming: bool | None = None,
     ) -> "EventLedgerIndexPair":
-        """Open all four roots at one immutable commit without scanning the trees."""
+        """Open four roots at one immutable commit without scanning the trees.
+
+        read_path_streaming is a compatibility switch for trusted local adapters.
+        Network-backed ports still require the exact linked Tree/API GET budget
+        pair; the flag never substitutes for those budgets.
+        """
         try:
             commit_sha = _normalize_commit_sha(commit_sha)
         except CatalogueIndexError:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
-        from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+        from .github_gitdata import (
+            GitHubGetRequestBudget,
+            GitTreeRequestBudget,
+            is_network_backed_gitdata_port,
+        )
+
+        if read_path_streaming is not None and type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError("event-ledger streaming-read compatibility flag must be boolean")
+        if read_path_streaming is True and is_network_backed_gitdata_port(port) and tree_get_budget is None:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger reads require linked Tree/API GET budgets"
+            )
+        if tree_get_budget is not None and read_path_streaming is False:
+            raise EventLedgerIndexError(
+                "linked Tree/API GET budgets require streaming persisted reads"
+            )
+        streaming_reads = read_path_streaming is True or tree_get_budget is not None
 
         if tree_get_budget is None:
             if request_budget is not None:
@@ -538,7 +560,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -551,7 +573,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -564,7 +586,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -577,7 +599,7 @@ class EventLedgerIndexPair:
                 commit_sha=commit_sha,
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=tree_get_budget is not None,
+                read_path_streaming=streaming_reads,
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )

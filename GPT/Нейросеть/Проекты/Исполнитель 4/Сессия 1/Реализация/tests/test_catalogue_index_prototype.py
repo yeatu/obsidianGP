@@ -202,9 +202,9 @@ def test_persisted_bplus_node_reads_forward_shared_api_and_tree_budgets(
         commit_sha=commit_sha,
         node_path_prefix=INDEX_NODE_PATH_PREFIX,
         node_path_sharded=False,
+        read_path_streaming=True,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
-        read_path_streaming=True,
     )
 
     # Discard the constructor's root-envelope load so the point lookup itself
