@@ -674,6 +674,7 @@ class AtomicEventLedgerPort:
         path: str,
         *,
         tree_get_budget,
+        request_budget=None,
     ) -> bytes | None:
         if commit_sha not in self.snapshots:
             raise ValueError("unknown immutable commit")
