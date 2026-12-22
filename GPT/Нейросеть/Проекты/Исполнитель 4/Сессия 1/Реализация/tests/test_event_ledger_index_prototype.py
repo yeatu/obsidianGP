@@ -8005,3 +8005,89 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+
+def test_event_ledger_four_root_open_reuses_one_budgeted_reader_snapshot() -> None:
+    rows = [(synthetic_id(index), event_sha(index + 1)) for index in range(90)]
+    pair, _descriptor = build_event_ledger_indexes(
+        rows,
+        leaf_capacity=8,
+        fanout=4,
+    )
+    chunk_digest = content_digest(b"persisted event-ledger snapshot chunk")
+    pair.payload_chunks.insert(
+        payload_chunk_key("interactions", chunk_digest),
+        chunk_digest,
+    )
+    descriptor = pair.root_descriptor()
+    delegate = LedgerPort(persist_all_nodes(pair))
+
+    class OneShotBudgetedLedgerPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reader_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.reader_getter_reads += 1
+            if self.reader_getter_reads > 1:
+                raise AssertionError(
+                    "four EventLedger roots must share one captured reader"
+                )
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            exact_path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == "a" * 40
+            tree_get_budget.consume()
+            request_budget.consume()
+            self.read_paths.append(exact_path)
+            return delegate.read_file(commit_sha, exact_path)
+
+    port = OneShotBudgetedLedgerPort()
+    api_budget = GitHubGetRequestBudget(
+        limit=128,
+        purpose="four-root EventLedger reader snapshot",
+    )
+    tree_budget = GitTreeRequestBudget(
+        limit=128,
+        purpose="four-root EventLedger reader snapshot",
+        parent=api_budget,
+    )
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    for tree in (
+        loaded.ordered,
+        loaded.event_ids,
+        loaded.event_digests,
+        loaded.payload_chunks,
+    ):
+        tree.nodes.clear()
+        tree.refs.clear()
+
+    assert loaded.page(40, 7) == [
+        (sequence, rows[sequence - 1][1])
+        for sequence in range(41, 48)
+    ]
+    loaded.verify_event(synthetic_id(40), event_sha(40), 40)
+    loaded.verify_payload_chunk("interactions", chunk_digest)
+
+    assert port.reader_getter_reads == 1
+    assert len(port.read_paths) > 4
+    assert tree_budget.used == api_budget.used == len(port.read_paths)
+
