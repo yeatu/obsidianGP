@@ -214,8 +214,8 @@ def test_assignment_validity_intervals_are_half_open_and_timezone_aware() -> Non
         "valid_until": "2026-12-10T00:00:00Z",
     }
     adjacent = {
-        "valid_from": "2026-12-10T00:00:00+00:00",
-        "valid_until": "2026-12-20T00:00:00+00:00",
+        "valid_from": "2026-12-09T19:00:00-05:00",
+        "valid_until": "2026-12-19T19:00:00-05:00",
     }
     overlapping = {
         "valid_from": "2026-12-09T23:59:59+00:00",
@@ -270,3 +270,22 @@ def test_assignment_validity_intervals_treat_null_bounds_as_unbounded() -> None:
 def test_assignment_validity_intervals_reject_invalid_bounds(left, right) -> None:
     with pytest.raises(FacetValidationError, match="valid"):
         assignment_validity_intervals_overlap(left, right)
+
+
+@pytest.mark.parametrize(
+    ("valid_from", "valid_until"),
+    [
+        ("2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z"),
+        ("2026-12-11T00:00:00Z", "2026-12-10T00:00:00Z"),
+        ("2026-12-01T00:00:00", None),
+    ],
+)
+def test_validate_facet_assignment_rejects_invalid_validity_window(
+    valid_from,
+    valid_until,
+) -> None:
+    candidate = assignment(state="proposed")
+    candidate["valid_from"] = valid_from
+    candidate["valid_until"] = valid_until
+    with pytest.raises(FacetValidationError, match="valid"):
+        validate_facet_assignment(candidate, taxonomy())
