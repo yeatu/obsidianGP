@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -1472,3 +1473,40 @@ def test_lineage_strict_json_normalizes_canonical_serialization_recursion(
             b'{"value":1}',
             "synthetic lineage",
         )
+
+
+
+def test_lineage_json_depth_limit_is_explicit_and_stable() -> None:
+    too_deep = b'{"value":' + b"[" * 65 + b"0" + b"]" * 65 + b"}"
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="synthetic lineage is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        _strict_json_object(too_deep, "synthetic lineage")
+
+    at_limit = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    parsed = _strict_json_object(at_limit, "synthetic lineage")
+    assert type(parsed) is dict
+
+
+def test_lineage_integer_token_limit_ignores_process_global_digit_setting() -> None:
+    getter = getattr(sys, "get_int_max_str_digits", None)
+    setter = getattr(sys, "set_int_max_str_digits", None)
+    if not callable(getter) or not callable(setter):
+        pytest.skip("this Python runtime does not expose the integer digit setting")
+
+    previous_limit = getter()
+    setter(0)
+    try:
+        oversized = b'{"value":' + b"9" * 4_301 + b"}"
+        with pytest.raises(
+            FacetAssignmentLineageError,
+            match="synthetic lineage is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+        ):
+            _strict_json_object(oversized, "synthetic lineage")
+
+        boundary = b'{"value":' + b"9" * 4_300 + b"}"
+        parsed = _strict_json_object(boundary, "synthetic lineage")
+        assert len(str(parsed["value"])) == 4_300
+    finally:
+        setter(previous_limit)
