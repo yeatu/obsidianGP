@@ -529,6 +529,54 @@ def test_local_lineage_reference_reads_reuse_direct_reader_when_optional_streami
     assert len(port.reference_reads) == 1
 
 
+def test_local_lineage_reader_can_use_streaming_only_adapter() -> None:
+    class StreamingOnlyLocalPort(MemoryPort):
+        network_backed = False
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.streaming_reads: list[str] = []
+            self.budgeted_getter_reads = 0
+
+        @property
+        def read_file(self):
+            raise AssertionError("streaming-only local adapter has no read_file()")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local streaming-only reader has no budgeted capability")
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            self.streaming_reads.append(path)
+            return MemoryPort.read_file(self, commit_sha, path)
+
+    port = StreamingOnlyLocalPort()
+    index = make_index()
+    assignment_id = sha(b"streaming-only-lineage-assignment-id")
+    assignment_sha = sha(b"streaming-only-lineage-assignment")
+    assert index.append_assignment_event(
+        sequence=1,
+        event_sha256=sha(b"streaming-only-lineage-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, port)
+
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_reads
+    assert any("/assignment-refs/" in path for path in port.streaming_reads)
+
+
 def test_network_lineage_reference_reads_reuse_one_group_budgeted_reader_snapshot() -> None:
     class OneShotBudgetedMemoryPort(MemoryPort):
         network_backed = True
