@@ -405,6 +405,52 @@ def budgeted_tree_index(port, commit_sha, *, budgets=None):
     )
 
 
+
+def budgeted_commit_files(port, updates, **kwargs):
+    if kwargs.get("request_budget") is None:
+        kwargs["request_budget"] = GitHubGetRequestBudget(
+            limit=20_000,
+            purpose="test memory commit",
+        )
+    return port.commit_files(updates, **kwargs)
+
+
+def budgeted_streaming_read(port, commit_sha, path, *, budgets=None):
+    return budgeted_read_file(
+        port,
+        commit_sha,
+        path,
+        budgets=budgets,
+        streaming=True,
+    )
+
+
+def budgeted_tree_entries(port, tree_sha, *, budgets=None):
+    if budgets is None:
+        api_budget = GitHubGetRequestBudget(limit=4096, purpose="test tree entry read")
+        return port._tree_entries(tree_sha, request_budget=api_budget)
+    tree_budget, api_budget = budgets
+    return port._tree_entries(
+        tree_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_commit_tree_sha(port, commit_sha, *, request_budget=None):
+    if request_budget is None:
+        request_budget = GitHubGetRequestBudget(limit=4096, purpose="test commit tree lookup")
+    return port._commit_tree_sha(commit_sha, request_budget=request_budget)
+
+
+def budgeted_tree_index_from_subtrees(port, tree_sha, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port._tree_index_from_subtrees(
+        tree_sha,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
@@ -417,7 +463,7 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     first = b'{"format":"sfra.memory.object.v1","value":"one"}'
     second = b'{"sequence":1}'
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {
             "memory/v1/objects/sha256/" + "a" * 64 + ".json": first,
             "memory/v1/ledger/HEAD.json": second,
@@ -523,7 +569,7 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
     budget = GitHubGetRequestBudget(limit=20)
     original_head = fake.branch_head
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
         expected_head=original_head,
         message="verified memory writer commit",
@@ -572,7 +618,7 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     budget = GitHubGetRequestBudget(limit=3)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
             message="unverified memory writer commit",
@@ -604,7 +650,7 @@ def test_gitdata_trusted_write_preflights_base64_graphql_size_before_staging(mon
         GitDataError,
         match="GitHub GraphQL request exceeded the configured size limit",
     ):
-        port.commit_files(
+        budgeted_commit_files(port, 
             updates,
             expected_head=original_head,
             message="reject Base64-expanded GraphQL body before staging",
@@ -634,7 +680,7 @@ def test_gitdata_trusted_commit_readback_budget_exhaustion_prevents_publication(
         GitDataError,
         match=r"exceeded its 3-request GitHub GET budget",
     ):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
             message="budget exhaustion must not publish",
@@ -658,7 +704,7 @@ def test_gitdata_trusted_write_requires_the_authenticated_actions_bot_before_cre
     port = make_port(monkeypatch, fake)
 
     with pytest.raises(GitDataError, match="require the GitHub Actions bot identity"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=fake.branch_head,
             message="wrong identity must not write",
@@ -683,7 +729,7 @@ def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
     with pytest.raises(ValueError):
         budgeted_read_file(port, fake.branch_head, "../main/secret.md")
     with pytest.raises(ValueError):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"main/README.md": b"not allowed"},
             expected_head=fake.branch_head,
             message="invalid path",
@@ -697,7 +743,7 @@ def test_gitdata_adapter_turns_non_fast_forward_into_branch_conflict(monkeypatch
     original_head = fake.branch_head
 
     with pytest.raises(BranchConflict):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
             expected_head=original_head,
             message="concurrent writer test",
@@ -987,7 +1033,7 @@ def test_gitdata_tree_read_supports_api_budget_without_tree_budget(monkeypatch):
     port = make_port(monkeypatch, fake)
     api_budget = GitHubGetRequestBudget(limit=1)
 
-    entries = port._tree_entries(
+    entries = budgeted_tree_entries(port, 
         fake.initial_tree,
         request_budget=api_budget,
     )
@@ -1003,7 +1049,7 @@ def test_gitdata_tree_cache_hit_still_requires_exact_api_budget_binding(monkeypa
     api_budget = GitHubGetRequestBudget(limit=8)
     tree_budget = GitTreeRequestBudget(limit=8, parent=api_budget)
 
-    first = port._tree_entries(
+    first = budgeted_tree_entries(port, 
         fake.initial_tree,
         tree_get_budget=tree_budget,
         request_budget=api_budget,
@@ -1019,7 +1065,7 @@ def test_gitdata_tree_cache_hit_still_requires_exact_api_budget_binding(monkeypa
         GitDataError,
         match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
     ):
-        port._tree_entries(
+        budgeted_tree_entries(port, 
             fake.initial_tree,
             tree_get_budget=tree_budget,
             request_budget=None,
@@ -1685,7 +1731,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
         assert len(path[len(INDEX_NODE_PATH_PREFIX):].split("/")) == 2
         updates[path] = raw
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         updates,
         expected_head=fake.branch_head,
         message="Synthetic one-byte-sharded catalogue index nodes",
@@ -1738,7 +1784,7 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
         + ".json"
     )
     content = b'{"format":"synthetic.streaming-read.v1"}'
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {path: content},
         expected_head=fake.branch_head,
         message="Synthetic direct-path read test",
@@ -1755,7 +1801,7 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
 
     assert budgeted_read_file(port, commit_sha, path, streaming=True) == content
     calls_after_first_read = len(fake.calls)
-    assert port.read_file_streaming(
+    assert budgeted_streaming_read(port, 
         commit_sha,
         "memory/v1/ledger/v2/event-records/sha256/ab/" + "d" * 62 + ".json",
     ) is None
@@ -1807,7 +1853,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         "additionalProperties": True,
     })
     initial_updates[EVENT_LEDGER_HEAD_PATH] = empty_head
-    snapshot_head = port.commit_files(
+    snapshot_head = budgeted_commit_files(port, 
         initial_updates,
         expected_head=initial_head,
         message="Synthetic event-ledger v2 bootstrap",
@@ -1874,7 +1920,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
     )
     assert plan is not None
 
-    event_head = port.commit_files(
+    event_head = budgeted_commit_files(port, 
         plan.updates,
         expected_head=plan.expected_head_sha,
         message=plan.message,
@@ -2009,7 +2055,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         "event_head": None,
         "updated_at": None,
     })
-    seeded_head = port.commit_files(
+    seeded_head = budgeted_commit_files(port, 
         seed_updates,
         expected_head=base_head,
         message="Synthetic v2 catalogue and empty legacy event-head fixture",
@@ -2069,7 +2115,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     event_head = json.loads(event_head_raw)
     assert event_head["event_count"] == event_head["sequence"] == 1
 
-    catalogue = json.loads(port.read_file_streaming(
+    catalogue = json.loads(budgeted_streaming_read(port, 
         result.commit_sha,
         f"{MEMORY_ROOT}catalogue/current.json",
     ))
@@ -2250,7 +2296,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
         "event_head": None,
         "updated_at": None,
     })
-    seeded_head = port.commit_files(
+    seeded_head = budgeted_commit_files(port, 
         seed_updates,
         expected_head=budgeted_branch_head(port),
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
@@ -2312,7 +2358,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     stored_object = budgeted_read_file(port, result.commit_sha, result.object_path, streaming=True)
     stored_assignment = json.loads(stored_object)
     assert stored_assignment["assignment_id"] == result.logical_id
-    event_raw = port.read_file_streaming(
+    event_raw = budgeted_streaming_read(port, 
         result.commit_sha,
         event_record_path(result.event_sha256),
     )
@@ -2416,7 +2462,7 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
         "event_head": None,
         "updated_at": None,
     })
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         seed_updates,
         expected_head=fake.branch_head,
         message="Synthetic bounded catalogue page reader fixture",
@@ -2584,7 +2630,7 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     # A cursor issued for the first commit must be rejected before any B+ node
     # blob is fetched from the second commit.
     before_stale_cursor = count_node_blob_reads()
-    next_commit = port.commit_files(
+    next_commit = budgeted_commit_files(port, 
         {f"{MEMORY_ROOT}synthetic/page-reader-commit-advance.json": b"next snapshot"},
         expected_head=commit_sha,
         message="Synthetic advance for stale catalogue cursor rejection",
@@ -2983,7 +3029,7 @@ def test_gitdata_streaming_read_uses_snapshotted_path_and_commit_sha(monkeypatch
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
 
-    assert port.read_file_streaming(
+    assert budgeted_streaming_read(port, 
         HostileString(fake.branch_head),
         HostileString("memory/v1/missing.json"),
     ) is None
@@ -3013,7 +3059,7 @@ def test_gitdata_exact_tree_index_snapshots_commit_before_cache_lookup(monkeypat
         lambda method, route, *args, **kwargs: {"truncated": False, "tree": []},
     )
 
-    assert port._tree_index(HostileString(fake.branch_head)) == {}
+    assert budgeted_tree_index(port, HostileString(fake.branch_head)) == {}
     assert seen == [fake.branch_head]
 
 
@@ -3084,7 +3130,7 @@ def test_gitdata_commit_snapshots_branch_head_message_and_update_paths(monkeypat
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
     content = b'{"fixture":true}'
-    result = port.commit_files(
+    result = budgeted_commit_files(port, 
         {
             HostileString("memory/v1/objects/fixture.json"): content,
         },
@@ -3253,7 +3299,7 @@ def test_gitdata_commit_snapshots_builtin_update_mapping_before_custom_methods(m
     content = b'{"snapshot":"builtin mapping"}'
     updates = HostileUpdates({path: content})
 
-    result = port.commit_files(
+    result = budgeted_commit_files(port, 
         updates,
         expected_head=fake.branch_head,
         message="snapshot hostile update mapping",
@@ -3282,7 +3328,7 @@ def test_gitdata_commit_snapshots_bytes_subclass_before_truthiness_and_length(mo
     expected = b'{"snapshot":"builtin bytes"}'
     hostile = HostileBytes(expected)
 
-    result = port.commit_files(
+    result = budgeted_commit_files(port, 
         {path: hostile},
         expected_head=fake.branch_head,
         message="snapshot hostile byte payload",
@@ -3313,7 +3359,7 @@ def test_gitdata_commit_rejects_oversized_bytes_subclass_before_copy_or_http(mon
         ValueError,
         match="memory blob exceeds the configured size limit",
     ):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/objects/oversized-hostile.bin": oversized},
             expected_head=fake.branch_head,
             message="reject oversized bytes subclass before copying",
@@ -3327,7 +3373,7 @@ def test_gitdata_commit_rejects_unsafe_paths_before_any_github_request(monkeypat
     port = make_port(monkeypatch, fake)
 
     with pytest.raises(ValueError, match="memory path contains an unsafe component"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/objects/../escape.json": b'{"blocked":true}'},
             expected_head=fake.branch_head,
             message="reject unsafe path before network access",
@@ -3341,7 +3387,7 @@ def test_gitdata_commit_rejects_oversized_blob_before_any_github_request(monkeyp
     port = make_port(monkeypatch, fake)
 
     with pytest.raises(ValueError, match="memory blob exceeds the configured size limit"):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/objects/oversized.bin": b"x" * (MAX_BLOB_BYTES + 1)},
             expected_head=fake.branch_head,
             message="reject oversized blob before network access",
@@ -3355,7 +3401,7 @@ def test_gitdata_untrusted_commit_charges_every_get_to_shared_budget(monkeypatch
     budget = GitHubGetRequestBudget(limit=50)
     expected_head = fake.branch_head
 
-    commit_sha = port.commit_files(
+    commit_sha = budgeted_commit_files(port, 
         {"memory/v1/objects/budgeted-write.json": b'{"budgeted":true}'},
         expected_head=expected_head,
         message="charge the entire budgeted write",
@@ -3388,7 +3434,7 @@ def test_gitdata_untrusted_commit_base_tree_budget_exhaustion_prevents_staging(m
         GitDataError,
         match=r"GitHub REST API exceeded its 1-request GitHub GET budget",
     ):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {"memory/v1/objects/budget-exhaustion.json": b'{"blocked":true}'},
             expected_head=original_head,
             message="base tree lookup must obey the shared GET budget",
@@ -3428,7 +3474,7 @@ def test_gitdata_trusted_write_rejects_staging_readback_mismatch_before_publicat
         GitDataError,
         match="trusted staging memory commit read-back verification failed",
     ):
-        port.commit_files(
+        budgeted_commit_files(port, 
             {
                 "memory/v1/ledger/HEAD.json": b'{"sequence":1}',
                 "memory/v1/objects/verified.json": b'{"verified":true}',
@@ -4005,7 +4051,7 @@ def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(mon
         return {"tree": {"sha": HostileString(builtin_tree_sha)}}
 
     monkeypatch.setattr(port, "_request", commit_request)
-    returned_tree_sha = port._commit_tree_sha(HostileString(builtin_commit_sha))
+    returned_tree_sha = budgeted_commit_tree_sha(port, HostileString(builtin_commit_sha))
     assert type(returned_tree_sha) is str
     assert returned_tree_sha == builtin_tree_sha
     assert type(next(iter(port._commit_tree_cache))) is str
@@ -4019,10 +4065,10 @@ def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(mon
         return {"truncated": False, "tree": []}
 
     monkeypatch.setattr(port, "_request", tree_request)
-    assert port._tree_index_from_subtrees(HostileString(builtin_tree_sha)) == {}
+    assert budgeted_tree_index_from_subtrees(port, HostileString(builtin_tree_sha)) == {}
     assert tree_routes == [f"/repos/yeatu/obsidianGP/git/trees/{builtin_tree_sha}"]
 
-    assert port._tree_entries(HostileString(builtin_tree_sha)) == []
+    assert budgeted_tree_entries(port, HostileString(builtin_tree_sha)) == []
     assert tree_routes[-1] == f"/repos/yeatu/obsidianGP/git/trees/{builtin_tree_sha}"
     assert type(next(iter(port._tree_entry_cache))) is str
 
@@ -4051,7 +4097,7 @@ def test_effective_tree_index_normalizes_hostile_commit_before_cache_lookup(monk
         lambda method, route, *args, **kwargs: {"truncated": False, "tree": []},
     )
 
-    assert port._tree_index(HostileString(fake.branch_head)) == {}
+    assert budgeted_tree_index(port, HostileString(fake.branch_head)) == {}
     assert seen == [fake.branch_head]
     assert type(next(iter(port._tree_cache))) is str
 
