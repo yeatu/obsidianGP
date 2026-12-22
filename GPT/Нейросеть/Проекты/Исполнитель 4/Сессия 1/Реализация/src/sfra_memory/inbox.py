@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .write_request import MemoryWriteRequestError, _read_regular_file
+
 
 _REQUEST_RE = re.compile(r"^requests/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.json$")
 _PAYLOAD_RE = re.compile(r"^payloads/[0-9a-f]{64}\.bin$")
@@ -56,15 +58,24 @@ def _parse_finite_float(token: str) -> float:
     return value
 
 
-def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
-    if path.is_symlink() or not path.is_file():
-        raise InboxPlanError("rejection record must be a regular file")
-    size = path.stat().st_size
-    if size <= 0 or size > _MAX_REJECTION_BYTES:
-        raise InboxPlanError("rejection record size is outside the configured limit")
+def _load_rejection(
+    path: Path,
+    expected_id: str,
+    inbox_root: Path,
+) -> dict[str, Any]:
+    try:
+        raw = _read_regular_file(
+            path,
+            inbox_root,
+            max_bytes=_MAX_REJECTION_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise InboxPlanError(
+            "rejection record is unsafe or exceeds the configured size limit"
+        ) from None
     try:
         value = json.loads(
-            path.read_text(encoding="utf-8"),
+            raw.decode("utf-8", errors="strict"),
             object_pairs_hook=_reject_duplicate_pairs,
             parse_constant=_reject_non_finite_constant,
             parse_float=_parse_finite_float,
@@ -72,7 +83,6 @@ def _load_rejection(path: Path, expected_id: str) -> dict[str, Any]:
     except InboxPlanError:
         raise
     except (
-        OSError,
         UnicodeDecodeError,
         json.JSONDecodeError,
         RecursionError,
@@ -175,7 +185,7 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     for request_id, path in sorted(rejection_paths.items()):
         if request_id not in requests:
             raise InboxPlanError("rejection record points to a missing request")
-        rejection = _load_rejection(path, request_id)
+        rejection = _load_rejection(path, request_id, root)
         rejections[request_id] = rejection
 
     for request_id, rejection in rejections.items():
