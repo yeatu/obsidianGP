@@ -2144,11 +2144,11 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
         "iter_paths",
         "read_file_streaming",
         "read_file",
+        "network_backed",
+        "is_network_backed",
     }
 
     class OneShotCapabilityPort:
-        network_backed = True
-
         def __init__(self) -> None:
             self.lookups: dict[str, int] = {}
 
@@ -2159,6 +2159,10 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
             self.lookups[name] = count
             if count > 1:
                 raise RuntimeError("adapter capability was resolved more than once")
+            if name == "network_backed":
+                return True
+            if name == "is_network_backed":
+                return None
             return getattr(delegate, name, None)
 
     port = OneShotCapabilityPort()
@@ -2174,6 +2178,8 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
         "iter_paths": 1,
         "read_file_streaming": 1,
         "read_file": 1,
+        "network_backed": 1,
+        "is_network_backed": 1,
     }
     assert delegate.blob_reads
     assert delegate.anchor_reads
