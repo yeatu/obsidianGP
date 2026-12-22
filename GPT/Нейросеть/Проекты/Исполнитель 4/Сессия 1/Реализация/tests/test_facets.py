@@ -141,6 +141,9 @@ def test_assignment_review_transition_snapshots_nested_target_and_review_mapping
         def __eq__(self, _other):
             raise AssertionError("caller-defined string comparison must not run")
 
+        def __ne__(self, _other):
+            raise AssertionError("caller-defined string inequality must not run")
+
         def __str__(self):
             raise AssertionError("caller-defined string conversion must not run")
 
