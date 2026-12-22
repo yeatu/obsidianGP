@@ -284,7 +284,8 @@ def _consume_api_request_budget_chain(
     for budget in chain:
         if budget.used >= budget.limit:
             raise GitDataError(
-                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+                f"{budget.purpose} exceeded its "
+                f"{budget.limit}-request GitHub GET budget"
             )
     for budget in reversed(chain):
         budget.used += 1
@@ -331,7 +332,8 @@ def _consume_tree_request_budget_chain(
     for budget in api_chain:
         if budget.used >= budget.limit:
             raise GitDataError(
-                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+                f"{budget.purpose} exceeded its "
+                f"{budget.limit}-request GitHub GET budget"
             )
 
     # Recursive charging previously consumed the root API budget first. Keep
