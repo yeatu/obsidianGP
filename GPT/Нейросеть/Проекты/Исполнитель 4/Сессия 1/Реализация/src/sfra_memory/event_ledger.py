@@ -1271,7 +1271,7 @@ def prepare_event_ledger_commit(
                 expected_path_config=(
                     FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     True,
-                    facet_assignment_lineage.assignment_sequences._read_tree_get_budget is not None,
+                    facet_assignment_lineage.assignment_sequences._read_path_streaming,
                 ),
             )
         except CatalogueIndexError:
