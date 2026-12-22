@@ -58,6 +58,7 @@ MAX_TRUSTED_COMMIT_READBACK_TREE_GETS = 800
 # atomic writes fail closed rather than falling back to unsigned Git Data REST commits.
 MAX_TRUSTED_GRAPHQL_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_BLOB_BYTES = 512 * 1024
+MAX_MEMORY_PATH_LENGTH = 4_096
 # Keep each API tree response and the traversal frontier bounded. The iterator has no
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
 MAX_TREE_ENTRIES = 250_000
@@ -669,7 +670,7 @@ class GitHubGitDataPort:
 
     @staticmethod
     def _validate_memory_path(path: str) -> str:
-        path = _builtin_text(path, "memory path", maximum_length=4_096)
+        path = _builtin_text(path, "memory path", maximum_length=MAX_MEMORY_PATH_LENGTH)
         if not path.startswith(MEMORY_ROOT):
             raise ValueError("writes are restricted to memory/v1/**")
         if path.startswith("/") or "\\" in path or "\x00" in path:
@@ -994,7 +995,7 @@ class GitHubGitDataPort:
         was read while walking this pinned commit. Call read_blob_entry(entry)
         to fetch and verify the blob without resolving the path again.
         """
-        prefix = _builtin_text(prefix, "path prefix", maximum_length=4_096)
+        prefix = _builtin_text(prefix, "path prefix", maximum_length=MAX_MEMORY_PATH_LENGTH)
         commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         if (
             not prefix.startswith(MEMORY_ROOT)
@@ -1089,6 +1090,13 @@ class GitHubGitDataPort:
             child_trees: list[tuple[str, str]] = []
             for item in entries:
                 name = item["path"]
+                if (
+                    str.__len__(base_path) + 1 + str.__len__(name)
+                    > MAX_MEMORY_PATH_LENGTH
+                ):
+                    raise GitDataError(
+                        "memory file path exceeds the configured length limit"
+                    )
                 full_path = f"{base_path}/{name}"
                 entry_type = item.get("type")
                 mode = item.get("mode")
@@ -1204,7 +1212,7 @@ class GitHubGitDataPort:
 
     def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
         """List regular files below a fixed memory/v1 prefix at an exact commit."""
-        prefix = _builtin_text(prefix, "path prefix", maximum_length=4_096)
+        prefix = _builtin_text(prefix, "path prefix", maximum_length=MAX_MEMORY_PATH_LENGTH)
         if (
             not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
@@ -2009,7 +2017,7 @@ class GitHubGitDataPort:
         prefix = _builtin_text(
             prefix,
             "tree-diff prefix",
-            maximum_length=4_096,
+            maximum_length=MAX_MEMORY_PATH_LENGTH,
         )
         if (
             not prefix.startswith(MEMORY_ROOT)

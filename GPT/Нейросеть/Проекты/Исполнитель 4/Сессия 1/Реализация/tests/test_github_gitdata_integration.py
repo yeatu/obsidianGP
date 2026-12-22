@@ -3976,3 +3976,33 @@ def test_gitdata_constructor_normalizes_builtin_integer_timeout():
 
     assert type(port.timeout) is float
     assert port.timeout == 1.0
+
+@pytest.mark.parametrize("extra_chars", [0, 1])
+def test_gitdata_prefix_iterator_bounds_full_path_before_yield(extra_chars, monkeypatch):
+    from sfra_memory.github_gitdata import MAX_MEMORY_PATH_LENGTH
+
+    fake = FakeGitHubApi()
+    # Keep every component within a normal filename size while making the
+    # cumulative nested path land exactly on, or one character beyond, the cap.
+    suffix_parts = ["a" * 250 for _ in range(16)] + ["z" * (70 + extra_chars)]
+    exact_path = f"{MEMORY_ROOT}{'/'.join(suffix_parts)}"
+    fake.trees[fake.initial_tree] = {exact_path: "7" * 40}
+    port = make_port(monkeypatch, fake)
+
+    if extra_chars == 0:
+        entries = list(port.iter_file_entries(fake.branch_head))
+        assert [entry.path for entry in entries] == [exact_path]
+        assert len(entries[0].path) == MAX_MEMORY_PATH_LENGTH
+    else:
+        with pytest.raises(
+            GitDataError,
+            match="memory file path exceeds the configured length limit",
+        ):
+            list(port.iter_file_entries(fake.branch_head))
+
+    # Prefix inventory must not hydrate any blob; an overlong path is rejected
+    # by the iterator before it yields an un-readable GitBlobEntry descriptor.
+    assert not any(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, *_ in fake.calls
+    )
