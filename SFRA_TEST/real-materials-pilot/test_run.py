@@ -1524,6 +1524,31 @@ def test_html_code_text_is_visible_semantically_but_not_as_structural_markdown()
     assert bullet_inventory(raw_text) == ("- [ ] visible task",)
 
 
+def test_structural_inventory_preserves_visible_task_text_around_inline_hidden_html() -> None:
+    raw_text = "- [ ] Visible before <script>hidden payload</script> visible after\n"
+
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] Visible before  visible after",
+    )
+
+
+@pytest.mark.parametrize(
+    "hidden_prefix",
+    [
+        "<script>hidden payload</script>",
+        '<div hidden>hidden payload</div>',
+        '<span style="display:none">hidden payload</span>',
+        "<dialog>hidden payload</dialog>",
+    ],
+)
+def test_structural_inventory_does_not_promote_suffix_after_hidden_html(hidden_prefix: str) -> None:
+    heading_text = hidden_prefix + "## Hidden heading\n"
+    task_text = hidden_prefix + "- [ ] Hidden task\n"
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](heading_text) == set()
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](task_text) == ()
+
+
 def test_raw_html_block_prose_is_visible_but_not_markdown_structure() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
