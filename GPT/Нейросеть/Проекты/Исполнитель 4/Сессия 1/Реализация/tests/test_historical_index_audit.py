@@ -862,3 +862,48 @@ def test_historical_audit_detects_concrete_github_adapter_before_any_request(mon
         audit_historical_index_nodes(port, PINNED_COMMIT)
 
     assert requests == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_historical_index_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="synthetic historical index is not a canonical UTF-8 JSON object",
+    ):
+        historical_index_audit._strict_json_object(
+            raw,
+            "synthetic historical index",
+        )
+
+
+def test_historical_index_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic historical index canonical serialization overflow")
+
+    monkeypatch.setattr(
+        historical_index_audit,
+        "canonical_json_bytes",
+        fail_canonicalize,
+    )
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="synthetic historical index is not a canonical UTF-8 JSON object",
+    ):
+        historical_index_audit._strict_json_object(
+            b'{"value":1}',
+            "synthetic historical index",
+        )
