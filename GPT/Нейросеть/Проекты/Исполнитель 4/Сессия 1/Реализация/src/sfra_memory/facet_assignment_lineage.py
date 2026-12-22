@@ -257,6 +257,36 @@ def _mapping_node_ref(value: Any, label: str, total: int) -> NodeRef:
     return ref
 
 
+class _FacetAssignmentLineageReadPortSnapshot:
+    """Keep one exact budgeted reader bound across every persisted lineage tree."""
+
+    __slots__ = ("_port", "_budgeted_reader", "network_backed")
+
+    def __init__(
+        self,
+        port: object,
+        budgeted_reader: Callable[..., bytes | None] | None,
+        *,
+        network_backed: bool,
+    ) -> None:
+        self._port = port
+        self._budgeted_reader = budgeted_reader
+        self.network_backed = network_backed
+
+    @property
+    def is_network_backed(self) -> bool:
+        return self.network_backed
+
+    @property
+    def read_file_streaming_with_budget(
+        self,
+    ) -> Callable[..., bytes | None] | None:
+        return self._budgeted_reader
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._port, name)
+
+
 class FacetAssignmentLineageIndex:
     """Atomic draft append over four bounded assignment-lineage mapping roots."""
 
@@ -384,12 +414,15 @@ class FacetAssignmentLineageIndex:
             GitHubGitDataPort,
             GitTreeRequestBudget,
             _validate_tree_request_budget_chain,
-            is_network_backed_gitdata_port,
+            capture_network_backed_gitdata_reader,
         )
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
-        network_backed = network_backed or is_network_backed_gitdata_port(port)
+        budgeted_reader, detected_network_backed = (
+            capture_network_backed_gitdata_reader(port)
+        )
+        network_backed = network_backed or detected_network_backed
         if tree_get_budget is None:
             if request_budget is not None or network_backed:
                 raise FacetAssignmentLineageError(
@@ -410,13 +443,16 @@ class FacetAssignmentLineageIndex:
                 raise FacetAssignmentLineageError(
                     "lineage reader requires an exact linked Tree/API GET budget pair"
                 )
-        if network_backed and not callable(
-            getattr(port, "read_file_streaming_with_budget", None)
-        ):
+        if network_backed and not callable(budgeted_reader):
             raise FacetAssignmentLineageError(
                 "network-backed facet-assignment lineage requires "
                 "read_file_streaming_with_budget()"
             )
+        snapshot_port = _FacetAssignmentLineageReadPortSnapshot(
+            port,
+            budgeted_reader,
+            network_backed=network_backed,
+        )
         if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise FacetAssignmentLineageError("lineage root is empty or oversized")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
@@ -492,7 +528,7 @@ class FacetAssignmentLineageIndex:
                     node_ref,
                     leaf_capacity=leaf_capacity,
                     fanout=fanout,
-                    port=port,
+                    port=snapshot_port,
                     commit_sha=commit_sha,
                     node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
                     node_path_sharded=True,
@@ -654,7 +690,11 @@ class FacetAssignmentLineageIndex:
                     if callable(streaming_reader)
                     else port.read_file(self.commit_sha, path)
                 )
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
+        if raw is None or type(raw) is not bytes:
+            raise FacetAssignmentLineageError(
+                "lineage reference object is not exact built-in bytes"
+            )
+        if len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
 
