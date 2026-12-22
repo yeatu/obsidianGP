@@ -1217,9 +1217,13 @@ def require_expected_search_content(
             ("B1 Context Pack", b1_text),
             ("W1 search projection", w1_text),
         ):
-            if folded not in raw_text.casefold():
+            # Semantic evidence must be visible Markdown, not text hidden in a
+            # fenced example or an HTML comment. Reuse the same bounded scanner
+            # used for headings and task bullets on every retrieval surface.
+            visible_text = "\n".join(_markdown_lines_outside_fenced_blocks(raw_text))
+            if folded not in visible_text.casefold():
                 raise PilotFailure(
-                    case_label + ": " + label + " omitted expected content term " + term
+                    case_label + ": " + label + " omitted expected visible content term " + term
                 )
 
     return {
