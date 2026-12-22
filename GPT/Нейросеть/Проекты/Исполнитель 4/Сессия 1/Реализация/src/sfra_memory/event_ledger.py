@@ -1090,6 +1090,7 @@ def _prepare_payload_chunk_refs(
             chunk = read_exact(expected_head_sha, path)
         if (
             chunk is None
+            or type(chunk) is not bytes
             or len(chunk) != part["byte_size"]
             or len(chunk) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
             or content_digest(chunk) != digest
