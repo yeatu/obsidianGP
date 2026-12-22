@@ -122,15 +122,16 @@ def _read_bounded_rejection_text(
     inbox_root: Path,
     expected_root_identity: tuple[int, int],
     expected_rejections_identity: tuple[int, int],
-    expected_file_signature: tuple[int, int, int, int, int, int],
+    expected_file_signature: tuple[int, int, int, int, int, int, int],
     root_descriptor: int,
 ) -> str:
     """Read one rejection record beneath a pinned inbox-root directory."""
-    def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    def metadata_signature(value: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
         return (
             value.st_dev,
             value.st_ino,
             value.st_mode,
+            value.st_nlink,
             value.st_size,
             value.st_mtime_ns,
             value.st_ctime_ns,
@@ -221,10 +222,10 @@ def _read_bounded_rejection_text(
         opened = os.fstat(descriptor)
         if (
             not stat.S_ISREG(opened.st_mode)
-            or (opened.st_dev, opened.st_ino, opened.st_mode)
-            != expected_file_signature[:3]
+            or opened.st_nlink != 1
+            or metadata_signature(opened) != expected_file_signature
         ):
-            raise InboxPlanError("rejection record changed during bounded read")
+            raise InboxPlanError("rejection record must be a single-link regular file")
 
         # Do not trust stat-derived size for the read bound. Metadata can be
         # stale or race with a concurrent in-place write; the byte loop below
@@ -240,9 +241,11 @@ def _read_bounded_rejection_text(
         if (
             stat.S_ISLNK(named.st_mode)
             or not stat.S_ISREG(named.st_mode)
-            or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+            or named.st_nlink != 1
+            or metadata_signature(named) != expected_file_signature
+            or metadata_signature(named) != metadata_signature(opened)
         ):
-            raise InboxPlanError("rejection record changed during bounded read")
+            raise InboxPlanError("rejection record must be a single-link regular file")
 
         raw = bytearray()
         while len(raw) <= _MAX_REJECTION_BYTES:
@@ -280,6 +283,8 @@ def _read_bounded_rejection_text(
         if (
             not stat.S_ISREG(opened_after.st_mode)
             or stat.S_ISLNK(opened_after.st_mode)
+            or opened_after.st_nlink != 1
+            or named_after.st_nlink != 1
             or metadata_signature(opened_after) != expected_file_signature
             or metadata_signature(named_after) != expected_file_signature
             or metadata_signature(opened_after) != metadata_signature(opened)
@@ -320,7 +325,7 @@ def _load_rejection(
     inbox_root: Path,
     expected_root_identity: tuple[int, int],
     expected_rejections_identity: tuple[int, int],
-    expected_file_signature: tuple[int, int, int, int, int, int],
+    expected_file_signature: tuple[int, int, int, int, int, int, int],
     root_descriptor: int,
 ) -> dict[str, Any]:
     try:
@@ -484,10 +489,13 @@ def _build_inbox_plan_from_root(
             continue
         if not stat.S_ISREG(metadata.st_mode):
             raise InboxPlanError("inbox tree contains a non-regular entry")
+        if metadata.st_nlink != 1:
+            raise InboxPlanError("inbox tree contains a hard-linked file")
         file_identities[relative] = (
             metadata.st_dev,
             metadata.st_ino,
             metadata.st_mode,
+            metadata.st_nlink,
             metadata.st_size,
             metadata.st_mtime_ns,
             metadata.st_ctime_ns,
@@ -617,6 +625,7 @@ def _build_inbox_plan_from_root(
                 current_file.st_dev,
                 current_file.st_ino,
                 current_file.st_mode,
+                current_file.st_nlink,
                 current_file.st_size,
                 current_file.st_mtime_ns,
                 current_file.st_ctime_ns,
