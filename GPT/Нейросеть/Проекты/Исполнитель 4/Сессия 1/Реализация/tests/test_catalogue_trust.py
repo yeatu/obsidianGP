@@ -56,6 +56,7 @@ from sfra_memory.github_gitdata import (
 from sfra_memory.catalogue_index import (
     CatalogueIndexPair,
     INDEX_NODE_PATH_PREFIX,
+    PersistentBPlusTree,
     build_catalogue_indexes,
     catalogue_index_node_path,
 )
@@ -3232,6 +3233,67 @@ def test_event_ledger_delta_proves_root_split_for_all_event_indexes():
     assert proof["sha256"].startswith("sha256:")
     assert proof["node_reads"] < 100
     assert proof["unchanged_sibling_refs"] == 0
+
+
+def test_event_ledger_legacy_root_split_stops_at_the_shared_node_read_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_append_delta_fixture(
+        port,
+        prior_event_count=486,
+    )
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    event_tree_roots = {
+        parent_root[name]["sha256"]
+        for name in ("ordered_root", "event_id_index_root", "event_digest_root")
+    } | {
+        child_root[name]["sha256"]
+        for name in ("ordered_root", "event_id_index_root", "event_digest_root")
+    }
+
+    observed_node_reads = 0
+    original_load = PersistentBPlusTree._load
+
+    def count_event_tree_node_reads(
+        tree: PersistentBPlusTree,
+        ref,
+        *,
+        is_root: bool | None = None,
+    ):
+        nonlocal observed_node_reads
+        tree_root = getattr(tree, "root", None)
+        if (
+            tree_root is not None
+            and tree_root.sha256 in event_tree_roots
+            and ref.sha256 not in tree.nodes
+        ):
+            observed_node_reads += 1
+        return original_load(tree, ref, is_root=is_root)
+
+    monkeypatch.setattr(
+        PersistentBPlusTree,
+        "_load",
+        count_event_tree_node_reads,
+    )
+    with pytest.raises(
+        CatalogueTrustError,
+        match="EventLedger append proof exceeded its B\\+ node-read ceiling",
+    ):
+        trust_module._verify_event_ledger_index_append_delta(
+            port,
+            fixture["parent_sha"],
+            fixture["child_sha"],
+            fixture["parent_root_bytes"],
+            fixture["child_root_bytes"],
+            fixture["child_event"],
+            fixture["child_event_sha256"],
+            tree_get_budget=None,
+            request_budget=None,
+        )
+
+    assert observed_node_reads <= trust_module.MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
 
 
 def test_event_ledger_index_delta_rejects_unreferenced_added_node_blob():
