@@ -2981,13 +2981,18 @@ def test_v3_typed_assignment_content_hash_must_resolve_exact_registry_revision()
     entity_a_v2_sha = content_digest(canonical_json_bytes(entity_a_v2))
     relation_sha = content_digest(canonical_json_bytes(relation))
 
-    # Explicit hashes bind to one exact immutable revision, including a
-    # historical revision. Hashless legacy references remain resolvable by
-    # stable identity and are projected to the latest revision by Reader.
+    # New V3 writes bind to one exact immutable revision, including a
+    # historical revision. Hashless legacy references remain a Reader-only
+    # compatibility path and cannot be created by the V3 writer.
     validate_target("entity", entity_id, entity_a_v1_sha)
     validate_target("entity", entity_id, entity_a_v2_sha)
-    validate_target("entity", entity_id, None)
     validate_target("relation", relation_id, relation_sha)
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="content hash must identify an exact immutable revision",
+    ):
+        validate_target("entity", entity_id, None)
 
     with pytest.raises(
         MemorySchemaError,
