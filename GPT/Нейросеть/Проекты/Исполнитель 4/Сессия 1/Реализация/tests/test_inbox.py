@@ -471,7 +471,6 @@ def test_rejection_root_symlink_swap_before_root_open_is_rejected(
 ):
     import os
     import shutil
-    from pathlib import Path
     import sfra_memory.inbox as inbox_module
 
     root = _make_root(tmp_path, ["bad", "good"])
@@ -488,12 +487,11 @@ def test_rejection_root_symlink_swap_before_root_open_is_rejected(
     observed_root_flags: list[int] = []
 
     def swap_root_before_open(file, flags, mode=0o777, *, dir_fd=None):
-        path_value = Path(file) if isinstance(file, (str, Path)) else None
-        if dir_fd is None and path_value == root:
+        if dir_fd is not None and file == root.name:
             root.rename(original_root)
             root.symlink_to(outside, target_is_directory=True)
             observed_root_flags.append(flags)
-            return original_open(file, flags, mode)
+            return original_open(file, flags, mode, dir_fd=dir_fd)
         return original_open(file, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(inbox_module.os, "open", swap_root_before_open)
@@ -773,3 +771,57 @@ def test_rejection_parser_rejects_non_finite_json_numbers(
         match="rejection record exceeds the configured JSON decoding limits",
     ):
         build_inbox_plan(root)
+
+
+def test_ancestor_symlink_swap_during_root_open_is_rejected_before_inventory(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["inside"])
+    parent = root.parent
+    parked_parent = parent.with_name("inbox-original")
+    outside_parent = tmp_path / "outside-inbox"
+    outside_root = outside_parent / root.name
+    (outside_root / "requests").mkdir(parents=True)
+    (outside_root / "payloads").mkdir()
+    (outside_root / "requests" / "outside.json").write_text(
+        "{}",
+        encoding="utf-8",
+    )
+
+    original_open = os.open
+    original_scandir = inbox_module.os.scandir
+    swapped = False
+    scan_calls: list[object] = []
+
+    def swap_ancestor_before_root_child_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if dir_fd is not None and file == root.name and not swapped:
+            parent.rename(parked_parent)
+            parent.symlink_to(outside_parent, target_is_directory=True)
+            swapped = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def observe_scandir(path):
+        scan_calls.append(path)
+        return original_scandir(path)
+
+    monkeypatch.setattr(inbox_module.os, "open", swap_ancestor_before_root_child_open)
+    monkeypatch.setattr(inbox_module.os, "scandir", observe_scandir)
+    try:
+        with pytest.raises(
+            InboxPlanError,
+            match="inbox root path changed or is unsafe",
+        ):
+            build_inbox_plan(root)
+    finally:
+        if parent.is_symlink():
+            parent.unlink()
+        if parked_parent.exists():
+            parked_parent.rename(parent)
+
+    assert swapped is True
+    assert scan_calls == []
