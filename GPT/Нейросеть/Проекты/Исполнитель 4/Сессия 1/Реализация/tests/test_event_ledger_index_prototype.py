@@ -8321,6 +8321,60 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
     ]
 
 
+def test_payload_chunk_reuse_falls_back_when_local_streaming_reader_is_unavailable() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    pair = load_pair_from_atomic_port(port)
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local payload reuse without Tree budget must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            self.read_calls.append((commit_sha, exact_path))
+            return port.read_file(commit_sha, exact_path)
+
+    local_port = ExplicitLocalPortWithUnavailableStreamingReader()
+    pair._sidecar_read_port = local_port
+    pair._sidecar_read_tree_get_budget = None
+    pair._sidecar_read_request_budget = None
+
+    refs = event_ledger_module._prepare_payload_chunk_refs(
+        record,
+        record_kind="interaction_record",
+        pair=pair,
+        expected_head_sha=port.head,
+        additional_blobs={},
+    )
+
+    assert refs == [("interactions", record["transcript_payload"]["parts"][0]["sha256"])]
+    assert local_port.budgeted_getter_reads == 0
+    assert local_port.streaming_getter_reads == 1
+    assert local_port.read_calls == [(port.head, chunk_path)]
+
+
 def test_payload_chunk_reuse_rejects_hostile_bytes_before_len_or_hash() -> None:
     class HostileBytes(bytes):
         def __len__(self):
