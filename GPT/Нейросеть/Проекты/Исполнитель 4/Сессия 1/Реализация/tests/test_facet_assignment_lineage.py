@@ -14,6 +14,8 @@ from sfra_memory.facet_assignment_lineage import (
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
     FacetAssignmentLineageReference,
+    _require_sha256,
+    _strict_json_object,
     build_facet_assignment_lineage_head,
     cardinality_group_key_for_assignment,
     facet_assignment_cardinality_group_key,
@@ -949,3 +951,34 @@ def test_lineage_public_read_rejects_cleared_persisted_ports() -> None:
         match="one exact shared memory snapshot",
     ):
         opened.root_descriptor()
+
+
+
+def test_lineage_json_parser_rejects_bytes_subclasses_before_methods() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="hostile lineage JSON is not valid unambiguous UTF-8 JSON",
+    ):
+        _strict_json_object(HostileBytes(b"{}"), "hostile lineage JSON")
+
+
+def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
+    class HostileString(str):
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage identity must be a full sha256",
+    ):
+        _require_sha256(
+            HostileString(f"sha256:{'a' * 64}"),
+            "lineage identity",
+        )
