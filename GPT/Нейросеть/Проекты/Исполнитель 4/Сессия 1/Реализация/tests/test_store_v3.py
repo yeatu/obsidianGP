@@ -23,6 +23,7 @@ from sfra_memory.payload_chunk_manifest import (
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
 from sfra_memory.store import MemoryStore, MemoryStoreError
+from sfra_memory.reader import MemoryReader
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
@@ -36,6 +37,7 @@ from test_store import (
     FakeGitDataPort,
     make_v2_fake_port,
     sample_interaction,
+    seed_candidate_assignment_environment,
 )
 
 
@@ -81,6 +83,59 @@ def _candidate_port(port=None):
     # such capability for the authoritative sfra-memory branch.
     candidate.candidate_v3_write_enabled = True
     return candidate
+
+
+KNOWLEDGE_SCHEMA_PATH = "memory/v1/schemas/knowledge-record.schema.json"
+
+
+def _install_candidate_knowledge_schema(port) -> None:
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "format",
+            "schema_version",
+            "record_kind",
+            "created_at",
+            "source",
+            "body",
+            "facet_assignments",
+            "provenance",
+            "record_id",
+        ],
+        "properties": {
+            "format": {"const": "sfra.knowledge-record.v1"},
+            "schema_version": {"const": 1},
+            "record_kind": {"enum": ["note", "entity", "relation"]},
+            "created_at": {"type": "string", "format": "date-time"},
+            "source": {"type": ["object", "null"]},
+            "body": {"type": "object"},
+            "facet_assignments": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            },
+            "provenance": {"type": "array", "items": {"type": "object"}},
+            "record_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        },
+    }
+    port.snapshots[port.head][KNOWLEDGE_SCHEMA_PATH] = canonical_json_bytes(schema)
+
+
+def _generic_candidate_knowledge_note():
+    return {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "note",
+        "created_at": "2026-12-22T13:15:00Z",
+        "source": None,
+        "body": {
+            "label": "Synthetic V3 knowledge note",
+            "content": "Candidate-only knowledge record for V3 writer coverage.",
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
 
 
 def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, content=None):
@@ -361,6 +416,80 @@ def test_v3_store_public_append_rejects_mutually_consistent_wrong_tail_predecess
 
     assert port.head == corrupted_head
     assert len(port.snapshots) == snapshot_count
+
+
+def test_v3_store_appends_generic_knowledge_note_and_reader_restores_exact_commit() -> None:
+    port = _candidate_port()
+    seed_candidate_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    record = _generic_candidate_knowledge_note()
+    append_args = {
+        "record": record,
+        "record_kind": "knowledge_record",
+        "event_id": "store-v3-knowledge-note-1",
+        "actor_type": "user",
+        "actor_id": "synthetic-owner",
+        "created_at": record["created_at"],
+        "target_type": "note",
+    }
+
+    appended = store.append_record_v3(**append_args)
+
+    assert appended.sequence == 1
+    assert appended.idempotent_replay is False
+    assert port.commits == 1
+    snapshot = port.snapshots[appended.commit_sha]
+    stored_record = json.loads(snapshot[appended.object_path])
+    assert stored_record["record_kind"] == "note"
+    assert stored_record["record_id"] == appended.logical_id
+
+    event = json.loads(snapshot[event_record_path(appended.event_sha256)])
+    assert event["event_type"] == "knowledge_record_added"
+    assert event["target"] == {
+        "target_type": "note",
+        "target_id": appended.logical_id,
+    }
+    assert event["metadata"] == {"record_kind": "knowledge_record"}
+
+    replay = store.append_record_v3(**append_args)
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == appended.commit_sha
+    assert port.commits == 1
+
+    queried = MemoryReader(port).query_knowledge_records(
+        commit_sha=appended.commit_sha,
+    )
+    assert queried["memory_commit_sha"] == appended.commit_sha
+    assert queried["total_matches"] == 1
+    assert queried["results"][0]["record"] == stored_record
+    assert queried["results"][0]["facet_assignments"] == []
+
+
+def test_v3_store_rejects_entity_and_relation_knowledge_until_registry_validation() -> None:
+    for record_kind in ("entity", "relation"):
+        port = _candidate_port()
+        seed_candidate_assignment_environment(port)
+        _install_candidate_knowledge_schema(port)
+        record = _generic_candidate_knowledge_note()
+        record["record_kind"] = record_kind
+        record["body"][record_kind] = {f"{record_kind}_id": f"synthetic-{record_kind}-1"}
+
+        with pytest.raises(
+            MemoryStoreError,
+            match="exact-commit Registry revision validation",
+        ):
+            MemoryStore(port).append_record_v3(
+                record,
+                record_kind="knowledge_record",
+                event_id=f"store-v3-{record_kind}-registry-gate",
+                actor_type="user",
+                actor_id="synthetic-owner",
+                created_at=record["created_at"],
+                target_type=record_kind,
+            )
+
+        assert port.commits == 0
 
 
 def test_v3_store_bootstraps_and_commits_object_chunks_descriptors_and_four_roots_atomically():
