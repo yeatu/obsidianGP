@@ -504,9 +504,9 @@ def find_candidate(
 
     def matches_expected_content(item):
         raw_text = getattr(item, "raw_text", "")
-        if not isinstance(raw_text, str):
+        if type(raw_text) is not str:
             return False
-        folded = raw_text.casefold()
+        folded = _visible_markdown_text_for_semantic_checks(raw_text).casefold()
         return all(term.casefold() in folded for term in required_terms)
 
     path_matches = [
@@ -532,8 +532,9 @@ def find_candidate(
                 "content_terms_found": [
                     term for term in required_terms
                     if (
-                        isinstance(getattr(item, "raw_text", None), str)
-                        and term.casefold() in item.raw_text.casefold()
+                        type(getattr(item, "raw_text", None)) is str
+                        and term.casefold()
+                        in _visible_markdown_text_for_semantic_checks(item.raw_text).casefold()
                     )
                 ],
             }
@@ -1078,7 +1079,14 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
 class _VisibleSemanticHTMLParser(HTMLParser):
     """Collect Markdown prose while excluding non-visible raw HTML sections."""
 
+    _BLOCK_TAGS = frozenset({
+        "address", "article", "aside", "blockquote", "br", "dd", "div", "dl",
+        "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+        "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol",
+        "p", "section", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+    })
     _HIDDEN_TAGS = frozenset({
+        "code",
         "head",
         "iframe",
         "noframes",
@@ -1098,13 +1106,21 @@ class _VisibleSemanticHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs) -> None:
         if tag in self._HIDDEN_TAGS:
+            if not self._hidden_tags:
+                self._visible_parts.append("\\n")
             self._hidden_tags.append(tag)
+        elif not self._hidden_tags and tag in self._BLOCK_TAGS:
+            self._visible_parts.append("\\n")
 
     def handle_endtag(self, tag: str) -> None:
         for index in range(len(self._hidden_tags) - 1, -1, -1):
             if self._hidden_tags[index] == tag:
                 del self._hidden_tags[index:]
-                break
+                if not self._hidden_tags:
+                    self._visible_parts.append("\\n")
+                return
+        if not self._hidden_tags and tag in self._BLOCK_TAGS:
+            self._visible_parts.append("\\n")
 
     def handle_data(self, data: str) -> None:
         if not self._hidden_tags:
@@ -1114,11 +1130,101 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         return "".join(self._visible_parts)
 
 
+def _protect_markdown_code_spans_from_html_parsing(line: str) -> str:
+    """Keep inline code visible while preventing its literal HTML from being parsed."""
+    backtick = chr(96)
+    parts = []
+    position = 0
+    while position < len(line):
+        if line[position] != backtick:
+            parts.append(line[position])
+            position += 1
+            continue
+        run_end = position + 1
+        while run_end < len(line) and line[run_end] == backtick:
+            run_end += 1
+        backslashes = 0
+        check = position - 1
+        while check >= 0 and line[check] == chr(92):
+            backslashes += 1
+            check -= 1
+        close_end = None
+        if backslashes % 2 == 0:
+            close_end = _same_line_code_span_end(line, run_end, run_end - position)
+        if close_end is None:
+            parts.append(line[position:run_end])
+            position = run_end
+            continue
+        delimiter_length = run_end - position
+        parts.append(line[position:run_end])
+        code_text = line[run_end:close_end - delimiter_length]
+        parts.append(
+            code_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+        parts.append(line[close_end - delimiter_length:close_end])
+        position = close_end
+    return "".join(parts)
+
+
+def _strip_markdown_link_destinations(text: str) -> str:
+    """Keep link labels but discard non-rendered inline Markdown destinations."""
+    output = []
+    position = 0
+    while position < len(text):
+        if text.startswith("](", position):
+            preceding_backslashes = 0
+            check = position - 1
+            while check >= 0 and text[check] == chr(92):
+                preceding_backslashes += 1
+                check -= 1
+            if preceding_backslashes % 2 == 0:
+                cursor = position + 2
+                nested_parentheses = 0
+                angle_destination = False
+                escaped = False
+                while cursor < len(text):
+                    character = text[cursor]
+                    if escaped:
+                        escaped = False
+                    elif character == chr(92):
+                        escaped = True
+                    elif angle_destination:
+                        if character == ">":
+                            angle_destination = False
+                    elif character == "<" and nested_parentheses == 0:
+                        angle_destination = True
+                    elif character == "(":
+                        nested_parentheses += 1
+                    elif character == ")":
+                        if nested_parentheses == 0:
+                            output.append("]")
+                            position = cursor + 1
+                            break
+                        nested_parentheses -= 1
+                    cursor += 1
+                else:
+                    output.append(text[position])
+                    position += 1
+                if position == cursor + 1:
+                    continue
+                continue
+        output.append(text[position])
+        position += 1
+    return "".join(output)
+
+
 def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
-    """Project reader-facing Markdown text, excluding fences, comments and hidden HTML."""
-    visible_markdown = "\n".join(_markdown_lines_outside_fenced_blocks(raw_text))
+    """Project reader-facing Markdown text, excluding non-rendered content and link targets."""
+    visible_lines = _markdown_lines_outside_fenced_blocks(raw_text)
+    projected_lines = []
+    for line in visible_lines:
+        # Reference definitions are metadata, not visible document prose.
+        if re.match(r"^ {0,3}\[[^\]]+\]:[ \t]*\S", line):
+            continue
+        protected = _protect_markdown_code_spans_from_html_parsing(line)
+        projected_lines.append(_strip_markdown_link_destinations(protected))
     parser = _VisibleSemanticHTMLParser()
-    parser.feed(visible_markdown)
+    parser.feed("\n".join(projected_lines))
     parser.close()
     return parser.visible_text()
 
