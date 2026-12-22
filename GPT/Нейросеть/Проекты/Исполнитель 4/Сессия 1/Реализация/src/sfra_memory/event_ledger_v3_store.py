@@ -755,7 +755,6 @@ def append_record_v3(
         raise ValueError("target_type is required")
     if type(created_at) is not str:
         raise ValueError("created_at must be an ISO-8601 string")
-    store._parse_time(created_at)
 
     # Bound every caller-controlled string embedded in the EventRecord before
     # copying the payload or reading the candidate branch. The remaining 1 KiB
@@ -778,6 +777,8 @@ def append_record_v3(
                 "candidate v3 EventRecord text fields exceed the configured size budget"
             ) from None
         remaining_event_bytes -= encoded_size
+
+    store._parse_time(created_at)
 
     if not isinstance(record, Mapping):
         raise ValueError("record must be a mapping")
