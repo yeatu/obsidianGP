@@ -666,3 +666,35 @@ def test_reader_normalizes_exact_read_adapter_failures() -> None:
         MemoryReader(FailingExactReadPort())._read_exact_file(HEAD, CATALOGUE)
 
     assert "untrusted " not in str(exc.value)
+
+def test_reader_rejects_hostile_bytes_subclass_from_streaming_reader() -> None:
+    class HostileBytes(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = ReaderPort(sample_record())
+
+    def hostile_streaming_read(commit_sha, path):
+        assert commit_sha == HEAD
+        assert path == CATALOGUE
+        return HostileBytes(port.read_file(commit_sha, path))
+
+    port.read_file_streaming = hostile_streaming_read
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory read did not return exact bytes",
+    ):
+        MemoryReader(port).list_interactions()
+
+def test_reader_normalizes_streaming_reader_capability_getter_failure() -> None:
+    class UnreadableStreamingReaderPort(ReaderPort):
+        @property
+        def read_file_streaming(self):
+            raise RuntimeError("untrusted streaming-reader capability getter")
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory streaming-reader capability lookup failed",
+    ):
+        MemoryReader(UnreadableStreamingReaderPort(sample_record())).list_interactions()
