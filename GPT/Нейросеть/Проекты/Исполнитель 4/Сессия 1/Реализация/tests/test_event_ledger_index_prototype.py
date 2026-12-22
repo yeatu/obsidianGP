@@ -8005,3 +8005,90 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+def test_prepare_event_ledger_commit_accepts_local_streaming_trees_without_rest_budgets() -> None:
+    from sfra_memory.facet_assignment_lineage import (
+        FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+        FacetAssignmentLineageIndex,
+        facet_assignment_lineage_node_path,
+        facet_assignment_lineage_root_path,
+    )
+
+    port, event_root_bytes = make_empty_atomic_ledger_port()
+    # The immutable fake explicitly opts into the local streaming path. No
+    # Tree/API REST budgets are present because this adapter performs no HTTP.
+    port.read_file_streaming = port.read_file
+    pair = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        port.head,
+        event_root_bytes,
+        read_path_streaming=True,
+    )
+
+    draft_lineage = FacetAssignmentLineageIndex.create_empty(
+        commit_sha=port.head,
+    )
+    lineage_root_bytes = draft_lineage.root_descriptor()
+    lineage_root_sha = content_digest(lineage_root_bytes)
+    snapshot = port.snapshots[port.head]
+    draft_trees = (
+        draft_lineage.assignment_sequences,
+        draft_lineage.assignment_ids,
+        draft_lineage.reviewed_successors,
+        draft_lineage.cardinality_groups,
+    )
+    for tree in draft_trees:
+        for digest, raw in tree.created_nodes.items():
+            snapshot[facet_assignment_lineage_node_path(digest)] = raw
+    snapshot[facet_assignment_lineage_root_path(lineage_root_sha)] = lineage_root_bytes
+
+    lineage_trees = tuple(
+        PersistentBPlusTree.from_persisted_root(
+            "mapping",
+            tree.root,
+            leaf_capacity=tree.leaf_capacity,
+            fanout=tree.fanout,
+            port=port,
+            commit_sha=port.head,
+            node_path_prefix=FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+            node_path_sharded=True,
+            read_path_streaming=True,
+        )
+        for tree in draft_trees
+    )
+    lineage = FacetAssignmentLineageIndex(
+        *lineage_trees,
+        commit_sha=port.head,
+        root_sha=lineage_root_sha,
+    )
+
+    payload = event_payload(1)
+    event_bytes = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload),
+        None,
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+        facet_assignment_lineage=lineage,
+    )
+
+    assert plan is not None
+    assert FACET_ASSIGNMENT_LINEAGE_HEAD_PATH in plan.updates
+    all_trees = (
+        pair.ordered,
+        pair.event_ids,
+        pair.event_digests,
+        pair.payload_chunks,
+        *lineage_trees,
+    )
+    assert all(tree._read_path_streaming is True for tree in all_trees)
+    assert all(tree._read_tree_get_budget is None for tree in all_trees)
+    assert all(tree._read_api_request_budget is None for tree in all_trees)
+    assert port.read_calls
+    assert all(commit_sha == port.head for commit_sha, _path in port.read_calls)
+
