@@ -53,7 +53,12 @@ def validate_source_path(value: Any) -> str:
     if "\\" in value:
         raise ImportValidationError("source_path must use POSIX '/' separators")
     path = PurePosixPath(value)
-    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts) or path.as_posix() != value:
+    if (
+        not path.parts
+        or path.is_absolute()
+        or any(part in ("", ".", "..") for part in path.parts)
+        or path.as_posix() != value
+    ):
         raise ImportValidationError("source_path must be a normalized relative POSIX path without '.' or '..'")
     return value
 
