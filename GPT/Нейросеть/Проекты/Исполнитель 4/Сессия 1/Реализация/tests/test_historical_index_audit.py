@@ -59,8 +59,9 @@ CATALOGUE_NODE_PREFIX = INDEX_NODE_PATH_PREFIX
 class BudgetedBlobEntryPort:
     network_backed = True
 
-    def __init__(self, delegate: FixturePort) -> None:
+    def __init__(self, delegate: FixturePort, *, omit_sizes: bool = False) -> None:
         self.files = delegate.files
+        self.omit_sizes = omit_sizes
         self.blob_reads: list[str] = []
         self.tree_gets = 0
         self.api_gets = 0
@@ -81,7 +82,7 @@ class BudgetedBlobEntryPort:
                     commit_sha=commit_sha,
                     path=path,
                     blob_sha="a" * 40,
-                    size=len(raw),
+                    size=None if self.omit_sizes else len(raw),
                 )
 
     def read_blob_entry(self, entry, *, request_budget):
@@ -1767,3 +1768,24 @@ def test_historical_audit_checks_root_descriptor_count_before_next_blob_hydratio
     ]
     assert len(root_reads) == 1
     assert port.api_gets == len(port.blob_reads)
+
+
+
+def test_historical_audit_stops_at_exhausted_total_bytes_when_tree_size_is_missing() -> None:
+    fixture = populated_fixture()
+    first_node_path = min(
+        path for path in fixture.files
+        if path.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0])
+    )
+    exact_limit = len(fixture.files[first_node_path])
+    port = BudgetedBlobEntryPort(fixture, omit_sizes=True)
+
+    with pytest.raises(HistoricalIndexAuditError, match="total byte budget"):
+        audit_historical_index_nodes(
+            port,
+            PINNED_COMMIT,
+            max_node_total_bytes=exact_limit,
+        )
+
+    assert len(port.blob_reads) == 1
+    assert port.api_gets == 1
