@@ -428,7 +428,7 @@ class EventLedgerIndexPair:
                 expected_path_config=(
                     EVENT_LEDGER_NODE_PATH_PREFIX,
                     True,
-                    ordered._read_tree_get_budget is not None,
+                    ordered._read_path_streaming,
                 ),
             )
         except CatalogueIndexError as exc:
@@ -459,7 +459,7 @@ class EventLedgerIndexPair:
                 expected_path_config=(
                     EVENT_LEDGER_NODE_PATH_PREFIX,
                     True,
-                    self.ordered._read_tree_get_budget is not None,
+                    self.ordered._read_path_streaming,
                 ),
             )
         except CatalogueIndexError as exc:
@@ -1170,7 +1170,7 @@ def prepare_event_ledger_commit(
             expected_path_config=(
                 EVENT_LEDGER_NODE_PATH_PREFIX,
                 True,
-                pair.ordered._read_tree_get_budget is not None,
+                pair.ordered._read_path_streaming,
             ),
         )
     except CatalogueIndexError as exc:
