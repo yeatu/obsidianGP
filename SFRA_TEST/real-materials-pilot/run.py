@@ -2017,7 +2017,7 @@ def format_w1_offline_summary_row(item):
     def cell(value):
         if value is None:
             return "—"
-        return str(value).replace("|", r"\\|").replace("\\r", " ").replace("\\n", " ")
+        return str(value).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
 
     required = ("case", "search_outcome", "read_outcome", "search_projection_content_status")
     if any(key not in item for key in required):
