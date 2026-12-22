@@ -4646,7 +4646,7 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 "payload chunk blob-entry descriptor is not pinned to the audited commit"
                             )
-                        declared_size = getattr(entry, "size", None)
+                        declared_size = entry.size
                         if declared_size is not None and (
                             type(declared_size) is not int
                             or not 1 <= declared_size <= MAX_EVENT_PAYLOAD_CHUNK_BYTES
@@ -4658,6 +4658,10 @@ def audit_event_ledger_stream(
                         entry = None
                         path = item
                         declared_size = None
+                        if type(path) is not str:
+                            raise EventLedgerStreamAuditError(
+                                "payload chunk inventory returned a non-builtin path"
+                            )
                     try:
                         digest, _path_scheme, shard_index = parse_payload_chunk_inventory_path(
                             path,
