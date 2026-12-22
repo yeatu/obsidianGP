@@ -800,8 +800,9 @@ def verify_structured_search_filter_projection(
     excluded_paths=(),
     literal_line_markers=(),
     check_markers=True,
+    allow_required_context=False,
 ):
-    """Reject excluded paths and non-matching task-marker results on each surface."""
+    """Reject exclusions everywhere; apply task markers only to retrieval candidates."""
     if not isinstance(items, (list, tuple)):
         raise PilotFailure(case_label + ": filtered result collection is invalid")
     excluded = frozenset(excluded_paths)
@@ -817,17 +818,27 @@ def verify_structured_search_filter_projection(
                 case_label + ": result contains explicitly excluded path " + source_path
             )
         if markers:
-            if not isinstance(raw_text, str):
-                raise PilotFailure(case_label + ": task-marker result has no source text")
-            visible_lines = _visible_markdown_lines_for_structural_checks(raw_text)
-            if not any(
-                line.startswith(marker)
-                for line in visible_lines
-                for marker in markers
-            ):
-                raise PilotFailure(
-                    case_label + ": result does not contain a requested literal task marker"
-                )
+            marker_required = True
+            if allow_required_context:
+                inclusion_reason = _projection_field(item, "inclusion_reason")
+                if inclusion_reason in {"required_dependency", "required_parent_context"}:
+                    marker_required = False
+                elif inclusion_reason != "retrieval_candidate":
+                    raise PilotFailure(
+                        case_label + ": W1 projection item has an unsupported inclusion reason"
+                    )
+            if marker_required:
+                if not isinstance(raw_text, str):
+                    raise PilotFailure(case_label + ": task-marker result has no source text")
+                visible_lines = _visible_markdown_lines_for_structural_checks(raw_text)
+                if not any(
+                    line.startswith(marker)
+                    for line in visible_lines
+                    for marker in markers
+                ):
+                    raise PilotFailure(
+                        case_label + ": result does not contain a requested literal task marker"
+                    )
         checked += 1
     return checked
 
@@ -1290,6 +1301,7 @@ def run_w1_offline_cases(specs, snapshot, runtime, second_runtime, worker_commit
                 projected_items,
                 excluded_paths=excluded_paths,
                 literal_line_markers=literal_line_markers,
+                allow_required_context=True,
             )
             if spec.get("filter_only") is True:
                 positive_control = results_by_label.get(spec.get("positive_control_case"))
