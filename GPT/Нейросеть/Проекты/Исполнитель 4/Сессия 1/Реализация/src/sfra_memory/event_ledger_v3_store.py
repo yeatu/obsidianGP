@@ -107,6 +107,70 @@ class _PreparedPayload:
     has_decisions: bool = False
 
 
+def _capture_candidate_v3_capabilities(
+    port: Any,
+    *,
+    captured: Mapping[str, Any] | None = None,
+    capture_budgeted_for_local: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Capture V3 network capabilities once and classify from those exact values."""
+    values = dict(captured or {})
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    known_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    capability_lookup_failed = False
+
+    def capture(name: str) -> None:
+        nonlocal capability_lookup_failed
+        if name in values:
+            return
+        try:
+            values[name] = getattr(port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            values[name] = None
+
+    names = (
+        "read_file_streaming_with_budget",
+        "branch_head_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    )
+    if explicitly_local:
+        if capture_budgeted_for_local:
+            capture("read_file_streaming_with_budget")
+            if callable(values.get("read_file_streaming_with_budget")):
+                capture("branch_head_with_budget")
+    else:
+        for name in names:
+            capture(name)
+
+    capability_values = tuple(values.get(name) for name in names)
+    network_backed = is_network_backed_gitdata_port(
+        port,
+        marker_values=tuple(marker_values),
+        capability_values=capability_values,
+        marker_lookup_failed=marker_lookup_failed,
+        capability_lookup_failed=capability_lookup_failed,
+    )
+    return network_backed, values
+
+
 def _read_exact(
     store: Any,
     commit_sha: str,
@@ -340,11 +404,20 @@ def _verify_empty_ledger_namespace_inventory(
     """
     from .store import MemoryStoreError
 
-    iter_entries = getattr(store.port, "iter_file_entries", None)
+    try:
+        iter_entries = getattr(store.port, "iter_file_entries", None)
+    except Exception:
+        raise MemoryStoreError(
+            "empty candidate EventLedger namespace inventory capability lookup failed"
+        ) from None
     if not callable(iter_entries):
         raise MemoryStoreError(
             "empty candidate EventLedger bootstrap requires exact-commit namespace inventory"
         )
+    network_backed, _captured = _capture_candidate_v3_capabilities(
+        store.port,
+        captured={"iter_file_entries": iter_entries},
+    )
     if tree_get_budget is not None or request_budget is not None:
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
@@ -355,15 +428,6 @@ def _verify_empty_ledger_namespace_inventory(
                 "empty candidate EventLedger namespace inventory requires the exact linked Tree/API GET budget pair"
             )
     else:
-        network_backed = (
-            isinstance(store.port, GitHubGitDataPort)
-            or any(
-                getattr(store.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
-            )
-            or callable(getattr(store.port, "read_file_streaming_with_budget", None))
-            or callable(getattr(store.port, "branch_head_with_budget", None))
-        )
         if network_backed:
             raise MemoryStoreError(
                 "network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair"
@@ -1221,7 +1285,7 @@ def append_record_v3(
     )
 
     if (
-        isinstance(store.port, GitHubGitDataPort)
+        issubclass(type(store.port), GitHubGitDataPort)
         or getattr(store.port, "candidate_v3_write_enabled", False) is not True
     ):
         raise MemoryStoreError(
@@ -1267,15 +1331,12 @@ def append_record_v3(
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-    budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(store.port, GitHubGitDataPort)
-        or any(
-            getattr(store.port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
-        or callable(getattr(store.port, "branch_head_with_budget", None))
+    network_backed, captured_capabilities = _capture_candidate_v3_capabilities(
+        store.port,
+        capture_budgeted_for_local=True,
     )
+    budgeted_reader = captured_capabilities.get("read_file_streaming_with_budget")
+    branch_head_reader = captured_capabilities.get("branch_head_with_budget")
     if network_backed and not callable(budgeted_reader):
         raise MemoryStoreError(
             "network-backed candidate v3 writes require read_file_streaming_with_budget()"
@@ -1290,7 +1351,6 @@ def append_record_v3(
             purpose="candidate v3 EventLedger append",
             parent=api_get_budget,
         )
-        branch_head_reader = getattr(store.port, "branch_head_with_budget", None)
         if not callable(branch_head_reader):
             raise MemoryStoreError(
                 "budgeted candidate v3 writes require branch_head_with_budget()"
