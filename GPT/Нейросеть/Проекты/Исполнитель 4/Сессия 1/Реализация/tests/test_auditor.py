@@ -1368,3 +1368,49 @@ def test_auditor_preflights_all_payload_chunk_sizes_before_blob_reads(
 
     assert port.reads == []
 
+def test_auditor_preflights_payload_chunk_reference_limit_before_blob_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_CHUNKS", 1)
+
+    class TrackingPort:
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.reads.append(path)
+            return b"x"
+
+    digests = ["sha256:" + letter * 64 for letter in ("a", "b")]
+    record = {
+        "payload": {
+            "media_type": "application/octet-stream",
+            "sha256": "sha256:" + "c" * 64,
+            "byte_size": 2,
+            "parts": [
+                {
+                    "path": f"memory/v1/artifacts/chunks/{digest.split(':', 1)[1]}.bin",
+                    "sha256": digest,
+                    "byte_size": 1,
+                }
+                for digest in digests
+            ],
+        }
+    }
+    port = TrackingPort()
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="payload manifest exceeds the configured chunk reference limit",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=port,
+            namespace="artifacts",
+        )
+
+    assert port.reads == []
+
