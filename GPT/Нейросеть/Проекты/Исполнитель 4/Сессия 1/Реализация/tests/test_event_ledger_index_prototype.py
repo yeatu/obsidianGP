@@ -8118,17 +8118,7 @@ def test_payload_chunk_reuse_classifies_from_the_captured_budgeted_reader() -> N
 def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> None:
     from sfra_memory.event_ledger import _prepare_payload_chunk_refs
 
-    port, _root = make_empty_atomic_ledger_port()
-    record, chunk_path, chunk_bytes = interaction_chunk_record(1)
-    append_synthetic_payload_event(
-        port,
-        number=1,
-        record_kind="interaction_record",
-        payload_record=record,
-        chunk_path=chunk_path,
-        chunk_bytes=chunk_bytes,
-    )
-    pair = load_pair_from_atomic_port(port)
+    record, _chunk_path, _chunk_bytes = interaction_chunk_record(1)
 
     class NetworkReadPort:
         network_backed = True
@@ -8138,10 +8128,31 @@ def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> Non
 
         def read_file(self, commit_sha: str, path: str):
             self.read_calls.append((commit_sha, path))
-            return port.read_file(commit_sha, path)
+            return b"already-persisted"
+
+        def read_file_streaming(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return b"already-persisted"
 
     network_port = NetworkReadPort()
-    pair._sidecar_read_port = network_port
+
+    class ExistingPayloadTree:
+        _read_port = network_port
+        _read_tree_get_budget = None
+        _read_request_budget = None
+
+        def get(self, *_args, **_kwargs):
+            return b"already-persisted"
+
+        def search(self, *_args, **_kwargs):
+            return b"already-persisted"
+
+    class Pair:
+        commit_sha = "a" * 40
+        _sidecar_read_port = network_port
+        _sidecar_tree_get_budget = None
+        _sidecar_api_get_budget = None
+        payload_chunks = ExistingPayloadTree()
 
     with pytest.raises(
         EventLedgerIndexError,
@@ -8150,13 +8161,12 @@ def test_payload_chunk_reuse_rejects_network_reader_without_tree_budget() -> Non
         _prepare_payload_chunk_refs(
             record,
             record_kind="interaction_record",
-            pair=pair,
-            expected_head_sha=port.head,
+            pair=Pair(),
+            expected_head_sha="a" * 40,
             additional_blobs={},
         )
 
     assert network_port.read_calls == []
-
 
 
 def test_event_ledger_root_open_rejects_one_shot_network_reader_without_budgets() -> None:
