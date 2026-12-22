@@ -3778,3 +3778,42 @@ def test_v3_knowledge_idempotent_replay_rejects_corrupt_current_entity_registry(
     assert first.sequence == 1
     assert second.sequence == 2
     assert appended.sequence == 3
+
+
+def test_v3_writer_rejects_hostile_event_metadata_strings_before_adapter_io() -> None:
+    class HostileMetadataString(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled metadata __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled metadata __eq__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-controlled metadata __bool__ must not run")
+
+        def replace(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled timestamp replace must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-controlled event ID encode must not run")
+
+    invalid_fields = ("event_id", "actor_type", "actor_id", "target_type", "created_at")
+    for index, field in enumerate(invalid_fields):
+        port = _candidate_port()
+
+        def unexpected_branch_head(*_args, **_kwargs):
+            raise AssertionError("hostile event metadata must be rejected before adapter IO")
+
+        port.branch_head = unexpected_branch_head
+        kwargs = {
+            "record": sample_interaction(content="invalid candidate V3 event metadata"),
+            "record_kind": "interaction_record",
+            "event_id": f"store-v3-hostile-event-metadata-{index}",
+            "actor_type": "user",
+            "actor_id": "synthetic-test",
+            "created_at": "2026-12-09T12:00:00Z",
+            "target_type": "interaction",
+        }
+        kwargs[field] = HostileMetadataString("invalid")
+        with pytest.raises(ValueError):
+            MemoryStore(port).append_record_v3(**kwargs)
