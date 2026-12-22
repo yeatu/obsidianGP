@@ -31,6 +31,21 @@
 
 Every run listed above is tied to the exact HEAD shown. At the time of this snapshot the required Foundation/Producer checks for these active candidates were queued or pending; none may be described as passed. No child is Accepted merely because its branch or PR exists. Complete exact-head CI and applicable independent review before Ready/Accepted/merge. Memory v1 remains authoritative; V3 stays synthetic/candidate-only. No production activation, migration or source Vault writes are implied by these PRs.
 
+
+### Post-snapshot concurrency notes (observed 22 December, 13:19–13:22 UTC)
+
+The following candidates were opened or advanced after the primary status pass above. They are not independent merge-ready implementations; preserve the dependency graph and restack before integration.
+
+- **Facet generator history:** [PR #2001](https://github.com/yeatu/obsidianGP/pull/2001) is another child of #1884, touching the same `facet_engine.py` and `test_facets.py` files as #1987. Its current hunk detaches each generated history item before advancing the iterator; #1987 covers canonical-JSON exact taxonomy continuity. Keep the two changes sequential on #1884.
+- **Rejected cardinality review:** [PR #2003](https://github.com/yeatu/obsidianGP/pull/2003) changes the V2 cardinality path; [PR #1969](https://github.com/yeatu/obsidianGP/pull/1969) adds a separate `candidate_v3` path while preserving the previous V2 behavior. Both change `facet_assignment_lineage.py` and its tests. Reconcile V2 and V3 semantics in one canonical lineage stack before merge.
+- **Generic V3 Knowledge writer:** [PR #1985](https://github.com/yeatu/obsidianGP/pull/1985) adds the generic Store writer; [PR #1999](https://github.com/yeatu/obsidianGP/pull/1999) is its child for Entity/Relation Registry validation. #1969 also changes `event_ledger_v3_store.py`; keep the writer candidates sequential rather than independent.
+- **Exact Entity/Relation revision pins:** [PR #1991](https://github.com/yeatu/obsidianGP/pull/1991) changes Registry, EventLedger, Reader and Store files also touched by #1969/#2006. Consolidate the typed-target/content-hash contract before integration.
+- **Typed-target audit follow-ups:** [PR #2006](https://github.com/yeatu/obsidianGP/pull/2006) and [PR #1997](https://github.com/yeatu/obsidianGP/pull/1997) are children of earlier #1969 HEADs (`298f643a...` and `95710d5...`) while #1969 has advanced to `a8f463dd...`. Both require restacking against the current parent before their CI can support integration. #2005 was closed as superseded; preserve its unique checks in the current child.
+- **Auditor hardening:** [PR #1984](https://github.com/yeatu/obsidianGP/pull/1984) and [PR #1996](https://github.com/yeatu/obsidianGP/pull/1996) share the same parent and both modify `auditor.py` / `test_auditor.py`; integrate them as a sequential or combined candidate.
+- **W1 acceptance:** [PR #1965](https://github.com/yeatu/obsidianGP/pull/1965) restores semantic/projection acceptance checks on main. Keep its real-materials acceptance separate from synthetic CI and outside the current Memory/Inbox code changes.
+
+These later candidates were also flagged with PR-level coordination comments. Their exact HEADs and CI statuses must be refreshed before action; the timestamps above are a snapshot, not an assertion of current validity.
+
 ---
 
 ## Historical snapshot — 2026-12-20 (superseded by the 2026-12-22 live override)
