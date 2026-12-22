@@ -4329,3 +4329,39 @@ def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+
+def test_v2_writer_uses_canonical_classifier_for_unmarked_tree_blob_ports_before_reads() -> None:
+    port = make_v2_fake_port()
+    port.network_backed = None
+    port.is_network_backed = None
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+
+    def unexpected_network_capability(*_args, **_kwargs):
+        raise AssertionError("classification must not invoke Tree/blob adapter methods")
+
+    port.iter_file_entries = unexpected_network_capability
+    port.read_blob_entry = unexpected_network_capability
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate index reads require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-unmarked-tree-blob-adapter",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+    assert port.budgeted_branch_head_reads == []
