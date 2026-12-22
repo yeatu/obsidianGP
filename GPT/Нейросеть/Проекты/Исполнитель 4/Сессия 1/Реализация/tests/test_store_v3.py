@@ -3348,6 +3348,51 @@ def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
     assert calls == []
     assert delegate.commits == 0
 
+def test_v3_local_append_skips_unused_budgeted_getter_and_falls_back_from_streaming() -> None:
+    delegate = _candidate_port()
+
+    class ExplicitLocalPortWithUnavailableOptionalReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("explicit local V3 append must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise AssertionError("optional local streaming reader must fall back")
+
+        def branch_head(self, branch=BRANCH):
+            return delegate.branch_head(branch)
+
+        def read_file(self, commit_sha, exact_path):
+            return delegate.read_file(commit_sha, exact_path)
+
+        def commit_files(self, *args, **kwargs):
+            return delegate.commit_files(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableOptionalReaders()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-local-skip-unused-budget-reader", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.read_paths
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+
+
 @pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
 def test_v3_exact_path_reader_rejects_hostile_bytes_before_any_bytes_method(
     read_mode: str,
