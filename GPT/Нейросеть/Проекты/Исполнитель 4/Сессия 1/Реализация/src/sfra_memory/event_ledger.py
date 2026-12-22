@@ -267,8 +267,10 @@ def _loads_bounded_event_ledger_json(text: str) -> Any:
 
 def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
     """Parse bounded persisted schemas/snapshots without canonical whitespace requirements."""
-    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
-        raise EventLedgerIndexError(f"{label} is empty, oversized or not exact built-in bytes")
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not exact built-in bytes")
+    if len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(f"{label} exceeds the Git blob size limit")
     try:
         value = _loads_bounded_event_ledger_json(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
@@ -281,10 +283,10 @@ def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
-        raise EventLedgerIndexError(
-            f"{label} is empty, oversized or not valid unambiguous UTF-8 JSON"
-        )
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
+    if len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(f"{label} exceeds the Git blob size limit")
 
     try:
         value = _loads_bounded_event_ledger_json(raw.decode("utf-8", errors="strict"))
