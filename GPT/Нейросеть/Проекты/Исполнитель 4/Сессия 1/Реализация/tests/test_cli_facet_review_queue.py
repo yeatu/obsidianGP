@@ -111,8 +111,8 @@ def test_facet_review_queue_pins_commit_and_redacts_source_and_evidence(monkeypa
             return MEMORY_SHA
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def get_taxonomy_snapshot(self, *, commit_sha):
             observed["taxonomy_commit"] = commit_sha
@@ -189,8 +189,8 @@ def test_facet_review_queue_supports_state_and_facet_filters(monkeypatch, capsys
             return MEMORY_SHA
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def get_taxonomy_snapshot(self, *, commit_sha):
             return {"memory_commit_sha": commit_sha, "taxonomy": _taxonomy()}
