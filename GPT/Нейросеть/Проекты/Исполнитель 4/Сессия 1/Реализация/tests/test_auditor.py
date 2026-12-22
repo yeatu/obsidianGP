@@ -1890,3 +1890,34 @@ def test_local_memory_audit_rejects_oversized_path_before_component_split_alloca
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+def test_local_memory_audit_rejects_nul_path_before_namespace_inventory_validation(
+    monkeypatch,
+) -> None:
+    from sfra_memory import auditor as auditor_module
+
+    port = AuditPort()
+    nul_path = "memory/v1/events/" + chr(0) + "entry.json"
+
+    def invalid_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield nul_path
+
+    port.list_paths = invalid_inventory
+
+    def unexpected_namespace_validation(_paths):
+        pytest.fail("NUL path must be rejected before the general namespace pass")
+
+    monkeypatch.setattr(
+        auditor_module.MemoryAuditor,
+        "_validate_snapshot_path_inventory",
+        staticmethod(unexpected_namespace_validation),
+    )
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="memory tree returned an invalid path",
+    ):
+        MemoryAuditor(port).audit()
