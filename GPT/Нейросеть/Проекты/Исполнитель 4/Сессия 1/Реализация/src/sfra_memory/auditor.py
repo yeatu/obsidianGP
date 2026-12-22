@@ -75,6 +75,9 @@ _MEMORY_SCHEMA_NAMES = frozenset(
 _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
+# Match MemoryStore._MAX_WRITE_JSON_ITEMS for the full interaction JSON graph.
+_MAX_INTERACTION_ENTRIES = 50_000
+_MAX_INTERACTION_JSON_ITEMS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
 # A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
 # two root files, and the complete fixed schema bundle.
@@ -518,6 +521,137 @@ class MemoryAuditor:
         return taxonomy, digest
 
     @staticmethod
+    def _validate_chunked_interaction_entries(
+        raw: bytes,
+        entry_validator: Any,
+        *,
+        initial_item_count: int = 0,
+    ) -> None:
+        """Validate a canonical transcript array one bounded entry at a time."""
+        if type(raw) is not bytes:
+            raise MemoryAuditError("chunked interaction transcript is not exact built-in bytes")
+        if not callable(getattr(entry_validator, "validate", None)):
+            raise MemoryAuditError(
+                "chunked interaction transcript has no exact-commit entry validator"
+            )
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise MemoryAuditError(
+                "chunked interaction transcript is not valid UTF-8 JSON"
+            ) from None
+        if not text.startswith("["):
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+
+        if (
+            type(initial_item_count) is not int
+            or not 0 <= initial_item_count <= _MAX_INTERACTION_JSON_ITEMS
+        ):
+            raise MemoryAuditError(
+                "interaction transcript exceeds the configured JSON item-count limit"
+            )
+        decoder = json.JSONDecoder(
+            object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+        )
+        position = 1
+        text_length = len(text)
+        entry_count = 0
+        item_count = initial_item_count
+        if position < text_length and text[position] == "]":
+            if position + 1 != text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            return
+
+        while True:
+            if entry_count >= _MAX_INTERACTION_ENTRIES:
+                raise MemoryAuditError(
+                    "chunked interaction transcript exceeds the configured entry-count limit"
+                )
+            entry_start = position
+            try:
+                entry, entry_end = decoder.raw_decode(text, position)
+            except MemoryAuditError:
+                raise
+            except (json.JSONDecodeError, RecursionError, ValueError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
+                ) from None
+            if type(entry) is not dict:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            try:
+                canonical_entry = canonical_json_bytes(entry)
+                original_entry = text[entry_start:entry_end].encode(
+                    "utf-8",
+                    errors="strict",
+                )
+            except (TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript entry cannot be represented as canonical JSON"
+                ) from None
+            if canonical_entry != original_entry:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            entry_count += 1
+            if item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                raise MemoryAuditError(
+                    "chunked interaction transcript exceeds the configured JSON item-count limit"
+                )
+            item_count += 1  # The entry itself is an item in the outer entries array.
+            pending_items = [entry]
+            while pending_items:
+                current = pending_items.pop()
+                if type(current) is dict:
+                    child_count = dict.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - item_count:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += child_count
+                    pending_items.extend(value for _key, value in dict.items(current))
+                elif type(current) is list:
+                    child_count = list.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - item_count:
+                        raise MemoryAuditError(
+                            "chunked interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    item_count += child_count
+                    pending_items.extend(
+                        list.__getitem__(current, index) for index in range(child_count)
+                    )
+            try:
+                entry_validator.validate(entry)
+            except (ValidationError, TypeError, ValueError, RecursionError):
+                raise MemoryAuditError(
+                    "chunked interaction transcript entry failed its exact-commit schema"
+                ) from None
+            position = entry_end
+            if position >= text_length:
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            separator = text[position]
+            if separator == "]":
+                position += 1
+                break
+            if separator != ",":
+                raise MemoryAuditError(
+                    "chunked interaction transcript is not a canonical array of entry objects"
+                )
+            position += 1
+
+        if position != text_length:
+            raise MemoryAuditError(
+                "chunked interaction transcript is not a canonical array of entry objects"
+            )
+
+    @staticmethod
     def _check_payload_manifest(
         record: Mapping[str, Any],
         *,
@@ -525,6 +659,7 @@ class MemoryAuditor:
         port: MemoryAuditPort,
         namespace: str,
         expected_media_type: str | None = None,
+        interaction_entry_validator: Any | None = None,
     ) -> set[str]:
         manifest_key = "transcript_payload" if namespace == "interactions" else "payload"
         manifest = record.get(manifest_key)
@@ -535,6 +670,50 @@ class MemoryAuditor:
                     raise MemoryAuditError("inline interaction entries are invalid")
                 return set()
             raise MemoryAuditError("computation artifact payload manifest is missing")
+
+        interaction_item_count = 0
+        if namespace == "interactions":
+            inline_entries = record.get("entries")
+            if type(inline_entries) is not list or inline_entries:
+                raise MemoryAuditError(
+                    "chunked interaction record must have an empty inline entries list"
+                )
+            if type(record) is not dict:
+                raise MemoryAuditError("chunked interaction record is not an exact JSON object")
+            # The writer counts every child edge in the full interaction record.
+            # The persisted chunk manifest is added only after the writer's
+            # preflight, so exclude it and count the remaining record metadata
+            # (including the empty entries array) as the initial budget.
+            pending_metadata: list[Any] = []
+            for key, value in dict.items(record):
+                if key == "transcript_payload":
+                    continue
+                if interaction_item_count >= _MAX_INTERACTION_JSON_ITEMS:
+                    raise MemoryAuditError(
+                        "interaction transcript exceeds the configured JSON item-count limit"
+                    )
+                interaction_item_count += 1
+                pending_metadata.append(value)
+            while pending_metadata:
+                current = pending_metadata.pop()
+                if type(current) is dict:
+                    child_count = dict.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - interaction_item_count:
+                        raise MemoryAuditError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    interaction_item_count += child_count
+                    pending_metadata.extend(value for _key, value in dict.items(current))
+                elif type(current) is list:
+                    child_count = list.__len__(current)
+                    if child_count > _MAX_INTERACTION_JSON_ITEMS - interaction_item_count:
+                        raise MemoryAuditError(
+                            "interaction transcript exceeds the configured JSON item-count limit"
+                        )
+                    interaction_item_count += child_count
+                    pending_metadata.extend(
+                        list.__getitem__(current, index) for index in range(child_count)
+                    )
 
         media_type = manifest.get("media_type")
         if not isinstance(media_type, str) or not media_type:
@@ -604,27 +783,15 @@ class MemoryAuditor:
             combined = b"".join(chunks)
             if len(combined) != total_size:
                 raise MemoryAuditError("complete payload digest or size verification failed")
-            try:
-                entries = json.loads(
-                    combined.decode("utf-8", errors="strict"),
-                    object_pairs_hook=MemoryAuditor._reject_duplicate_pairs,
+            if interaction_entry_validator is None:
+                raise MemoryAuditError(
+                    "chunked interaction transcript has no exact-commit entry validator"
                 )
-            except MemoryAuditError:
-                raise
-            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
-                raise MemoryAuditError(
-                    "chunked interaction transcript is not valid UTF-8 JSON or exceeds parser bounds"
-                ) from None
-            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
-                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
-            try:
-                canonical_entries = canonical_json_bytes(entries)
-            except (TypeError, ValueError, RecursionError):
-                raise MemoryAuditError(
-                    "chunked interaction transcript cannot be represented as canonical JSON"
-                ) from None
-            if canonical_entries != combined:
-                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
+            MemoryAuditor._validate_chunked_interaction_entries(
+                combined,
+                interaction_entry_validator,
+                initial_item_count=interaction_item_count,
+            )
         return paths
 
     @staticmethod
@@ -773,6 +940,24 @@ class MemoryAuditor:
             kind: self._load_schema(head, spec[1])
             for kind, spec in _RECORD_SPECS.items()
         }
+        try:
+            interaction_schema = record_validators["interaction_record"].schema
+            interaction_entry_schema = (
+                interaction_schema.get("properties", {})
+                .get("entries", {})
+                .get("items")
+                if isinstance(interaction_schema, Mapping)
+                else None
+            )
+            if not isinstance(interaction_entry_schema, Mapping):
+                raise ValueError("exact entries.items schema is missing")
+            interaction_entry_validator = record_validators["interaction_record"].evolve(
+                schema=interaction_entry_schema
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise MemoryAuditError(
+                "interaction record schema has no exact entries.items contract"
+            ) from None
         self._validate(catalogue_validator, catalogue, "memory catalogue")
 
         if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
@@ -1070,6 +1255,7 @@ class MemoryAuditor:
                     port=self.port,
                     namespace="interactions",
                     expected_media_type="application/vnd.sfra.interaction-entries+json",
+                    interaction_entry_validator=interaction_entry_validator,
                 )
                 expected_chunk_paths["interactions"].update(chunk_paths)
             elif record_kind == "computation_artifact":
