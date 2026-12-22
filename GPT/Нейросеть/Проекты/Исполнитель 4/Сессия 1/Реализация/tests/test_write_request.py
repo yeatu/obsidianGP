@@ -720,7 +720,7 @@ def test_write_request_file_read_is_capped_after_size_preflight(tmp_path, monkey
     assert max(requested_bytes) <= 64 * 1024
     assert store.calls == []
 
-def test_write_request_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+def test_write_request_json_parser_rejects_hostile_bytes_before_bool_len_or_decode() -> None:
     from sfra_memory.write_request import _parse_json_object
 
     class HostileBytes(bytes):
