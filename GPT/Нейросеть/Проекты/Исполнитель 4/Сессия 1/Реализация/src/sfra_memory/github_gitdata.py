@@ -2294,20 +2294,18 @@ def is_network_backed_gitdata_port(
 
 def capture_network_backed_gitdata_reader(
     port: object,
+    *,
+    require_budgeted_reader: bool = False,
 ) -> tuple[Callable[..., bytes | None] | None, bool]:
-    """Capture the budgeted reader once and classify from the same port snapshot.
+    """Capture a budgeted reader only when the operation may need it.
 
     Dynamic adapter descriptors may return different values on repeated
     lookups. Callers must use the exact captured reader for execution and use
     this helper's classification rather than asking the classifier to inspect
-    those descriptors again.
+    those descriptors again. An explicit local adapter does not have its
+    unused budgeted-reader property touched unless a Tree budget requires it.
     """
-    budget_lookup_failed = False
-    try:
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    except Exception:
-        budgeted_reader = None
-        budget_lookup_failed = True
+    github_port = issubclass(type(port), GitHubGitDataPort)
 
     marker_lookup_failed = False
     try:
@@ -2319,10 +2317,34 @@ def capture_network_backed_gitdata_reader(
         marker_values = (None, None)
         marker_lookup_failed = True
 
+    explicitly_local = (
+        not marker_lookup_failed
+        and not any(value is True for value in marker_values)
+        and any(value is False for value in marker_values)
+    )
+    capture_budgeted = (
+        require_budgeted_reader
+        or github_port
+        or marker_lookup_failed
+        or not explicitly_local
+    )
+
+    budget_lookup_failed = False
+    if capture_budgeted:
+        try:
+            budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        except Exception:
+            budgeted_reader = None
+            budget_lookup_failed = True
+    else:
+        budgeted_reader = None
+
     capability_lookup_failed = budget_lookup_failed
-    capability_values: tuple[object, ...] | None = None
-    if not marker_lookup_failed and not any(
-        value is True or value is False for value in marker_values
+    capability_values: tuple[object, ...] = (budgeted_reader, None, None, None)
+    if (
+        not github_port
+        and not marker_lookup_failed
+        and not any(value is True or value is False for value in marker_values)
     ):
         try:
             capability_values = (
