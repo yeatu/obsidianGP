@@ -2340,3 +2340,23 @@ def test_historical_audit_local_blob_inventory_keeps_exact_root_reader_without_b
     assert delegate.reads
     assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
 
+
+def test_historical_strict_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile historical bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile historical bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile historical bytes decode executed")
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="exact built-in bytes",
+    ):
+        historical_index_audit._strict_json_object(
+            HostileBytes(b"{}"),
+            "hostile historical document",
+        )
