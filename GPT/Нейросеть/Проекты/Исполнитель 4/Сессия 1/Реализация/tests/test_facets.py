@@ -1810,6 +1810,54 @@ def test_reopen_transition_allows_new_value_only_after_prior_validity_window_end
         ("reopen", "proposed", "user", None),
     ],
 )
+def test_review_transition_snapshots_generated_history_before_advancing_iterator():
+    predecessor = assignment(state="proposed")
+    predecessor_id = "sha256:" + "a" * 64
+    predecessor["assignment_id"] = predecessor_id
+    predecessor["target"]["target_id"] = "node-before"
+
+    reviewed_at = "2026-12-09T10:20:00Z"
+    reviewed = assignment(state="confirmed")
+    reviewed.update({
+        "assignment_id": "sha256:" + "b" * 64,
+        "origin": "reviewer",
+        "created_at": reviewed_at,
+        "target": {
+            **reviewed["target"],
+            "target_id": "node-after",
+        },
+        "supersedes": predecessor_id,
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": reviewed_at,
+            "outcome": "confirmed",
+        },
+    })
+    later = assignment(state="proposed")
+    later["assignment_id"] = "sha256:" + "c" * 64
+
+    def prior_history():
+        yield predecessor
+        # This runs only when the validator asks the generator for its next
+        # item. The previous item must already be detached by then.
+        predecessor["target"]["target_id"] = "node-after"
+        yield later
+
+    with pytest.raises(
+        FacetValidationError,
+        match="exact proposed target",
+    ):
+        validate_assignment_review_transition(
+            reviewed,
+            prior_history(),
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=reviewed_at,
+        )
+
+    assert predecessor["target"]["target_id"] == "node-after"
+
+
 def test_assignment_transition_validators_bound_prior_iterables(
     transition: str,
     state: str,
