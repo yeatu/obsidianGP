@@ -465,6 +465,17 @@ def test_v3_store_appends_generic_knowledge_note_and_reader_restores_exact_commi
     assert queried["results"][0]["record"] == stored_record
     assert queried["results"][0]["facet_assignments"] == []
 
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+    )
+    assert audited.commit_sha == appended.commit_sha
+    assert audited.event_count == 1
+    assert audited.complete is True
+
 
 def test_v3_store_rejects_entity_and_relation_knowledge_until_registry_validation() -> None:
     for record_kind in ("entity", "relation"):
