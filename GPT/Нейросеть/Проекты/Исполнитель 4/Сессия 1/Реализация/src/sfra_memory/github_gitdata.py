@@ -523,17 +523,14 @@ class GitHubGitDataPort:
             raise GitDataError("request budget must be an exact GitHubGetRequestBudget")
         if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise GitDataError("tree request budget must be an exact GitTreeRequestBudget")
-        if tree_get_budget is not None and request_budget is not None:
-            # A Tree request consumes its parent chain. If the separately
-            # supplied invocation budget is not in that chain, silently
-            # accepting both arguments would leave the API ceiling unused.
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise GitDataError(
-                    "tree and GitHub GET budgets must share the same parent chain"
+        if tree_get_budget is not None:
+            try:
+                _validate_tree_request_budget_chain(
+                    tree_get_budget,
+                    request_budget,
                 )
+            except ValueError as exc:
+                raise GitDataError(str(exc)) from None
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         attempts = _MAX_GET_ATTEMPTS if method == "GET" else 1
         raw: bytes | None = None

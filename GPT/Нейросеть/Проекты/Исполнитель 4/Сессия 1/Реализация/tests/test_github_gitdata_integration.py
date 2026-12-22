@@ -3592,6 +3592,28 @@ def test_budget_consumption_rejects_mutated_api_and_tree_cycles_atomically() -> 
     assert tree_api_budget.used == 0
 
 
+def test_gitdata_request_rejects_mutated_tree_budget_cycle_before_http(monkeypatch) -> None:
+    from sfra_memory.github_gitdata import GitDataError, GitHubGetRequestBudget, GitTreeRequestBudget
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=4)
+    tree_budget = GitTreeRequestBudget(limit=4, parent=api_budget)
+    object.__setattr__(tree_budget, "_parent", tree_budget)
+
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        port._request(
+            "GET",
+            f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert fake.calls == []
+    assert tree_budget.used == 0
+    assert api_budget.used == 0
+
+
 def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 
