@@ -715,3 +715,58 @@ def test_stream_auditor_rejects_malformed_object_digest_before_registry_mutation
 
     assert audit.entity_revision_count == 0
     assert not audit.contains_entity(entity["body"]["entity"]["entity_id"])
+
+
+class _HostileRegistryMembershipString(str):
+    def __hash__(self):
+        raise AssertionError("caller-controlled registry membership __hash__ must not run")
+
+    def __eq__(self, _other):
+        raise AssertionError("caller-controlled registry membership __eq__ must not run")
+
+    def __bool__(self):
+        raise AssertionError("caller-controlled registry membership __bool__ must not run")
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "entity-id",
+        "relation-id",
+        "target-type",
+        "target-id",
+        "content-hash",
+    ],
+)
+def test_registry_membership_probes_reject_hostile_string_subclasses(probe: str) -> None:
+    audit = EntityRegistryStreamAudit()
+    hostile = _HostileRegistryMembershipString("synthetic-hostile-value")
+    digest = "sha256:" + "a" * 64
+
+    if probe == "entity-id":
+        result = audit.contains_entity(hostile)
+    elif probe == "relation-id":
+        result = audit.contains_relation(hostile)
+    elif probe == "target-type":
+        result = audit.contains_target_revision(hostile, "entity-1", digest)
+    elif probe == "target-id":
+        result = audit.contains_target_revision("entity", hostile, digest)
+    else:
+        result = audit.contains_target_revision("entity", "entity-1", hostile)
+
+    assert result is False
+
+
+def test_registry_object_digest_rejects_hostile_string_before_record_snapshot() -> None:
+    entity = entity_record("hostile-object-digest", "Synthetic Entity")
+    audit = EntityRegistryStreamAudit()
+
+    hostile_digest = _HostileRegistryMembershipString("sha256:" + "a" * 64)
+    with pytest.raises(
+        EntityRegistryStreamAuditError,
+        match="object digest is malformed",
+    ):
+        audit.add_knowledge_record(entity, object_sha256=hostile_digest)
+
+    assert audit.entity_revision_count == 0
+    assert not audit.contains_entity(entity["body"]["entity"]["entity_id"])
