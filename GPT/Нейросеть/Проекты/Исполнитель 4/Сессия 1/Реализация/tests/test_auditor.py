@@ -1065,3 +1065,19 @@ def test_memory_audit_rejects_invalid_shared_get_budget_before_snapshot_reads(in
     with pytest.raises(MemoryAuditError, match="maximum memory audit API GETs"):
         MemoryAuditor(port).audit(max_api_gets=invalid_limit)
 
+def test_audit_cli_exposes_bounded_shared_api_get_limit():
+    from sfra_memory.cli import _parser
+
+    parser = _parser()
+    default_args = parser.parse_args(["audit", "--repository", "owner/repo"])
+    explicit_args = parser.parse_args([
+        "audit",
+        "--repository",
+        "owner/repo",
+        "--max-api-gets",
+        "37",
+    ])
+
+    assert default_args.max_api_gets == 800
+    assert explicit_args.max_api_gets == 37
+
