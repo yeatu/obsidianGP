@@ -2388,3 +2388,31 @@ def test_historical_audit_snapshots_only_required_local_path_fallback_capabiliti
         "read_file": 1,
     }
     assert delegate.reads
+
+
+
+def test_historical_audit_runtime_type_check_ignores_hostile_instance_class() -> None:
+    delegate = populated_fixture()
+
+    class HostileInstanceClassPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.delegate = delegate
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be inspected")
+
+        def __getattr__(self, name: str):
+            return getattr(self.delegate, name)
+
+    port = HostileInstanceClassPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
