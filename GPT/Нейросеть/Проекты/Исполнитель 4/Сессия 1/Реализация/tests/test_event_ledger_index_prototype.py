@@ -8333,3 +8333,53 @@ def test_event_ledger_audit_reuses_one_snapshot_of_inventory_capabilities() -> N
         "read_blob_entry": 1,
         "iter_paths": 1,
     }
+
+
+@pytest.mark.parametrize(
+    ("capability", "inventory_scan"),
+    [
+        ("read_file_streaming", False),
+        ("iter_file_entries", True),
+    ],
+)
+def test_event_ledger_audit_normalizes_unreadable_capability_before_any_read(
+    capability: str,
+    inventory_scan: bool,
+) -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class UnreadableAuditPort:
+        network_backed = False
+
+        @property
+        def read_file_streaming(self):
+            if capability == "read_file_streaming":
+                raise RuntimeError("untrusted streaming reader capability")
+            return None
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted inventory iterator capability")
+            return None
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    kwargs = (
+        {"scan_orphan_event_records": True}
+        if inventory_scan
+        else {}
+    )
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="EventLedger audit adapter capability lookup failed",
+    ):
+        audit_event_ledger_stream(
+            UnreadableAuditPort(),
+            delegate.head,
+            **kwargs,
+        )
+
+    assert delegate.read_calls == []
+    assert delegate.path_scan_calls == []
