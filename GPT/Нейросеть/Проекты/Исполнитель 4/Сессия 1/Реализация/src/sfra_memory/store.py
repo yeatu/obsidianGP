@@ -57,7 +57,6 @@ from .facet_engine import (
 from .github_gitdata import (
     BranchConflict,
     GitHubGetRequestBudget,
-    GitHubGitDataPort,
     GitTreeRequestBudget,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -2967,6 +2966,8 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         budgeted_file_reader = None
+        streaming_file_reader = None
+        exact_file_reader = None
 
         def read_exact(head: str, path: str) -> bytes | None:
             budgeted_reader = budgeted_file_reader
@@ -2992,15 +2993,13 @@ class MemoryStore:
                         "candidate exact-path read exceeded the shared index GET budget or could not be read"
                     ) from None
             try:
-                streaming_reader = getattr(self.port, "read_file_streaming", None)
-                if callable(streaming_reader):
-                    return streaming_reader(head, path)
-                exact_reader = getattr(self.port, "read_file", None)
-                if not callable(exact_reader):
-                    raise MemoryStoreError(
-                        "candidate exact-path adapter does not expose a callable reader"
-                    )
-                return exact_reader(head, path)
+                if callable(streaming_file_reader):
+                    return streaming_file_reader(head, path)
+                if callable(exact_file_reader):
+                    return exact_file_reader(head, path)
+                raise MemoryStoreError(
+                    "candidate exact-path adapter does not expose a callable reader"
+                )
             except MemoryStoreError:
                 raise
             except Exception:
@@ -3133,6 +3132,8 @@ class MemoryStore:
                 "read_file_streaming_with_budget",
                 None,
             )
+            streaming_file_reader = getattr(self.port, "read_file_streaming", None)
+            exact_file_reader = getattr(self.port, "read_file", None)
         except Exception:
             raise MemoryStoreError(
                 "candidate index adapter capability lookup failed"
@@ -3574,8 +3575,8 @@ class MemoryStore:
                     head,
                     root_bytes,
                     read_path_streaming=(
-                        callable(getattr(self.port, "read_file_streaming", None))
-                        or callable(getattr(self.port, "read_file_streaming_with_budget", None))
+                        callable(streaming_file_reader)
+                        or callable(budgeted_file_reader)
                     ),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
