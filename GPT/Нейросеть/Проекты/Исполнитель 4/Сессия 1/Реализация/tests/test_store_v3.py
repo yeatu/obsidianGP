@@ -4972,34 +4972,16 @@ def test_v3_superseded_owner_review_releases_cardinality_slot_and_audits_lineage
         **_v3_assignment_args(proposal, "store-v3-superseded-proposal")
     )
 
-    retired = _v3_supersede_assignment(
-        store,
-        proposal,
-        "store-v3-superseded-owner-review",
-        "2026-12-09T10:15:00Z",
-    )
-    assert retired.sequence == 2
-
     before_duplicate = port.commits
-    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
-        _v3_supersede_assignment(
-            store,
-            proposal,
-            "store-v3-superseded-second-owner-review",
-            "2026-12-09T10:16:00Z",
-        )
-    assert port.head == retired.commit_sha
-    assert port.commits == before_duplicate
-
     wrong_actor = dict(proposal)
     wrong_actor.update({
         "state": "superseded",
         "origin": "reviewer",
-        "created_at": "2026-12-09T10:17:00Z",
+        "created_at": "2026-12-09T10:14:00Z",
         "supersedes": proposal["assignment_id"],
         "review": {
             "reviewer": "owner",
-            "reviewed_at": "2026-12-09T10:17:00Z",
+            "reviewed_at": "2026-12-09T10:14:00Z",
             "outcome": "rejected",
         },
     })
@@ -5012,6 +4994,24 @@ def test_v3_superseded_owner_review_releases_cardinality_slot_and_audits_lineage
                 actor_type="assistant",
                 actor_id="model",
             )
+        )
+    assert port.head == first.commit_sha
+    assert port.commits == before_duplicate
+
+    retired = _v3_supersede_assignment(
+        store,
+        proposal,
+        "store-v3-superseded-owner-review",
+        "2026-12-09T10:15:00Z",
+    )
+    assert retired.sequence == 2
+
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        _v3_supersede_assignment(
+            store,
+            proposal,
+            "store-v3-superseded-second-owner-review",
+            "2026-12-09T10:16:00Z",
         )
     assert port.head == retired.commit_sha
     assert port.commits == before_duplicate
