@@ -68,6 +68,8 @@ from .entity_registry import (
 )
 
 _MAX_RETRIES = 4
+# A one-time pre-sidecar scan must never grow into an unbounded legacy ledger replay.
+_MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS = 100_000
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
@@ -1327,8 +1329,19 @@ class MemoryStore:
         event-type and target markers are all checked because older candidate
         envelopes may predate the final metadata convention.
         """
+        event_count = event_pair.event_count
+        if (
+            type(event_count) is not int
+            or event_count < 0
+            or event_count > _MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS
+        ):
+            raise MemoryStoreError(
+                "legacy candidate EventLedger history exceeds the "
+                f"{_MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS}-event lineage bootstrap limit"
+            )
+
         page_size = 128
-        for start in range(0, event_pair.event_count, page_size):
+        for start in range(0, event_count, page_size):
             found = False
             for sequence, digest in event_pair.page(start, page_size):
                 raw = self._read_exact_candidate_file(head, event_record_path(digest))
