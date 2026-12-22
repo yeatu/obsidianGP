@@ -63,6 +63,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    is_network_backed_gitdata_port,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -1332,8 +1333,23 @@ class MemoryStore:
             raise MemoryStoreError("GitData adapter read did not return exact bytes")
         return raw
 
+    def _read_port_capability(self, name: str) -> Any:
+        try:
+            return getattr(self.port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                "GitData adapter capability lookup failed"
+            ) from None
+
     def _read_port_file(self, head: str, path: str) -> bytes | None:
-        return self._require_exact_adapter_bytes(self.port.read_file(head, path))
+        reader = self._read_port_capability("read_file")
+        if not callable(reader):
+            raise MemoryStoreError("GitData adapter does not expose read_file()")
+        try:
+            raw = reader(head, path)
+        except Exception:
+            raise MemoryStoreError("GitData adapter exact-path read failed") from None
+        return self._require_exact_adapter_bytes(raw)
 
     def _schema_validate(
         self,
@@ -1379,11 +1395,19 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> bytes | None:
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
+        network_backed = is_network_backed_gitdata_port(self.port)
+        # Explicitly local adapters do not need a network-only budgeted reader
+        # unless a Tree/API budget pair was supplied and must be charged.
+        if (
+            tree_get_budget is not None
+            or request_budget is not None
+            or network_backed
+        ):
+            budgeted_reader = self._read_port_capability(
+                "read_file_streaming_with_budget"
+            )
+        else:
+            budgeted_reader = None
         if tree_get_budget is not None or request_budget is not None:
             if (
                 type(tree_get_budget) is not GitTreeRequestBudget
@@ -1407,9 +1431,15 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "candidate exact-path read exceeded the shared index GET budget or could not be read"
                 ) from None
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        streaming_reader = self._read_port_capability("read_file_streaming")
         if callable(streaming_reader):
-            return self._require_exact_adapter_bytes(streaming_reader(head, path))
+            try:
+                raw = streaming_reader(head, path)
+            except Exception:
+                raise MemoryStoreError(
+                    "GitData adapter streaming exact-path read failed"
+                ) from None
+            return self._require_exact_adapter_bytes(raw)
         return self._read_port_file(head, path)
 
     @staticmethod
@@ -3030,11 +3060,9 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            # Use the exact reader captured before the optimistic write loop;
+            # never re-resolve a dynamic adapter descriptor for individual paths.
+            budgeted_reader = budgeted_file_reader
             if index_tree_get_budget is not None or index_api_get_budget is not None:
                 if (
                     type(index_tree_get_budget) is not GitTreeRequestBudget
@@ -3182,18 +3210,11 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across all exact-path reads and fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        budgeted_file_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
-        network_backed = (
-            isinstance(self.port, GitHubGitDataPort)
-            or any(
-                getattr(self.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
-            )
-            or callable(getattr(self.port, "branch_head_with_budget", None))
+        network_backed = is_network_backed_gitdata_port(self.port)
+        budgeted_file_reader = (
+            self._read_port_capability("read_file_streaming_with_budget")
+            if network_backed
+            else None
         )
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
