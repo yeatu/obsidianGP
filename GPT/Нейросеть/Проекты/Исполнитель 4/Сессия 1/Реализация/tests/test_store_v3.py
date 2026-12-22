@@ -300,6 +300,74 @@ def test_v3_store_accepts_chunked_interaction_entry_kinds_from_persisted_v1_sche
     assert port.commits == 1
 
 
+def test_v3_store_accepts_optional_interaction_entry_fields_and_nested_attachments() -> None:
+    entry = {
+        "entry_id": "entry-attachment-ref",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": "reference to an attached file",
+        "speaker_id": None,
+        "content_format": "reference",
+        "reply_to": "entry-parent",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "sha256": "sha256:" + "a" * 64,
+                "byte_size": 0,
+            }
+        ],
+        "tags": ["source", "document"],
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-schema-accept-optional-entry-fields",
+            record,
+            additional,
+        )
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_v3_store_rejects_unknown_nested_attachment_property_before_commit() -> None:
+    entry = {
+        "entry_id": "entry-invalid-attachment",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": "attachment with an unknown field",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "unrecognized_field": "must be rejected",
+            }
+        ],
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-schema-reject-nested-attachment-property",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 def test_v3_store_rejects_chunked_interaction_entries_that_violate_exact_schema_before_commit(
     entry,
 ) -> None:
