@@ -3320,23 +3320,10 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            schema = json.loads(
-                schema_bytes.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_schema_keys,
-            )
-            if not isinstance(schema, dict):
-                raise ValueError("schema must be a JSON object")
+            schema = _strict_json_object(schema_bytes, f"{record_kind} schema")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError, RecursionError):
+        except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 f"required {record_kind} schema is invalid"
             ) from None
@@ -3383,11 +3370,10 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = json.loads(
-                    schema_bytes.decode("utf-8", errors="strict")
+                assignment_schema = _strict_json_object(
+                    schema_bytes,
+                    "facet-assignment schema",
                 )
-                if not isinstance(assignment_schema, dict):
-                    raise ValueError("facet-assignment schema must be an object")
                 Draft202012Validator.check_schema(assignment_schema)
                 facet_assignment_schema_validator = Draft202012Validator(
                     assignment_schema,
@@ -3416,7 +3402,7 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            schema = _strict_json_object(schema_bytes, "facet taxonomy schema")
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
@@ -3429,9 +3415,10 @@ def audit_event_ledger_stream(
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            initial = _strict_json_object(
+                initial_bytes,
+                "initial facet taxonomy snapshot",
+            )
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError, RecursionError):
@@ -3480,9 +3467,7 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            snapshot = _strict_json_object(raw, "taxonomy event snapshot")
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
