@@ -1087,7 +1087,7 @@ def test_network_backed_audit_bounds_path_inventory_during_streaming(monkeypatch
     from sfra_memory import auditor as auditor_module
     from sfra_memory.github_gitdata import GitBlobEntry
 
-    monkeypatch.setattr(auditor_module, "MAX_TREE_ENTRIES", 2)
+    monkeypatch.setattr(auditor_module, "_MAX_MEMORY_AUDIT_PATHS", 2)
     commit_sha = "b" * 40
 
     class OversizedInventoryPort:
