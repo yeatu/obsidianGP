@@ -1989,26 +1989,36 @@ class GitHubGitDataPort:
             raise GitDataError("Git tree identity is invalid") from None
         if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
-        if type(tree_get_budget) is not GitTreeRequestBudget:
+        if tree_get_budget is not None and type(tree_get_budget) is not GitTreeRequestBudget:
             raise GitDataError("tree_get_budget must be an exact GitTreeRequestBudget")
         if type(request_budget) is not GitHubGetRequestBudget:
             raise GitDataError("request_budget must be an exact GitHubGetRequestBudget")
-        try:
-            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
-        except ValueError as exc:
-            raise GitDataError(str(exc)) from None
+        if tree_get_budget is None:
+            _validate_api_request_budget_chain(request_budget)
+        else:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError as exc:
+                raise GitDataError(str(exc)) from None
         # Snapshot before cache lookup; budget binding is checked even on cache hits.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
             return list(cached[0])
         tree_route = f"{self._repo_api}/git/trees/{tree_sha}"
-        tree = self._request(
-            "GET",
-            tree_route,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
+        if tree_get_budget is None:
+            tree = self._request(
+                "GET",
+                tree_route,
+                request_budget=request_budget,
+            )
+        else:
+            tree = self._request(
+                "GET",
+                tree_route,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
         entries = tree.get("tree")
