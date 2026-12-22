@@ -199,8 +199,13 @@ def _read_exact(
         marker_values = (None, None)
         marker_lookup_failed = True
 
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     explicitly_local = (
         not marker_lookup_failed
+        and not marker_values_invalid
         and not issubclass(type(store.port), GitHubGitDataPort)
         and not any(value is True for value in marker_values)
         and any(value is False for value in marker_values)
@@ -224,7 +229,7 @@ def _read_exact(
             capture("iter_file_entries"),
             capture("read_blob_entry"),
         )
-        network_backed = is_network_backed_gitdata_port(
+        network_backed = marker_values_invalid or is_network_backed_gitdata_port(
             store.port,
             marker_values=marker_values,
             capability_values=capability_values,
@@ -1322,9 +1327,14 @@ def append_record_v3(
             marker_lookup_failed = True
             break
 
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     known_network_backed = (
         issubclass(type(store.port), GitHubGitDataPort)
         or marker_lookup_failed
+        or marker_values_invalid
         or any(value is True for value in marker_values)
     )
     explicitly_local = (
