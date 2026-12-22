@@ -45,6 +45,11 @@ class _LiveIssueTitleGuardWorker:
     def run(self, issue_number: int, *, snapshot, worker_commit_sha: str):
         current_issue = GitHubIssueReader(self._client).read_issue(issue_number)
         try:
+            if (
+                type(getattr(current_issue, "number", None)) is not int
+                or current_issue.number != issue_number
+            ):
+                raise EventRejection("current_issue_number_mismatch")
             validate_production_issue_title(getattr(current_issue, "title", None))
         except EventRejection:
             return TransportStatusV2(

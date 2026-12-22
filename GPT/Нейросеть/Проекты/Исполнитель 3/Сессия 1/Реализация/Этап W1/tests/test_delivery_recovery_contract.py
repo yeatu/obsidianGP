@@ -55,6 +55,7 @@ class _Client:
         self.comment_writes = 0
         self.current_title = "[SFRA] synthetic delivery recovery"
         self.current_issue_number = issue_number
+        self.number_sequence: list[int] = []
         self.title_sequence: list[str] = []
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
@@ -65,8 +66,13 @@ class _Client:
             if self.title_sequence
             else self.current_title
         )
+        current_number = (
+            self.number_sequence.pop(0)
+            if self.number_sequence
+            else self.current_issue_number
+        )
         return {
-            "number": self.current_issue_number,
+            "number": current_number,
             "title": title,
             "user": {"login": "yeatu"},
             "body": BODY,
@@ -345,6 +351,32 @@ def test_live_issue_renamed_after_preflight_is_rejected_at_worker_entry(monkeypa
     assert client.issue_reads == 2
     assert composition.worker.calls == 0
     markers = authenticated_markers(38, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert client.comment_writes == 2
+    assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
+
+
+def test_live_issue_identity_changes_after_preflight_are_rejected_at_worker_entry(monkeypatch):
+    client = _Client(40)
+    client.number_sequence = [40, 41]
+    builds = 0
+    composition = _composition(BODY)
+
+    def build(**kwargs):
+        nonlocal builds
+        builds += 1
+        return composition
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+
+    result = _run(client, 40, workspace="/synthetic/runner-temp/40-identity-race")
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id == composition.snapshot.ref.snapshot_id
+    assert builds == 1
+    assert client.issue_reads == 2
+    assert composition.worker.calls == 0
+    markers = authenticated_markers(40, client.comments)
     assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
     assert client.comment_writes == 2
     assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
