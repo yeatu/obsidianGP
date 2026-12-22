@@ -1139,3 +1139,51 @@ def test_memory_reader_snapshots_explicit_local_readers_once() -> None:
     assert port.streaming_getter_reads == 1
     assert port.branch_getter_reads == 1
     assert len(port.read_calls) >= 4
+
+def test_memory_reader_local_reader_falls_back_when_streaming_descriptor_raises() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class LocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.branch_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise AssertionError("local exact reader descriptor was resolved twice")
+            return self._read_file
+
+        def _read_file(self, commit_sha: str, path: str):
+            self.read_calls.append((commit_sha, path))
+            return delegate.read_file(commit_sha, path)
+
+        @property
+        def branch_head(self):
+            self.branch_getter_reads += 1
+            if self.branch_getter_reads > 1:
+                raise AssertionError("local branch-head descriptor was resolved twice")
+            return self._branch_head
+
+        def _branch_head(self, branch: str = BRANCH) -> str:
+            return delegate.branch_head(branch)
+
+    port = LocalPortWithUnavailableStreamingReader()
+    reader = MemoryReader(port)
+    restored = reader.restore_session("session-restored")
+
+    assert restored["records"][0]["entries"][0]["content"].startswith("We decided")
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.branch_getter_reads == 1
+    assert len(port.read_calls) >= 2
