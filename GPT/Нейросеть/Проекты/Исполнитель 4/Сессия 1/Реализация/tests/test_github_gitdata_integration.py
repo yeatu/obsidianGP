@@ -4142,3 +4142,32 @@ def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_
     # GETs. Reject the incomplete budget pair before any request is made.
     assert tree_budget.used == 0
     assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_non_boolean_network_markers_fail_closed_on_v2_gitdata_stack(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    from sfra_memory.github_gitdata import (
+        capture_network_backed_gitdata_reader,
+        is_network_backed_gitdata_port,
+    )
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+    port = InvalidMarkerPort()
+
+    assert is_network_backed_gitdata_port(port) is True
+    budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
+    assert budgeted_reader is None
+    assert network_backed is True
