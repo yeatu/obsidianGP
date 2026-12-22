@@ -539,6 +539,7 @@ class MemoryReader:
         self._local_branch_head_reader_captured = False
         if network_backed:
             self._local_exact_path_reader = None
+            self._local_index_read_port = None
             self.port = _BudgetedMemoryReaderPort(
                 port,
                 max_api_gets,
@@ -547,6 +548,11 @@ class MemoryReader:
             )
         else:
             self._local_exact_path_reader = _memory_reader_local_exact_reader(port)
+            self._local_index_read_port = (
+                _CapturedLocalMemoryReaderPort(port, self._local_exact_path_reader)
+                if callable(self._local_exact_path_reader)
+                else None
+            )
             self.port = port
         # Cache only immutable exact-commit metadata and payload roots. Both maps
         # are deliberately small so a long-lived Reader cannot accumulate an
@@ -594,6 +600,16 @@ class MemoryReader:
         if canonical_raw != raw:
             raise MemoryReadError(f"{label} is not canonical JSON")
         return value
+
+    def _nested_index_read_port(self) -> Any:
+        """Return the port that keeps nested local B+ reads on the captured reader."""
+        if self._network_backed:
+            return self.port
+        if self._local_index_read_port is None:
+            raise MemoryReadError(
+                "nested memory index has no captured local exact-path reader"
+            )
+        return self._local_index_read_port
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
         """Read one exact-commit blob and normalize all adapter boundary failures."""
@@ -731,18 +747,8 @@ class MemoryReader:
         if canonical_json_bytes(root) != root_bytes or root.get("event_count") != event_count:
             raise MemoryReadError("EventLedger root is non-canonical or disagrees with HEAD event_count")
         try:
-            index_port = self.port
-            if not self._network_backed:
-                if not callable(self._local_exact_path_reader):
-                    raise MemoryReadError(
-                        "EventLedger payload index has no captured local exact-path reader"
-                    )
-                index_port = _CapturedLocalMemoryReaderPort(
-                    self.port,
-                    self._local_exact_path_reader,
-                )
             index = EventLedgerPayloadChunkIndex.from_root_descriptor(
-                index_port,
+                self._nested_index_read_port(),
                 commit_sha,
                 root_bytes,
             )
@@ -1006,7 +1012,7 @@ class MemoryReader:
             if root_bytes is None or content_digest(root_bytes) != root_digest:
                 raise MemoryReadError("v2 catalogue family root is missing or has a digest mismatch")
             try:
-                index_reader = PersistentCatalogueIndexReader(self.port, head, root_bytes)
+                index_reader = PersistentCatalogueIndexReader(self._nested_index_read_port(), head, root_bytes)
                 if index_reader.record_count != count:
                     raise MemoryReadError("v2 catalogue family root count differs from its pointer")
                 if cursor is None:
