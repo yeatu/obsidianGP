@@ -439,6 +439,43 @@ def test_auditor_rejects_chunked_interaction_with_nonempty_inline_entries_before
         )
 
 
+def test_auditor_bounds_nested_transcript_json_items_with_the_writer_budget(monkeypatch):
+    from jsonschema import Draft202012Validator, FormatChecker
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_JSON_ITEMS", 8)
+    schema = _schema_bundle()[INTERACTION_SCHEMA_PATH]["properties"]["entries"]["items"]
+    base_validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    class CountingValidator:
+        def __init__(self):
+            self.count = 0
+
+        def validate(self, value):
+            self.count += 1
+            base_validator.validate(value)
+
+    entry = {
+        "entry_id": "nested-budget",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "bounded",
+        "tags": ["one", "two", "three"],
+    }
+    validator = CountingValidator()
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured JSON item-count limit",
+    ):
+        MemoryAuditor._validate_chunked_interaction_entries(
+            canonical_json_bytes([entry]),
+            validator,
+        )
+
+    # One array element + five entry properties + three tag elements = nine.
+    assert validator.count == 0
+
+
 def test_auditor_streams_chunked_interaction_entries_with_the_writer_item_limit(monkeypatch):
     from jsonschema import Draft202012Validator, FormatChecker
     from sfra_memory import auditor as auditor_module
