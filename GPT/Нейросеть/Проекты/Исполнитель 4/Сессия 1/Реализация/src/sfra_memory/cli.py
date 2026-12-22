@@ -23,7 +23,12 @@ from .catalogue_trust import (
     GhAttestationVerifier,
     TrustedSignerPolicy,
 )
-from .store import MemoryStore, MemoryStoreError
+from .store import (
+    DEFAULT_MEMORY_STORE_API_GETS,
+    MAX_MEMORY_STORE_API_GETS,
+    MemoryStore,
+    MemoryStoreError,
+)
 from .auditor import (
     DEFAULT_MEMORY_AUDIT_API_GETS,
     MAX_MEMORY_AUDIT_API_GETS,
@@ -331,6 +336,16 @@ def _parser() -> argparse.ArgumentParser:
     consume.add_argument("--inbox-root", required=True)
     consume.add_argument("--repository", required=True)
     consume.add_argument("--authenticated-actor", required=True)
+    consume.add_argument(
+        "--max-api-gets",
+        type=int,
+        default=DEFAULT_MEMORY_STORE_API_GETS,
+        help=(
+            "maximum GitHub commit/tree/blob GET attempts for this write "
+            f"(default: {DEFAULT_MEMORY_STORE_API_GETS}, "
+            f"maximum: {MAX_MEMORY_STORE_API_GETS})"
+        ),
+    )
 
     audit = commands.add_parser("audit", help="verify one exact sfra-memory snapshot")
     audit.add_argument("--repository", required=True)
@@ -2063,7 +2078,7 @@ def main(argv: list[str] | None = None) -> int:
                 token,
                 catalogue_trust_policy=catalogue_trust_policy,
             )
-        store = MemoryStore(port)
+        store = MemoryStore(port, max_api_gets=args.max_api_gets)
         result = process_write_request(
             args.request_file,
             inbox_root=args.inbox_root,
