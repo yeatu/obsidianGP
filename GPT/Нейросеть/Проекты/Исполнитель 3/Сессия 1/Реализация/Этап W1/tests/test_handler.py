@@ -16,6 +16,28 @@ def payload(body='{"protocol_version":"sfra.issue.v1","request_id":"6f2f5b1e-6ab
             "issue": {"number": 21, "title": "[SFRA] synthetic", "body": body,
                       "user": {"login": "yeatu"}}}
 
+def test_handler_rejects_reserved_synthetic_probe_title_before_ledger_or_worker():
+    from sfra_web_adapter.event import EventRejection
+
+    event = payload()
+    event["issue"]["title"] = "[SFRA] [SYNTHETIC-TEST] isolated probe"
+    comments, worker = Comments(), Worker()
+
+    with pytest.raises(EventRejection, match="synthetic_issue_not_allowed"):
+        handle_opened_event(
+            event,
+            event_name="issues",
+            action="opened",
+            comments=comments,
+            worker=worker,
+            snapshot=object(),
+            worker_commit_sha="a" * 40,
+        )
+
+    assert comments.items == []
+    assert worker.calls == 0
+
+
 class Comments:
     def __init__(self):
         self.items = []
