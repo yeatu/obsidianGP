@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import heapq
 import json
+import math
 import re
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -90,6 +91,17 @@ def _reject_duplicate_reader_json_pairs(pairs: list[tuple[str, Any]]) -> dict[st
             raise ValueError("memory reader JSON contains duplicate object keys")
         result[key] = value
     return result
+
+
+def _reject_non_finite_reader_constant(token: str) -> None:
+    raise ValueError(f"memory reader JSON contains a non-standard numeric constant: {token}")
+
+
+def _parse_finite_reader_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("memory reader JSON contains a non-finite floating-point number")
+    return value
 
 
 class MemoryReadError(RuntimeError):
@@ -375,6 +387,8 @@ class MemoryReader:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=_reject_duplicate_reader_json_pairs,
+                parse_constant=_reject_non_finite_reader_constant,
+                parse_float=_parse_finite_reader_float,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             raise MemoryReadError(
