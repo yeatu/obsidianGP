@@ -2194,9 +2194,14 @@ def audit_event_ledger_stream(
 
     streaming_reader_capability = read_port_capability("read_file_streaming")
     exact_reader_capability = read_port_capability("read_file")
-    # EventLedger B+ roots and nodes always use the per-invocation Tree budget,
-    # including for deterministic local adapters.
-    budgeted_exact_read = read_port_capability("read_file_streaming_with_budget")
+    # Network and unmarked adapters must expose the budgeted exact reader
+    # before any I/O. Explicit local V2 adapters can use their ordinary pinned
+    # reader; defer this optional descriptor until a V3 root proves it is needed.
+    budgeted_exact_read = (
+        None
+        if explicitly_local
+        else read_port_capability("read_file_streaming_with_budget")
+    )
     # Branch-head capability is only a network signal here; the audit is pinned
     # to the caller-supplied commit and never reads the current branch head.
     # Do not evaluate a local adapter's unused descriptor.
@@ -2447,6 +2452,18 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    if (
+        payload_root_contract.schema_version == 3
+        and not callable(budgeted_exact_read)
+        and explicitly_local
+    ):
+        # A local V3 adapter needs the Tree-accounted reader for later B+
+        # nodes, descriptors and chunks. Resolve it only after the root proves
+        # this invocation needs V3 semantics, then pin it in the proxy.
+        budgeted_exact_read = read_port_capability(
+            "read_file_streaming_with_budget"
+        )
+        captured_capabilities["read_file_streaming_with_budget"] = budgeted_exact_read
     if (
         payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
