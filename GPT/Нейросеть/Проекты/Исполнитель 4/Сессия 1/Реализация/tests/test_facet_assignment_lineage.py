@@ -547,6 +547,76 @@ def test_local_reference_reads_reuse_the_captured_direct_readers() -> None:
     ]
 
 
+def test_explicit_local_lineage_reader_captures_budgeted_reader_only_when_tree_budgeted() -> None:
+    delegate = MemoryPort()
+    index = make_index()
+    assignment_id = sha(b"budgeted-local-reference-assignment-id")
+    assignment_sha = sha(b"budgeted-local-reference-assignment-object")
+    assert index.append_assignment_event(
+        sequence=32,
+        event_sha256=sha(b"budgeted-local-reference-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class ExplicitLocalBudgetedPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.budgeted_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            if self.budgeted_getter_reads > 1:
+                raise RuntimeError("local budgeted reader descriptor was resolved twice")
+
+            def tracked(
+                commit_sha: str,
+                exact_path: str,
+                *,
+                tree_get_budget: GitTreeRequestBudget,
+                request_budget: GitHubGetRequestBudget | None = None,
+            ) -> bytes | None:
+                assert request_budget is None
+                self.budgeted_paths.append(exact_path)
+                tree_get_budget.consume()
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("streaming fallback is unused with a Tree budget")
+
+        @property
+        def read_file(self):
+            raise AssertionError("direct fallback is unused with a Tree budget")
+
+    port = ExplicitLocalBudgetedPort()
+    tree_budget = GitTreeRequestBudget(
+        96,
+        purpose="explicit local lineage Tree-read accounting",
+    )
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 1
+    assert port.budgeted_paths
+    assert facet_assignment_lineage_reference_path(
+        content_digest(reference.to_bytes())
+    ) in port.budgeted_paths
+    assert tree_budget.used == len(port.budgeted_paths)
+
+
 def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets() -> None:
     class BudgetedMemoryPort(MemoryPort):
         def __init__(self) -> None:
