@@ -917,6 +917,7 @@ class GitHubGitDataPort:
                 "GET",
                 tree_route,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
@@ -1877,6 +1878,7 @@ class GitHubGitDataPort:
         tree_sha: str,
         *,
         tree_get_budget: _TreeGetBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
         try:
@@ -1885,7 +1887,14 @@ class GitHubGitDataPort:
             raise GitDataError("Git tree identity is invalid") from None
         if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
-        # Snapshot before cache lookup and route formatting.
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise GitDataError("request budget must be an exact GitHubGetRequestBudget")
+        if tree_get_budget is not None:
+            try:
+                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+            except ValueError as exc:
+                raise GitDataError(str(exc)) from None
+        # Snapshot before cache lookup; budget binding is checked even on cache hits.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
