@@ -231,7 +231,7 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
         raise MemoryStoreError("candidate EventLedger HEAD is malformed or inconsistent")
 
     root_bytes = _read_exact(store, head, ledger_head["root_path"])
-    if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
+    if type(root_bytes) is not bytes or content_digest(root_bytes) != root_sha:
         raise MemoryStoreError("candidate v3 EventLedger root is missing or corrupt")
     try:
         writer = EventLedgerV3IndexWriter.from_root_descriptor(store.port, head, root_bytes)
@@ -243,7 +243,7 @@ def _load_v3_writer(store: Any, head: str, catalogue: Mapping[str, Any]) -> Even
         raise MemoryStoreError("candidate v3 EventLedger root count disagrees with HEAD")
 
     tail_bytes = _read_exact(store, head, event_record_path(event_sha))
-    if not isinstance(tail_bytes, bytes) or content_digest(tail_bytes) != event_sha:
+    if type(tail_bytes) is not bytes or content_digest(tail_bytes) != event_sha:
         raise MemoryStoreError("candidate v3 EventLedger tail event is missing or corrupt")
     tail = _parse_object(store, tail_bytes, "candidate v3 EventLedger tail event")
     tail_id = tail.get("event_id")
@@ -316,7 +316,7 @@ def _catalogue_index(
     ):
         raise MemoryStoreError(f"candidate catalogue root pointer for {catalogue_key} is invalid")
     root_bytes = _read_exact(store, head, root_path)
-    if not isinstance(root_bytes, bytes) or content_digest(root_bytes) != root_sha:
+    if type(root_bytes) is not bytes or content_digest(root_bytes) != root_sha:
         raise MemoryStoreError("candidate catalogue index root is missing or corrupt")
     try:
         pair = CatalogueIndexPair.from_root_descriptor(
@@ -361,7 +361,7 @@ class _CanonicalInteractionEntriesProjector:
         self.has_decisions = False
 
     def feed(self, chunk: bytes) -> None:
-        if not isinstance(chunk, bytes):
+        if type(chunk) is not bytes:
             raise _CanonicalInteractionEntriesError("transcript chunk is not bytes")
         try:
             text = self._utf8.decode(chunk, final=False)
@@ -544,7 +544,7 @@ def _prepare_payload(
     except ValueError as exc:
         raise MemoryStoreError(str(exc)) from None
     for path, chunk in extras.items():
-        if not isinstance(path, str) or not isinstance(chunk, bytes) or not chunk:
+        if not isinstance(path, str) or type(chunk) is not bytes or not chunk:
             raise MemoryStoreError("additional payload chunks must map canonical paths to non-empty bytes")
 
     manifest_key = "transcript_payload" if record_kind == "interaction_record" else "payload"
@@ -662,7 +662,7 @@ def _prepare_payload(
                 raise MemoryStoreError(
                     "additional payload bytes conflict with the immutable indexed chunk"
                 )
-        if transcript_projector is not None and isinstance(chunk, bytes):
+        if transcript_projector is not None and type(chunk) is bytes:
             transcript_projector.feed(chunk)
         return chunk
 
@@ -844,7 +844,7 @@ def append_record_v3(
                 )
 
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
-        if not isinstance(catalogue_raw, bytes):
+        if type(catalogue_raw) is not bytes:
             raise MemoryStoreError("candidate v2 catalogue is missing")
         catalogue = _parse_object(store, catalogue_raw, "candidate v2 catalogue")
         if (
@@ -957,7 +957,7 @@ def append_record_v3(
 
         if prior_event_sha is not None:
             prior_event_bytes = _read_exact(store, head, event_record_path(prior_event_sha))
-            if not isinstance(prior_event_bytes, bytes) or content_digest(prior_event_bytes) != prior_event_sha:
+            if type(prior_event_bytes) is not bytes or content_digest(prior_event_bytes) != prior_event_sha:
                 raise MemoryStoreError("idempotent v3 event record is missing or corrupt")
             prior_event = _parse_object(store, prior_event_bytes, "existing v3 event")
             if (
@@ -1306,7 +1306,7 @@ def append_record_v3(
         for update_path, update_bytes in tuple(updates.items()):
             if (
                 not isinstance(update_path, str)
-                or not isinstance(update_bytes, bytes)
+                or type(update_bytes) is not bytes
                 or not update_bytes
                 or len(update_bytes) > MAX_BLOB_BYTES
             ):
