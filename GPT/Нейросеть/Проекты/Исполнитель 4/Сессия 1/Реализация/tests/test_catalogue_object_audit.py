@@ -893,3 +893,28 @@ def test_catalogue_object_audit_rejects_cyclic_tree_budget_before_any_reads() ->
         )
 
     assert port.reads == []
+
+
+
+def test_catalogue_audit_rejects_bytes_subclasses_before_length_or_decode() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = populated_fixture()
+    object_path = next(
+        path for path in port.files
+        if path.startswith(OBJECT_DIRECTORY_PREFIX)
+    )
+    port.files[object_path] = HostileBytes(port.files[object_path])
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="exact-commit catalogue object read did not return exact bytes",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.reads[-1] == (PINNED_COMMIT, object_path)
