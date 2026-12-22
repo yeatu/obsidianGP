@@ -4930,3 +4930,82 @@ def test_v3_lineage_bootstrap_scans_all_pages_before_returning_assignment_histor
     assert len(read_paths) == 129
     assert len(set(read_paths)) == 129
 
+
+def test_v3_store_appends_generic_knowledge_note_and_reader_restores_exact_commit() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    seed_candidate_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    schema_path = "memory/v1/schemas/knowledge-record.schema.json"
+    knowledge_schema = json.loads(port.snapshots[port.head][schema_path])
+    knowledge_schema["properties"]["record_kind"] = {
+        "enum": ["note", "entity", "relation"],
+    }
+    port.snapshots[port.head][schema_path] = canonical_json_bytes(knowledge_schema)
+
+    store = MemoryStore(port)
+    record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "note",
+        "created_at": "2026-12-22T13:15:00Z",
+        "source": None,
+        "body": {
+            "label": "Synthetic V3 knowledge note",
+            "content": "Candidate-only knowledge record for V3 writer coverage.",
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_fixture"}],
+    }
+    append_args = {
+        "record": record,
+        "record_kind": "knowledge_record",
+        "event_id": "store-v3-knowledge-note-1",
+        "actor_type": "user",
+        "actor_id": "synthetic-owner",
+        "created_at": record["created_at"],
+        "target_type": "document",
+    }
+
+    appended = store.append_record_v3(**append_args)
+
+    assert appended.sequence == 1
+    assert appended.idempotent_replay is False
+    assert port.commits == 1
+    snapshot = port.snapshots[appended.commit_sha]
+    stored_record = json.loads(snapshot[appended.object_path])
+    assert stored_record["record_kind"] == "note"
+    assert stored_record["record_id"] == appended.logical_id
+
+    event = json.loads(snapshot[event_record_path(appended.event_sha256)])
+    assert event["event_type"] == "knowledge_record_added"
+    assert event["target"] == {
+        "target_type": "document",
+        "target_id": appended.logical_id,
+    }
+    assert event["metadata"] == {"record_kind": "knowledge_record"}
+
+    replay = store.append_record_v3(**append_args)
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == appended.commit_sha
+    assert port.commits == 1
+
+    queried = MemoryReader(port).query_knowledge_records(
+        commit_sha=appended.commit_sha,
+    )
+    assert queried["memory_commit_sha"] == appended.commit_sha
+    assert queried["total_matches"] == 1
+    assert queried["results"][0]["record"] == stored_record
+    assert queried["results"][0]["facet_assignments"] == []
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+    )
+    assert audited.commit_sha == appended.commit_sha
+    assert audited.event_count == 1
+    assert audited.complete is True
