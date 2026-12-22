@@ -2321,7 +2321,7 @@ def audit_event_ledger_stream(
                     break
             try:
                 read_kwargs = {"tree_get_budget": active_budget}
-                if api_request_budget is not None:
+                if network_backed:
                     read_kwargs["request_budget"] = api_request_budget
                 return budgeted_exact_read(pinned_commit, path, **read_kwargs)
             except Exception as exc:

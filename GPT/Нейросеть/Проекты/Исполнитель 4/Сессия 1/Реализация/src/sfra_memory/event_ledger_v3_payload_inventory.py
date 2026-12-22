@@ -23,6 +23,7 @@ from .github_gitdata import (
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
     MAX_PAYLOAD_LOCATION_DESCRIPTOR_TREE_GETS,
     MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
+    is_network_backed_gitdata_port,
 )
 from .payload_chunk_location_objects import (
     MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES,
@@ -103,8 +104,13 @@ def _read_inventory_blob(
         raise EventLedgerV3PayloadInventoryError(f"{label} blob entry exceeds its byte limit")
     if request_budget is None:
         raw = port.read_blob_entry(entry)
-    else:
+    elif is_network_backed_gitdata_port(port):
         raw = port.read_blob_entry(entry, request_budget=request_budget)
+    else:
+        # Synthetic adapters do not issue an HTTP blob GET, but the audit
+        # still accounts for that operation against the invocation ceiling.
+        request_budget.consume()
+        raw = port.read_blob_entry(entry)
     if (
         not isinstance(raw, bytes)
         or not raw
