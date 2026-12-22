@@ -39,6 +39,7 @@ from sfra_memory.facet_assignment_lineage import (
 from sfra_memory.github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
 )
@@ -78,7 +79,7 @@ class BudgetedBlobEntryPort:
         self.tree_gets += 1
         for path, raw in sorted(self.files.items()):
             if path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     blob_sha="a" * 40,
@@ -910,7 +911,7 @@ def test_historical_audit_normalizes_tree_budget_exhaustion_during_root_anchor_r
         for path in sorted(port.files):
             if path.startswith(prefix):
                 raw = port.files[path]
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     blob_sha="a" * 40,
@@ -1789,3 +1790,89 @@ def test_historical_audit_stops_at_exhausted_total_bytes_when_tree_size_is_missi
 
     assert len(port.blob_reads) == 1
     assert port.api_gets == 1
+
+def test_historical_audit_rejects_blob_entry_subclasses_before_attribute_access() -> None:
+    class HostileEntry(GitBlobEntry):
+        def __getattribute__(self, name):
+            if name in {"commit_sha", "path", "blob_sha", "size"}:
+                raise AssertionError("caller-defined descriptor access must not run")
+            return super().__getattribute__(name)
+
+    port = BudgetedBlobEntryPort(populated_fixture())
+    first_path = next(
+        path for path in port.files
+        if path.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0])
+    )
+
+    def hostile_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        yield HostileEntry(
+            commit_sha=commit_sha,
+            path=first_path,
+            blob_sha="a" * 40,
+            size=len(port.files[first_path]),
+        )
+
+    port.iter_file_entries = hostile_entries
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="non-canonical GitBlobEntry descriptor",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
+
+@pytest.mark.parametrize("hostile_field", ["commit_sha", "path", "blob_sha"])
+def test_historical_audit_rejects_hostile_blob_entry_strings_before_methods(
+    hostile_field: str,
+) -> None:
+    class HostileString(str):
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined string equality must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    port = BudgetedBlobEntryPort(populated_fixture())
+    first_path = next(
+        path for path in port.files
+        if path.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0])
+    )
+    values = {
+        "commit_sha": PINNED_COMMIT,
+        "path": first_path,
+        "blob_sha": "a" * 40,
+    }
+    values[hostile_field] = HostileString(values[hostile_field])
+
+    def hostile_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        tree_get_budget.consume()
+        yield GitBlobEntry(
+            commit_sha=values["commit_sha"],
+            path=values["path"],
+            blob_sha=values["blob_sha"],
+            size=len(port.files[first_path]),
+        )
+
+    port.iter_file_entries = hostile_entries
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="invalid or differently pinned entry",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
