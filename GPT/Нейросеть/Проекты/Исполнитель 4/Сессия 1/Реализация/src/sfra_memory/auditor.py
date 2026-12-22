@@ -78,6 +78,7 @@ _MAX_CHUNKS = 50_000
 # Match MemoryStore._MAX_WRITE_JSON_ITEMS for the full interaction JSON graph.
 _MAX_INTERACTION_ENTRIES = 50_000
 _MAX_INTERACTION_JSON_ITEMS = 50_000
+_MAX_INTERACTION_JSON_DEPTH = 64
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
 # A valid V1 snapshot has at most one taxonomy snapshot per event, plus core-v1,
 # two root files, and the complete fixed schema bundle.
@@ -521,6 +522,36 @@ class MemoryAuditor:
         return taxonomy, digest
 
     @staticmethod
+    def _preflight_chunked_interaction_json_depth(text: str) -> None:
+        """Bound JSON container nesting before the recursive stdlib decoder runs."""
+        if type(text) is not str:
+            raise MemoryAuditError(
+                "chunked interaction transcript JSON text is not exact built-in text"
+            )
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "{" or character == "[":
+                depth += 1
+                if depth > _MAX_INTERACTION_JSON_DEPTH:
+                    raise MemoryAuditError(
+                        "chunked interaction transcript exceeds the configured JSON nesting limit"
+                    )
+            elif character == "}" or character == "]":
+                depth -= 1
+
+    @staticmethod
     def _validate_chunked_interaction_entries(
         raw: bytes,
         entry_validator: Any,
@@ -544,6 +575,7 @@ class MemoryAuditor:
             raise MemoryAuditError(
                 "chunked interaction transcript is not a canonical array of entry objects"
             )
+        MemoryAuditor._preflight_chunked_interaction_json_depth(text)
 
         if (
             type(initial_item_count) is not int
