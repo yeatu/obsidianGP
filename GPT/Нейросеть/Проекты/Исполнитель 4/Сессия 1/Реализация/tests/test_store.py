@@ -5307,6 +5307,49 @@ def test_v2_store_port_detection_does_not_read_untrusted_class_attribute() -> No
     assert delegate.budgeted_branch_head_reads
     assert delegate.budgeted_reads
 
+@pytest.mark.parametrize("network_backed", [False, True])
+def test_v2_writer_rejects_noncanonical_branch_head_before_any_file_read(
+    network_backed: bool,
+) -> None:
+    port = make_v2_fake_port()
+    read_calls: list[tuple[str, str]] = []
+    original_read = port.read_file
+
+    def tracked_read(commit_sha: str, exact_path: str):
+        read_calls.append((commit_sha, exact_path))
+        return original_read(commit_sha, exact_path)
+
+    port.read_file = tracked_read
+    if network_backed:
+        port.network_backed = True
+        port.branch_head_with_budget = (
+            lambda _branch, *, request_budget: "A" * 40
+        )
+    else:
+        port.branch_head = lambda _branch=BRANCH: "A" * 40
+
+    before_head = port.head
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v2 branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-invalid-branch-head-" + str(network_backed).lower(),
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert read_calls == []
+    assert port.head == before_head
+    assert port.commits == 0
+    assert port.budgeted_reads == []
+    assert port.read_paths == []
+
+
 def test_store_normalizes_unreadable_exact_read_capabilities_before_io(
     capability: str,
     reader_method: str,
