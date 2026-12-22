@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import bisect
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
@@ -870,10 +871,10 @@ class PersistentBPlusTree:
             if sha in reachable:
                 continue
             raw = self.nodes.get(sha)
-            if raw is None or _digest(raw) != sha:
+            if type(raw) is not bytes or _digest(raw) != sha:
                 raise CatalogueIndexError("historical root references a missing or corrupt node")
             reachable.add(sha)
-            node = json.loads(raw.decode("utf-8"))
+            node = _strict_json_object(raw, "historical catalogue index node")
             if node.get("leaf") is False:
                 pending.extend(item["sha256"] for item in node.get("children", []))
         return reachable
@@ -1092,19 +1093,11 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
         raise CatalogueIndexError("expected cursor root SHA is invalid")
     if not isinstance(token, str) or not token:
         raise CatalogueIndexError("cursor token is empty")
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate cursor key")
-            result[key] = value
-        return result
-
     try:
         padding = "=" * (-len(token) % 4)
         raw = base64.b64decode(token + padding, altchars=b"-_", validate=True)
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys)
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        value = _strict_json_object(raw, "catalogue cursor")
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, OverflowError):
         raise CatalogueIndexError("cursor token is malformed") from None
 
     # Require one canonical base64url representation and canonical UTF-8 JSON.
@@ -1131,7 +1124,16 @@ def decode_cursor(token: str, *, expected_commit_sha: str, expected_root_sha: st
     return value["next_sequence"]
 
 
+_MAX_CATALOGUE_JSON_DEPTH = 64
+_MAX_CATALOGUE_INTEGER_TOKEN_DIGITS = 4_300
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise CatalogueIndexError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -1140,11 +1142,74 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    def preflight_json_depth(text: str) -> None:
+        depth = 0
+        in_string = False
+        escaped = False
+        for character in text:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif character == "\\\\":
+                    escaped = True
+                elif character == '"':
+                    in_string = False
+                continue
+            if character == '"':
+                in_string = True
+            elif character == "{" or character == "[":
+                depth += 1
+                if depth > _MAX_CATALOGUE_JSON_DEPTH:
+                    raise ValueError("JSON nesting exceeds the configured depth limit")
+            elif character == "}" or character == "]":
+                if depth:
+                    depth -= 1
+
+    def parse_integer(token: str) -> int:
+        negative = token.startswith("-")
+        digits = token[1:] if negative else token
+        if len(digits) > _MAX_CATALOGUE_INTEGER_TOKEN_DIGITS:
+            raise ValueError("JSON integer exceeds the configured digit limit")
+        value = 0
+        for offset in range(0, len(digits), 9):
+            chunk = digits[offset:offset + 9]
+            value = value * (10 ** len(chunk)) + int(chunk)
+        return -value if negative else value
+
+    def parse_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
+    def reject_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise CatalogueIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        text = raw.decode("utf-8", errors="strict")
+        preflight_json_depth(text)
+        value = json.loads(
+            text,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_int=parse_integer,
+            parse_float=parse_float,
+            parse_constant=reject_constant,
+        )
+        if type(value) is not dict:
+            raise ValueError("root JSON value must be an object")
+        canonical = canonical_json_bytes(value)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise CatalogueIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if canonical != raw:
         raise CatalogueIndexError(f"{label} is not a canonical JSON object")
     return value
 
@@ -1168,7 +1233,7 @@ class PersistentCatalogueIndexReader:
     def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
         if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
             raise CatalogueIndexError("memory commit SHA is invalid")
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "catalogue index root")
         required = {
@@ -1288,7 +1353,7 @@ class PersistentCatalogueIndexReader:
                 path = legacy_path
                 if is_root:
                     self._node_path_sharded_by_kind[kind] = False
-        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
             raise CatalogueIndexError("referenced index node is missing or exceeds the Git blob limit")
         if _digest(raw) != ref.sha256:
             raise CatalogueIndexError("referenced index node digest verification failed")
