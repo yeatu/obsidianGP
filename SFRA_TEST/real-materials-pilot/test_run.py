@@ -1822,6 +1822,77 @@ def test_require_expected_search_content_rejects_terms_hidden_from_visible_markd
         )
 
 
+@pytest.mark.parametrize(
+    "hidden_markup",
+    [
+        "<script>hidden-evidence-token</script>",
+        "<style>hidden-evidence-token { display: none; }</style>",
+        "<template>hidden-evidence-token</template>",
+        "<head><title>hidden-evidence-token</title></head>",
+        "<pre><code>hidden-evidence-token</code></pre>",
+        "<iframe>hidden-evidence-token</iframe>",
+        "<noscript>hidden-evidence-token</noscript>",
+    ],
+    ids=("script", "style", "template", "head-title", "pre-code", "iframe", "noscript"),
+)
+def test_require_expected_search_content_rejects_terms_hidden_in_raw_html_blocks(
+    hidden_markup: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    raw_text = "Visible summary before.\n" + hidden_markup + "\nVisible summary after."
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        content_hash=digest,
+        heading_path=("Expected heading",),
+        raw_text=raw_text,
+    )
+    b1_item = {
+        "node_id": "selected-node",
+        "content_hash": digest,
+        "heading_path": ["Expected heading"],
+        "raw_text": raw_text,
+    }
+    w1_item = {
+        "node_id": "selected-node",
+        "content_hash": digest,
+        "heading_path": ["Expected heading"],
+        "raw_text": raw_text,
+    }
+
+    with pytest.raises(
+        PilotFailure,
+        match="SearchVault result omitted expected visible content term hidden-evidence-token",
+    ):
+        require(
+            "hidden-raw-html-evidence",
+            candidate,
+            [b1_item],
+            [w1_item],
+            expected_heading="Expected heading",
+            expected_content_terms=("hidden-evidence-token",),
+        )
+
+
+def test_visible_semantic_projection_keeps_prose_around_hidden_html_blocks() -> None:
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "Visible alpha.\n"
+        "<script>hidden-script-token</script>\n"
+        "Visible beta.\n"
+        "<style>hidden-style-token { color: red; }</style>\n"
+        "Visible gamma."
+    )
+
+    visible = project(raw_text).casefold()
+
+    assert "visible alpha." in visible
+    assert "visible beta." in visible
+    assert "visible gamma." in visible
+    assert "hidden-script-token" not in visible
+    assert "hidden-style-token" not in visible
+
+
 def test_require_expected_search_content_rejects_missing_content_digests(missing_layer: str) -> None:
     require = _RUNNER_NAMESPACE["require_expected_search_content"]
     raw_text = "Expected verified content."
