@@ -46,6 +46,34 @@ def make_snapshot(**overrides) -> AuditSnapshot:
     return AuditSnapshot(**values)
 
 
+
+
+
+def test_serialize_audit_report_normalizes_canonical_recursion(monkeypatch) -> None:
+    import sfra_memory.audit_contract as audit_module
+
+    profile = AuditProfile()
+    snapshot = make_snapshot()
+    report = build_audit_report(
+        profile,
+        snapshot,
+        completed_phases=profile.required_phases,
+    )
+    original = audit_module.canonical_json_bytes
+
+    def fail_report_serialization(value):
+        if value is report:
+            raise RecursionError("synthetic audit report recursion overflow")
+        return original(value)
+
+    monkeypatch.setattr(audit_module, "canonical_json_bytes", fail_report_serialization)
+    with pytest.raises(
+        AuditContractError,
+        match="report cannot be serialized as canonical JSON",
+    ):
+        serialize_audit_report(report)
+
+
 def test_profile_digest_is_deterministic_and_binds_all_work_limits() -> None:
     profile = AuditProfile()
     equivalent = AuditProfile()
