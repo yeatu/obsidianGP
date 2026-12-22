@@ -1037,6 +1037,10 @@ class GitHubGitDataPort:
                 _validate_tree_request_budget_chain(tree_get_budget, request_budget)
             except ValueError as exc:
                 raise ValueError(str(exc)) from None
+        if request_budget is None:
+            raise ValueError(
+                "request_budget is required for exact prefix traversal"
+            )
         if is_payload_chunk_namespace:
             local_budget_limit = MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS
             local_budget_purpose = f"{prefix_parts[2]} payload chunk namespace inventory"
