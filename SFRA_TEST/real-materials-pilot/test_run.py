@@ -1028,7 +1028,7 @@ def test_indented_code_blocks_cannot_supply_semantic_or_structural_evidence(inde
 def test_indented_html_block_content_remains_semantically_visible():
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (
-        "<div>\n"
+        '<div class="visible-note">\n'
         "    visible-html-content-token\n"
         "</div>\n\n"
         "    hidden-indented-code-token"
