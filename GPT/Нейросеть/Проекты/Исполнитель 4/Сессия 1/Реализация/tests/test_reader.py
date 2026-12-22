@@ -25,7 +25,7 @@ def test_reader_malformed_network_markers_fail_closed_before_unbudgeted_io(
         def __init__(self) -> None:
             self.unbudgeted_calls: list[str] = []
 
-        def branch_head(self, branch: str = BRANCH) -> str:
+        def branch_head(self, branch: str = "sfra-memory") -> str:
             self.unbudgeted_calls.append("branch_head")
             return HEAD
 
