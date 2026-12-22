@@ -1698,3 +1698,55 @@ def test_memory_auditor_rejects_malformed_network_markers_before_any_io(
     assert port.path_inventory_reads == 0
     assert port.file_reads == 0
 
+
+
+def test_auditor_json_object_parser_normalizes_deep_recursion_failures() -> None:
+    nested = b"[" * 2_000 + b"0" + b"]" * 2_000
+    raw = b'{"value":' + nested + b"}"
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="deep object is not valid UTF-8 JSON",
+    ):
+        MemoryAuditor._json_object(raw, "deep object")
+
+
+def test_auditor_chunked_transcript_parser_normalizes_deep_recursion_failures() -> None:
+    nested = b"[" * 2_000 + b"0" + b"]" * 2_000
+    raw = b'[{"value":' + nested + b"}]"
+    digest = content_digest(raw)
+    path = (
+        "memory/v1/interactions/chunks/"
+        f"{digest.split(':', 1)[1]}.bin"
+    )
+
+    class Port:
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes | None:
+            assert commit_sha == "a" * 40
+            assert exact_path == path
+            return raw
+
+    record = {
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{
+                "path": path,
+                "sha256": digest,
+                "byte_size": len(raw),
+            }],
+        }
+    }
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="chunked interaction transcript is not valid UTF-8 JSON",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=Port(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+        )
