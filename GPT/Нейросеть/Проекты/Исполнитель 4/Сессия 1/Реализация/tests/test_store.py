@@ -4982,7 +4982,6 @@ class _HostileStoreBytes(bytes):
         raise AssertionError("hostile store bytes decode executed")
 
 
-@pytest.mark.parametrize("network_backed", [False, True])
 def test_v1_store_snapshots_local_branch_read_and_commit_capabilities_once() -> None:
     delegate = FakeGitDataPort()
 
