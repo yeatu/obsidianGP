@@ -355,20 +355,31 @@ def _read_bounded_rejection_text(
         except OSError:
             raise InboxPlanError("rejection record must be a regular file") from None
         opened = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or opened.st_nlink != 1
-            or (
-                opened.st_dev,
-                opened.st_ino,
-                opened.st_mode,
-            ) != expected_file_signature[:3]
-        ):
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
             raise InboxPlanError("rejection record must be a single-link regular file")
+        if (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_mode,
+        ) != expected_file_signature[:3]:
+            raise InboxPlanError("rejection record changed during bounded read")
 
-        # Do not trust stat-derived size for the read bound. Metadata can be
-        # stale or race with a concurrent in-place write; the byte loop below
-        # is the authoritative cap and reads at most limit + 1 bytes.
+        # Do not rely on fstat().st_size for admission or the read bound. The
+        # descriptor metadata is checked for identity/link/timestamp stability,
+        # while the named entry supplies the inventory signature and the bytes
+        # actually read enforce the hard size ceiling.
+        def stable_metadata_signature(
+            value: os.stat_result,
+        ) -> tuple[int, int, int, int, int, int]:
+            return (
+                value.st_dev,
+                value.st_ino,
+                value.st_mode,
+                value.st_nlink,
+                value.st_mtime_ns,
+                value.st_ctime_ns,
+            )
+
         try:
             named = os.stat(
                 file_name,
@@ -376,15 +387,18 @@ def _read_bounded_rejection_text(
                 follow_symlinks=False,
             )
         except OSError:
-            raise InboxPlanError("rejection record must be a regular file") from None
+            raise InboxPlanError("rejection record changed during bounded read") from None
         if (
             stat.S_ISLNK(named.st_mode)
             or not stat.S_ISREG(named.st_mode)
             or named.st_nlink != 1
-            or metadata_signature(named) != expected_file_signature
-            or metadata_signature(named) != metadata_signature(opened)
         ):
             raise InboxPlanError("rejection record must be a single-link regular file")
+        if (
+            metadata_signature(named) != expected_file_signature
+            or stable_metadata_signature(named) != stable_metadata_signature(opened)
+        ):
+            raise InboxPlanError("rejection record changed during bounded read")
 
         raw = bytearray()
         while len(raw) <= _MAX_REJECTION_BYTES:
@@ -427,12 +441,13 @@ def _read_bounded_rejection_text(
             not stat.S_ISREG(opened_after.st_mode)
             or stat.S_ISLNK(opened_after.st_mode)
             or opened_after.st_nlink != 1
+            or stat.S_ISLNK(named_after.st_mode)
+            or not stat.S_ISREG(named_after.st_mode)
             or named_after.st_nlink != 1
-            or metadata_signature(opened_after) != expected_file_signature
             or metadata_signature(named_after) != expected_file_signature
-            or metadata_signature(opened_after) != metadata_signature(opened)
-            or metadata_signature(named_after) != metadata_signature(opened)
-            or len(raw) != opened_after.st_size
+            or stable_metadata_signature(opened_after) != stable_metadata_signature(opened)
+            or stable_metadata_signature(named_after) != stable_metadata_signature(opened_after)
+            or len(raw) != named_after.st_size
         ):
             raise InboxPlanError("rejection record changed during bounded read")
         if (
