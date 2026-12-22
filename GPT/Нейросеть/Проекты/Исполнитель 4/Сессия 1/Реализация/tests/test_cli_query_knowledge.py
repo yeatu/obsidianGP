@@ -70,19 +70,24 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
     monkeypatch.setenv("GITHUB_TOKEN", "read-only-test-token")
     observed = {}
 
+    class BudgetedReaderPort:
+        def branch_head(self, branch):
+            observed["budgeted_branch"] = branch
+            return "b" * 40
+
     class FakePort:
         def __init__(self, repository, token):
             observed["repository"] = repository
             observed["token"] = token
 
-        def branch_head(self, branch):
-            observed["branch"] = branch
-            return "b" * 40
+        def branch_head(self, _branch):
+            raise AssertionError("query-knowledge must not resolve the branch on the raw adapter")
 
     class FakeReader:
         def __init__(self, port, *, max_api_gets=800):
-            self.port = port
+            self.port = BudgetedReaderPort()
             observed["reader_port"] = port
+            observed["max_api_gets"] = max_api_gets
 
         def query_knowledge_records(self, **kwargs):
             observed["query"] = kwargs
@@ -99,6 +104,7 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "--state", "proposed",
         "--include-descendants",
         "--limit", "25",
+        "--max-api-gets", "37",
     ]) == 0
 
     output = capsys.readouterr()
@@ -128,7 +134,8 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
         "confidence": 0.99,
         "taxonomy": {"taxonomy_id": "sfra.core", "version": 2},
     }]
-    assert observed["branch"] == "sfra-memory"
+    assert observed["budgeted_branch"] == "sfra-memory"
+    assert observed["max_api_gets"] == 37
     assert observed["query"]["commit_sha"] == "b" * 40
     assert observed["query"]["states"] == ("proposed",)
     assert observed["query"]["mode"] == "any"
