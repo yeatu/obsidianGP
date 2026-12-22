@@ -468,7 +468,16 @@ def build_e1_index_snapshot_request(
         raise CaptureError("E1 verifier did not return a manifest mapping")
     if dict(verified) != manifest:
         raise CaptureError("E1 verifier result differs from the published manifest")
-    database_bytes = database_path.read_bytes()
+    try:
+        database_bytes = _read_regular_file(
+            database_path,
+            root,
+            max_bytes=MAX_PAYLOAD_BYTES,
+        )
+    except MemoryWriteRequestError:
+        raise CaptureError(
+            "E1 SQLite snapshot is unsafe or exceeds the configured payload size limit"
+        ) from None
     database_digest = content_digest(database_bytes)
     if manifest.get("database_sha256") != database_digest:
         raise CaptureError("E1 database bytes do not match the verified manifest")
