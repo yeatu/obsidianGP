@@ -372,7 +372,15 @@ def test_v3_writer_normalizes_catalogue_pending_updates_error(
 def test_v3_writer_normalizes_catalogue_empty_bootstrap_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_bootstrap(_port, _commit_sha):
+    def fail_bootstrap(
+        _port,
+        _commit_sha,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        # The public writer forwards the same bounded-read scope used by its
+        # empty bootstrap; accept that current contract and fail at the target.
         raise CatalogueIndexError("synthetic empty bootstrap B+ creation failure")
 
     monkeypatch.setattr(
