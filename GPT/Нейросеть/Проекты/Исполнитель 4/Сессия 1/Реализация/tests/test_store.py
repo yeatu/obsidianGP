@@ -5500,6 +5500,8 @@ def test_v2_local_writer_skips_unused_network_capability_getters() -> None:
             return self._unavailable("read_blob_entry")
 
         def __getattr__(self, name):
+            if name == "read_file_streaming":
+                return None
             return getattr(delegate, name)
 
     port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
