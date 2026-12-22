@@ -1640,6 +1640,208 @@ def test_memory_reader_catalogue_validator_normalizes_recursive_validation(
 
 
 
+def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records() -> None:
+    from sfra_memory.entity_registry import entity_id_for, relation_id_for
+
+    port = ReaderPort(sample_record())
+    created_at = "2026-12-09T12:00:00Z"
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "reader.typed-fixture",
+        "version": 1,
+        "status": "active",
+        "facets": [
+            {
+                "facet_id": "entity.kind",
+                "parent_id": None,
+                "label": "Entity kind",
+                "definition": "A stable entity classification.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "person", "label": "Person"}],
+                "applies_to": ["entity"],
+                "cardinality": "many",
+            },
+            {
+                "facet_id": "relation.kind",
+                "parent_id": None,
+                "label": "Relation kind",
+                "definition": "A stable relation classification.",
+                "kind": "classification",
+                "value_type": "controlled",
+                "values": [{"value_id": "membership", "label": "Membership"}],
+                "applies_to": ["relation"],
+                "cardinality": "many",
+            },
+        ],
+    }
+    taxonomy_path = "memory/v1/taxonomy/reader-typed-fixture.json"
+    taxonomy_bytes = canonical_json_bytes(taxonomy)
+    taxonomy_digest = content_digest(taxonomy_bytes)
+    port.files[taxonomy_path] = taxonomy_bytes
+
+    def add_object(value):
+        raw = canonical_json_bytes(value)
+        digest = content_digest(raw)
+        port.files[
+            f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"
+        ] = raw
+        return digest
+
+    def make_entity(identity_key: str, label: str):
+        identity = {
+            "namespace": "reader-fixture",
+            "entity_type": "person",
+            "identity_key": identity_key,
+        }
+        entity = {
+            "entity_id": entity_id_for(**identity),
+            **identity,
+            "preferred_label": label,
+            "aliases": [],
+        }
+        record = {
+            "format": "sfra.knowledge-record.v1",
+            "schema_version": 1,
+            "record_kind": "entity",
+            "created_at": created_at,
+            "source": None,
+            "body": {
+                "label": label,
+                "content": "Synthetic entity fixture.",
+                "entity": entity,
+            },
+            "facet_assignments": [],
+            "provenance": [{"origin": "synthetic_reader_test"}],
+        }
+        record["record_id"] = logical_record_id(record, "record_id")
+        return record
+
+    ada = make_entity("reader/person/ada", "Synthetic Ada")
+    bob = make_entity("reader/person/bob", "Synthetic Bob")
+    ada_id = ada["body"]["entity"]["entity_id"]
+    bob_id = bob["body"]["entity"]["entity_id"]
+
+    relation_type = "member_of"
+    relation_id = relation_id_for(relation_type, ada_id, bob_id, {})
+    relation_record = {
+        "format": "sfra.knowledge-record.v1",
+        "schema_version": 1,
+        "record_kind": "relation",
+        "created_at": created_at,
+        "source": None,
+        "body": {
+            "label": "Synthetic membership relation",
+            "content": "Synthetic relation fixture.",
+            "relation": {
+                "relation_id": relation_id,
+                "relation_type": relation_type,
+                "source_entity_id": ada_id,
+                "target_entity_id": bob_id,
+                "qualifiers": {},
+            },
+        },
+        "facet_assignments": [],
+        "provenance": [{"origin": "synthetic_reader_test"}],
+    }
+    relation_record["record_id"] = logical_record_id(
+        relation_record,
+        "record_id",
+    )
+
+    def make_assignment(
+        target_type: str,
+        target_id: str,
+        facet_id: str,
+        value: str,
+    ):
+        assignment = {
+            "format": "sfra.facet-assignment.v1",
+            "schema_version": 1,
+            "target": {
+                "target_type": target_type,
+                "target_id": target_id,
+                "content_hash": None,
+                "source_commit_sha": None,
+            },
+            "taxonomy": {
+                "taxonomy_id": taxonomy["taxonomy_id"],
+                "version": taxonomy["version"],
+                "taxonomy_sha256": taxonomy_digest,
+            },
+            "facet_id": facet_id,
+            "value": value,
+            "state": "proposed",
+            "origin": "model",
+            "confidence": 0.91,
+            "created_at": created_at,
+            "valid_from": None,
+            "valid_until": None,
+            "supersedes": None,
+            "evidence": [{"evidence_type": "rule", "reference": "reader-test"}],
+            "review": None,
+        }
+        assignment["assignment_id"] = logical_record_id(
+            assignment,
+            "assignment_id",
+        )
+        return assignment
+
+    entity_assignment = make_assignment(
+        "entity",
+        ada_id,
+        "entity.kind",
+        "person",
+    )
+    relation_assignment = make_assignment(
+        "relation",
+        relation_id,
+        "relation.kind",
+        "membership",
+    )
+    entity_assignment_digest = add_object(entity_assignment)
+    relation_assignment_digest = add_object(relation_assignment)
+
+    ada_digest = add_object(ada)
+    bob_digest = add_object(bob)
+    relation_digest = add_object(relation_record)
+    port.files[CATALOGUE] = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 1,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "taxonomy": {
+            "taxonomy_id": taxonomy["taxonomy_id"],
+            "version": taxonomy["version"],
+            "path": taxonomy_path,
+            "sha256": taxonomy_digest,
+            "status": "active",
+        },
+        "source_snapshots": [],
+        "computation_artifacts": [],
+        "knowledge_records": [ada_digest, bob_digest, relation_digest],
+        "interaction_records": [],
+        "facet_assignments": [
+            entity_assignment_digest,
+            relation_assignment_digest,
+        ],
+        "event_head": {
+            "sequence": 1,
+            "event_id": "reader-typed-assignment-test",
+            "event_sha256": "sha256:" + "d" * 64,
+        },
+        "updated_at": created_at,
+    })
+
+    records = MemoryReader(port).list_knowledge_records()
+    by_id = {item["record"]["record_id"]: item for item in records}
+    assert by_id[ada["record_id"]]["facet_assignments"] == [entity_assignment]
+    assert by_id[relation_record["record_id"]]["facet_assignments"] == [relation_assignment]
+    assert by_id[bob["record_id"]]["facet_assignments"] == []
+
+
 def test_assignment_targets_entity_record_require_matching_type_and_stable_id() -> None:
     entity_id = "ent:synthetic"
     record = {
