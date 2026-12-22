@@ -4499,11 +4499,11 @@ def test_gh_attestation_verifier_rejects_signer_workflow_ref_prefix_collision() 
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
-    attestation_bundle = {
+    attestation_bundle = canonical_json_bytes({
         "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
         "verificationMaterial": {"synthetic": True},
         "dsseEnvelope": {"payload": "synthetic-envelope"},
-    }
+    })
     output = [{
         "attestation": attestation_bundle,
         "verificationResult": {
@@ -4543,11 +4543,11 @@ def test_gh_attestation_verifier_rejects_wrong_signer_workflow_ref() -> None:
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
-    attestation_bundle = {
+    attestation_bundle = canonical_json_bytes({
         "mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.1",
         "verificationMaterial": {"synthetic": True},
         "dsseEnvelope": {"payload": "synthetic-envelope"},
-    }
+    })
     output = [{
         "attestation": attestation_bundle,
         "verificationResult": {
