@@ -369,3 +369,15 @@ PR #1640 advanced to exact HEAD `bf932e7a888b0027c486cc6fcb216b0168380246` after
 ### Synthetic title drift guard — 22 December 2026
 
 PR #1640 is now at exact HEAD `89875c5c1b0f545a9712f6bc581763d0e7dd1629`. Its static contract test ties the reserved synthetic title prefix across the production workflow condition, the W1 parser constant and the synthetic probe constant. It also checks that the production worker uses only the default parser/preparer. Exact-head fixture #50988152714 and synthetic round-trip #50988152654 are **PENDING**; harness #50988152730 is **QUEUED** with its live-materials job skipped for the PR event. No pass or live-source acceptance is claimed.
+
+
+## Runtime integration order — 22 December 2026
+
+The W1 semantic pilot is not yet a unified runtime revision. As of the current exact heads:
+
+- E2 canonical source-path boundary — PR #1641 at `0bcc1dc665668856676bd58b1435157b2eee4474`. Its seven applicable fixture/synthetic workflows are green; the PR-event live-materials job is skipped. Independent review is still absent.
+- B1 resolver/filter boundary — PR #1637 at `f65a2ded29f4b51793e5ae1c6e897ab9e47f527d`. Its seven applicable workflows are green; the PR-event live-materials job is skipped. Independent review is still absent.
+- W1 consolidated pilot — PR #1648 at `3c01098c0ac172d11db406f73f8faecc803ce147`, Draft. It is **78 commits ahead / 10 behind** E2 #1641 and **78 ahead / 15 behind** B1 #1637. Its latest exact-head harness run [#50988207199](https://github.com/yeatu/obsidianGP/actions/runs/50988207199) is queued; the live-materials job is skipped for the PR event. A review comment is open for hidden-HTML false acceptance in the heading/task-bullet checks.
+- Production synthetic-Issue isolation — PR #1640 at `89875c5c1b0f545a9712f6bc581763d0e7dd1629`; exact-head fixture and synthetic runs are pending and the pilot harness is queued.
+
+Integration gate: integrate and review the E2 and B1 runtime boundaries first; restack/rebase the pilot onto the resulting canonical `main`; resolve the hidden-HTML semantic-evidence gap; run all exact-head fixture/harness checks; keep the live source pilot manual and read-only; only then consider a separate production enablement decision. Do not treat individual PR green checks as evidence that the combined runtime tree is validated.
