@@ -91,6 +91,44 @@ def sample_record():
     return body
 
 
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("lookup", "memory branch-head capability lookup failed"),
+        ("read", "memory branch-head read failed"),
+    ],
+)
+def test_reader_normalizes_branch_head_capability_failures_before_catalogue_io(
+    failure: str,
+    message: str,
+) -> None:
+    delegate = ReaderPort(sample_record())
+
+    class FailingBranchHeadPort:
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        @property
+        def branch_head(self):
+            if failure == "lookup":
+                raise RuntimeError("untrusted branch-head capability getter")
+            return self._read_branch_head
+
+        def _read_branch_head(self, branch: str = BRANCH) -> str:
+            raise RuntimeError("untrusted branch-head adapter exception")
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_paths.append(path)
+            return delegate.read_file(commit_sha, path)
+
+    port = FailingBranchHeadPort()
+    with pytest.raises(MemoryReadError, match=message) as exc:
+        MemoryReader(port)._snapshot()
+
+    assert "untrusted " not in str(exc.value)
+    assert port.read_paths == []
+
+
 def test_reader_restores_full_transcript_and_compact_context():
     port = ReaderPort(sample_record())
     reader = MemoryReader(port)
