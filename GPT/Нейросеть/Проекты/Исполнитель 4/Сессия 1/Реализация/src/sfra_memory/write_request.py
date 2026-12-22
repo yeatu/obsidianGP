@@ -59,13 +59,17 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _reject_non_finite_json_constant(token: str) -> None:
-    raise ValueError(f"JSON contains a non-standard numeric constant: {token}")
+    raise MemoryWriteRequestError(
+        f"JSON input contains a non-standard numeric constant: {token}"
+    )
 
 
 def _parse_finite_json_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
-        raise ValueError("JSON contains a non-finite floating-point number")
+        raise MemoryWriteRequestError(
+            "JSON input contains a non-finite floating-point number"
+        )
     return value
 
 
@@ -824,6 +828,8 @@ def _process_write_request_pinned(
                 entries = json.loads(
                     payload.decode("utf-8", errors="strict"),
                     object_pairs_hook=_reject_duplicate_pairs,
+                    parse_constant=_reject_non_finite_json_constant,
+                    parse_float=_parse_finite_json_float,
                 )
             except MemoryWriteRequestError:
                 raise
