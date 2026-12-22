@@ -1359,7 +1359,11 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
     v1_sha = "c" * 40
     events_sha = "d" * 40
     blob_sha = "e" * 40
-    monkeypatch.setattr(port, "_commit_tree_sha", lambda _commit: root_sha)
+    monkeypatch.setattr(
+        port,
+        "_commit_tree_sha",
+        lambda _commit, *, request_budget: root_sha,
+    )
 
     responses = {
         root_sha: {
@@ -1384,7 +1388,7 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
     }
     calls = []
 
-    def request(method, route, payload=None):
+    def request(method, route, payload=None, *, tree_get_budget=None, request_budget=None):
         assert method == "GET"
         assert payload is None
         calls.append(route)
@@ -1395,9 +1399,8 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
 
     monkeypatch.setattr(port, "_request", request)
 
-    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
-        "memory/v1/events/event-1.json",
-    )
+    indexed = budgeted_tree_index(port, fake.branch_head)
+    assert "memory/v1/events/event-1.json" in indexed
     assert calls[0].endswith(f"/git/trees/{root_sha}?recursive=1")
     assert {
         route.rsplit("/", 1)[1]
@@ -1435,7 +1438,7 @@ def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monke
     monkeypatch.setattr(port, "_request", request)
 
     with pytest.raises(GitDataError, match="memory subtree response was truncated"):
-        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
+        budgeted_tree_index(port, fake.branch_head)
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1457,7 +1460,7 @@ def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
     monkeypatch.setattr(port, "_request", request)
 
     with pytest.raises(GitDataError, match="unsafe memory tree entry path"):
-        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
+        budgeted_tree_index(port, fake.branch_head)
     assert fake.branch_head not in port._tree_cache
 
 
