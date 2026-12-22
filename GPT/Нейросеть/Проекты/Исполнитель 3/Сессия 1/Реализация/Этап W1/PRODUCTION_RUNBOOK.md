@@ -220,3 +220,39 @@ The individual green E2/B1 workflows validate their isolated PR heads. They do n
 - Its helper applies the same hidden-raw-HTML projection to structural Markdown inventories as is already used for semantic terms. Regressions cover all ten hidden tags, visible text around hidden content, hidden expected subheadings, hidden expected task bullets and hidden content inflating the expected bullet count.
 - Exact follow-up HEAD: `a60a4edb2d27abfda632f43b57be42bf5e7ca9b5`. PR is Draft; no exact-head CI is available because it is stacked on the feature branch. Rebase/restack if #1648 changes before integration.
 - The follow-up is not acceptance evidence. It must pass exact-head harness tests after integration into the parent/current runtime line. The real-materials job remains a separate manual read-only gate.
+
+## Current integrated W1 checkpoint — 22 December 2026
+
+This checkpoint supersedes the older W1 branch-order and exact-head status snapshots above.
+
+**Canonical main:** `bd68603d3d55cd3251801f52befb602355ea154a`.
+
+### Unified runtime candidate
+
+[PR #1701](https://github.com/yeatu/obsidianGP/pull/1701) is the current combined W1/E2/B1 candidate at exact HEAD `dd0d210035f8a9a04154e4bbebcd3aa0143228b2` (119 commits ahead / 0 behind main; 11 changed paths). It combines:
+- W1 semantic/full-corpus SearchVault → B1 Context Pack → W1 projection acceptance, including visible-Markdown/hidden-HTML structural checks;
+- E2 canonical relative source-path validation;
+- B1 required dependency-context and task-marker filter behavior.
+
+The three components share the exact main base and their changed paths are disjoint. The standalone W1 PR #1648 and duplicate hidden-HTML PR #1675 were closed unmerged after their code was carried into the newer W1 line and then into #1701. Do not treat those closed PRs as merged commits.
+
+Exact-head checks for #1701: E2 lexical benchmark **SUCCESS**; W1 harness, Web-adapter fixture, W1 synthetic round-trip, B1 unit, Producer, E3 application and remaining applicable benchmark jobs **QUEUED**. The PR-event `real-materials-pilot` and `synthetic-issue` jobs are **SKIPPED** by the workflow guard. There is no combined-head Foundation/Producer acceptance or real-source pilot acceptance yet.
+
+### Production synthetic-Issue isolation
+
+[PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) remains open at exact HEAD `26be27b9f2ac4bc9e3693b21830984bf60f7f6ef`, based directly on current main (25 commits ahead / 0 behind; eight changed paths). It:
+- excludes the reserved `[SFRA] [SYNTHETIC-TEST]` prefix in both production workflow jobs and the default Python parser;
+- keeps the synthetic probe on a separate explicit parser/preparation path, unavailable to `github_worker.py`;
+- checks live Issue number/title before snapshot construction and rechecks them immediately before delegating to the W1 core;
+- includes regressions for title/identity changes and for rejection before comment-ledger access or worker execution.
+
+Exact-head fixture #50995687044, synthetic round-trip #50995686852 and pilot harness #50995687011 are **QUEUED**. In the pilot run, `real-materials-pilot` is **SKIPPED**; in the synthetic round-trip run, `synthetic-issue` is **SKIPPED**. No exact-head pass, live-source acceptance or production worker execution is claimed.
+
+### Remaining operational gates
+
+- Run all applicable tests on the exact combined W1/E2/B1 HEAD after queue completion; do not transfer individual component results to the combined SHA.
+- Keep the manual source pilot separate: dispatch only on canonical main with one explicit source SHA and `confirm_read_only=true`; require the actual `real-materials-pilot` job to conclude **SUCCESS** before claiming source acceptance.
+- Verify the current `SFRA_W1_PRODUCTION_ENABLED` value and effective Actions retention through an authorized Settings read. Both remain **UNVERIFIED**; historical reports are not current evidence.
+- Complete independent review and the runbook's dry-run, backup/restore or rebuild rehearsal, canary/monitoring and rollback checks before any production operation. Do not bypass a disabled workflow gate.
+- No source Vault write, arbitrary Issue/comment operation, production Memory migration, taxonomy activation, deployment or Gateway work is included.
+
