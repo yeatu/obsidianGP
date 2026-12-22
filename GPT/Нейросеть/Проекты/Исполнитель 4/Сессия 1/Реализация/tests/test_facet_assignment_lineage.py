@@ -982,3 +982,214 @@ def test_lineage_sha_validator_rejects_str_subclasses_before_regex() -> None:
             HostileString(f"sha256:{'a' * 64}"),
             "lineage identity",
         )
+
+def test_lineage_public_byte_parsers_reject_hostile_bytes_before_any_byte_hook():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile lineage bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile lineage bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile lineage bytes decode executed")
+
+    port = MemoryPort()
+    index = make_index()
+    root_bytes, _root_sha = persist(index, port)
+    event_root_sha = sha(b"synthetic-event-ledger-root")
+
+    with pytest.raises(FacetAssignmentLineageError, match="not valid unambiguous UTF-8 JSON"):
+        _strict_json_object(HostileBytes(root_bytes), "hostile lineage root")
+
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            port,
+            COMMIT,
+            HostileBytes(root_bytes),
+        )
+
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        build_facet_assignment_lineage_head(
+            event_count=0,
+            event_ledger_root_sha256=event_root_sha,
+            lineage_root_bytes=HostileBytes(root_bytes),
+        )
+
+    valid_head = build_facet_assignment_lineage_head(
+        event_count=0,
+        event_ledger_root_sha256=event_root_sha,
+        lineage_root_bytes=root_bytes,
+    )
+    with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
+        validate_facet_assignment_lineage_head(
+            HostileBytes(valid_head),
+            expected_event_count=0,
+            expected_event_ledger_root_sha256=event_root_sha,
+        )
+
+
+def test_lineage_reference_loader_rejects_hostile_adapter_bytes_before_size_or_hash():
+    index = make_index()
+    assignment_id = sha(b"hostile-reference-assignment-id")
+    event_sha = sha(b"hostile-reference-event")
+    assignment_sha = sha(b"hostile-reference-assignment")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-hostile-reference",
+        "role",
+    )
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+
+    delegate = MemoryPort()
+    root_bytes, _root_sha = persist(index, delegate)
+    reference_path = facet_assignment_lineage_reference_path(assignment_id)
+
+    class HostileReferencePort:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            raw = delegate.read_file(commit_sha, path)
+            if path == reference_path and raw is not None:
+                return HostileBytes(raw)
+            return raw
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            return self.read_file(commit_sha, path)
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("hostile reference __len__ executed")
+
+        def __bool__(self):
+            raise AssertionError("hostile reference __bool__ executed")
+
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        HostileReferencePort(),
+        COMMIT,
+        root_bytes,
+    )
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="reference object is not exact built-in bytes",
+    ):
+        opened.verify_assignment_event(
+            sequence=1,
+            event_sha256=event_sha,
+            assignment_sha256=assignment_sha,
+            assignment_id=assignment_id,
+        )
+
+
+
+def test_lineage_network_classification_does_not_read_untrusted_class_attribute() -> None:
+    index = make_index()
+    fixture_port = MemoryPort()
+    root_bytes, _root_sha = persist(index, fixture_port)
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("budget reader must not be inspected before budget preflight")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="lineage reader requires its exact linked Tree/API GET budget pair",
+    ):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            HostilePort(),
+            COMMIT,
+            root_bytes,
+        )
+
+
+
+def test_lineage_root_open_reuses_one_captured_budgeted_reader_across_all_trees() -> None:
+    index = make_index()
+    assignment_id = sha(b"snapshot-lineage-assignment-id")
+    event_sha = sha(b"snapshot-lineage-event")
+    assignment_sha = sha(b"snapshot-lineage-assignment")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-snapshot",
+        "role",
+    )
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+    delegate = MemoryPort()
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class OneShotBudgetedPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.lookups = 0
+            self.read_calls: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.lookups += 1
+            if self.lookups > 1:
+                raise AssertionError("budgeted reader descriptor was resolved twice")
+            return self._read_file_with_budget
+
+        def _read_file_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.read_calls.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return delegate.read_file(commit_sha, path)
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
+
+        def read_file_streaming(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
+
+    port = OneShotBudgetedPort()
+    api_budget = GitHubGetRequestBudget(40, purpose="lineage snapshot test")
+    tree_budget = GitTreeRequestBudget(
+        40,
+        purpose="lineage snapshot test",
+        parent=api_budget,
+    )
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    reference = reopened.verify_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.lookups == 1
+    assert port.read_calls
+    assert tree_budget.used == api_budget.used
+
