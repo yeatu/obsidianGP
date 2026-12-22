@@ -1876,3 +1876,24 @@ def test_historical_audit_rejects_hostile_blob_entry_strings_before_methods(
 
     assert port.blob_reads == []
 
+def test_historical_audit_rejects_bytes_subclasses_before_length_methods() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined byte length must not run")
+
+    class HostileBlobPort(BudgetedBlobEntryPort):
+        def read_blob_entry(self, entry, *, request_budget):
+            request_budget.consume()
+            self.api_gets += 1
+            self.blob_reads.append(entry.path)
+            return HostileBytes(self.files[entry.path])
+
+    port = HostileBlobPort(populated_fixture())
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="blob does not match its exact-commit tree entry",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert len(port.blob_reads) == 1
+
