@@ -884,6 +884,18 @@ def _snapshot_transition_scalar_mapping(
     return copied
 
 
+def _snapshot_transition_text(value: Any, label: str) -> str:
+    """Normalize one bounded caller string before provenance comparisons."""
+    if not issubclass(type(value), str):
+        raise FacetValidationError(f"{label} must be a non-empty string")
+    if str.__len__(value) > _MAX_FACET_QUERY_SCALAR_CHARS:
+        raise FacetValidationError(f"{label} exceeds the configured length limit")
+    normalized = str.__str__(value)
+    if not normalized:
+        raise FacetValidationError(f"{label} must be a non-empty string")
+    return normalized
+
+
 def _snapshot_transition_assignment(
     assignment: Mapping[str, Any],
     label: str,
@@ -893,23 +905,31 @@ def _snapshot_transition_assignment(
         normalized = _snapshot_effective_facet_assignments((assignment,))[0]
         if "target" not in normalized:
             raise FacetValidationError(f"{label}.target must be an object")
-        normalized["target"] = _snapshot_transition_scalar_mapping(
+        target = _snapshot_transition_scalar_mapping(
             normalized["target"],
             f"{label}.target",
         )
+        for field in ("target_type", "target_id"):
+            target_value = target.get(field)
+            if not issubclass(type(target_value), str) or not target_value:
+                raise FacetValidationError(
+                    f"{label}.target.{field} must be a non-empty string"
+                )
+        normalized["target"] = target
         review = normalized.get("review")
         if review is not None:
             normalized["review"] = _snapshot_transition_scalar_mapping(
                 review,
                 f"{label}.review",
             )
-        for field in ("origin", "created_at"):
-            value = normalized.get(field)
-            if not issubclass(type(value), str):
-                raise FacetValidationError(f"{label}.{field} must be a string")
-            if str.__len__(value) > _MAX_FACET_QUERY_SCALAR_CHARS:
-                raise FacetValidationError(f"{label}.{field} exceeds the configured length limit")
-            normalized[field] = str.__str__(value)
+        normalized["origin"] = _snapshot_transition_text(
+            normalized.get("origin"),
+            f"{label}.origin",
+        )
+        normalized["created_at"] = _snapshot_transition_text(
+            normalized.get("created_at"),
+            f"{label}.created_at",
+        )
         return normalized
     except FacetValidationError:
         raise
@@ -922,35 +942,40 @@ def _snapshot_transition_assignment(
 def _snapshot_transition_prior_assignments(
     existing_assignments: Iterable[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    """Take one bounded snapshot of prior assignments, including one-item lookahead."""
+    """Snapshot bounded prior history and detach every predecessor's transition fields."""
     try:
         if issubclass(type(existing_assignments), Sequence):
-            return _snapshot_effective_facet_assignments(existing_assignments)
-
-        try:
-            iterator = iter(existing_assignments)
-        except Exception:
-            raise ValueError("existing facet assignments could not be enumerated safely") from None
-
-        observed: list[Mapping[str, Any]] = []
-        for index in range(_MAX_EFFECTIVE_FACET_ASSIGNMENTS + 1):
+            base_snapshot = _snapshot_effective_facet_assignments(existing_assignments)
+        else:
             try:
-                item = next(iterator)
-            except StopIteration:
-                break
+                iterator = iter(existing_assignments)
             except Exception:
-                raise ValueError(
-                    "existing facet assignments could not be enumerated safely"
-                ) from None
-            if index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
-                raise ValueError(
-                    "existing facet assignments exceed the configured item-count limit"
-                )
-            if not issubclass(type(item), Mapping):
-                raise ValueError("existing facet assignments must contain mapping objects")
-            observed.append(item)
+                raise ValueError("existing facet assignments could not be enumerated safely") from None
 
-        return _snapshot_effective_facet_assignments(tuple(observed))
+            observed: list[Mapping[str, Any]] = []
+            for index in range(_MAX_EFFECTIVE_FACET_ASSIGNMENTS + 1):
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+                except Exception:
+                    raise ValueError(
+                        "existing facet assignments could not be enumerated safely"
+                    ) from None
+                if index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+                    raise ValueError(
+                        "existing facet assignments exceed the configured item-count limit"
+                    )
+                if not issubclass(type(item), Mapping):
+                    raise ValueError("existing facet assignments must contain mapping objects")
+                observed.append(item)
+
+            base_snapshot = _snapshot_effective_facet_assignments(tuple(observed))
+
+        return [
+            _snapshot_transition_assignment(item, f"existing facet assignments[{index}]")
+            for index, item in enumerate(base_snapshot)
+        ]
     except ValueError as exc:
         if issubclass(type(exc), FacetValidationError):
             raise
@@ -976,6 +1001,9 @@ def validate_assignment_review_transition(
     proposed assignment for the same target, taxonomy, facet and value. A proposal
     cannot be reviewed twice or forked into competing outcomes.
     """
+    actor_type = _snapshot_transition_text(actor_type, "actor_type")
+    actor_id = _snapshot_transition_text(actor_id, "actor_id")
+    event_created_at = _snapshot_transition_text(event_created_at, "event_created_at")
     if type(taxonomy_continuity_validated) is not bool:
         raise FacetValidationError("taxonomy continuity proof marker must be boolean")
 
@@ -1049,6 +1077,9 @@ def validate_assignment_supersession_transition(
     value; a later independent proposal may then occupy the released facet
     slot. Only proposed, confirmed or disputed assignments can be retired.
     """
+    actor_type = _snapshot_transition_text(actor_type, "actor_type")
+    actor_id = _snapshot_transition_text(actor_id, "actor_id")
+    event_created_at = _snapshot_transition_text(event_created_at, "event_created_at")
     if type(taxonomy_continuity_validated) is not bool:
         raise FacetValidationError("taxonomy continuity proof marker must be boolean")
 
@@ -1128,6 +1159,9 @@ def validate_assignment_reopen_transition(
     or superseded terminal record, a new proposal may reopen the same slot with
     a different value. In both cases the append-only predecessor edge is exact.
     """
+    actor_type = _snapshot_transition_text(actor_type, "actor_type")
+    actor_id = _snapshot_transition_text(actor_id, "actor_id")
+    event_created_at = _snapshot_transition_text(event_created_at, "event_created_at")
     if type(taxonomy_continuity_validated) is not bool:
         raise FacetValidationError("taxonomy continuity proof marker must be boolean")
 
