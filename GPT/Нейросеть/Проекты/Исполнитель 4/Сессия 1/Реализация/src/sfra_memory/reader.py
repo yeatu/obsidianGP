@@ -40,6 +40,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    MAX_TRUSTED_COMMIT_READBACK_TREE_GETS,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
@@ -97,6 +98,8 @@ class MemoryReadError(RuntimeError):
 
 DEFAULT_MEMORY_READER_API_GETS = 800
 MAX_MEMORY_READER_API_GETS = 4_096
+MAX_CATALOGUE_PAGE_API_GETS = MAX_MEMORY_READER_API_GETS
+MAX_CATALOGUE_PAGE_TREE_GETS = MAX_TRUSTED_COMMIT_READBACK_TREE_GETS
 
 _MEMORY_READER_CAPABILITY_LOOKUP_FAILED = object()
 
@@ -175,11 +178,11 @@ class _BudgetedMemoryReaderPort:
         self._branch_head_reader = branch_head_reader
         self._exact_path_reader = exact_path_reader
         self._request_budget = GitHubGetRequestBudget(
-            max_api_gets,
+            min(max_api_gets, MAX_CATALOGUE_PAGE_API_GETS),
             purpose="MemoryReader exact-snapshot reads",
         )
         self._tree_get_budget = GitTreeRequestBudget(
-            max_api_gets,
+            min(max_api_gets, MAX_CATALOGUE_PAGE_TREE_GETS),
             purpose="MemoryReader exact-snapshot Tree GET",
             parent=self._request_budget,
         )
@@ -222,7 +225,7 @@ class _BudgetedMemoryReaderPort:
             )
         except Exception:
             raise MemoryReadError(
-                "exact memory file read failed or exceeded its shared GitHub GET budget"
+                "exact memory file read failed or exceeded its shared GitHub GET budget after bounded GET budget checks"
             ) from None
 
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
@@ -567,6 +570,8 @@ class MemoryReader:
                 )
         try:
             raw = reader(commit_sha, path)
+        except MemoryReadError:
+            raise
         except Exception:
             raise MemoryReadError("exact-commit memory read failed") from None
         if raw is not None and type(raw) is not bytes:
