@@ -8000,3 +8000,54 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+
+def test_payload_chunk_reuse_rejects_hostile_bytes_before_len_or_hash() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port, _root = make_empty_atomic_ledger_port()
+    first_record, chunk_path, chunk_bytes = interaction_chunk_record(1)
+    append_synthetic_payload_event(
+        port,
+        number=1,
+        record_kind="interaction_record",
+        payload_record=first_record,
+        chunk_path=chunk_path,
+        chunk_bytes=chunk_bytes,
+    )
+    original_read = port.read_file
+
+    def hostile_read(commit_sha: str, path: str):
+        raw = original_read(commit_sha, path)
+        if path == chunk_path and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file = hostile_read
+    second_record = dict(first_record)
+    second_record["interaction_id"] = "interaction-2"
+    second_record["record_key"] = "payload-0002"
+
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="payload chunk bytes do not match the manifest",
+    ):
+        append_synthetic_payload_event(
+            port,
+            number=2,
+            record_kind="interaction_record",
+            payload_record=second_record,
+        )
+
+    assert port.commit_count == 1
+    assert port.head != "a" * 40
+
