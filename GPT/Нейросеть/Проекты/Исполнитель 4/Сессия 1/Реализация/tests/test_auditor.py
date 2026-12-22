@@ -1184,3 +1184,71 @@ def test_audit_cli_exposes_bounded_shared_api_get_limit():
     assert default_args.max_api_gets == 800
     assert explicit_args.max_api_gets == 37
 
+
+@pytest.mark.parametrize(
+    "unexpected_path",
+    [
+        "memory/v1/unknown/orphan.json",
+        "memory/v1/schemas/unused.schema.json",
+        "memory/v1/catalogue/previous.json",
+        "memory/v1/ledger/orphan.json",
+    ],
+)
+def test_memory_audit_rejects_unexpected_legacy_snapshot_paths(unexpected_path):
+    port = AuditPort()
+    port.snapshots[port.head][unexpected_path] = b"{}"
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="unexpected path outside supported v1 namespaces",
+    ):
+        MemoryAuditor(port).audit()
+
+
+def test_network_audit_rejects_unexpected_path_before_blob_hydration():
+    from sfra_memory.github_gitdata import GitBlobEntry
+
+    delegate = AuditPort()
+    unexpected_path = "memory/v1/schemas/unused.schema.json"
+
+    class BudgetedNetworkPort:
+        network_backed = True
+
+        def __init__(self, snapshot_port):
+            self.snapshot_port = snapshot_port
+            self.blob_reads = []
+
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            snapshot = dict(self.snapshot_port.snapshots[commit_sha])
+            snapshot[unexpected_path] = b"{}"
+            for entry_path, raw in sorted(snapshot.items()):
+                if entry_path.startswith(prefix):
+                    yield GitBlobEntry(
+                        commit_sha=commit_sha,
+                        path=entry_path,
+                        blob_sha="a" * 40,
+                        size=len(raw),
+                    )
+
+        def read_blob_entry(self, entry, *, request_budget):
+            self.blob_reads.append(entry.path)
+            request_budget.consume()
+            return self.snapshot_port.read_file(entry.commit_sha, entry.path)
+
+    port = BudgetedNetworkPort(delegate)
+    with pytest.raises(
+        MemoryAuditError,
+        match="unexpected path outside supported v1 namespaces",
+    ):
+        MemoryAuditor(port).audit(commit_sha=delegate.head)
+
+    assert port.blob_reads == []
+
