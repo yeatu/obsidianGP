@@ -747,3 +747,26 @@ def test_memory_reader_network_classification_does_not_read_untrusted_class_attr
     assert callable(branch_reader)
     assert callable(file_reader)
 
+
+
+def test_memory_reader_preserves_explicit_local_port_without_reading_instance_class() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = HostileLocalPort()
+    reader = MemoryReader(port)
+    assert reader.port is port
+
+    restored = reader.restore_session("session-restored")
+    assert restored["records"][0]["entries"][0]["content"].startswith(
+        "We decided"
+    )
