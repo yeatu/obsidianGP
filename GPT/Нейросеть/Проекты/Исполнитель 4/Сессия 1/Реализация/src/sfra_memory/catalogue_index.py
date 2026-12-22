@@ -908,7 +908,7 @@ class PersistentBPlusTree:
                 )
             if network_backed:
                 raise CatalogueIndexError(
-                    "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                    "network-backed persisted index reads require linked Tree/API GET budgets"
                 )
         else:
             # Namespace-level reads may use a child Tree budget whose parent is
