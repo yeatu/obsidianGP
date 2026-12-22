@@ -1651,3 +1651,50 @@ def test_auditor_json_object_parser_rejects_hostile_bytes_before_bool_len_or_dec
     with pytest.raises(MemoryAuditError, match="exact built-in bytes"):
         MemoryAuditor._json_object(HostileBytes(b"{}"), "hostile document")
 
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+@pytest.mark.parametrize("pinned_commit", [None, "a" * 40])
+def test_memory_auditor_rejects_malformed_network_markers_before_any_io(
+    network_marker: object,
+    is_network_marker: object,
+    pinned_commit: str | None,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.branch_head_reads = 0
+            self.path_inventory_reads = 0
+            self.file_reads = 0
+
+        def branch_head(self, branch=MEMORY_BRANCH):
+            self.branch_head_reads += 1
+            raise AssertionError("malformed network markers must not select local branch-head")
+
+        def list_paths(self, commit_sha, prefix=MEMORY_ROOT):
+            self.path_inventory_reads += 1
+            raise AssertionError("malformed network markers must not select local inventory")
+
+        def read_file(self, commit_sha, path):
+            self.file_reads += 1
+            raise AssertionError("malformed network markers must not select local exact reads")
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit requires",
+    ):
+        MemoryAuditor(port).audit(pinned_commit)
+
+    assert port.branch_head_reads == 0
+    assert port.path_inventory_reads == 0
+    assert port.file_reads == 0
+
