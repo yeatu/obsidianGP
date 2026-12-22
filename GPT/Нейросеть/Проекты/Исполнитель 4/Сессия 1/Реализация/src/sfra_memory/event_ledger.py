@@ -487,8 +487,93 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
-        network_backed = is_network_backed_gitdata_port(port)
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        original_port = port
+
+        def read_port_capability(name: str) -> Any | None:
+            try:
+                value = getattr(original_port, name, None)
+            except Exception:
+                raise EventLedgerIndexError(
+                    "event-ledger adapter capability lookup failed"
+                ) from None
+            return value if callable(value) else None
+
+        # Capture every capability used by this reader and its nested B+ trees.
+        # The proxy below makes these bound methods stable across all four roots.
+        marker_values: list[object] = []
+        marker_lookup_failed = False
+        for marker in ("network_backed", "is_network_backed"):
+            try:
+                marker_values.append(getattr(original_port, marker, None))
+            except Exception:
+                marker_lookup_failed = True
+                break
+
+        known_network_backed = (
+            isinstance(original_port, GitHubGitDataPort)
+            or marker_lookup_failed
+            or any(value is True for value in marker_values)
+        )
+        explicitly_local = (
+            not known_network_backed
+            and any(value is False for value in marker_values)
+        )
+        # Explicitly local adapters do not need a network-only budgeted reader
+        # unless a Tree budget was supplied and must be charged.
+        if known_network_backed or not explicitly_local or tree_get_budget is not None:
+            budgeted_reader = read_port_capability("read_file_streaming_with_budget")
+        else:
+            budgeted_reader = None
+
+        entry_iterator_capability = None
+        blob_reader_capability = None
+        branch_head_capability = None
+        if known_network_backed:
+            network_backed = True
+        elif explicitly_local:
+            network_backed = False
+        else:
+            entry_iterator_capability = read_port_capability("iter_file_entries")
+            blob_reader_capability = read_port_capability("read_blob_entry")
+            branch_head_capability = read_port_capability("branch_head_with_budget")
+            network_backed = any(
+                callable(capability)
+                for capability in (
+                    budgeted_reader,
+                    branch_head_capability,
+                    entry_iterator_capability,
+                    blob_reader_capability,
+                )
+            )
+
+        streaming_reader = None
+        file_reader = None
+        if tree_get_budget is None and not network_backed:
+            if read_path_streaming:
+                streaming_reader = read_port_capability("read_file_streaming")
+            if not callable(streaming_reader):
+                file_reader = read_port_capability("read_file")
+
+        captured_capabilities = {
+            "read_file_streaming_with_budget": budgeted_reader,
+            "iter_file_entries": entry_iterator_capability,
+            "read_blob_entry": blob_reader_capability,
+            "branch_head_with_budget": branch_head_capability,
+            "read_file_streaming": streaming_reader,
+            "read_file": file_reader,
+        }
+
+        class CapturedEventLedgerIndexPort:
+            def __init__(self) -> None:
+                self.network_backed = network_backed
+                self.is_network_backed = network_backed
+
+            def __getattr__(self, name: str):
+                if name in captured_capabilities:
+                    return captured_capabilities[name]
+                return getattr(original_port, name)
+
+        port = CapturedEventLedgerIndexPort()
         if tree_get_budget is None:
             if request_budget is not None:
                 raise EventLedgerIndexError(
@@ -2295,16 +2380,22 @@ def audit_event_ledger_stream(
                 read_kwargs = {"tree_get_budget": bootstrap_tree_get_budget}
                 if api_request_budget is not None:
                     read_kwargs["request_budget"] = api_request_budget
-                return budgeted_exact_read(pinned_commit, path, **read_kwargs)
+                raw = budgeted_exact_read(pinned_commit, path, **read_kwargs)
             except Exception as exc:
                 raise EventLedgerStreamAuditError(
                     f"bounded exact-commit bootstrap read failed: {exc}"
                 ) from exc
-        if not callable(read_exact_file_legacy):
+        else:
+            if not callable(read_exact_file_legacy):
+                raise EventLedgerStreamAuditError(
+                    "local EventLedger adapter does not expose an exact-commit file reader"
+                )
+            raw = read_exact_file_legacy(pinned_commit, path)
+        if raw is not None and type(raw) is not bytes:
             raise EventLedgerStreamAuditError(
-                "local EventLedger adapter does not expose an exact-commit file reader"
+                "exact-commit EventLedger bootstrap read did not return exact bytes"
             )
-        return read_exact_file_legacy(pinned_commit, path)
+        return raw
 
     head_bytes = read_bootstrap_file(commit_sha, EVENT_LEDGER_HEAD_PATH)
     if head_bytes is None:
