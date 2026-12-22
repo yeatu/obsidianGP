@@ -90,6 +90,98 @@ def assignment(state="confirmed", facet_id="subject", value="person"):
     }
 
 
+def test_validate_facet_assignment_snapshots_nested_metadata_and_normalizes_strings() -> None:
+    from collections.abc import Mapping
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined string hashing must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined string comparison must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing):
+            self.backing = backing
+
+        def __iter__(self):
+            return iter(tuple(self.backing))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return self.backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run after snapshot")
+
+    supplied = assignment(state="confirmed")
+    supplied["target"] = HostileMapping(supplied["target"])
+    supplied["review"] = HostileMapping(supplied["review"])
+    supplied["origin"] = HostileString("user")
+    supplied["created_at"] = HostileString("2026-12-09T10:00:00Z")
+
+    validate_facet_assignment(supplied, taxonomy())
+
+
+def test_assignment_review_transition_snapshots_nested_target_and_review_mappings() -> None:
+    from collections.abc import Mapping
+
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined string hashing must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined string comparison must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined string conversion must not run")
+
+    class HostileMapping(Mapping):
+        def __init__(self, backing):
+            self.backing = backing
+
+        def __iter__(self):
+            return iter(tuple(self.backing))
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            return self.backing[key]
+
+        def get(self, *_args, **_kwargs):
+            raise AssertionError("caller Mapping.get must not run after snapshot")
+
+    event_created_at = "2026-12-09T10:05:00Z"
+    predecessor = assignment(state="proposed")
+    candidate = assignment(state="confirmed")
+    candidate.update({
+        "assignment_id": "sha256:" + "f" * 64,
+        "origin": HostileString("reviewer"),
+        "created_at": HostileString(event_created_at),
+        "supersedes": predecessor["assignment_id"],
+        "review": HostileMapping({
+            "reviewer": HostileString("owner"),
+            "reviewed_at": HostileString(event_created_at),
+            "outcome": HostileString("confirmed"),
+        }),
+        "target": HostileMapping(candidate_target := dict(candidate["target"])),
+    })
+
+    validate_assignment_review_transition(
+        candidate,
+        [predecessor],
+        actor_type="user",
+        actor_id="owner",
+        event_created_at=event_created_at,
+    )
+
+
 def test_taxonomy_hierarchy_resolves_descendants():
     value = taxonomy()
     validate_taxonomy(value)
