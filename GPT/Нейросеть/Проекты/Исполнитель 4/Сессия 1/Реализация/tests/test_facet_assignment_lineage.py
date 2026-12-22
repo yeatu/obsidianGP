@@ -1134,3 +1134,224 @@ def test_lineage_public_byte_parsers_reject_hostile_bytes_before_any_byte_hook()
             expected_event_count=0,
             expected_event_ledger_root_sha256=event_root_sha,
         )
+
+
+def test_local_reference_reads_reuse_the_captured_direct_readers() -> None:
+    delegate = MemoryPort()
+    index = make_index()
+    assignment_id = sha(b"one-shot-local-reference-assignment-id")
+    assignment_sha = sha(b"one-shot-local-reference-assignment-object")
+    assert index.append_assignment_event(
+        sequence=31,
+        event_sha256=sha(b"one-shot-local-reference-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.budgeted_getter_reads = 0
+            self.streaming_paths: list[str] = []
+            self.exact_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise RuntimeError("local streaming reader descriptor was resolved twice")
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.streaming_paths.append(exact_path)
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.exact_paths.append(exact_path)
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+    port = OneShotLocalPort()
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.exact_paths
+    assert port.streaming_paths == [
+        facet_assignment_lineage_reference_path(
+            content_digest(reference.to_bytes())
+        )
+    ]
+
+
+def test_explicit_local_lineage_reader_captures_budgeted_reader_only_when_tree_budgeted() -> None:
+    delegate = MemoryPort()
+    index = make_index()
+    assignment_id = sha(b"budgeted-local-reference-assignment-id")
+    assignment_sha = sha(b"budgeted-local-reference-assignment-object")
+    assert index.append_assignment_event(
+        sequence=32,
+        event_sha256=sha(b"budgeted-local-reference-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class ExplicitLocalBudgetedPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.budgeted_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            if self.budgeted_getter_reads > 1:
+                raise RuntimeError("local budgeted reader descriptor was resolved twice")
+
+            def tracked(
+                commit_sha: str,
+                exact_path: str,
+                *,
+                tree_get_budget: GitTreeRequestBudget,
+                request_budget: GitHubGetRequestBudget | None = None,
+            ) -> bytes | None:
+                assert request_budget is None
+                self.budgeted_paths.append(exact_path)
+                tree_get_budget.consume()
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("streaming fallback is unused with a Tree budget")
+
+        @property
+        def read_file(self):
+            raise AssertionError("direct fallback is unused with a Tree budget")
+
+    port = ExplicitLocalBudgetedPort()
+    tree_budget = GitTreeRequestBudget(
+        96,
+        purpose="explicit local lineage Tree-read accounting",
+    )
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 1
+    assert port.budgeted_paths
+    assert facet_assignment_lineage_reference_path(
+        content_digest(reference.to_bytes())
+    ) in port.budgeted_paths
+    assert tree_budget.used == len(port.budgeted_paths)
+
+
+def test_lineage_root_open_reuses_one_captured_budgeted_reader_across_all_trees() -> None:
+    index = make_index()
+    assignment_id = sha(b"snapshot-lineage-assignment-id")
+    event_sha = sha(b"snapshot-lineage-event")
+    assignment_sha = sha(b"snapshot-lineage-assignment")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-snapshot",
+        "role",
+    )
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+    delegate = MemoryPort()
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class OneShotBudgetedPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.lookups = 0
+            self.read_calls: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.lookups += 1
+            if self.lookups > 1:
+                raise AssertionError("budgeted reader descriptor was resolved twice")
+            return self._read_file_with_budget
+
+        def _read_file_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.read_calls.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return delegate.read_file(commit_sha, path)
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
+
+        def read_file_streaming(self, commit_sha, path):
+            return delegate.read_file(commit_sha, path)
+
+    port = OneShotBudgetedPort()
+    api_budget = GitHubGetRequestBudget(40, purpose="lineage snapshot test")
+    tree_budget = GitTreeRequestBudget(
+        40,
+        purpose="lineage snapshot test",
+        parent=api_budget,
+    )
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    reference = reopened.verify_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.lookups == 1
+    assert port.read_calls
+    assert tree_budget.used == api_budget.used
