@@ -2500,3 +2500,77 @@ def test_persisted_catalogue_readers_snapshot_hostile_bytes_from_read_ports() ->
     assert lazy.get(17) == values[17]
     assert lazy.nodes
     assert all(type(raw) is bytes for raw in lazy.nodes.values())
+
+
+
+def test_pinned_reader_rejects_flat_descendant_inside_sharded_catalogue_tree() -> None:
+    values = [digest_for(number) for number in range(40)]
+    ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=4,
+        fanout=4,
+    )
+    files: dict[str, bytes] = {}
+    for tree in (ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[catalogue_index_node_path(digest, sharded=True)] = raw
+
+    root_node = json.loads(ordered.nodes[ordered.root.sha256])
+    assert root_node["leaf"] is False
+    child_digest = root_node["children"][0]["sha256"]
+    sharded_path = catalogue_index_node_path(child_digest, sharded=True)
+    flat_path = catalogue_index_node_path(child_digest, sharded=False)
+    files[flat_path] = files.pop(sharded_path)
+
+    port = InMemoryPinnedReadPort(files)
+    reader = PersistentCatalogueIndexReader(port, "a" * 40, root_bytes)
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="referenced index node is missing or exceeds the Git blob limit",
+    ):
+        reader.page(0, len(values))
+
+    assert ("a" * 40, sharded_path) in port.calls
+    assert ("a" * 40, flat_path) not in port.calls
+
+
+def test_lazy_catalogue_append_reader_rejects_flat_descendant_inside_sharded_tree() -> None:
+    values = [digest_for(number) for number in range(40)]
+    _ordered, membership, root_bytes = build_catalogue_indexes(
+        values,
+        leaf_capacity=4,
+        fanout=4,
+    )
+    files: dict[str, bytes] = {}
+    for tree in (_ordered, membership):
+        for digest, raw in tree.nodes.items():
+            files[catalogue_index_node_path(digest, sharded=True)] = raw
+
+    membership_root_node = json.loads(membership.nodes[membership.root.sha256])
+    assert membership_root_node["leaf"] is False
+    child = membership_root_node["children"][0]
+    child_digest = child["sha256"]
+    lookup_key = child["min"]
+    sharded_path = catalogue_index_node_path(child_digest, sharded=True)
+    flat_path = catalogue_index_node_path(child_digest, sharded=False)
+    files[flat_path] = files.pop(sharded_path)
+
+    port = InMemoryPinnedReadPort(files)
+    pair = CatalogueIndexPair.from_root_descriptor(
+        port,
+        "b" * 40,
+        root_bytes,
+    )
+    pair.membership.nodes.clear()
+    pair.membership.refs.clear()
+    port.calls.clear()
+
+    with pytest.raises(
+        CatalogueIndexError,
+        match="referenced immutable index node is missing or corrupt",
+    ):
+        pair.membership.get(lookup_key)
+
+    assert ("b" * 40, sharded_path) in port.calls
+    assert ("b" * 40, flat_path) not in port.calls

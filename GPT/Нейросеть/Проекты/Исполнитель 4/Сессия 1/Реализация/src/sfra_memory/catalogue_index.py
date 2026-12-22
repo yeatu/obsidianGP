@@ -461,6 +461,7 @@ class PersistentBPlusTree:
                 raw = read_exact(requested_path)
                 if (
                     raw is None
+                    and is_root
                     and self._read_node_path_sharded
                     and self._read_node_path_prefix == INDEX_NODE_PATH_PREFIX
                 ):
@@ -1765,7 +1766,7 @@ class PersistentCatalogueIndexReader:
             return self.port.read_file(self.commit_sha, node_path)
 
         raw = read_exact(path)
-        if raw is None and self._node_path_sharded_by_kind[kind]:
+        if raw is None and is_root and self._node_path_sharded_by_kind[kind]:
             legacy_path = catalogue_index_node_path(ref.sha256, sharded=False)
             raw = read_exact(legacy_path)
             if raw is not None:
