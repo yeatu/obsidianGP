@@ -5,9 +5,9 @@ This folder contains a read-only integration harness for the complete real Markd
 ## Source boundary
 
 - Canonical source: `yeatu/obsidianGP@main:ГП/`.
-- Each run reads the exact `pull_request.base.sha` supplied by GitHub, never a moving branch name.
+- A manual real-materials run reads the exact `source_sha` supplied by the dispatcher, never a moving branch name. Pull-request runs execute only the isolated harness and do not check out or read `ГП/`.
 - The pilot harness checkout uses a sparse allowlist containing only the harness and accepted SFRA runtime directories; it explicitly excludes the top-level `ГП/` source tree and `sfra-state`.
-- A second, separate checkout reads only `ГП/` at the pinned source SHA. Both checkout boundaries are verified before indexing.
+- On the manual path only, a second, separate checkout reads `ГП/` at the pinned source SHA. Both checkout boundaries are verified before indexing.
 - A read-only preflight parses all Markdown files and calculates collision-aware source-address-v1 Node IDs before any index is written.
 - E1 then builds the full SQLite index for all Markdown documents. E3 creates a local temporary sidecar and binds a PinnedSnapshot.
 - The pilot runs E2 retrieval, E1 current-node and exact source-scope reads, E3 verification and B1 Context Pack assembly.
@@ -42,15 +42,16 @@ The workflow checks that each expected note is retrieved, the exact node and ful
 - The dormant production worker is not enabled.
 - The workflow summary contains only counts, relative source paths, IDs/hashes, statuses and timings. W1 source-response bodies are inspected only in runner memory and never printed or uploaded.
 
-The workflow supports two guarded entry paths. Use the manual real-materials path only after the gq-030 retrieval fix has been integrated and the accepted synthetic checks are green:
+The workflow has one source-reading entry path: an explicit `workflow_dispatch` from the default `main` branch. Use it only after the gq-030 retrieval fix has been integrated and the accepted synthetic checks are green.
 
-- The historical pull-request pilot remains limited to the explicit PR #505 allowlist, same-repository PRs targeting `main`, and the exact PR base/source SHA.
-- A manual `workflow_dispatch` run is available only from the default `main` branch. It requires the caller to supply the exact 40-character lowercase `source_sha` and explicitly set `confirm_read_only=true`. The runtime code SHA is pinned to the workflow-dispatch commit (`github.sha`); arbitrary refs such as `main` are rejected for the source snapshot.
-  After the gq-030 fix is merged, normally pass the current `main` commit SHA as `source_sha`; the code SHA is captured automatically from the `main` commit that dispatches the workflow.
+- The dispatcher must supply the exact 40-character lowercase `source_sha` and explicitly set `confirm_read_only=true`.
+- The runtime code SHA is pinned to the workflow-dispatch commit (`github.sha`); arbitrary refs such as `main` are rejected for the source snapshot.
+- After the gq-030 fix is merged, normally pass the current `main` commit SHA as `source_sha`; the code SHA is captured automatically from the `main` commit that dispatches the workflow.
+- Pull-request events run only the isolated `harness-tests` job. That checkout excludes both `ГП/` and `sfra-state`; the source-reading job is skipped for every pull request. The former PR #505 exception has been removed.
 
-Both paths grant only `contents: read`. The code checkout is sparse to the harness and accepted SFRA runtime paths, while the independent source checkout is sparse to `ГП/` at the supplied commit SHA. The workflow verifies both sparse boundaries, checkout SHAs and origins, and uses only in-memory Issue/comment ports. There is no `issues: write` permission, no production worker invocation, no remote Issue/comment request, and no source/index artifact upload. The manual path is a controlled read-only acceptance entrypoint, not W1 production activation.
+The manual source-reading job grants only `contents: read`. The code checkout is sparse to the harness and accepted SFRA runtime paths, while the independent source checkout is sparse to `ГП/` at the supplied commit SHA. The workflow verifies both sparse boundaries, checkout SHAs and origins, and uses only in-memory Issue/comment ports. There is no `issues: write` permission, no production worker invocation, no remote Issue/comment request, and no source/index artifact upload. The manual path is a controlled read-only acceptance entrypoint, not W1 production activation.
 
-The workflow also runs the small local harness test suite on pull requests without checking out or reading the source tree. The real-materials job itself remains allowlisted for PR #505 or an explicitly confirmed manual dispatch from `main`.
+Pull-request events run the small local harness suite without checking out or reading the source tree. They never run the real-materials pilot.
 
 
 ## Successful pilot evidence (2026-12-08)
@@ -78,7 +79,7 @@ The manual path checks the pinned main code checkout before it checks out any re
 - It runs the five focused gq-030 identity-anchor positive/negative regressions.
 - Only if all five tests pass does the workflow check out the separately pinned `ГП/` source SHA.
 
-This keeps the manual pilot from reading real source against a main code SHA that does not contain the accepted unique-name retrieval fix. The historical PR #505 path remains unchanged and does not run this manual-dispatch preflight. The manual path still requires a full lowercase source SHA, a full code SHA derived from the dispatching main commit, and explicit read-only confirmation; the issue/comment client remains in-memory only. Before the source checkout, the workflow also verifies through GitHub Compare that the source SHA is the same as or an ancestor of canonical `main`; branch-only commits are rejected.
+This keeps the manual pilot from reading real source against a main code SHA that does not contain the accepted unique-name retrieval fix. The only source-reading path requires a full lowercase source SHA, a full code SHA derived from the dispatching main commit, and explicit read-only confirmation; the issue/comment client remains in-memory only. Before the source checkout, the workflow also verifies through GitHub Compare that the source SHA is the same as or an ancestor of canonical `main`; branch-only commits are rejected.
 
 
 ## Standing owner authorization for read-only source validation
@@ -109,5 +110,5 @@ governed by their separate runbooks and gates. If a run cannot satisfy the
 technical boundary, stop that run and report the exact blocker; do not ask the
 owner to re-authorize an already covered read-only test.
 
-The historical same-repository PR #505 path remains governed by its existing
-one-shot allowlist.
+Pull-request events do not have a source-reading exception. The historical
+PR #505 allowlist has been removed.
