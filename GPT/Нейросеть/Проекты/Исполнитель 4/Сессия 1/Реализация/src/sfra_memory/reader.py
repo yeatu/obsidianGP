@@ -170,8 +170,8 @@ class _JsonArrayObjectProjector:
         self._after_comma = False
 
     def feed(self, chunk: bytes) -> None:
-        if not isinstance(chunk, bytes):
-            raise MemoryReadError("interaction transcript chunk is not bytes")
+        if type(chunk) is not bytes:
+            raise MemoryReadError("interaction transcript chunk is not exact bytes")
         try:
             text = self._utf8.decode(chunk, final=False)
         except UnicodeDecodeError:
@@ -366,11 +366,15 @@ class MemoryReader:
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
+        """Read one exact-commit blob and enforce builtin immutable bytes at the adapter edge."""
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+            raw = streaming_reader(commit_sha, path)
+        else:
+            raw = self.port.read_file(commit_sha, path)
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError("exact-commit memory read did not return exact bytes")
+        return raw
 
     def _load_payload_chunk_index(
         self,
