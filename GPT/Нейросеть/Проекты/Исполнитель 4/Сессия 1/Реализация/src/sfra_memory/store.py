@@ -1302,10 +1302,18 @@ class MemoryStore:
             self._validate_facet_assignment(head, record)
 
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+        """Read one candidate object and reject bytes subclasses before parsing or hashing."""
         streaming_reader = getattr(self.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return streaming_reader(head, path)
-        return self.port.read_file(head, path)
+        raw = (
+            streaming_reader(head, path)
+            if callable(streaming_reader)
+            else self.port.read_file(head, path)
+        )
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "candidate exact-path reader did not return exact built-in bytes"
+            )
+        return raw
 
     @staticmethod
     def _clear_event_pair_caches(event_pair: EventLedgerIndexPair) -> None:
