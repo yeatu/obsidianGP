@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping
 from .canonical import content_digest
 from .audit_contract import MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
 from .github_gitdata import (
+    GitBlobEntry,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -74,9 +75,15 @@ def _iter_inventory_entries(
     if request_budget is not None:
         entry_kwargs["request_budget"] = request_budget
     for entry in port.iter_file_entries(commit_sha, prefix, **entry_kwargs):
-        entry_commit = getattr(entry, "commit_sha", None)
-        path = getattr(entry, "path", None)
-        size = getattr(entry, "size", None)
+        # The adapter boundary is exact: subclasses may override attribute
+        # access and must be rejected before any descriptor field is touched.
+        if type(entry) is not GitBlobEntry:
+            raise EventLedgerV3PayloadInventoryError(
+                "payload inventory returned a non-canonical blob entry descriptor"
+            )
+        entry_commit = entry.commit_sha
+        path = entry.path
+        size = entry.size
         if entry_commit != commit_sha or not isinstance(path, str):
             raise EventLedgerV3PayloadInventoryError(
                 "payload inventory blob entry is not pinned to the audited commit"
@@ -105,8 +112,8 @@ def _read_inventory_blob(
     else:
         raw = port.read_blob_entry(entry, request_budget=request_budget)
     if (
-        not isinstance(raw, bytes)
-        or not raw
+        type(raw) is not bytes
+        or len(raw) < 1
         or len(raw) > maximum_bytes
         or (declared_size is not None and len(raw) != declared_size)
     ):
