@@ -2295,8 +2295,15 @@ def capture_network_backed_gitdata_reader(
         marker_values = (None, None)
         marker_lookup_failed = True
 
-    explicit_network = github_port or marker_lookup_failed or any(
-        value is True for value in marker_values
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    explicit_network = (
+        github_port
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
     )
     explicit_local = (
         not explicit_network
