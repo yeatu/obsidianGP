@@ -38,6 +38,71 @@ def test_handler_rejects_reserved_synthetic_probe_title_before_ledger_or_worker(
     assert worker.calls == 0
 
 
+def test_issue_event_parser_rejects_hostile_string_subclasses_before_string_methods():
+    from sfra_web_adapter.event import EventRejection, parse_opened_issue_event
+
+    class HostileString(str):
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+        def encode(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined encode must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-defined equality must not run")
+
+    def parse(event, **kwargs):
+        return parse_opened_issue_event(
+            event,
+            event_name="issues",
+            action="opened",
+            **kwargs,
+        )
+
+    event = payload()
+    event["issue"]["title"] = HostileString("[SFRA] hostile title")
+    with pytest.raises(EventRejection, match="wrong_title_prefix"):
+        parse(event)
+
+    event = payload()
+    event["issue"]["body"] = HostileString('{"protocol_version":"sfra.issue.v1"}')
+    with pytest.raises(EventRejection, match="invalid_body_type"):
+        parse(event)
+
+    event = payload()
+    event["repository"]["full_name"] = HostileString("yeatu/obsidianGP")
+    with pytest.raises(EventRejection, match="wrong_repository"):
+        parse(event)
+
+    event = payload()
+    event["issue"]["user"]["login"] = HostileString("yeatu")
+    with pytest.raises(EventRejection, match="author_not_allowed"):
+        parse(event)
+
+    event = payload()
+    event["sender"]["login"] = HostileString("yeatu")
+    with pytest.raises(EventRejection, match="sender_not_allowed"):
+        parse(event)
+
+    with pytest.raises(EventRejection, match="invalid_policy"):
+        parse(payload(), allowed_author=HostileString("yeatu"))
+    with pytest.raises(EventRejection, match="invalid_policy"):
+        parse(payload(), expected_repository=HostileString("yeatu/obsidianGP"))
+
+    with pytest.raises(EventRejection, match="unsupported_event"):
+        parse_opened_issue_event(
+            payload(),
+            event_name=HostileString("issues"),
+            action="opened",
+        )
+    with pytest.raises(EventRejection, match="unsupported_event"):
+        parse_opened_issue_event(
+            payload(),
+            event_name="issues",
+            action=HostileString("opened"),
+        )
+
+
 class Comments:
     def __init__(self):
         self.items = []
