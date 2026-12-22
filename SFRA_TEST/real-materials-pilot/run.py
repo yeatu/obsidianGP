@@ -837,8 +837,6 @@ def require_prior_unfiltered_hit(case_label, query, excluded_paths, prior_case, 
     return matched[0]
 
 
-
-
 def require_prior_unfiltered_non_task_hit(
     case_label,
     query,
@@ -880,6 +878,7 @@ def require_prior_unfiltered_non_task_hit(
     if any(item[:2] == identity[:2] for item in current_identities):
         raise PilotFailure(case_label + ": literal task-marker filter retained the prior non-task Node ID")
     return identity[0]
+
 
 def _retrieval_candidate_projection_items(items):
     """Exclude required dependency/parent context from retrieval-only filters."""

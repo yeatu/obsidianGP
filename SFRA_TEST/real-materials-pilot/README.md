@@ -31,7 +31,7 @@ Six content queries target real notes in different parts of the corpus:
 5. The student memory-intervention open questions.
 6. The Hogwarts open-work register, including exact headings and all 21 task bullets.
 
-Two additional filter-only cases verify exact source-path exclusion and literal task-marker filtering across SearchVault, B1 and W1.
+Two additional filter-only cases verify exact source-path exclusion and literal task-marker filtering across SearchVault, B1 and W1. The task-marker case first proves that the same selected non-task node is present across unfiltered SearchVault, B1 and W1, then proves that its path and Node ID are absent from the filtered SearchVault candidates; a nonzero rejection count alone is not sufficient.
 
 The workflow checks that each expected note is retrieved, the exact node and full document can be read, returned bytes match their SHA-256 hashes, E3 source reads complete, B1 assembles a Context Pack, and selected Node IDs remain stable across two independent full-corpus builds.
 
