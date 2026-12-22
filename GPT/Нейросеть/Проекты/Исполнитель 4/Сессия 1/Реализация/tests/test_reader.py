@@ -586,6 +586,10 @@ def test_reader_normalizes_unreadable_exact_read_capability_properties_before_io
         def __init__(self) -> None:
             self.calls: list[str] = []
 
+        def _tracked_read(self, commit_sha: str, path: str):
+            self.calls.append(path)
+            return delegate.read_file(commit_sha, path)
+
         @property
         def read_file_streaming(self):
             if capability == "read_file_streaming":
@@ -596,7 +600,7 @@ def test_reader_normalizes_unreadable_exact_read_capability_properties_before_io
         def read_file(self):
             if capability == "read_file":
                 raise RuntimeError("untrusted exact reader capability getter")
-            return delegate.read_file
+            return self._tracked_read
 
     port = UnreadableExactReadPort()
     reader = MemoryReader(port)
@@ -607,7 +611,7 @@ def test_reader_normalizes_unreadable_exact_read_capability_properties_before_io
         reader._read_exact_file(HEAD, CATALOGUE)
 
     assert "untrusted " not in str(exc.value)
-    assert delegate.files[CATALOGUE] is not None
+    assert port.calls == []
 
 
 def test_reader_normalizes_exact_read_adapter_failures() -> None:
