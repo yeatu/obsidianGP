@@ -1207,6 +1207,25 @@ class GitHubGitDataPort:
                     "new memory commit is not a verified single-parent GitHub Actions commit"
                 )
 
+            # Verify every committed path while the signed commit is still only
+            # reachable through its temporary staging ref. A read-back failure or
+            # exhausted request budget must never leave the authoritative branch
+            # advanced to content that this writer could not verify.
+            readback_tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_TRUSTED_MEMORY_READBACK_TREE_GETS,
+                purpose="trusted memory commit read-back",
+                parent=request_budget,
+            )
+            for path, expected in updates.items():
+                observed = self.read_file_streaming_with_budget(
+                    commit_sha,
+                    path,
+                    tree_get_budget=readback_tree_get_budget,
+                    request_budget=request_budget,
+                )
+                if observed != expected:
+                    raise GitDataError("trusted memory commit read-back verification failed")
+
             # The verified commit is a child of expected_head. A non-forced ref
             # update publishes it only while sfra-memory is still on that parent.
             try:
@@ -1315,28 +1334,14 @@ class GitHubGitDataPort:
                 {"sha": commit_sha, "force": False},
             )
 
-        if require_trusted_memory_commit:
-            assert request_budget is not None
-            readback_tree_get_budget = GitTreeRequestBudget(
-                limit=MAX_TRUSTED_MEMORY_READBACK_TREE_GETS,
-                purpose="trusted memory commit read-back",
-                parent=request_budget,
-            )
-        else:
-            readback_tree_get_budget = None
-
-        for path, expected in updates.items():
-            if readback_tree_get_budget is None:
+        if not require_trusted_memory_commit:
+            # Legacy writes retain their ordinary post-publication read-back.
+            # Trusted writes were fully read back from the staging commit before
+            # the authoritative branch ref was advanced.
+            for path, expected in updates.items():
                 observed = self.read_file_streaming(commit_sha, path)
-            else:
-                observed = self.read_file_streaming_with_budget(
-                    commit_sha,
-                    path,
-                    tree_get_budget=readback_tree_get_budget,
-                    request_budget=request_budget,
-                )
-            if observed != expected:
-                raise GitDataError("memory commit read-back verification failed")
+                if observed != expected:
+                    raise GitDataError("memory commit read-back verification failed")
         return commit_sha
 
 
