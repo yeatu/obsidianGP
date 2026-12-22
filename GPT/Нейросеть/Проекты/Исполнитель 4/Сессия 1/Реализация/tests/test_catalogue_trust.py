@@ -2824,12 +2824,48 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_sha,
         [digest_number(index) for index in range(1, 5)],
     )
+
+    taxonomy = {
+        "format": "sfra.facet-taxonomy.v1",
+        "schema_version": 1,
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "status": "draft",
+        "created_at": "2026-12-20T11:00:00Z",
+        "parent_taxonomy": None,
+        "description": "Synthetic exact taxonomy for Lineage successor tests.",
+        "facets": [
+            {
+                "facet_id": "role",
+                "parent_id": None,
+                "label": "Role",
+                "definition": "A synthetic assignment role.",
+                "kind": "classification",
+                "value_type": "string",
+                "values": [],
+                "applies_to": ["entity"],
+                "cardinality": "one",
+            }
+        ],
+    }
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy_pointer = {
+        "taxonomy_id": "sfra.core",
+        "version": 1,
+        "path": taxonomy_path,
+        "sha256": taxonomy_sha,
+        "status": "draft",
+    }
     parent_subject = make_subject(
         parent_sha,
         selected_root=parent_root,
         selected_count=4,
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(port, parent_subject, {"knowledge_records": parent_root})
+    port.snapshots[parent_sha][taxonomy_path] = taxonomy_raw
     policy, parent_bundle, parent_attestation, _predicate = make_bootstrap(
         parent_subject,
         verifier,
@@ -2843,10 +2879,42 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         parent_root,
         digest_number(999),
     )
+    assignment = {
+        "format": "sfra.facet-assignment.v1",
+        "schema_version": 1,
+        "assignment_id": "placeholder",
+        "taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "taxonomy_sha256": taxonomy_sha,
+        },
+        "target": {
+            "target_type": "entity",
+            "target_id": "synthetic-target",
+            "content_hash": None,
+            "source_commit_sha": None,
+        },
+        "facet_id": "role",
+        "state": "proposed",
+        "origin": "model",
+        "confidence": 0.9,
+        "created_at": "2026-12-20T12:00:00Z",
+        "valid_from": None,
+        "valid_until": None,
+        "supersedes": None,
+        "evidence": [{"kind": "synthetic-fixture"}],
+        "review": None,
+        "value": "author",
+    }
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    assignment_raw = canonical_json_bytes(assignment)
     child_event_bytes, child_event_head = make_synthetic_event(
         "synthetic-facet-assignment-event",
         record_kind="facet_assignment",
+        sequence=1,
+        payload_bytes=assignment_raw,
     )
+    child_event = json.loads(child_event_bytes.decode("utf-8"))
     child_subject = make_subject(
         child_sha,
         selected_root=child_root,
@@ -2854,6 +2922,7 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         generation=1,
         event_head=child_event_head,
         updated_at="2026-12-20T12:00:00Z",
+        taxonomy_override=taxonomy_pointer,
     )
     store_catalogue_subject(
         port,
@@ -2863,12 +2932,12 @@ def test_successor_accepts_one_exact_facet_assignment_event_and_lineage_append()
         include_empty_lineage=False,
     )
 
-    assignment_id = digest_number(91001)
-    assignment_sha = digest_number(91002)
+    assignment_id = assignment["assignment_id"]
+    assignment_sha = child_event["payload_sha256"]
     group_key = facet_assignment_cardinality_group_key(
-        "entity",
-        "synthetic-target",
-        "role",
+        assignment["target"]["target_type"],
+        assignment["target"]["target_id"],
+        assignment["facet_id"],
     )
     lineage = FacetAssignmentLineageIndex.create_empty(
         leaf_capacity=2,
