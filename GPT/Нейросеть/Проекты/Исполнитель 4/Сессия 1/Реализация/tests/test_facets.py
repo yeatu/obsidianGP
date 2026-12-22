@@ -1441,6 +1441,23 @@ def test_normalize_facet_as_of_normalizes_offset_and_microsecond_precision():
     ) == "2026-12-10T00:00:00.123456Z"
 
 
+def test_facet_datetime_snapshots_hostile_string_subclass_without_instance_class_lookup() -> None:
+    class HostileDateTimeString(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled date string __class__ must not be read")
+
+        def endswith(self, *args, **kwargs):
+            raise AssertionError("caller-controlled date string endswith must not be read")
+
+        def replace(self, *args, **kwargs):
+            raise AssertionError("caller-controlled date string replace must not be read")
+
+    instant = HostileDateTimeString("2026-12-22T13:15:00Z")
+
+    assert normalize_facet_as_of(instant) == "2026-12-22T13:15:00Z"
+
+
 def test_facet_datetime_rejects_oversized_string_before_builtin_copy() -> None:
     import tracemalloc
 
