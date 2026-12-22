@@ -111,6 +111,19 @@ def _capture_memory_reader_capability(port: Any, name: str) -> Any:
         return _MEMORY_READER_CAPABILITY_LOOKUP_FAILED
 
 
+def _memory_reader_local_capabilities(port: Any) -> tuple[Any, Any]:
+    """Capture ordinary local branch-head and exact-path readers once."""
+    branch_head_reader = _capture_memory_reader_capability(port, "branch_head")
+    streaming_reader = _capture_memory_reader_capability(port, "read_file_streaming")
+    if callable(streaming_reader):
+        exact_path_reader = streaming_reader
+    else:
+        # A local streaming reader is optional. Fall back to the exact-file
+        # reader if its descriptor is absent, non-callable or raises on lookup.
+        exact_path_reader = _capture_memory_reader_capability(port, "read_file")
+    return branch_head_reader, exact_path_reader
+
+
 def _memory_reader_network_capabilities(
     port: Any,
 ) -> tuple[bool, Any, Any]:
@@ -498,16 +511,22 @@ class MemoryReader:
         network_backed, branch_head_reader, exact_path_reader = (
             _memory_reader_network_capabilities(port)
         )
-        self.port = (
-            _BudgetedMemoryReaderPort(
+        self._network_backed = network_backed
+        if network_backed:
+            self._local_branch_head_reader = None
+            self._local_exact_path_reader = None
+            self.port = _BudgetedMemoryReaderPort(
                 port,
                 max_api_gets,
                 branch_head_reader=branch_head_reader,
                 exact_path_reader=exact_path_reader,
             )
-            if network_backed
-            else port
-        )
+        else:
+            (
+                self._local_branch_head_reader,
+                self._local_exact_path_reader,
+            ) = _memory_reader_local_capabilities(port)
+            self.port = port
         # Cache only immutable exact-commit metadata and payload roots. Both maps
         # are deliberately small so a long-lived Reader cannot accumulate an
         # unbounded history of snapshots.
@@ -557,25 +576,32 @@ class MemoryReader:
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
         """Read one exact-commit blob and normalize all adapter boundary failures."""
-        try:
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-        except Exception:
-            raise MemoryReadError(
-                "exact-commit memory reader capability lookup failed"
-            ) from None
-        if callable(streaming_reader):
-            reader = streaming_reader
-        else:
+        if self._network_backed:
             try:
-                reader = getattr(self.port, "read_file", None)
+                streaming_reader = getattr(self.port, "read_file_streaming", None)
             except Exception:
                 raise MemoryReadError(
                     "exact-commit memory reader capability lookup failed"
                 ) from None
-            if not callable(reader):
+            if callable(streaming_reader):
+                reader = streaming_reader
+            else:
+                try:
+                    reader = getattr(self.port, "read_file", None)
+                except Exception:
+                    raise MemoryReadError(
+                        "exact-commit memory reader capability lookup failed"
+                    ) from None
+        else:
+            reader = self._local_exact_path_reader
+            if reader is _MEMORY_READER_CAPABILITY_LOOKUP_FAILED:
                 raise MemoryReadError(
-                    "MemoryReader port does not expose an exact-commit file reader"
-                )
+                    "exact-commit memory reader capability lookup failed"
+                ) from None
+        if not callable(reader):
+            raise MemoryReadError(
+                "MemoryReader port does not expose an exact-commit file reader"
+            )
         try:
             raw = reader(commit_sha, path)
         except Exception:
@@ -802,12 +828,19 @@ class MemoryReader:
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
         if commit_sha is None:
-            try:
-                branch_head_reader = getattr(self.port, "branch_head", None)
-            except Exception:
-                raise MemoryReadError(
-                    "memory branch-head capability lookup failed"
-                ) from None
+            if self._network_backed:
+                try:
+                    branch_head_reader = getattr(self.port, "branch_head", None)
+                except Exception:
+                    raise MemoryReadError(
+                        "memory branch-head capability lookup failed"
+                    ) from None
+            else:
+                branch_head_reader = self._local_branch_head_reader
+                if branch_head_reader is _MEMORY_READER_CAPABILITY_LOOKUP_FAILED:
+                    raise MemoryReadError(
+                        "memory branch-head capability lookup failed"
+                    ) from None
             if not callable(branch_head_reader):
                 raise MemoryReadError(
                     "MemoryReader port does not expose a branch-head reader"
