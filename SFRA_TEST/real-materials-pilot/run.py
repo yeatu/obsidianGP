@@ -1167,7 +1167,7 @@ def _protect_markdown_code_spans_from_html_parsing(line: str) -> str:
 
 
 def _strip_markdown_link_destinations(text: str) -> str:
-    """Keep link labels but discard non-rendered inline Markdown destinations."""
+    """Keep rendered link labels but discard non-rendered inline/reference destinations."""
     output = []
     position = 0
     while position < len(text):
@@ -1208,6 +1208,38 @@ def _strip_markdown_link_destinations(text: str) -> str:
                 if position == cursor + 1:
                     continue
                 continue
+
+        if text[position] == "]":
+            preceding_backslashes = 0
+            check = position - 1
+            while check >= 0 and text[check] == chr(92):
+                preceding_backslashes += 1
+                check -= 1
+            if preceding_backslashes % 2 == 0:
+                cursor = position + 1
+                while cursor < len(text) and text[cursor] in " \\t":
+                    cursor += 1
+                if cursor < len(text) and text[cursor] == "[":
+                    label_end = cursor + 1
+                    escaped = False
+                    while label_end < len(text):
+                        character = text[label_end]
+                        if escaped:
+                            escaped = False
+                        elif character == chr(92):
+                            escaped = True
+                        elif character == "]":
+                            output.append("]")
+                            position = label_end + 1
+                            break
+                        label_end += 1
+                    else:
+                        output.append(text[position])
+                        position += 1
+                    if position == label_end + 1:
+                        continue
+                    continue
+
         output.append(text[position])
         position += 1
     return "".join(output)
