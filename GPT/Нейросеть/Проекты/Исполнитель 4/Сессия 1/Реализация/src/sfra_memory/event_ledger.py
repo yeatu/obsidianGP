@@ -78,7 +78,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
-    is_network_backed_gitdata_port,
+    capture_network_backed_gitdata_reader,
     _validate_tree_request_budget_chain,
 )
 from .payload_chunk_manifest import (
@@ -169,56 +169,6 @@ class EventLedgerIndexError(ValueError):
 
 
 
-
-def _capture_budgeted_reader_and_network_classification(
-    port: object,
-) -> tuple[Callable[..., bytes | None] | None, bool]:
-    """Capture a budgeted reader once and classify from the same adapter snapshot.
-
-    Dynamic descriptors may return different values on repeated reads. The
-    network decision must therefore use the exact callable captured for
-    execution, not a second getattr() performed by the classifier.
-    """
-    budget_lookup_failed = False
-    try:
-        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    except Exception:
-        budgeted_reader = None
-        budget_lookup_failed = True
-
-    marker_lookup_failed = False
-    try:
-        marker_values = (
-            getattr(port, "network_backed", None),
-            getattr(port, "is_network_backed", None),
-        )
-    except Exception:
-        marker_values = (None, None)
-        marker_lookup_failed = True
-
-    capability_lookup_failed = budget_lookup_failed
-    capability_values: tuple[object, ...] | None = None
-    if not marker_lookup_failed and not any(
-        value is True or value is False for value in marker_values
-    ):
-        try:
-            capability_values = (
-                budgeted_reader,
-                getattr(port, "branch_head_with_budget", None),
-                getattr(port, "iter_file_entries", None),
-                getattr(port, "read_blob_entry", None),
-            )
-        except Exception:
-            capability_lookup_failed = True
-
-    network_backed = is_network_backed_gitdata_port(
-        port,
-        marker_values=marker_values,
-        capability_values=capability_values,
-        marker_lookup_failed=marker_lookup_failed,
-        capability_lookup_failed=capability_lookup_failed,
-    )
-    return budgeted_reader, network_backed
 
 def _validate_event_ledger_tree_budget_chain(
     tree_get_budget: GitTreeRequestBudget,
@@ -540,7 +490,7 @@ class EventLedgerIndexPair:
                 "event-ledger linked Tree/API budgets require streaming persisted reads"
             )
         budgeted_reader, network_backed = (
-            _capture_budgeted_reader_and_network_classification(port)
+            capture_network_backed_gitdata_reader(port)
         )
         if tree_get_budget is None:
             if request_budget is not None:
@@ -1094,7 +1044,7 @@ def _prepare_payload_chunk_refs(
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
     budgeted_reader, network_backed = (
-        _capture_budgeted_reader_and_network_classification(read_port)
+        capture_network_backed_gitdata_reader(read_port)
         if read_port is not None
         else (None, False)
     )
@@ -1244,7 +1194,7 @@ def prepare_event_ledger_commit(
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
             budgeted_sidecar_reader, network_backed_sidecar = (
-                _capture_budgeted_reader_and_network_classification(exact_port)
+                capture_network_backed_gitdata_reader(exact_port)
             )
             if sidecar_tree_budget is not None:
                 if (
@@ -2218,7 +2168,7 @@ def audit_event_ledger_stream(
     )
 
     budgeted_exact_read, network_backed = (
-        _capture_budgeted_reader_and_network_classification(port)
+        capture_network_backed_gitdata_reader(port)
     )
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
@@ -5190,7 +5140,7 @@ def empty_event_ledger_pair_for_commit(
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     budgeted_reader, network_backed = (
-        _capture_budgeted_reader_and_network_classification(port)
+        capture_network_backed_gitdata_reader(port)
     )
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
