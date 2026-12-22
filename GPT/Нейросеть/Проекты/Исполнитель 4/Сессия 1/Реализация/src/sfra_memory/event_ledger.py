@@ -86,6 +86,7 @@ from .payload_chunk_manifest import (
     parse_payload_chunk_manifest,
     verify_payload_chunk_manifest,
 )
+from .payload_chunk_location_objects import PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX
 from .payload_chunks import (
     FLAT_SHA256_V1,
     MAX_FILES_PER_PREFIX_SHARD,
@@ -2399,13 +2400,19 @@ def audit_event_ledger_stream(
             raise EventLedgerStreamAuditError("exact-commit audit read identity is invalid")
         if callable(budgeted_exact_read):
             active_budget = bootstrap_tree_get_budget
-            for namespace in ("interactions", "artifacts"):
-                if path.startswith(f"memory/v1/{namespace}/chunks/"):
-                    active_budget = payload_namespace_tree_get_budgets.get(
-                        namespace,
-                        active_budget,
-                    )
-                    break
+            if (
+                payload_descriptor_tree_get_budget is not None
+                and path.startswith(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX)
+            ):
+                active_budget = payload_descriptor_tree_get_budget
+            else:
+                for namespace in ("interactions", "artifacts"):
+                    if path.startswith(f"memory/v1/{namespace}/chunks/"):
+                        active_budget = payload_namespace_tree_get_budgets.get(
+                            namespace,
+                            active_budget,
+                        )
+                        break
             try:
                 read_kwargs = {"tree_get_budget": active_budget}
                 if api_request_budget is not None:
