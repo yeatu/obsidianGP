@@ -147,9 +147,6 @@ def _snapshot_historical_index_audit_capabilities(
         "iter_file_entries",
         "read_blob_entry",
         "read_file_streaming_with_budget",
-        "iter_paths",
-        "read_file_streaming",
-        "read_file",
     )
     required_capabilities = {
         "iter_file_entries",
@@ -189,14 +186,35 @@ def _snapshot_historical_index_audit_capabilities(
                 or resolved["read_blob_entry"] is not None
             )
 
+    # Only resolve local path-based fallbacks when this adapter is local
+    # and does not expose the immutable Git blob-entry interface. When blob
+    # entries exist they already provide both paths and bytes; when a
+    # budget-aware exact reader exists it replaces the unbudgeted local readers.
+    if not network_backed and resolved["iter_file_entries"] is None:
+        try:
+            value = getattr(port, "iter_paths", None)
+        except Exception:
+            lookup_errors.add("iter_paths")
+            value = None
+        resolved["iter_paths"] = value if callable(value) else None
+
+        if resolved["read_file_streaming_with_budget"] is None:
+            for name in ("read_file_streaming", "read_file"):
+                try:
+                    value = getattr(port, name, None)
+                except Exception:
+                    lookup_errors.add(name)
+                    value = None
+                resolved[name] = value if callable(value) else None
+
     return _HistoricalIndexAuditAdapterCapabilities(
         network_backed=network_backed,
         iter_file_entries=resolved["iter_file_entries"],
         read_blob_entry=resolved["read_blob_entry"],
         read_file_streaming_with_budget=resolved["read_file_streaming_with_budget"],
-        iter_paths=resolved["iter_paths"],
-        read_file_streaming=resolved["read_file_streaming"],
-        read_file=resolved["read_file"],
+        iter_paths=resolved.get("iter_paths"),
+        read_file_streaming=resolved.get("read_file_streaming"),
+        read_file=resolved.get("read_file"),
         lookup_errors=frozenset(lookup_errors),
     )
 
