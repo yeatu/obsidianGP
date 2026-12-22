@@ -2268,3 +2268,88 @@ def is_network_backed_gitdata_port(port: object) -> bool:
             # An unreadable capability is ambiguous; retain the fail-closed rule.
             return True
     return False
+
+
+def capture_network_backed_gitdata_reader(
+    port: object,
+    *,
+    require_budgeted_reader: bool = False,
+) -> tuple[Callable[..., bytes | None] | None, bool]:
+    """Capture the budgeted reader once and classify from the same port snapshot.
+
+    Dynamic adapter descriptors may return different values on repeated
+    lookups. An explicit local marker skips the network-only reader entirely
+    unless the caller supplied a Tree budget and must charge its reads.
+    """
+    if type(require_budgeted_reader) is not bool:
+        raise ValueError("require_budgeted_reader must be a boolean")
+    github_port = issubclass(type(port), GitHubGitDataPort)
+
+    marker_lookup_failed = False
+    try:
+        marker_values = (
+            getattr(port, "network_backed", None),
+            getattr(port, "is_network_backed", None),
+        )
+    except Exception:
+        marker_values = (None, None)
+        marker_lookup_failed = True
+
+    explicit_network = github_port or marker_lookup_failed or any(
+        value is True for value in marker_values
+    )
+    explicit_local = (
+        not explicit_network
+        and any(value is False for value in marker_values)
+    )
+
+    budget_lookup_failed = False
+    budgeted_reader = None
+    should_capture_budgeted_reader = (
+        explicit_network
+        or not explicit_local
+        or require_budgeted_reader
+    )
+    if should_capture_budgeted_reader:
+        try:
+            budgeted_reader = getattr(
+                port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            budget_lookup_failed = True
+
+    if explicit_network:
+        return (
+            budgeted_reader if callable(budgeted_reader) else None,
+            True,
+        )
+    if explicit_local:
+        # A local adapter does not become network-backed because an optional
+        # budgeted-reader property is absent or unreadable.
+        return (
+            budgeted_reader if callable(budgeted_reader) else None,
+            False,
+        )
+
+    capability_lookup_failed = budget_lookup_failed
+    capability_values: list[object] = [budgeted_reader]
+    for name in (
+        "branch_head_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    ):
+        try:
+            capability_values.append(getattr(port, name, None))
+        except Exception:
+            capability_lookup_failed = True
+            break
+    network_backed = (
+        capability_lookup_failed
+        or any(callable(value) for value in capability_values)
+    )
+    return (
+        budgeted_reader if callable(budgeted_reader) else None,
+        network_backed,
+    )
