@@ -1415,6 +1415,23 @@ def audit_historical_index_nodes(
 
                 # Inventory and verify every physical node blob once.
                 for namespace, prefix, allow_flat, allow_sharded, allow_two_level_sharded in node_scans:
+                    def preflight_node_entry(
+                        path: str,
+                        declared_size: int | None,
+                    ) -> None:
+                        # Validate the namespace-specific content-addressed
+                        # filename while only Tree metadata is available.
+                        # A malformed SHA path must not trigger a blob GET.
+                        _digest_from_path(
+                            path,
+                            prefix,
+                            allow_flat=allow_flat,
+                            allow_sharded=allow_sharded,
+                            allow_two_level_sharded=allow_two_level_sharded,
+                            label=f"{namespace} node inventory",
+                        )
+                        preflight_node_blob(path, declared_size)
+
                     try:
                         for node_path, raw in _iter_exact_files(
                             port,
@@ -1424,7 +1441,7 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
-                            before_read=preflight_node_blob,
+                            before_read=preflight_node_entry,
                         ):
                             digest = _digest_from_path(
                                 node_path,
@@ -1489,6 +1506,22 @@ def audit_historical_index_nodes(
 
                 # Each root descriptor is an immutable retained starting point.
                 for category, prefix, root_type, family, allow_flat, allow_sharded, allow_two_level_sharded in root_scans:
+                    def preflight_root_entry(
+                        path: str,
+                        declared_size: int | None,
+                    ) -> None:
+                        # Reject malformed root-digest filenames before the
+                        # immutable descriptor blob is hydrated.
+                        _digest_from_path(
+                            path,
+                            prefix,
+                            allow_flat=allow_flat,
+                            allow_sharded=allow_sharded,
+                            allow_two_level_sharded=allow_two_level_sharded,
+                            label=f"{category} root inventory",
+                        )
+                        preflight_root_blob(path, declared_size)
+
                     try:
                         for root_path, raw in _iter_exact_files(
                             port,
@@ -1498,7 +1531,7 @@ def audit_historical_index_nodes(
                             tree_get_budget=tree_get_budget,
                             request_budget=api_get_budget,
                             network_backed=network_backed,
-                            before_read=preflight_root_blob,
+                            before_read=preflight_root_entry,
                         ):
                             if sum(root_counts.values()) >= max_root_descriptors:
                                 raise HistoricalIndexAuditError(
