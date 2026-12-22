@@ -3551,3 +3551,33 @@ def test_v3_append_reuses_captured_budget_and_inventory_capabilities_across_read
     assert port.branch_reader_lookups == 1
     assert port.iterator_lookups == 1
     assert port.blob_reader_lookups == 1
+
+
+def test_v3_store_production_adapter_guard_does_not_read_untrusted_class_property() -> None:
+    delegate = _candidate_port()
+
+    class HostileClassPort:
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            if name == "candidate_v3_write_enabled":
+                return False
+            return getattr(delegate, name)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 Store writes are disabled",
+    ):
+        MemoryStore(HostileClassPort()).append_record_v3(
+            **_append_args(
+                "store-v3-hostile-class-property",
+                sample_interaction(),
+                {},
+            )
+        )
+
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
+    assert delegate.commits == 0
