@@ -4843,10 +4843,10 @@ def test_v1_store_rejects_duplicate_keys_in_record_schema_before_commit() -> Non
     port = FakeGitDataPort()
     original_head = port.head
     raw = port.snapshots[original_head][SCHEMA]
-    assert b'"type": "object"' in raw
+    assert b'"type":"object"' in raw
     port.snapshots[original_head][SCHEMA] = raw.replace(
-        b'"type": "object"',
-        b'"type": "array","type": "object"',
+        b'"type":"object"',
+        b'"type":"array","type":"object"',
         1,
     )
     before_snapshot_count = len(port.snapshots)
