@@ -2365,13 +2365,18 @@ def audit_event_ledger_stream(
         if capture_inventory_capabilities and callable(entry_iterator_capability)
         else None
     )
-    iter_paths_capability = (
-        read_port_capability("iter_paths")
-        if explicitly_local
-        and capture_inventory_capabilities
-        and not callable(entry_iterator_capability)
-        else None
-    )
+    iter_paths_capability = None
+    if explicitly_local and capture_inventory_capabilities:
+        # GitBlobEntry inventory is an optional pair for local ports. A partial
+        # pair must be disabled as a unit so the supported exact path fallback
+        # remains available.
+        if not (
+            callable(entry_iterator_capability)
+            and callable(blob_reader_capability)
+        ):
+            entry_iterator_capability = None
+            blob_reader_capability = None
+            iter_paths_capability = read_port_capability("iter_paths")
     if known_network_backed:
         network_backed = True
     elif explicitly_local:
