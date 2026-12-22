@@ -2133,3 +2133,47 @@ def test_historical_audit_rejects_zero_sized_node_descriptor_before_blob_read() 
 
     assert port.blob_reads == []
 
+
+
+def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_reads() -> None:
+    delegate = BudgetedBlobEntryPort(populated_fixture())
+    capability_names = {
+        "iter_file_entries",
+        "read_blob_entry",
+        "read_file_streaming_with_budget",
+        "iter_paths",
+        "read_file_streaming",
+        "read_file",
+    }
+
+    class OneShotCapabilityPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        def __getattr__(self, name: str):
+            if name not in capability_names:
+                raise AttributeError(name)
+            count = self.lookups.get(name, 0) + 1
+            self.lookups[name] = count
+            if count > 1:
+                raise RuntimeError("adapter capability was resolved more than once")
+            return getattr(delegate, name, None)
+
+    port = OneShotCapabilityPort()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.lookups == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "read_file_streaming_with_budget": 1,
+        "iter_paths": 1,
+        "read_file_streaming": 1,
+        "read_file": 1,
+    }
+    assert delegate.blob_reads
+    assert delegate.anchor_reads
