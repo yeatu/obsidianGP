@@ -2433,3 +2433,45 @@ def test_v3_payload_inventory_rejects_bytes_subclasses_before_len_or_truthiness(
             maximum_bytes=1024,
             label="synthetic V3 payload inventory blob",
         )
+
+
+def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_budgeted_reader = delegate.read_file_streaming_with_budget
+
+    class ExplicitLocalV3Port:
+        network_backed = False
+
+        def __init__(self):
+            self.budget_reader_getter_reads = 0
+            self.budgeted_reads = []
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def read_file_streaming(self, commit_sha, path):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def _read_file_streaming_with_budget(self, *args, **kwargs):
+            self.budgeted_reads.append((args[0], args[1]))
+            return original_budgeted_reader(*args, **kwargs)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budget_reader_getter_reads += 1
+            if self.budget_reader_getter_reads != 1:
+                raise AssertionError("V3 budget reader capability must be captured once")
+            return self._read_file_streaming_with_budget
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalV3Port()
+    report = audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
+    assert report.commit_sha == result.commit_sha
+    assert report.event_count == 1
+    assert port.budget_reader_getter_reads == 1
+    assert port.budgeted_reads
