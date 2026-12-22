@@ -904,8 +904,6 @@ class PersistentBPlusTree:
         # Capture the exact reader before classifying the adapter. The generic
         # classifier would resolve this dynamic descriptor a second time.
         budgeted_reader = read_port_capability("read_file_streaming_with_budget")
-        entry_iterator_capability = read_port_capability("iter_file_entries")
-        blob_reader_capability = read_port_capability("read_blob_entry")
         marker_values: list[object] = []
         marker_lookup_failed = False
         for marker in ("network_backed", "is_network_backed"):
@@ -915,24 +913,30 @@ class PersistentBPlusTree:
                 marker_lookup_failed = True
                 break
 
+        entry_iterator_capability = None
+        blob_reader_capability = None
+        branch_head_reader = None
         if isinstance(port, GitHubGitDataPort) or marker_lookup_failed:
             network_backed = True
         elif any(value is True for value in marker_values):
             network_backed = True
         elif any(value is False for value in marker_values):
+            # An explicit local marker is the trusted opt-out used by the
+            # in-memory fixtures; do not inspect irrelevant network-only APIs.
             network_backed = False
         else:
-            try:
-                branch_head_reader = read_port_capability("branch_head_with_budget")
-            except CatalogueIndexError:
-                network_backed = True
-            else:
-                network_backed = (
-                    callable(budgeted_reader)
-                    or callable(branch_head_reader)
-                    or callable(entry_iterator_capability)
-                    or callable(blob_reader_capability)
+            entry_iterator_capability = read_port_capability("iter_file_entries")
+            blob_reader_capability = read_port_capability("read_blob_entry")
+            branch_head_reader = read_port_capability("branch_head_with_budget")
+            network_backed = any(
+                callable(capability)
+                for capability in (
+                    budgeted_reader,
+                    branch_head_reader,
+                    entry_iterator_capability,
+                    blob_reader_capability,
                 )
+            )
 
         streaming_reader = None
         file_reader = None
