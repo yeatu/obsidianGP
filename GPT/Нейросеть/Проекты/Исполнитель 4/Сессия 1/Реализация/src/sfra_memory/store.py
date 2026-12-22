@@ -2670,7 +2670,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an artifact manifest and immutable payload chunks atomically."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -2732,8 +2732,9 @@ class MemoryStore:
 
     @staticmethod
     def _parse_time(value: Any) -> datetime:
-        if not isinstance(value, str):
+        if not issubclass(type(value), str):
             raise ValueError("created_at must be an ISO 8601 timestamp")
+        value = str.__str__(value)
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
@@ -2983,17 +2984,26 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
+        if not issubclass(type(record_kind), str):
+            raise ValueError("record_kind is invalid")
+        record_kind = str.__str__(record_kind)
         if record_kind not in _ID_FIELDS:
             raise ValueError("unsupported record_kind")
-        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        if not issubclass(type(event_id), str):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        event_id = str.__str__(event_id)
+        if not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
         if (
-            actor_type not in {"user", "assistant", "system", "tool"}
-            or not isinstance(actor_id, str)
-            or not actor_id
+            not issubclass(type(actor_type), str)
+            or not issubclass(type(actor_id), str)
         ):
             raise ValueError("actor identity is invalid")
-        if not isinstance(record, Mapping):
+        actor_type = str.__str__(actor_type)
+        actor_id = str.__str__(actor_id)
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not issubclass(type(record), Mapping):
             raise ValueError("record must be a mapping")
         try:
             record = _copy_bounded_json_value(
@@ -3005,8 +3015,14 @@ class MemoryStore:
             if "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError("record exceeds the single-object size limit") from None
             raise
-        if not isinstance(target_type, str) or not target_type:
+        if not issubclass(type(target_type), str):
             raise ValueError("target_type is required")
+        target_type = str.__str__(target_type)
+        if not target_type:
+            raise ValueError("target_type is required")
+        if not issubclass(type(created_at), str):
+            raise ValueError("created_at must be an ISO 8601 timestamp")
+        created_at = str.__str__(created_at)
         timestamp = self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
         if record_kind == "facet_assignment":
@@ -3234,20 +3250,28 @@ class MemoryStore:
         catalogue pages. Candidate facet assignments use taxonomy checks and
         a bounded lineage sidecar. The live v1 Store/Auditor path is unchanged.
         """
+        if not issubclass(type(record_kind), str):
+            raise ValueError("record_kind is invalid")
+        record_kind = str.__str__(record_kind)
         if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
                 "v2 writer supports knowledge_record, interaction_record, computation_artifact, and facet_assignment only"
             )
-        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        if not issubclass(type(event_id), str):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        event_id = str.__str__(event_id)
+        if not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
         if (
-            not isinstance(actor_type, str)
-            or actor_type not in {"user", "assistant", "system", "tool"}
-            or not isinstance(actor_id, str)
-            or not actor_id
+            not issubclass(type(actor_type), str)
+            or not issubclass(type(actor_id), str)
         ):
             raise ValueError("actor identity is invalid")
-        if not isinstance(record, Mapping):
+        actor_type = str.__str__(actor_type)
+        actor_id = str.__str__(actor_id)
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not issubclass(type(record), Mapping):
             raise ValueError("record must be a mapping")
         try:
             record = _copy_bounded_json_value(
@@ -3259,7 +3283,10 @@ class MemoryStore:
             if "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError("record exceeds the single-object size limit") from None
             raise
-        if not isinstance(target_type, str) or not target_type:
+        if not issubclass(type(target_type), str):
+            raise ValueError("target_type is required")
+        target_type = str.__str__(target_type)
+        if not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
             "interaction_record": "interaction",
@@ -3271,8 +3298,9 @@ class MemoryStore:
         if record_kind == "knowledge_record" and record.get("record_kind") in {"entity", "relation"}:
             if target_type != record.get("record_kind"):
                 raise ValueError("entity/relation knowledge events require a matching target_type")
-        if not isinstance(created_at, str):
+        if not issubclass(type(created_at), str):
             raise ValueError("created_at must be an ISO-8601 string")
+        created_at = str.__str__(created_at)
 
         self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
@@ -3297,7 +3325,7 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-        if additional_objects is not None and not isinstance(additional_objects, Mapping):
+        if additional_objects is not None and not issubclass(type(additional_objects), Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = _copy_bounded_additional_objects(
             additional_objects,
