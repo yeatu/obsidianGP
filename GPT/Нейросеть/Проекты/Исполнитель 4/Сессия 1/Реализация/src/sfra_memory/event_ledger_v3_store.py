@@ -1,9 +1,9 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
-or reinterpretation is attempted.
+Knowledge, Interaction, Computation Artifact and FacetAssignment records share
+the four-family catalogue. EventLedger and the FacetAssignment lineage sidecar
+are published together. V1 remains authoritative; production GitHub writes and
+implicit migration are intentionally disabled.
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ from .facet_assignment_lineage import (
     FacetAssignmentLineageError,
     FacetAssignmentLineageIndex,
     build_facet_assignment_lineage_head,
+    cardinality_group_key_for_assignment,
     facet_assignment_lineage_node_path,
     facet_assignment_lineage_root_path,
 )
@@ -93,6 +94,14 @@ _KIND_METADATA = {
         "computation_artifact_added",
         "artifact",
         "artifacts",
+    ),
+    "facet_assignment": (
+        "assignment_id",
+        "facet-assignment.schema.json",
+        "facet_assignments",
+        "facet_assignment_proposed",
+        "facet_assignment",
+        None,
     ),
 }
 _CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
@@ -715,9 +724,15 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+    if record_kind not in {
+        "knowledge_record",
+        "interaction_record",
+        "computation_artifact",
+        "facet_assignment",
+    }:
         raise ValueError(
-            "candidate v3 Store supports knowledge_record, interaction_record and computation_artifact"
+            "candidate v3 Store supports knowledge_record, interaction_record, "
+            "computation_artifact and facet_assignment"
         )
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
@@ -762,13 +777,30 @@ def append_record_v3(
             raise ValueError("entity/relation knowledge events require a matching target_type")
         if additional_objects is not None:
             raise ValueError("knowledge records cannot add payload chunk objects")
+    if record_kind == "facet_assignment":
+        assignment_state = supplied.get("state")
+        if assignment_state == "superseded":
+            raise ValueError(
+                "candidate V3 Store does not yet support superseded assignment records"
+            )
+        if assignment_state == "proposed" and supplied.get("supersedes") is not None:
+            raise ValueError(
+                "candidate V3 proposed assignments cannot carry a supersedes predecessor"
+            )
+        if additional_objects is not None:
+            raise ValueError("facet assignment records cannot add payload chunk objects")
 
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        store._schema_validate(
+            head,
+            schema_name,
+            supplied,
+            validate_facet_semantics=(record_kind != "facet_assignment"),
+        )
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -830,9 +862,9 @@ def append_record_v3(
                 "candidate facet-assignment lineage ID count disagrees with the catalogue family count"
             )
 
-        if record_kind == "knowledge_record":
+        if record_kind in {"knowledge_record", "facet_assignment"}:
             payload = _PreparedPayload(
-                namespace="knowledge",
+                namespace="knowledge" if record_kind == "knowledge_record" else "assignments",
                 manifest=None,
                 location_refs=(),
                 updates={},
@@ -852,12 +884,19 @@ def append_record_v3(
             except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
                 raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
 
-        event_type = (
-            "decision_recorded"
-            if record_kind == "interaction_record"
-            and (bool(supplied.get("decisions")) or payload.has_decisions)
-            else default_event_type
-        )
+        if record_kind == "facet_assignment":
+            event_type = (
+                "facet_assignment_proposed"
+                if supplied.get("state") == "proposed"
+                else "facet_assignment_reviewed"
+            )
+        else:
+            event_type = (
+                "decision_recorded"
+                if record_kind == "interaction_record"
+                and (bool(supplied.get("decisions")) or payload.has_decisions)
+                else default_event_type
+            )
 
         index_pair, old_pointer, _old_root_path, old_root_bytes = _catalogue_index(
             store,
@@ -914,6 +953,20 @@ def append_record_v3(
                     raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
             except CatalogueIndexError as exc:
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            assignment_lineage_reference = None
+            if record_kind == "facet_assignment":
+                try:
+                    assignment_lineage_reference = lineage_index.verify_assignment_event(
+                        sequence=prior_event["sequence"],
+                        event_sha256=prior_event_sha,
+                        assignment_sha256=object_sha,
+                        assignment_id=computed_id,
+                    )
+                except FacetAssignmentLineageError as exc:
+                    raise MemoryStoreError(
+                        f"idempotent v3 facet-assignment lineage validation failed: {exc}"
+                    ) from None
+
             if record_kind == "knowledge_record":
                 typed_kind = supplied["record_kind"]
                 body = supplied.get("body")
@@ -937,6 +990,45 @@ def append_record_v3(
                         "target_id": typed_id,
                     },
                 )
+            if record_kind == "facet_assignment":
+                if assignment_lineage_reference is None:
+                    raise MemoryStoreError("idempotent facet-assignment replay has no verified lineage reference")
+                knowledge_index_pair = None
+                knowledge_record_count = None
+                assignment_target = supplied.get("target")
+                if (
+                    isinstance(assignment_target, Mapping)
+                    and assignment_target.get("target_type") in {"entity", "relation"}
+                ):
+                    (
+                        knowledge_index_pair,
+                        knowledge_pointer,
+                        _knowledge_root_path,
+                        _knowledge_root_bytes,
+                    ) = _catalogue_index(
+                        store,
+                        head,
+                        catalogue,
+                        "knowledge_records",
+                    )
+                    knowledge_record_count = knowledge_pointer["count"]
+                store._validate_candidate_facet_assignment_append(
+                    head,
+                    catalogue,
+                    lineage_index,
+                    supplied,
+                    actor_type=actor_type,
+                    actor_id=actor_id,
+                    event_created_at=created_at,
+                    next_sequence=assignment_lineage_reference.sequence,
+                    knowledge_index_pair=knowledge_index_pair,
+                    knowledge_record_count=knowledge_record_count,
+                    replay_reference=(
+                        assignment_lineage_reference.sequence,
+                        assignment_lineage_reference.event_sha256,
+                        assignment_lineage_reference.assignment_sha256,
+                    ),
+                )
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
@@ -959,6 +1051,39 @@ def append_record_v3(
             )
 
         sequence = writer.event_count + 1
+        facet_assignment_cardinality_one = None
+        if record_kind == "facet_assignment":
+            knowledge_index_pair = None
+            knowledge_record_count = None
+            assignment_target = supplied.get("target")
+            if (
+                isinstance(assignment_target, Mapping)
+                and assignment_target.get("target_type") in {"entity", "relation"}
+            ):
+                (
+                    knowledge_index_pair,
+                    knowledge_pointer,
+                    _knowledge_root_path,
+                    _knowledge_root_bytes,
+                ) = _catalogue_index(
+                    store,
+                    head,
+                    catalogue,
+                    "knowledge_records",
+                )
+                knowledge_record_count = knowledge_pointer["count"]
+            facet_assignment_cardinality_one = store._validate_candidate_facet_assignment_append(
+                head,
+                catalogue,
+                lineage_index,
+                supplied,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                event_created_at=created_at,
+                next_sequence=sequence,
+                knowledge_index_pair=knowledge_index_pair,
+                knowledge_record_count=knowledge_record_count,
+            )
         try:
             previous_event_sha = writer.tail_event_sha256
         except EventLedgerV3WriterError as exc:
@@ -987,6 +1112,29 @@ def append_record_v3(
                 raise MemoryStoreError("new v3 event unexpectedly resolved as an idempotent replay")
         except EventLedgerV3WriterError as exc:
             raise MemoryStoreError(f"candidate v3 EventLedger append planning failed: {exc}") from None
+
+        if record_kind == "facet_assignment":
+            try:
+                predecessor_id = supplied.get("supersedes")
+                cardinality_group_key = cardinality_group_key_for_assignment(
+                    supplied,
+                    cardinality_one=bool(facet_assignment_cardinality_one),
+                )
+                if not lineage_index.append_assignment_event(
+                    sequence=sequence,
+                    event_sha256=event_sha,
+                    assignment_sha256=object_sha,
+                    assignment_id=computed_id,
+                    predecessor_assignment_id=predecessor_id,
+                    cardinality_group_key=cardinality_group_key,
+                ):
+                    raise MemoryStoreError(
+                        "new v3 facet-assignment event unexpectedly resolved as an exact lineage replay"
+                    )
+            except FacetAssignmentLineageError as exc:
+                raise MemoryStoreError(
+                    f"candidate v3 facet-assignment lineage append failed: {exc}"
+                ) from None
 
         try:
             index_changed = index_pair.append(object_sha)
