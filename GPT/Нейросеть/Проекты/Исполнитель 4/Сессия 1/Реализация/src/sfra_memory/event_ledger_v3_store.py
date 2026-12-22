@@ -1272,9 +1272,9 @@ def append_record_v3(
             ),
             "iter_file_entries": getattr(store.port, "iter_file_entries", None),
             "read_blob_entry": getattr(store.port, "read_blob_entry", None),
-            "read_file_streaming": getattr(store.port, "read_file_streaming", None),
-            "read_file": getattr(store.port, "read_file", None),
-            "branch_head": getattr(store.port, "branch_head", None),
+            "read_file_streaming": None,
+            "read_file": None,
+            "branch_head": None,
         }
     except Exception:
         raise MemoryStoreError(
@@ -1293,6 +1293,24 @@ def append_record_v3(
         marker_values=marker_values,
         capability_values=capability_values,
     )
+    # Local exact-read and moving-head capabilities are only relevant when
+    # this adapter has no budgeted exact reader. Do not query optional fallback
+    # properties on a path that will never use them.
+    if not callable(budgeted_reader) and not network_backed:
+        try:
+            captured_capabilities["read_file_streaming"] = getattr(
+                store.port, "read_file_streaming", None
+            )
+            captured_capabilities["read_file"] = getattr(
+                store.port, "read_file", None
+            )
+            captured_capabilities["branch_head"] = getattr(
+                store.port, "branch_head", None
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 adapter capability lookup failed"
+            ) from None
     # Every nested exact-path reader and empty-namespace preflight receives
     # this proxy. A stateful property cannot return a callable for preflight
     # and then change or disappear during a later blob/path read.
