@@ -1120,6 +1120,13 @@ def validate_cardinality_one_assignment(
                 "cardinality assignment history contains an invalid object"
             )
         prior_id = prior.get("assignment_id")
+        if (
+            not isinstance(prior_id, str)
+            or _assignment_key != facet_assignment_id_key(prior_id)
+        ):
+            raise FacetAssignmentLineageError(
+                "assignment-ID index key does not match the referenced assignment identity"
+            )
         prior_group_key = cardinality_group_key_for_assignment(
             prior,
             cardinality_one=True,
