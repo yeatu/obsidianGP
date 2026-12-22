@@ -253,6 +253,47 @@ def _validated_event_record(raw: bytes) -> dict[str, Any]:
     return event
 
 
+def _validate_facet_assignment_registry_target(
+    target: Any,
+    entity_registry: EntityRegistryStreamAudit,
+) -> None:
+    """Require typed Entity/Relation references to resolve to earlier exact Registry revisions."""
+    if type(target) is not dict:
+        raise EventLedgerStreamAuditError("facet assignment target is malformed")
+    target_type = target.get("target_type")
+    target_id = target.get("target_id")
+    if type(target_type) is not str or not target_type:
+        raise EventLedgerStreamAuditError("facet assignment target type is malformed")
+    if type(target_id) is not str or not target_id:
+        raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
+
+    if target_type == "entity":
+        if not entity_registry.contains_entity(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment entity target is missing from prior Entity Registry events"
+            )
+    elif target_type == "relation":
+        if not entity_registry.contains_relation(target_id):
+            raise EventLedgerStreamAuditError(
+                "facet assignment relation target is missing from prior Entity Registry events"
+            )
+    else:
+        return
+
+    # Legacy V3-compatible history may omit/null the optional content hash.
+    # Whenever supplied, it must resolve to the exact earlier immutable
+    # Knowledge object digest recorded at the same EventLedger position.
+    target_content_hash = target.get("content_hash")
+    if target_content_hash is not None and not entity_registry.contains_target_revision(
+        target_type,
+        target_id,
+        target_content_hash,
+    ):
+        raise EventLedgerStreamAuditError(
+            f"facet assignment {target_type} target content hash does not match a prior Entity Registry revision"
+        )
+
+
 def event_id_key(event_id: str) -> str:
     """Return an opaque, domain-separated SHA-256 key for a stable event ID."""
     if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
@@ -3038,7 +3079,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
@@ -3099,6 +3143,10 @@ def audit_event_ledger_stream(
                             payload_record,
                             timeline_taxonomy,
                             existing_assignments=(),
+                        )
+                        _validate_facet_assignment_registry_target(
+                            payload_record.get("target"),
+                            entity_registry_audit,
                         )
                     except EventLedgerStreamAuditError:
                         raise
