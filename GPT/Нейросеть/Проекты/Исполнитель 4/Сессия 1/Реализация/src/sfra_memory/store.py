@@ -2133,6 +2133,10 @@ class MemoryStore:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
                 ledger = self._json_object(ledger_raw, "event head")
+                if canonical_json_bytes(catalogue) != catalogue_raw:
+                    raise MemoryStoreError("catalogue is not canonical JSON")
+                if canonical_json_bytes(ledger) != ledger_raw:
+                    raise MemoryStoreError("event head is not canonical JSON")
                 current_ref = self._taxonomy_ref(catalogue)
                 current_taxonomy = self._read_current_taxonomy(head, current_ref)
                 parent_ref = candidate.get("parent_taxonomy")
@@ -2214,6 +2218,10 @@ class MemoryStore:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
                 ledger = self._json_object(ledger_raw, "event head")
+                if canonical_json_bytes(catalogue) != catalogue_raw:
+                    raise MemoryStoreError("catalogue is not canonical JSON")
+                if canonical_json_bytes(ledger) != ledger_raw:
+                    raise MemoryStoreError("event head is not canonical JSON")
                 current_ref = self._taxonomy_ref(catalogue)
                 if (
                     current_ref.get("taxonomy_id") != taxonomy_id
@@ -2777,6 +2785,10 @@ class MemoryStore:
                 raise MemoryStoreError("memory catalogue or event head is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
             ledger = self._json_object(ledger_raw, "event head")
+            if canonical_json_bytes(catalogue) != catalogue_raw:
+                raise MemoryStoreError("catalogue is not canonical JSON")
+            if canonical_json_bytes(ledger) != ledger_raw:
+                raise MemoryStoreError("event head is not canonical JSON")
             if catalogue.get("branch") != MEMORY_BRANCH or catalogue.get("root") != "memory/v1":
                 raise MemoryStoreError("catalogue branch/root identity mismatch")
             if catalogue.get("generation") != ledger.get("sequence"):
