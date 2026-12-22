@@ -1675,11 +1675,11 @@ def test_memory_auditor_rejects_malformed_network_markers_before_any_io(
             self.path_inventory_reads = 0
             self.file_reads = 0
 
-        def branch_head(self, branch=MEMORY_BRANCH):
+        def branch_head(self, branch=BRANCH):
             self.branch_head_reads += 1
             raise AssertionError("malformed network markers must not select local branch-head")
 
-        def list_paths(self, commit_sha, prefix=MEMORY_ROOT):
+        def list_paths(self, commit_sha, prefix="memory/v1/"):
             self.path_inventory_reads += 1
             raise AssertionError("malformed network markers must not select local inventory")
 
