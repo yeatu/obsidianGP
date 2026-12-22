@@ -2,6 +2,7 @@ import pytest
 
 from sfra_memory.facet_engine import (
     FacetValidationError,
+    assignment_validity_intervals_overlap,
     facet_descendants,
     filter_candidates_by_facets,
     validate_facet_assignment,
@@ -205,3 +206,67 @@ def test_single_cardinality_allows_repeated_same_value_from_distinct_origins():
             value,
             existing_assignments=[rule_proposal],
         )
+
+
+def test_assignment_validity_intervals_are_half_open_and_timezone_aware() -> None:
+    first = {
+        "valid_from": "2026-12-01T00:00:00Z",
+        "valid_until": "2026-12-10T00:00:00Z",
+    }
+    adjacent = {
+        "valid_from": "2026-12-10T00:00:00+00:00",
+        "valid_until": "2026-12-20T00:00:00+00:00",
+    }
+    overlapping = {
+        "valid_from": "2026-12-09T23:59:59+00:00",
+        "valid_until": "2026-12-15T00:00:00Z",
+    }
+    same_instant_different_offset = {
+        "valid_from": "2026-12-09T18:59:59-05:00",
+        "valid_until": "2026-12-15T00:00:00Z",
+    }
+
+    assert not assignment_validity_intervals_overlap(first, adjacent)
+    assert assignment_validity_intervals_overlap(first, overlapping)
+    assert assignment_validity_intervals_overlap(overlapping, same_instant_different_offset)
+
+
+def test_assignment_validity_intervals_treat_null_bounds_as_unbounded() -> None:
+    unbounded = {"valid_from": None, "valid_until": None}
+    bounded = {
+        "valid_from": "2026-12-10T00:00:00Z",
+        "valid_until": "2026-12-20T00:00:00Z",
+    }
+    before = {
+        "valid_from": None,
+        "valid_until": "2026-12-01T00:00:00Z",
+    }
+
+    assert assignment_validity_intervals_overlap(unbounded, bounded)
+    assert not assignment_validity_intervals_overlap(before, bounded)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (
+            {"valid_from": "2026-12-10T00:00:00Z", "valid_until": "2026-12-10T00:00:00Z"},
+            {"valid_from": None, "valid_until": None},
+        ),
+        (
+            {"valid_from": "2026-12-11T00:00:00Z", "valid_until": "2026-12-10T00:00:00Z"},
+            {"valid_from": None, "valid_until": None},
+        ),
+        (
+            {"valid_from": "2026-12-01T00:00:00", "valid_until": None},
+            {"valid_from": None, "valid_until": None},
+        ),
+        (
+            {"valid_from": 123, "valid_until": None},
+            {"valid_from": None, "valid_until": None},
+        ),
+    ],
+)
+def test_assignment_validity_intervals_reject_invalid_bounds(left, right) -> None:
+    with pytest.raises(FacetValidationError, match="valid"):
+        assignment_validity_intervals_overlap(left, right)
