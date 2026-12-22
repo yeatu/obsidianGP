@@ -78,7 +78,7 @@ class EntityRegistryStreamAudit:
     ) -> None:
         """Validate Registry metadata and optionally retain its immutable object digest."""
         if object_sha256 is not None and (
-            not isinstance(object_sha256, str)
+            type(object_sha256) is not str
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_sha256)
         ):
             raise EntityRegistryStreamAuditError("Entity Registry object digest is malformed")
@@ -192,12 +192,12 @@ class EntityRegistryStreamAudit:
             self._next_position += 1
 
     def contains_entity(self, entity_id: str) -> bool:
-        """Return whether a stable Entity ID appeared earlier in the event stream."""
-        return entity_id in self._entity_ids
+        """Return whether a builtin stable Entity ID appeared earlier in the event stream."""
+        return type(entity_id) is str and entity_id in self._entity_ids
 
     def contains_relation(self, relation_id: str) -> bool:
-        """Return whether a stable Relation ID appeared earlier in the event stream."""
-        return relation_id in self._relation_ids
+        """Return whether a builtin stable Relation ID appeared earlier in the event stream."""
+        return type(relation_id) is str and relation_id in self._relation_ids
 
     def contains_target_revision(
         self,
@@ -207,9 +207,10 @@ class EntityRegistryStreamAudit:
     ) -> bool:
         """Check exact content-addressed membership in a typed Registry revision chain."""
         if (
-            not isinstance(target_id, str)
+            type(target_type) is not str
+            or type(target_id) is not str
             or not target_id
-            or not isinstance(content_hash, str)
+            or type(content_hash) is not str
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash)
         ):
             return False
