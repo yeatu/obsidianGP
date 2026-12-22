@@ -2433,3 +2433,117 @@ def test_v3_payload_inventory_rejects_bytes_subclasses_before_len_or_truthiness(
             maximum_bytes=1024,
             label="synthetic V3 payload inventory blob",
         )
+
+
+def test_event_ledger_stream_uses_one_captured_budget_reader_for_nested_indexes() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.github_gitdata import GitHubGetRequestBudget
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class DynamicBudgetedReaderPort:
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.request_budgets = []
+            self.budgeted_paths: list[str] = []
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed", "branch_head_with_budget"}:
+                raise AttributeError(name)
+            if name == "read_file_streaming_with_budget":
+                self.budgeted_getter_reads += 1
+                if self.budgeted_getter_reads > 1:
+                    raise RuntimeError("budgeted reader descriptor was resolved twice")
+                return self._read_file_streaming_with_budget
+            return getattr(delegate, name)
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert isinstance(request_budget, GitHubGetRequestBudget)
+            self.request_budgets.append(request_budget)
+            self.budgeted_paths.append(path)
+            tree_get_budget.consume()
+            request_budget.consume()
+            return delegate.read_file_streaming(commit_sha, path)
+
+    port = DynamicBudgetedReaderPort()
+    report = audit_event_ledger_stream(
+        port,
+        result.commit_sha,
+        page_size=1,
+    )
+
+    assert port.budgeted_getter_reads == 1
+    assert port.budgeted_paths
+    assert port.request_budgets
+    shared_budget = port.request_budgets[0]
+    assert all(budget is shared_budget for budget in port.request_budgets)
+    assert shared_budget.used == report.api_get_attempts
+
+
+@pytest.mark.parametrize("capability", ("iter_file_entries", "read_blob_entry"))
+def test_event_ledger_classifies_unmarked_blob_capability_before_any_io(
+    capability: str,
+) -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class UnmarkedBlobCapabilityPort:
+        def __init__(self) -> None:
+            self.capability_lookups = 0
+            self.io_calls: list[str] = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {
+                "read_file_streaming",
+                "read_file_streaming_with_budget",
+                "branch_head_with_budget",
+                "iter_paths",
+            }:
+                return None
+            if name == "read_file":
+                def tracked(commit_sha, path):
+                    self.io_calls.append("read_file")
+                    return delegate.read_file(commit_sha, path)
+                return tracked
+            if name == capability:
+                self.capability_lookups += 1
+                if self.capability_lookups > 1:
+                    raise RuntimeError("network capability was resolved more than once")
+                return lambda *_args, **_kwargs: None
+            if name in {"iter_file_entries", "read_blob_entry"}:
+                return None
+            value = getattr(delegate, name, None)
+            if callable(value):
+                def tracked(*args, **kwargs):
+                    self.io_calls.append(name)
+                    return value(*args, **kwargs)
+                return tracked
+            return value
+
+    port = UnmarkedBlobCapabilityPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+        )
+
+    assert port.capability_lookups == 1
+    assert port.io_calls == []
