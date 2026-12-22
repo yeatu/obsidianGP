@@ -95,23 +95,30 @@ def _read_exact(
             )
         try:
             if request_budget is None:
-                return reader(commit_sha, path, tree_get_budget=tree_get_budget)
-            return reader(
-                commit_sha,
-                path,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+                raw = reader(commit_sha, path, tree_get_budget=tree_get_budget)
+            else:
+                raw = reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                )
         except CatalogueObjectAuditError:
             raise
         except Exception as exc:
             raise CatalogueObjectAuditError(
                 "bounded exact-commit catalogue object read failed"
             ) from exc
-    reader = getattr(port, "read_file_streaming", None)
-    if not callable(reader):
-        reader = port.read_file
-    return reader(commit_sha, path)
+    else:
+        reader = getattr(port, "read_file_streaming", None)
+        if not callable(reader):
+            reader = port.read_file
+        raw = reader(commit_sha, path)
+    if raw is not None and type(raw) is not bytes:
+        raise CatalogueObjectAuditError(
+            "exact-commit catalogue object read did not return exact bytes"
+        )
+    return raw
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -583,7 +590,7 @@ def audit_catalogue_object_files(
                             )
                         digest = "sha256:" + filename[:-5]
                         if (
-                            not isinstance(raw, bytes)
+                            type(raw) is not bytes
                             or not 0 < len(raw) <= MAX_BLOB_BYTES
                             or content_digest(raw) != digest
                         ):
