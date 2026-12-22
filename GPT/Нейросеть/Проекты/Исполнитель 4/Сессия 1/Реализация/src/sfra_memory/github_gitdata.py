@@ -1045,10 +1045,8 @@ class GitHubGitDataPort:
             request_budget,
         )
         if request_budget is None:
-            return self._read_file_streaming(
-                commit_sha,
-                path,
-                tree_get_budget=tree_get_budget,
+            raise ValueError(
+                "network-backed GitHubGitDataPort reads require an exact linked API/Tree GET budget pair"
             )
         return self._read_file_streaming(
             commit_sha,
