@@ -4565,3 +4565,80 @@ def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_historical_snapsh
             expected_metadata=metadata,
             expected_event_created_at=created_at,
         )
+
+
+
+def test_store_taxonomy_event_replay_rejects_duplicate_keys_in_event_record():
+    port = FakeGitDataPort()
+    initial_digest = seed_candidate_assignment_environment(port)
+    initial = json.loads(port.snapshots[port.head]["memory/v1/taxonomy/core-v1.json"])
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "review": None,
+        "description": "Synthetic taxonomy event replay.",
+    })
+    taxonomy_raw = canonical_json_bytes(proposed)
+    digest = content_digest(taxonomy_raw)
+    taxonomy_path = (
+        "memory/v1/taxonomy/sfra.core-v2-review-"
+        f"{digest.split(':', 1)[1]}.json"
+    )
+    event_id = "taxonomy-replay-duplicate-event-key"
+    metadata = {
+        "taxonomy_id": "sfra.core",
+        "version": 2,
+        "status": "review",
+        "taxonomy_path": taxonomy_path,
+    }
+    event = {
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": event_id,
+        "sequence": 1,
+        "event_type": "facet_taxonomy_proposed",
+        "created_at": created_at,
+        "actor": {"actor_type": "user", "actor_id": "owner"},
+        "target": {
+            "target_type": "facet_taxonomy",
+            "target_id": "sfra.core@v2",
+        },
+        "payload_sha256": digest,
+        "previous_event_sha256": None,
+        "metadata": metadata,
+    }
+    raw_event = canonical_json_bytes(event)
+    assert b'"version":2' in raw_event
+    ambiguous_event = raw_event.replace(
+        b'"version":2',
+        b'"version":3,"version":2',
+        1,
+    )
+    snapshot = port.snapshots[port.head]
+    snapshot[taxonomy_path] = taxonomy_raw
+    snapshot[f"memory/v1/events/{event_id}.json"] = ambiguous_event
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="existing taxonomy event is not canonical JSON",
+    ):
+        MemoryStore(port)._replay_taxonomy_event(
+            port.head,
+            event_id=event_id,
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="owner",
+            expected_digest=digest,
+            expected_metadata=metadata,
+            expected_event_created_at=created_at,
+        )
