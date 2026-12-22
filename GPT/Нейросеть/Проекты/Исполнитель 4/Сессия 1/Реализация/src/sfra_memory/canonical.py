@@ -329,7 +329,7 @@ def _check_unicode(
             # so valid boundary values are not rejected by the upper estimate.
             try:
                 normalized_integer = int.__int__(current)
-                decimal_size = len(int.__str__(normalized_integer))
+                decimal_size = len(_canonical_integer_to_decimal(normalized_integer))
             except Exception as exc:
                 raise CanonicalizationError(
                     "integer cannot be represented within the canonical JSON limits"
@@ -467,17 +467,76 @@ def _check_unicode(
     return root[0]
 
 
+def _canonical_integer_to_decimal(value: int) -> str:
+    """Render a builtin integer without CPython's process-wide digit limit."""
+    if type(value) is not int:
+        raise TypeError("canonical integer rendering requires a built-in int")
+    if value == 0:
+        return "0"
+
+    negative = int.__lt__(value, 0)
+    remaining = int.__neg__(value) if negative else value
+    chunks: list[int] = []
+    base = 1_000_000_000
+    while remaining:
+        remaining, remainder = divmod(remaining, base)
+        chunks.append(remainder)
+
+    rendered = str(chunks[-1]) + "".join(f"{chunk:09d}" for chunk in reversed(chunks[:-1]))
+    return "-" + rendered if negative else rendered
+
+
 def _encode_canonical_json_snapshot(snapshot: Any) -> bytes:
-    """Encode an already detached, bounded builtin JSON graph."""
+    """Encode a bounded builtin JSON graph without recursive integer formatting."""
     try:
-        return json.dumps(
-            snapshot,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
+        output: list[str] = []
+        pending: list[tuple[str, Any]] = [("value", snapshot)]
+        while pending:
+            kind, current = pending.pop()
+            if kind == "text":
+                output.append(current)
+                continue
+
+            if current is None:
+                output.append("null")
+            elif type(current) is bool:
+                output.append("true" if current else "false")
+            elif type(current) is int:
+                output.append(_canonical_integer_to_decimal(current))
+            elif type(current) is float:
+                output.append(json.dumps(current, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+            elif type(current) is str:
+                output.append(json.dumps(current, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+            elif type(current) is list:
+                size = list.__len__(current)
+                if size == 0:
+                    output.append("[]")
+                    continue
+                pending.append(("text", "]"))
+                for index in range(size - 1, -1, -1):
+                    pending.append(("value", list.__getitem__(current, index)))
+                    if index:
+                        pending.append(("text", ","))
+                pending.append(("text", "["))
+            elif type(current) is dict:
+                keys = sorted(dict.keys(current))
+                if not keys:
+                    output.append("{}")
+                    continue
+                pending.append(("text", "}"))
+                for index in range(len(keys) - 1, -1, -1):
+                    key = keys[index]
+                    pending.append(("value", dict.__getitem__(current, key)))
+                    pending.append(("text", ":"))
+                    pending.append(("value", key))
+                    if index:
+                        pending.append(("text", ","))
+                pending.append(("text", "{"))
+            else:
+                raise TypeError("canonical snapshot contains a non-builtin JSON value")
+
+        return "".join(output).encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError, OverflowError) as exc:
         raise CanonicalizationError("value cannot be encoded as canonical UTF-8 JSON") from exc
 
 
