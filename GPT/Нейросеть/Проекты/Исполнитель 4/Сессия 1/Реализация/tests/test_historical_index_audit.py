@@ -2520,3 +2520,34 @@ def test_historical_index_strict_json_normalizes_canonical_serialization_recursi
             b'{"value":1}',
             "synthetic historical index",
         )
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_historical_audit_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = populated_fixture()
+
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert delegate.reads == []
