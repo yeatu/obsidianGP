@@ -125,7 +125,12 @@ class _BudgetedMemoryAuditPort:
         self._entries: dict[str, GitBlobEntry] | None = None
 
     def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
-        resolver = getattr(self._source, "branch_head_with_budget", None)
+        try:
+            resolver = getattr(self._source, "branch_head_with_budget", None)
+        except Exception:
+            raise MemoryAuditError(
+                "network-backed memory audit capability lookup failed"
+            ) from None
         if not callable(resolver):
             raise MemoryAuditError(
                 "network-backed memory audit requires budgeted branch-head resolution"
@@ -151,8 +156,13 @@ class _BudgetedMemoryAuditPort:
                 raise MemoryAuditError("memory audit attempted to change its pinned commit")
             return tuple(sorted(self._entries))
 
-        iterator = getattr(self._source, "iter_file_entries", None)
-        blob_reader = getattr(self._source, "read_blob_entry", None)
+        try:
+            iterator = getattr(self._source, "iter_file_entries", None)
+            blob_reader = getattr(self._source, "read_blob_entry", None)
+        except Exception:
+            raise MemoryAuditError(
+                "network-backed memory audit capability lookup failed"
+            ) from None
         if not callable(iterator) or not callable(blob_reader):
             raise MemoryAuditError(
                 "network-backed memory audit requires exact Git blob-entry streaming"
