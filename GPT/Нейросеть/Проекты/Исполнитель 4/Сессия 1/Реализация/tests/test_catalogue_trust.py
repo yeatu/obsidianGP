@@ -3245,12 +3245,34 @@ def test_event_ledger_legacy_root_split_stops_at_the_shared_node_read_ceiling(
     )
     parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
     child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    event_tree_root_names = (
+        "ordered_root",
+        "event_id_index_root",
+        "event_digest_root",
+    )
+    for name in event_tree_root_names:
+        assert parent_root[name].get("height") is None
+        assert child_root[name].get("height") is None
+
+    parent_ordered_node = json.loads(
+        port.snapshots[fixture["parent_sha"]][
+            event_ledger_node_path(parent_root["ordered_root"]["sha256"])
+        ].decode("utf-8")
+    )
+    child_ordered_node = json.loads(
+        port.snapshots[fixture["child_sha"]][
+            event_ledger_node_path(child_root["ordered_root"]["sha256"])
+        ].decode("utf-8")
+    )
+    assert parent_ordered_node["leaf"] is False
+    assert len(parent_ordered_node["children"]) == 3
+    assert child_ordered_node["leaf"] is False
+    assert len(child_ordered_node["children"]) == 2
+
     event_tree_roots = {
-        parent_root[name]["sha256"]
-        for name in ("ordered_root", "event_id_index_root", "event_digest_root")
+        parent_root[name]["sha256"] for name in event_tree_root_names
     } | {
-        child_root[name]["sha256"]
-        for name in ("ordered_root", "event_id_index_root", "event_digest_root")
+        child_root[name]["sha256"] for name in event_tree_root_names
     }
 
     observed_node_reads = 0
