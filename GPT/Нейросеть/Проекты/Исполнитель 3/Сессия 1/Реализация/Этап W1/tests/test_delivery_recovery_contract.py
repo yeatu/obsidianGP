@@ -5,6 +5,8 @@ import hashlib
 import json
 from threading import Barrier, Lock
 from types import SimpleNamespace
+from sfra_context_builder.models import SnapshotRef
+from sfra_issue_core import InMemoryTransportStatusStore, IssueWorkerCore
 
 from sfra_web_adapter.github_worker import handle_github_issue_opened_event
 from sfra_web_adapter.ledger import MarkerLedger, authenticated_markers
@@ -380,6 +382,68 @@ def test_live_issue_identity_changes_after_preflight_are_rejected_at_worker_entr
     assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
     assert client.comment_writes == 2
     assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
+
+
+def test_reserved_synthetic_retitle_at_core_issue_read_is_rejected(monkeypatch):
+    client = _Client(43)
+    client.title_sequence = [
+        "[SFRA] synthetic delivery recovery",
+        "[SFRA] synthetic delivery recovery",
+        "[SFRA] [SYNTHETIC-TEST] retitled after the worker guard",
+    ]
+    snapshot_ref = SnapshotRef(
+        vault_commit_sha=SOURCE_SHA,
+        sidecar_commit_sha="c" * 40,
+        manifest_sha256="sha256:" + "d" * 64,
+    )
+    snapshot = SimpleNamespace(ref=snapshot_ref, verify_current=lambda: None)
+
+    class ForbiddenApplication:
+        def search(self, request):
+            raise AssertionError("reserved synthetic Issue must not reach SearchVault")
+
+        def read(self, request):
+            raise AssertionError("reserved synthetic Issue must not reach ReadSource")
+
+    status_store = InMemoryTransportStatusStore()
+    core_workers = []
+
+    def build(**kwargs):
+        worker = IssueWorkerCore(
+            issue_reader=kwargs["issue_reader"],
+            status_store=status_store,
+            search_application=ForbiddenApplication(),
+            read_source_application=ForbiddenApplication(),
+        )
+        core_workers.append(worker)
+        return SimpleNamespace(
+            snapshot=snapshot,
+            worker=worker,
+            project_response=lambda operation: None,
+        )
+
+    monkeypatch.setattr(github_worker, "build_ephemeral_w1_composition", build)
+
+    result = _run(
+        client,
+        43,
+        workspace="/synthetic/runner-temp/43-core-reader-retitle",
+    )
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id == snapshot_ref.snapshot_id
+    assert len(core_workers) == 1
+    # Reads: early preflight, outer execution-edge guard, then the actual
+    # IssueReader call made by IssueWorkerCore. The third read sees the retitle.
+    assert client.issue_reads == 3
+    status = status_store.get_status(43)
+    assert status is not None
+    assert status.transport_status == "REJECTED"
+    assert status.error_code == "wrong_title_prefix"
+    markers = authenticated_markers(43, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert client.comment_writes == 2
+    assert '"error_code":"wrong_title_prefix"' in client.comments[-1]["body"]
 
 
 def test_failed_terminal_marker_is_not_retried_or_rebuilt(monkeypatch):
