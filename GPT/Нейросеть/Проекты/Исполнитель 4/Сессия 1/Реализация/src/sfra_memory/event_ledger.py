@@ -2176,7 +2176,37 @@ def audit_event_ledger_stream(
     entry_iterator_capability = read_port_capability("iter_file_entries")
     blob_reader_capability = read_port_capability("read_blob_entry")
     iter_paths_capability = read_port_capability("iter_paths")
-    network_backed = is_network_backed_gitdata_port(port)
+    # Classify from the same captured callables used below. Calling the
+    # generic GitData classifier here would resolve dynamic budget-aware
+    # descriptors a second time and could change a network adapter into a
+    # local-looking port after preflight.
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    if isinstance(port, GitHubGitDataPort) or marker_lookup_failed:
+        network_backed = True
+    elif any(value is True for value in marker_values):
+        network_backed = True
+    elif any(value is False for value in marker_values):
+        network_backed = False
+    else:
+        try:
+            branch_head_reader = getattr(port, "branch_head_with_budget", None)
+        except Exception:
+            network_backed = True
+        else:
+            network_backed = (
+                callable(budgeted_exact_read)
+                or callable(branch_head_reader)
+                or callable(entry_iterator_capability)
+                or callable(blob_reader_capability)
+            )
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     # Only network-backed adapters issue GitHub REST GETs. A local adapter
