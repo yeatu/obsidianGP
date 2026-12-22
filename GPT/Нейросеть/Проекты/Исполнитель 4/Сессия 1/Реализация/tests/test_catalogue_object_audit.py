@@ -35,6 +35,10 @@ CATALOGUE_PATH = f"{MEMORY_ROOT}catalogue/current.json"
 
 
 class FixturePort:
+    # Plain in-memory fixtures are explicitly local even when a specialised
+    # fixture adds the optional blob-entry streaming interface.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.reads: list[tuple[str, str]] = []
@@ -213,6 +217,53 @@ def populated_fixture() -> FixturePort:
         family: [object_bytes(family, 1), object_bytes(family, 2)]
         for family in CATALOGUE_FAMILIES
     })
+
+
+def test_audit_catalogue_objects_local_adapter_skips_unavailable_network_capabilities() -> None:
+    source = populated_fixture()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities(FixturePort):
+        network_backed = False
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files)
+            self.budgeted_reader_getter_reads = 0
+            self.entry_iterator_getter_reads = 0
+            self.blob_reader_getter_reads = 0
+            self.streaming_reader_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def iter_file_entries(self):
+            self.entry_iterator_getter_reads += 1
+            raise AssertionError("optional local blob iterator may be absent")
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_getter_reads += 1
+            raise AssertionError("optional local blob reader may be absent")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_reader_getter_reads += 1
+            raise AssertionError("optional local streaming reader may be absent")
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities(source.files)
+    report = audit_catalogue_object_files(port, PINNED_COMMIT, page_size=2)
+
+    assert report.object_file_count == 8
+    assert report.family_counts == tuple(
+        (family, 2) for family in CATALOGUE_FAMILIES
+    )
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.entry_iterator_getter_reads == 1
+    assert port.blob_reader_getter_reads == 1
+    assert port.streaming_reader_getter_reads == 1
+    assert len(port.reads) >= 1
 
 
 def test_audit_catalogue_objects_reconciles_all_four_families_at_exact_commit() -> None:
