@@ -525,6 +525,9 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact built-in bytes")
+
         def reject_non_finite_constant(token: str) -> None:
             raise ValueError(f"{token} is not a JSON number")
 
