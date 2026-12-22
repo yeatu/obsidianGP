@@ -733,7 +733,7 @@ class MemoryAuditor:
                 raise MemoryAuditError("memory tree returned a path outside memory/v1")
             if (
                 "\\" in path
-                or "\\x00" in path
+                or "\x00" in path
                 or any(part in {"", ".", ".."} for part in path.split("/"))
             ):
                 raise MemoryAuditError("memory tree returned an invalid path")
