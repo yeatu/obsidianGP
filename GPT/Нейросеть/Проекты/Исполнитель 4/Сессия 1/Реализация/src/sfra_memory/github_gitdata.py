@@ -128,20 +128,7 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be an exact built-in API budget")
 
     def consume(self) -> None:
-        # Validate the entire mutable parent chain before recursively charging
-        # it. Direct callers must get the same cycle protection as network entry
-        # points, even when they invoke consume() without a port wrapper.
-        try:
-            _validate_api_request_budget_chain(self)
-        except ValueError as exc:
-            raise GitDataError(str(exc)) from None
-        if self.used >= self.limit:
-            raise GitDataError(
-                f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
-            )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        _consume_api_request_budget_chain(self)
 
 
 @dataclass(slots=True)
@@ -182,27 +169,7 @@ class GitTreeRequestBudget:
         )
 
     def consume(self) -> None:
-        # Validate the full mutable Tree/API ancestry before recursively
-        # charging parents. The direct method permits an API ancestor because
-        # only network entry points can bind it to a particular invocation.
-        try:
-            _validate_tree_request_budget_chain(
-                self,
-                None,
-                require_api_budget=False,
-            )
-        except ValueError as exc:
-            raise GitDataError(str(exc)) from None
-        # Check this scope first so an exhausted local ceiling does not consume
-        # an invocation-level slot for a request that must not be sent.
-        if self.used >= self.limit:
-            raise GitDataError(
-                f"{self.purpose} exceeded its "
-                f"{self.limit}-request non-recursive Git tree GET budget"
-            )
-        if self.parent is not None:
-            self.parent.consume()
-        self.used += 1
+        _consume_tree_request_budget_chain(self)
 
 
 # Preserve the older private name for the existing v2 namespace scanner/tests.
@@ -295,6 +262,84 @@ def _validate_tree_request_budget_chain(
         raise ValueError(
             "tree and GitHub GET budgets must share the same parent chain"
         )
+
+
+def _consume_api_request_budget_chain(
+    request_budget: GitHubGetRequestBudget,
+) -> None:
+    """Charge an entire validated API budget chain without recursive calls."""
+    try:
+        _validate_api_request_budget_chain(request_budget)
+    except ValueError as exc:
+        raise GitDataError(str(exc)) from None
+
+    chain: list[GitHubGetRequestBudget] = []
+    current: GitHubGetRequestBudget | None = request_budget
+    while current is not None:
+        chain.append(current)
+        current = current.parent
+
+    # Check every scope before incrementing any parent so a depleted ancestor
+    # never leaves a partially charged chain.
+    for budget in chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+            )
+    for budget in reversed(chain):
+        budget.used += 1
+
+
+def _consume_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+) -> None:
+    """Charge validated Tree/API ancestors iteratively and atomically."""
+    try:
+        _validate_tree_request_budget_chain(
+            tree_get_budget,
+            None,
+            require_api_budget=False,
+        )
+    except ValueError as exc:
+        raise GitDataError(str(exc)) from None
+
+    tree_chain: list[GitTreeRequestBudget] = []
+    api_chain: list[GitHubGetRequestBudget] = []
+    current: GitTreeRequestBudget = tree_get_budget
+    while True:
+        tree_chain.append(current)
+        parent = current.parent
+        if parent is None:
+            break
+        if type(parent) is GitTreeRequestBudget:
+            current = parent
+            continue
+        # The validator above has already established that this is an exact,
+        # acyclic API-budget chain with valid mutable state.
+        api_parent: GitHubGetRequestBudget = parent
+        while api_parent is not None:
+            api_chain.append(api_parent)
+            api_parent = api_parent.parent
+        break
+
+    for budget in tree_chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its "
+                f"{budget.limit}-request non-recursive Git tree GET budget"
+            )
+    for budget in api_chain:
+        if budget.used >= budget.limit:
+            raise GitDataError(
+                f"{budget.purpose} exceeded its {budget.limit}-request GitHub GET budget"
+            )
+
+    # Recursive charging previously consumed the root API budget first. Keep
+    # that ordering while avoiding recursion for long, caller-built chains.
+    for budget in reversed(api_chain):
+        budget.used += 1
+    for budget in reversed(tree_chain):
+        budget.used += 1
 
 
 # A v3 inventory invocation shares this cap across payload-map B+ node reads,
