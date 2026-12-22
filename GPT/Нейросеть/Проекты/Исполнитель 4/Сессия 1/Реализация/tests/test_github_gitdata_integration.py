@@ -3235,8 +3235,8 @@ def test_gitdata_prefix_iterator_charges_each_nested_tree_get(monkeypatch):
     assert entries[0].path == path
     assert entries[0].blob_sha == blob_sha
     assert entries[0].size == len(content_bytes)
-    assert tree_budget.used == 3
-    assert api_budget.used == 4  # commit metadata plus three Tree GETs
-    assert sum("/git/trees/" in route for route in routes) == 3
+    assert tree_budget.used == 4
+    assert api_budget.used == 5  # commit metadata plus four Tree GETs
+    assert sum("/git/trees/" in route for route in routes) == 4
     assert routes[0].endswith(f"/git/commits/{fake.branch_head}")
 
