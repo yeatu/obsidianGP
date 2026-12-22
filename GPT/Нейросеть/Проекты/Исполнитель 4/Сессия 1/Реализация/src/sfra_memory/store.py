@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from types import FunctionType
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
@@ -3508,8 +3509,41 @@ class MemoryStore:
                 and any(value is False for value in marker_values)
             )
             if explicitly_local:
-                budgeted_file_reader = None
-                branch_head_reader = None
+                def capture_plain_local_reader(name: str) -> Any | None:
+                    """Bind ordinary methods without invoking optional descriptors."""
+                    local_port = self.port
+                    try:
+                        instance_dict = object.__getattribute__(local_port, "__dict__")
+                    except Exception:
+                        instance_dict = None
+                    if type(instance_dict) is dict and dict.__contains__(instance_dict, name):
+                        candidate = dict.__getitem__(instance_dict, name)
+                        return candidate if callable(candidate) else None
+
+                    local_type = type(local_port)
+                    for owner in type.__getattribute__(local_type, "__mro__"):
+                        namespace = type.__getattribute__(owner, "__dict__")
+                        if name not in namespace:
+                            continue
+                        descriptor = namespace[name]
+                        if type(descriptor) is FunctionType:
+                            candidate = descriptor.__get__(local_port, local_type)
+                            return candidate if callable(candidate) else None
+                        if type(descriptor) in (staticmethod, classmethod):
+                            candidate = descriptor.__get__(local_port, local_type)
+                            return candidate if callable(candidate) else None
+                        # Properties/custom descriptors are optional on the local path.
+                        return None
+                    return None
+
+                budgeted_file_reader = capture_plain_local_reader(
+                    "read_file_streaming_with_budget"
+                )
+                branch_head_reader = (
+                    capture_plain_local_reader("branch_head_with_budget")
+                    if callable(budgeted_file_reader)
+                    else None
+                )
                 iter_entries_reader = None
                 blob_entry_reader = None
                 try:
