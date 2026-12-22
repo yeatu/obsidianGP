@@ -4678,6 +4678,6 @@ def test_event_ledger_index_delta_rejects_tampered_new_path_copy_node_bytes() ->
             fixture["child_root_bytes"],
             fixture["child_event"],
             fixture["child_event_sha256"],
-            parent_payload_contract=type("V2Contract", (), {"schema_version": 2})(),
-            child_payload_contract=type("V2Contract", (), {"schema_version": 2})(),
+            tree_get_budget=None,
+            request_budget=None,
         )
