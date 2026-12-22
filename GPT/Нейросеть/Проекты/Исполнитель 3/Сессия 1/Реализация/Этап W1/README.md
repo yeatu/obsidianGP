@@ -347,3 +347,15 @@ The E2 importer path validator is being aligned with the canonical relative POSI
 - Current `SFRA_W1_PRODUCTION_ENABLED` and effective repository/organization Actions retention settings remain **UNVERIFIED**. No live production worker execution, comment write, manual source read, Vault mutation, memory migration or Gateway implementation is claimed in this checkpoint.
 
 Queued/in-progress checks are not passes. Only checks attached to the exact HEAD named above may update its status.
+
+
+## Synthetic-admission regression correction — 22 December 2026
+
+The first parser-level synthetic-title rejection caused the isolated synthetic probe to reject its own reserved test title because that probe reused the production parser. The intermediate fixture run [#50986699280](https://github.com/yeatu/obsidianGP/actions/runs/50986699280) recorded **12 failed / 197 passed** on superseded HEAD `caf09eefc274d813b712c0e7231ab5d73c4ea6e4`. This was fixed rather than waived.
+
+Current PR #1640 HEAD is `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`:
+- The default W1 parser rejects `[SFRA] [SYNTHETIC-TEST]`.
+- The isolated synthetic probe has its own parser and explicit `PreparedOpenedEvent` path. Its request still passes the probe's exact body allowlist; the ordinary `github_worker` imports only production preparation.
+- Regressions cover production rejection before ledger access, explicit synthetic preparation through the handler, and static confinement of the synthetic parser/preparer away from the production worker.
+- Exact-head W1 synthetic round-trip [#50987629947](https://github.com/yeatu/obsidianGP/actions/runs/50987629947) and Web-adapter fixture [#50987629779](https://github.com/yeatu/obsidianGP/actions/runs/50987629779) are **PENDING**. Read-only harness [#50987629818](https://github.com/yeatu/obsidianGP/actions/runs/50987629818) is **QUEUED**; the actual `real-materials-pilot` job is **SKIPPED** on the PR event.
+- No exact-head pass, live-source acceptance, production worker execution or Gateway implementation is claimed.
