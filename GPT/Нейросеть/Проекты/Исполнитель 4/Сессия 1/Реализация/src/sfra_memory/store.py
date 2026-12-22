@@ -2384,6 +2384,7 @@ class MemoryStore:
 
         existing: list[dict[str, Any]] = []
         record_positions: dict[str, int] = {}
+        record_digests: dict[str, str] = {}
         page_size = min(MAX_PAGE_ENTRIES, 128)
         for start in range(0, existing_count, page_size):
             expected_count = min(page_size, existing_count - start)
@@ -2452,6 +2453,7 @@ class MemoryStore:
                         "candidate knowledge catalogue contains duplicate record IDs"
                     )
                 record_positions[record_id] = sequence
+                record_digests[record_id] = digest
                 existing.append(previous)
 
             for tree in (index_pair.ordered, index_pair.membership):
@@ -2496,6 +2498,28 @@ class MemoryStore:
             if target_id not in target_registry:
                 raise MemorySchemaError(
                     f"candidate facet assignment {target_type} target is missing from the exact knowledge registry"
+                )
+
+            target_content_hash = expected_target.get("content_hash")
+            if (
+                type(target_content_hash) is not str
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", target_content_hash)
+            ):
+                raise MemorySchemaError(
+                    "candidate facet assignment knowledge target content hash must identify an exact immutable revision"
+                )
+            target_key = "entity_id" if target_type == "entity" else "relation_id"
+            exact_revision_found = any(
+                previous.get("record_kind") == target_type
+                and record_digests.get(previous["record_id"]) == target_content_hash
+                and type(previous.get("body")) is dict
+                and type(previous["body"].get(target_type)) is dict
+                and previous["body"][target_type].get(target_key) == target_id
+                for previous in existing
+            )
+            if not exact_revision_found:
+                raise MemorySchemaError(
+                    f"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision"
                 )
 
         if incoming is None:
