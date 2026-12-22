@@ -3318,6 +3318,8 @@ class MemoryStore:
                         self.port,
                         head,
                         family_root_bytes,
+                        tree_get_budget=index_tree_get_budget,
+                        request_budget=index_api_get_budget,
                     )
                 except CatalogueIndexError:
                     raise MemoryStoreError(
