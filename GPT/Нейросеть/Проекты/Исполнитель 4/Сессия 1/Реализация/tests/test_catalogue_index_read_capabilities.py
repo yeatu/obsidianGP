@@ -177,6 +177,10 @@ def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() 
     class ExplicitLocalPort:
         network_backed = False
 
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
         def __init__(self) -> None:
             self.read_paths: list[str] = []
 
