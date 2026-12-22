@@ -132,7 +132,63 @@ def _schema_bundle():
                 "capture_mode": {"enum": ["full_transcript", "structured", "summary", "decision_log", "mixed"]},
                 "created_at": {"type": "string", "format": "date-time"},
                 "participants": {"type": "array", "minItems": 1},
-                "entries": {"type": "array"},
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": [
+                            "entry_id",
+                            "entry_type",
+                            "created_at",
+                            "content",
+                        ],
+                        "properties": {
+                            "entry_id": {"type": "string"},
+                            "entry_type": {
+                                "enum": [
+                                    "message",
+                                    "summary",
+                                    "decision",
+                                    "open_question",
+                                    "intent",
+                                    "constraint",
+                                    "correction",
+                                    "tool_event",
+                                    "attachment_ref",
+                                ]
+                            },
+                            "created_at": {"type": "string", "format": "date-time"},
+                            "speaker_id": {"type": ["string", "null"]},
+                            "content": {"type": "string"},
+                            "content_format": {
+                                "enum": ["plain_text", "markdown", "json", "reference"]
+                            },
+                            "reply_to": {"type": ["string", "null"]},
+                            "attachments": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["media_type", "reference"],
+                                    "properties": {
+                                        "media_type": {"type": "string"},
+                                        "reference": {"type": "string"},
+                                        "sha256": {
+                                            "type": ["string", "null"],
+                                            "pattern": "^sha256:[0-9a-f]{64}$",
+                                        },
+                                        "byte_size": {
+                                            "type": ["integer", "null"],
+                                            "minimum": 0,
+                                        },
+                                    },
+                                },
+                            },
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
                 "state": {"enum": ["open", "closed", "superseded", "archived"]},
                 "transcript_payload": {"type": "object"},
             },
@@ -294,6 +350,95 @@ def _sample_interaction(content, *, sequence=1):
         }],
         "state": "open",
     }
+
+
+def test_auditor_rejects_chunked_interaction_entries_outside_exact_persisted_schema():
+    from jsonschema import Draft202012Validator, FormatChecker
+
+    entry = {
+        "entry_id": "entry-with-unknown-attachment-field",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "an attached document",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "unknown": "must fail the exact item schema",
+            }
+        ],
+    }
+    raw = canonical_json_bytes([entry])
+    digest = content_digest(raw)
+    path = f"memory/v1/interactions/chunks/{digest.split(':', 1)[1]}.bin"
+    record = {
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{"path": path, "sha256": digest, "byte_size": len(raw)}],
+        }
+    }
+    schema = _schema_bundle()[INTERACTION_SCHEMA_PATH]["properties"]["entries"]["items"]
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    class PayloadPort:
+        def read_file(self, commit_sha, exact_path):
+            assert commit_sha == "a" * 40
+            return raw if exact_path == path else None
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="chunked interaction transcript entry failed its exact-commit schema",
+    ):
+        MemoryAuditor._check_payload_manifest(
+            record,
+            head="a" * 40,
+            port=PayloadPort(),
+            namespace="interactions",
+            expected_media_type="application/vnd.sfra.interaction-entries+json",
+            interaction_entry_validator=validator,
+        )
+
+
+def test_auditor_streams_chunked_interaction_entries_with_the_writer_item_limit(monkeypatch):
+    from jsonschema import Draft202012Validator, FormatChecker
+    from sfra_memory import auditor as auditor_module
+
+    monkeypatch.setattr(auditor_module, "_MAX_INTERACTION_ENTRIES", 1)
+    schema = _schema_bundle()[INTERACTION_SCHEMA_PATH]["properties"]["entries"]["items"]
+    base_validator = Draft202012Validator(schema, format_checker=FormatChecker())
+
+    class CountingValidator:
+        def __init__(self):
+            self.count = 0
+
+        def validate(self, value):
+            self.count += 1
+            base_validator.validate(value)
+
+    first = {
+        "entry_id": "one",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "first",
+    }
+    second = {
+        "entry_id": "two",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "second",
+    }
+    validator = CountingValidator()
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured entry-count limit",
+    ):
+        MemoryAuditor._validate_chunked_interaction_entries(
+            canonical_json_bytes([first, second]),
+            validator,
+        )
+    assert validator.count == 1
 
 
 @pytest.mark.parametrize(
