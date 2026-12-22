@@ -1006,7 +1006,7 @@ def _prepare_payload(
     from .store import MemoryStoreError, _copy_bounded_additional_objects
 
     namespace = _KIND_METADATA[record_kind][5]
-    if additional_objects is not None and not isinstance(additional_objects, Mapping):
+    if additional_objects is not None and not issubclass(type(additional_objects), Mapping):
         raise MemoryStoreError("additional_objects must be a path-to-bytes mapping")
     try:
         extras = _copy_bounded_additional_objects(
