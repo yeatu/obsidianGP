@@ -1367,7 +1367,23 @@ def _validate_catalogue_transition_budgets(
     )
 
     budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    network_backed = (
+        marker_lookup_failed
+        or marker_values_invalid
+        or is_network_backed_gitdata_port(port)
+    )
     if tree_get_budget is None and request_budget is None:
         if network_backed:
             raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
