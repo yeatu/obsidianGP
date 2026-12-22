@@ -237,7 +237,7 @@ def _copy_bounded_write_mapping(
     maximum_key_bytes_per_entry: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with hard item and optional key-byte ceilings."""
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         raise ValueError(f"{label} must be a mapping")
     item_limit = _MAX_WRITE_MAPPING_ITEMS if maximum_items is None else maximum_items
     if type(item_limit) is not int or item_limit < 0:
@@ -256,7 +256,7 @@ def _copy_bounded_write_mapping(
     copied: dict[str, Any] = {}
     copied_key_bytes = 0
     try:
-        if isinstance(value, dict):
+        if issubclass(type(value), dict):
             iterator = iter(dict.items(value))
             is_builtin_dict = True
         else:
@@ -269,7 +269,7 @@ def _copy_bounded_write_mapping(
                 key, item_value = entry
             else:
                 key, item_value = entry, None
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             remaining_aggregate = (
                 None if maximum_key_bytes is None
@@ -339,7 +339,7 @@ def _copy_bounded_record_mapping(
     """Copy the shallow record envelope before validating special nested inputs."""
     maximum_items = (
         _MAX_WRITE_RECORD_FIELDS
-        if isinstance(value, dict)
+        if issubclass(type(value), dict)
         else None
     )
     return _copy_bounded_write_mapping(
@@ -352,13 +352,13 @@ def _copy_bounded_record_mapping(
 
 def _validate_high_level_interaction_entries(entries: Any) -> None:
     """Validate bounded interaction entries without invoking container subclass overrides."""
-    if not isinstance(entries, list):
+    if not issubclass(type(entries), list):
         raise ValueError("interaction entries must be a list")
     entry_count = list.__len__(entries)
     if entry_count > _MAX_WRITE_JSON_ITEMS:
         raise ValueError("interaction entries exceed the configured JSON item-count limit")
     for index in range(entry_count):
-        if not isinstance(list.__getitem__(entries, index), dict):
+        if not issubclass(type(list.__getitem__(entries, index)), dict):
             raise ValueError("interaction entries must contain objects")
 
 
@@ -439,14 +439,14 @@ def _copy_bounded_json_value(
             # children. The bounded copy runs after this graph snapshot.
             if (
                 current_depth >= _MAX_WRITE_JSON_DEPTH
-                and isinstance(current, (dict, list, tuple))
+                and issubclass(type(current), (dict, list, tuple))
             ):
                 raise ValueError(
                     f"{label} exceeds the configured JSON nesting limit"
                 )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
-            if not isinstance(current, (dict, list, tuple)):
+            if not issubclass(type(current), (dict, list, tuple)):
                 # Custom Mapping/Sequence objects stay opaque until the normal
                 # bounded copy obtains values through their public contract.
                 continue
@@ -455,7 +455,7 @@ def _copy_bounded_json_value(
                 continue
             guarded_builtin_ids.add(identity)
 
-            if isinstance(current, dict):
+            if issubclass(type(current), dict):
                 expected_size = dict.__len__(current)
                 if expected_size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(
@@ -491,7 +491,7 @@ def _copy_bounded_json_value(
                     (child, current_depth + 1)
                     for _key, child in expected_entries
                 )
-            elif isinstance(current, list):
+            elif issubclass(type(current), list):
                 size = list.__len__(current)
                 if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(
@@ -563,7 +563,7 @@ def _copy_bounded_json_value(
         if type(item) is bool:
             charge(4 if item else 5)
             return item
-        if isinstance(item, str):
+        if issubclass(type(item), str):
             remaining = content_limit - content_bytes
             content_bytes += _bounded_utf8_string_size(item, remaining, label)
             charge(_bounded_json_string_bytes(
@@ -572,13 +572,13 @@ def _copy_bounded_json_value(
                 label=label,
             ))
             return str.__str__(item)
-        if isinstance(item, int):
+        if issubclass(type(item), int):
             remaining = content_limit - content_bytes
             integer_bytes = _bounded_integer_decimal_size(item, remaining, label)
             content_bytes += integer_bytes
             charge(integer_bytes)
             return int.__int__(item)
-        if isinstance(item, float):
+        if issubclass(type(item), float):
             # Use the builtin representation of the exact normalized float:
             # json.dumps uses the same shortest-roundtrip decimal form. Count
             # every decimal byte in the shared content and total-byte budgets
@@ -594,10 +594,10 @@ def _copy_bounded_json_value(
         # Match the canonical streaming encoder: JSON scalars may sit at
         # depth 64, but another Mapping/list/tuple container at that depth
         # would exceed the shared nesting contract even when it is empty.
-        if depth >= _MAX_WRITE_JSON_DEPTH and isinstance(item, (Mapping, list, tuple)):
+        if depth >= _MAX_WRITE_JSON_DEPTH and issubclass(type(item), (Mapping, list, tuple)):
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
-        if isinstance(item, Mapping):
+        if issubclass(type(item), Mapping):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON mapping")
@@ -605,7 +605,7 @@ def _copy_bounded_json_value(
             copied: dict[str, Any] = {}
             charge(2)
             try:
-                if isinstance(item, dict):
+                if issubclass(type(item), dict):
                     iterator = iter(dict.items(item))
                     is_builtin_dict = True
                 else:
@@ -624,7 +624,7 @@ def _copy_bounded_json_value(
                         expected_entries.append((key, child))
                     else:
                         key, child = entry, None
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     remaining = content_limit - content_bytes
                     content_bytes += _bounded_utf8_string_size(key, remaining, label)
@@ -652,7 +652,7 @@ def _copy_bounded_json_value(
                 active.remove(identity)
             return copied
 
-        if isinstance(item, list):
+        if issubclass(type(item), list):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -688,7 +688,7 @@ def _copy_bounded_json_value(
             finally:
                 active.remove(identity)
 
-        if isinstance(item, tuple):
+        if issubclass(type(item), tuple):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -756,7 +756,7 @@ def _iter_canonical_json_bytes(
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
-    if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
+    if not issubclass(type(maximum_bytes_error), str) or not maximum_bytes_error:
         raise ValueError("maximum_bytes_error must be a non-empty string")
     if type(initial_depth) is not int or initial_depth < 0:
         raise ValueError("initial_depth must be a non-negative integer")
@@ -915,9 +915,9 @@ def _iter_canonical_json_bytes(
             yield emit(b"true")
         elif item is False:
             yield emit(b"false")
-        elif isinstance(item, str):
+        elif issubclass(type(item), str):
             yield from encode_string(item)
-        elif isinstance(item, int):
+        elif issubclass(type(item), int):
             if maximum_bytes is not None:
                 # Convert no large integer to decimal before proving its output
                 # can fit in the remaining byte budget. For b-bit integers,
@@ -946,7 +946,7 @@ def _iter_canonical_json_bytes(
             except (TypeError, ValueError):
                 raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
             yield emit(encoded.encode("ascii"))
-        elif isinstance(item, float):
+        elif issubclass(type(item), float):
             try:
                 encoded = json.dumps(
                     item,
@@ -957,7 +957,7 @@ def _iter_canonical_json_bytes(
             except (TypeError, ValueError):
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
-        elif isinstance(item, dict):
+        elif issubclass(type(item), dict):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -980,7 +980,7 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(maximum_bytes_error)
                 try:
                     for key in dict.keys(item):
-                        if not isinstance(key, str):
+                        if not issubclass(type(key), str):
                             raise CanonicalizationError("object has a non-string key")
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
@@ -1008,7 +1008,7 @@ def _iter_canonical_json_bytes(
                         raise CanonicalizationError(
                             "object keys changed during canonical JSON serialization"
                         )
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise CanonicalizationError("object has a non-string key")
                     key_length = str.__len__(key)
                     if remaining_bytes is not None:
@@ -1050,7 +1050,7 @@ def _iter_canonical_json_bytes(
                 depth,
                 expected_by_identity,
             ))
-        elif isinstance(item, list):
+        elif issubclass(type(item), list):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1062,7 +1062,7 @@ def _iter_canonical_json_bytes(
             item_count = list.__len__(item)
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
-        elif isinstance(item, tuple):
+        elif issubclass(type(item), tuple):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1381,7 +1381,7 @@ class MemoryStore:
             )
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             raise MemoryStoreError(f"{label} is not valid UTF-8 JSON") from None
-        if not isinstance(value, dict):
+        if not issubclass(type(value), dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
 
@@ -1590,7 +1590,7 @@ class MemoryStore:
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                 )
-                if not isinstance(raw, bytes) or content_digest(raw) != digest:
+                if not issubclass(type(raw), bytes) or content_digest(raw) != digest:
                     raise MemoryStoreError(
                         f"candidate event history record {sequence} is missing or corrupt"
                     )
@@ -1646,7 +1646,7 @@ class MemoryStore:
                 )
                 if (
                     expected_lineage_head is not None
-                    or not isinstance(expected_lineage_roots, Mapping)
+                    or not issubclass(type(expected_lineage_roots), Mapping)
                     or any(value is not None for value in expected_lineage_roots.values())
                 ):
                     raise MemoryStoreError(
@@ -1713,7 +1713,7 @@ class MemoryStore:
                 expected_roots = expected_attestation_predicate.get(
                     "facet_assignment_lineage_root_sha256"
                 )
-                if not isinstance(expected_roots, Mapping):
+                if not issubclass(type(expected_roots), Mapping):
                     raise FacetAssignmentLineageError(
                         "attested facet-assignment lineage roots are malformed"
                     )
@@ -1726,7 +1726,7 @@ class MemoryStore:
                 }
                 for root_name, field_name in lineage_root_fields.items():
                     root_ref = root_descriptor.get(field_name)
-                    if not isinstance(root_ref, Mapping):
+                    if not issubclass(type(root_ref), Mapping):
                         raise FacetAssignmentLineageError(
                             "facet-assignment lineage root reference is malformed"
                         )
@@ -1761,7 +1761,7 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise MemoryStoreError("candidate assignment reference digest is invalid")
         path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
         raw = self._read_exact_candidate_file(
@@ -1770,7 +1770,7 @@ class MemoryStore:
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
         )
-        if not isinstance(raw, bytes) or content_digest(raw) != digest:
+        if not issubclass(type(raw), bytes) or content_digest(raw) != digest:
             raise MemoryStoreError("candidate assignment object is missing or corrupt")
         assignment = self._json_object(raw, "candidate assignment object")
         if (
@@ -1822,7 +1822,7 @@ class MemoryStore:
                 (item for item in taxonomy.get("facets", []) if item.get("facet_id") == facet_id),
                 None,
             )
-            if not isinstance(facet, Mapping):
+            if not issubclass(type(facet), Mapping):
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
@@ -1891,7 +1891,7 @@ class MemoryStore:
         if canonical_json_bytes(catalogue) != catalogue_raw:
             raise MemorySchemaError("facet assignment catalogue is not canonical JSON")
         taxonomy_ref = catalogue.get("taxonomy")
-        if not isinstance(taxonomy_ref, dict):
+        if not issubclass(type(taxonomy_ref), dict):
             raise MemorySchemaError("facet assignment cannot resolve the current taxonomy")
         if (
             record.get("taxonomy", {}).get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
@@ -1899,7 +1899,7 @@ class MemoryStore:
         ):
             raise MemorySchemaError("facet assignment references a non-current taxonomy version")
         taxonomy_path = taxonomy_ref.get("path")
-        if not isinstance(taxonomy_path, str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
+        if not issubclass(type(taxonomy_path), str) or not taxonomy_path.startswith(f"{MEMORY_ROOT}taxonomy/"):
             raise MemorySchemaError("catalogue taxonomy path is outside the taxonomy root")
         taxonomy_raw = self._read_exact_candidate_file(
             head,
@@ -1917,10 +1917,10 @@ class MemoryStore:
             raise MemorySchemaError("facet assignment taxonomy is not canonical JSON")
         assignment_digests = catalogue.get("facet_assignments", [])
         if (
-            not isinstance(assignment_digests, list)
+            not issubclass(type(assignment_digests), list)
             or len(assignment_digests) > 5000
             or any(
-                not isinstance(digest, str)
+                not issubclass(type(digest), str)
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                 for digest in assignment_digests
             )
@@ -1994,23 +1994,23 @@ class MemoryStore:
     @staticmethod
     def _taxonomy_ref(catalogue: Mapping[str, Any]) -> dict[str, Any]:
         value = catalogue.get("taxonomy")
-        if not isinstance(value, dict):
+        if not issubclass(type(value), dict):
             raise MemoryStoreError("memory catalogue taxonomy pointer is invalid")
         required = ("taxonomy_id", "version", "path", "sha256", "status")
         if any(key not in value for key in required):
             raise MemoryStoreError("memory catalogue taxonomy pointer is incomplete")
         if (
-            not isinstance(value.get("taxonomy_id"), str)
+            not issubclass(type(value.get("taxonomy_id")), str)
             or type(value.get("version")) is not int
             or value.get("version") < 1
-            or not isinstance(value.get("path"), str)
+            or not issubclass(type(value.get("path")), str)
             or not value["path"].startswith(f"{MEMORY_ROOT}taxonomy/")
             or any(part in {"", ".", ".."} for part in value["path"].split("/"))
             or value.get("status") not in {"draft", "review", "active", "retired"}
             or (
                 value.get("sha256") is not None
                 and (
-                    not isinstance(value.get("sha256"), str)
+                    not issubclass(type(value.get("sha256")), str)
                     or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["sha256"])
                 )
             )
@@ -2081,7 +2081,7 @@ class MemoryStore:
         if (
             event.get("event_id") != event_id
             or event.get("event_type") != event_type
-            or not isinstance(target, Mapping)
+            or not issubclass(type(target), Mapping)
             or target.get("target_type") != "facet_taxonomy"
             or target.get("target_id") != f"{taxonomy_id}@v{version}"
             or event.get("actor") != {"actor_type": actor_type, "actor_id": actor_id}
@@ -2089,7 +2089,7 @@ class MemoryStore:
                 expected_event_created_at is not None
                 and event.get("created_at") != expected_event_created_at
             )
-            or not isinstance(metadata, Mapping)
+            or not issubclass(type(metadata), Mapping)
             or metadata.get("taxonomy_id") != taxonomy_id
             or metadata.get("version") != version
         ):
@@ -2099,7 +2099,7 @@ class MemoryStore:
         ):
             raise IdempotencyConflict("taxonomy event_id was replayed with different review metadata")
         digest = event.get("payload_sha256")
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise MemoryStoreError("existing taxonomy event has an invalid payload digest")
         if expected_digest is not None and digest != expected_digest:
             raise IdempotencyConflict("taxonomy event_id was replayed with different content")
@@ -2109,7 +2109,7 @@ class MemoryStore:
             f"{MEMORY_ROOT}taxonomy/{taxonomy_id}-v{version}-{expected_status}-"
             f"{digest.split(':', 1)[1]}.json"
         )
-        if not isinstance(path, str) or path != expected_path:
+        if not issubclass(type(path), str) or path != expected_path:
             raise MemoryStoreError("existing taxonomy event has an unsafe or non-canonical snapshot path")
         observed = self._read_port_file(head, path)
         if observed is None or content_digest(observed) != digest:
@@ -2130,7 +2130,7 @@ class MemoryStore:
                 raise MemoryStoreError("proposed taxonomy unexpectedly contains a review decision")
         else:
             review = taxonomy.get("review")
-            if not isinstance(review, Mapping) or (
+            if not issubclass(type(review), Mapping) or (
                 review.get("reviewer") != metadata.get("reviewer")
                 or review.get("reviewed_at") != metadata.get("reviewed_at")
                 or review.get("outcome") != "approved"
@@ -2176,7 +2176,7 @@ class MemoryStore:
         version = taxonomy.get("version")
         status = taxonomy.get("status")
         if (
-            not isinstance(taxonomy_id, str)
+            not issubclass(type(taxonomy_id), str)
             or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id)
             or type(version) is not int
             or version < 1
@@ -2278,7 +2278,7 @@ class MemoryStore:
         """Append a review-state taxonomy version whose parent pins the current snapshot."""
         if not _EVENT_ID_RE.fullmatch(event_id or ""):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type != "user" or not isinstance(actor_id, str) or not actor_id:
+        if actor_type != "user" or not issubclass(type(actor_id), str) or not actor_id:
             raise ValueError("taxonomy proposals require an authenticated user actor")
         self._parse_time(created_at)
         candidate = dict(taxonomy)
@@ -2287,7 +2287,7 @@ class MemoryStore:
         if candidate.get("created_at") != created_at:
             raise MemoryStoreError("taxonomy created_at must equal the proposal event timestamp")
         taxonomy_id = candidate.get("taxonomy_id")
-        if not isinstance(taxonomy_id, str) or not re.fullmatch(
+        if not issubclass(type(taxonomy_id), str) or not re.fullmatch(
             r"[a-z0-9][a-z0-9._-]{0,127}", taxonomy_id
         ):
             raise MemoryStoreError("taxonomy_id is not a safe stable identifier")
@@ -2336,7 +2336,7 @@ class MemoryStore:
                     candidate.get("taxonomy_id") != current_ref["taxonomy_id"]
                     or version != current_ref["version"] + 1
                     or current_taxonomy.get("status") not in {"draft", "active"}
-                    or not isinstance(parent_ref, Mapping)
+                    or not issubclass(type(parent_ref), Mapping)
                     or parent_ref.get("taxonomy_id") != current_ref["taxonomy_id"]
                     or parent_ref.get("version") != current_ref["version"]
                     or parent_ref.get("sha256") != current_taxonomy_digest
@@ -2373,7 +2373,7 @@ class MemoryStore:
         """Activate exactly the current review snapshot with an explicit human approval."""
         if not _EVENT_ID_RE.fullmatch(event_id or ""):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
-        if actor_type != "user" or not isinstance(reviewer, str) or not reviewer.strip():
+        if actor_type != "user" or not issubclass(type(reviewer), str) or not reviewer.strip():
             raise ValueError("taxonomy activation requires an identified human reviewer")
         if actor_id is None:
             actor_id = reviewer
@@ -2522,7 +2522,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist an artifact manifest and immutable payload chunks atomically."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -2544,10 +2544,10 @@ class MemoryStore:
                 ) from None
             raise
         payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
+        if not issubclass(type(payload_meta), Mapping):
             raise ValueError("artifact payload metadata must be an object")
         media_type = payload_meta.get("media_type")
-        if not isinstance(media_type, str) or not media_type:
+        if not issubclass(type(media_type), str) or not media_type:
             raise ValueError("artifact media_type is required")
 
         parts: list[dict[str, Any]] = []
@@ -2584,8 +2584,9 @@ class MemoryStore:
 
     @staticmethod
     def _parse_time(value: Any) -> datetime:
-        if not isinstance(value, str):
+        if not issubclass(type(value), str):
             raise ValueError("created_at must be an ISO 8601 timestamp")
+        value = str.__str__(value)
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
@@ -2608,11 +2609,11 @@ class MemoryStore:
         if assignment.get("state") not in {"confirmed", "rejected", "disputed"}:
             return
         digests = catalogue.get("facet_assignments")
-        if not isinstance(digests, list) or len(digests) > 5000:
+        if not issubclass(type(digests), list) or len(digests) > 5000:
             raise MemorySchemaError("facet review cannot resolve the bounded assignment catalogue")
         existing: list[Mapping[str, Any]] = []
         for digest in digests:
-            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 raise MemorySchemaError("facet review catalogue contains an invalid assignment reference")
             object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
             raw = self._read_port_file(head, object_path)
@@ -2646,11 +2647,11 @@ class MemoryStore:
     ) -> None:
         """Validate stable entity revisions and relation endpoints at one exact head."""
         digests = catalogue.get("knowledge_records")
-        if not isinstance(digests, list) or len(digests) > 1000 or len(digests) != len(set(digests)):
+        if not issubclass(type(digests), list) or len(digests) > 1000 or len(digests) != len(set(digests)):
             raise MemorySchemaError("knowledge catalogue is invalid or exceeds the entity registry bound")
         existing: list[dict[str, Any]] = []
         for digest in digests:
-            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            if not issubclass(type(digest), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 raise MemorySchemaError("knowledge catalogue contains an invalid object identity")
             object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
             raw = self._read_port_file(head, object_path)
@@ -2725,7 +2726,7 @@ class MemoryStore:
                 )
 
             for offset, entry in enumerate(page):
-                if not isinstance(entry, tuple) or len(entry) != 2:
+                if not issubclass(type(entry), tuple) or len(entry) != 2:
                     raise MemorySchemaError(
                         "candidate knowledge catalogue page contains a malformed reference"
                     )
@@ -2733,7 +2734,7 @@ class MemoryStore:
                 if (
                     type(sequence) is not int
                     or sequence != start + offset
-                    or not isinstance(digest, str)
+                    or not issubclass(type(digest), str)
                     or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                 ):
                     raise MemorySchemaError(
@@ -2755,7 +2756,7 @@ class MemoryStore:
                 )
                 raw = read_exact(head, object_path)
                 if (
-                    not isinstance(raw, bytes)
+                    not issubclass(type(raw), bytes)
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or content_digest(raw) != digest
@@ -2838,17 +2839,26 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
+        if not issubclass(type(record_kind), str):
+            raise ValueError("record_kind is invalid")
+        record_kind = str.__str__(record_kind)
         if record_kind not in _ID_FIELDS:
             raise ValueError("unsupported record_kind")
-        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        if not issubclass(type(event_id), str):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        event_id = str.__str__(event_id)
+        if not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
         if (
-            actor_type not in {"user", "assistant", "system", "tool"}
-            or not isinstance(actor_id, str)
-            or not actor_id
+            not issubclass(type(actor_type), str)
+            or not issubclass(type(actor_id), str)
         ):
             raise ValueError("actor identity is invalid")
-        if not isinstance(record, Mapping):
+        actor_type = str.__str__(actor_type)
+        actor_id = str.__str__(actor_id)
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not issubclass(type(record), Mapping):
             raise ValueError("record must be a mapping")
         try:
             record = _copy_bounded_json_value(
@@ -2860,8 +2870,14 @@ class MemoryStore:
             if "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError("record exceeds the single-object size limit") from None
             raise
-        if not isinstance(target_type, str) or not target_type:
+        if not issubclass(type(target_type), str):
             raise ValueError("target_type is required")
+        target_type = str.__str__(target_type)
+        if not target_type:
+            raise ValueError("target_type is required")
+        if not issubclass(type(created_at), str):
+            raise ValueError("created_at must be an ISO 8601 timestamp")
+        created_at = str.__str__(created_at)
         timestamp = self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
         if record_kind == "facet_assignment":
@@ -2875,7 +2891,7 @@ class MemoryStore:
             or any(
                 item.get("entry_type") == "decision"
                 for item in (record.get("entries") or [])
-                if isinstance(item, dict)
+                if issubclass(type(item), dict)
             )
         ):
             event_type = "decision_recorded"
@@ -2896,11 +2912,11 @@ class MemoryStore:
             oversized_chunk_message="artifact chunks must be non-empty bounded byte strings",
         )
         for extra_path, extra_payload in extra_objects.items():
-            if not isinstance(extra_path, str) or not re.fullmatch(
+            if not issubclass(type(extra_path), str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin", extra_path
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if not issubclass(type(extra_payload), bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -2985,7 +3001,7 @@ class MemoryStore:
                 raise MemoryStoreError("catalogue branch/root identity mismatch")
             if catalogue.get("generation") != ledger.get("sequence"):
                 raise MemoryStoreError("catalogue generation and event sequence diverged")
-            if catalogue_key not in catalogue or not isinstance(catalogue[catalogue_key], list):
+            if catalogue_key not in catalogue or not issubclass(type(catalogue[catalogue_key]), list):
                 raise MemoryStoreError(f"catalogue does not support {record_kind}")
             if record_kind == "facet_assignment":
                 self._validate_facet_assignment_review_append(
@@ -3090,20 +3106,28 @@ class MemoryStore:
         catalogue pages. Candidate facet assignments use taxonomy checks and
         a bounded lineage sidecar. The live v1 Store/Auditor path is unchanged.
         """
+        if not issubclass(type(record_kind), str):
+            raise ValueError("record_kind is invalid")
+        record_kind = str.__str__(record_kind)
         if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact", "facet_assignment"}:
             raise ValueError(
                 "v2 writer supports knowledge_record, interaction_record, computation_artifact, and facet_assignment only"
             )
-        if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        if not issubclass(type(event_id), str):
+            raise ValueError("event_id must be a stable 1-128 character idempotency key")
+        event_id = str.__str__(event_id)
+        if not _EVENT_ID_RE.fullmatch(event_id):
             raise ValueError("event_id must be a stable 1-128 character idempotency key")
         if (
-            not isinstance(actor_type, str)
-            or actor_type not in {"user", "assistant", "system", "tool"}
-            or not isinstance(actor_id, str)
-            or not actor_id
+            not issubclass(type(actor_type), str)
+            or not issubclass(type(actor_id), str)
         ):
             raise ValueError("actor identity is invalid")
-        if not isinstance(record, Mapping):
+        actor_type = str.__str__(actor_type)
+        actor_id = str.__str__(actor_id)
+        if actor_type not in {"user", "assistant", "system", "tool"} or not actor_id:
+            raise ValueError("actor identity is invalid")
+        if not issubclass(type(record), Mapping):
             raise ValueError("record must be a mapping")
         try:
             record = _copy_bounded_json_value(
@@ -3115,7 +3139,10 @@ class MemoryStore:
             if "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError("record exceeds the single-object size limit") from None
             raise
-        if not isinstance(target_type, str) or not target_type:
+        if not issubclass(type(target_type), str):
+            raise ValueError("target_type is required")
+        target_type = str.__str__(target_type)
+        if not target_type:
             raise ValueError("target_type is required")
         expected_target_type = {
             "interaction_record": "interaction",
@@ -3127,8 +3154,9 @@ class MemoryStore:
         if record_kind == "knowledge_record" and record.get("record_kind") in {"entity", "relation"}:
             if target_type != record.get("record_kind"):
                 raise ValueError("entity/relation knowledge events require a matching target_type")
-        if not isinstance(created_at, str):
+        if not issubclass(type(created_at), str):
             raise ValueError("created_at must be an ISO-8601 string")
+        created_at = str.__str__(created_at)
 
         self._parse_time(created_at)
         id_field, schema_name, catalogue_key, default_event_type = _ID_FIELDS[record_kind]
@@ -3137,7 +3165,7 @@ class MemoryStore:
             or any(
                 item.get("entry_type") == "decision"
                 for item in (record.get("entries") or [])
-                if isinstance(item, dict)
+                if issubclass(type(item), dict)
             )
         ):
             event_type = "decision_recorded"
@@ -3153,19 +3181,19 @@ class MemoryStore:
         object_sha = content_digest(object_bytes)
         object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-        if additional_objects is not None and not isinstance(additional_objects, Mapping):
+        if additional_objects is not None and not issubclass(type(additional_objects), Mapping):
             raise ValueError("additional_objects must be a path-to-bytes mapping")
         extra_objects = _copy_bounded_additional_objects(
             additional_objects,
             oversized_chunk_message="artifact chunks must be non-empty bounded byte strings",
         )
         for extra_path, extra_payload in extra_objects.items():
-            if not isinstance(extra_path, str) or not re.fullmatch(
+            if not issubclass(type(extra_path), str) or not re.fullmatch(
                 r"memory/v1/(?:artifacts|interactions)/chunks/[0-9a-f]{64}\.bin",
                 extra_path,
             ):
                 raise ValueError("additional objects are restricted to content-addressed memory chunks")
-            if not isinstance(extra_payload, bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
+            if not issubclass(type(extra_payload), bytes) or not extra_payload or len(extra_payload) > MAX_BLOB_BYTES:
                 raise ValueError("artifact chunks must be non-empty bounded byte strings")
             chunk_namespace = (
                 "interactions"
@@ -3222,14 +3250,14 @@ class MemoryStore:
                 manifest = supplied.get("transcript_payload")
                 if manifest is not None:
                     if (
-                        not isinstance(manifest, Mapping)
+                        not issubclass(type(manifest), Mapping)
                         or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
                         or manifest.get("media_type") != "application/vnd.sfra.interaction-entries+json"
-                        or not isinstance(manifest.get("sha256"), str)
+                        or not issubclass(type(manifest.get("sha256")), str)
                         or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
                         or type(manifest.get("byte_size")) is not int
                         or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
-                        or not isinstance(manifest.get("parts"), list)
+                        or not issubclass(type(manifest.get("parts")), list)
                         or not manifest["parts"]
                         or supplied.get("entries") != []
                     ):
@@ -3237,9 +3265,9 @@ class MemoryStore:
                     chunks: list[bytes] = []
                     for part in manifest["parts"]:
                         if (
-                            not isinstance(part, Mapping)
+                            not issubclass(type(part), Mapping)
                             or set(part) != {"path", "sha256", "byte_size"}
-                            or not isinstance(part.get("sha256"), str)
+                            or not issubclass(type(part.get("sha256")), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
                             or type(part.get("byte_size")) is not int
                             or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
@@ -3270,24 +3298,24 @@ class MemoryStore:
             elif record_kind == "computation_artifact":
                 manifest = supplied.get("payload")
                 if (
-                    not isinstance(manifest, Mapping)
+                    not issubclass(type(manifest), Mapping)
                     or set(manifest) != {"media_type", "sha256", "byte_size", "parts"}
-                    or not isinstance(manifest.get("media_type"), str)
+                    or not issubclass(type(manifest.get("media_type")), str)
                     or not manifest["media_type"]
-                    or not isinstance(manifest.get("sha256"), str)
+                    or not issubclass(type(manifest.get("sha256")), str)
                     or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", manifest["sha256"])
                     or type(manifest.get("byte_size")) is not int
                     or not 1 <= manifest["byte_size"] <= _MAX_ARTIFACT_BYTES
-                    or not isinstance(manifest.get("parts"), list)
+                    or not issubclass(type(manifest.get("parts")), list)
                     or not manifest["parts"]
                 ):
                     raise MemoryStoreError("computation artifact payload manifest is malformed")
                 chunks = []
                 for part in manifest["parts"]:
                     if (
-                        not isinstance(part, Mapping)
+                        not issubclass(type(part), Mapping)
                         or set(part) != {"path", "sha256", "byte_size"}
-                        or not isinstance(part.get("sha256"), str)
+                        or not issubclass(type(part.get("sha256")), str)
                         or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", part["sha256"])
                         or type(part.get("byte_size")) is not int
                         or not 1 <= part["byte_size"] <= MAX_BLOB_BYTES
@@ -3492,7 +3520,7 @@ class MemoryStore:
                 raise MemoryStoreError("catalogue generation is invalid")
 
             indexes = catalogue.get("catalogue_indexes")
-            if not isinstance(indexes, Mapping) or set(indexes) != family_names:
+            if not issubclass(type(indexes), Mapping) or set(indexes) != family_names:
                 raise MemoryStoreError("v2 catalogue index roots are missing or malformed")
 
             # Parse all four immutable root descriptors without opening a
@@ -3505,7 +3533,7 @@ class MemoryStore:
             for family in sorted(family_names):
                 family_pointer = indexes.get(family)
                 if (
-                    not isinstance(family_pointer, Mapping)
+                    not issubclass(type(family_pointer), Mapping)
                     or set(family_pointer) != {"count", "path", "sha256"}
                 ):
                     raise MemoryStoreError(
@@ -3667,7 +3695,7 @@ class MemoryStore:
                 else None
             )
             if (
-                not isinstance(legacy_head, Mapping)
+                not issubclass(type(legacy_head), Mapping)
                 or set(legacy_head) != {
                     "event_id",
                     "event_sha256",
@@ -3744,20 +3772,20 @@ class MemoryStore:
                     or (
                         not empty_event_ledger
                         and (
-                            not isinstance(event_id_digest, str)
+                            not issubclass(type(event_id_digest), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_id_digest)
-                            or not isinstance(event_sha, str)
+                            or not issubclass(type(event_sha), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", event_sha)
                         )
                     )
                     or (
                         previous_event_sha is not None
                         and (
-                            not isinstance(previous_event_sha, str)
+                            not issubclass(type(previous_event_sha), str)
                             or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", previous_event_sha)
                         )
                     )
-                    or not isinstance(root_sha, str)
+                    or not issubclass(type(root_sha), str)
                     or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_sha)
                     or event_ledger_head.get("root_path") != event_ledger_root_path(root_sha)
                     or canonical_json_bytes(event_ledger_head) != event_ledger_head_raw
@@ -3800,14 +3828,14 @@ class MemoryStore:
                             or tail_event.get("schema_version") != 1
                             or type(tail_event.get("sequence")) is not int
                             or tail_event.get("sequence") != event_count
-                            or not isinstance(tail_event_id, str)
+                            or not issubclass(type(tail_event_id), str)
                             or event_id_key(tail_event_id) != event_id_digest
                             or tail_event.get("previous_event_sha256") != previous_event_sha
                         ):
                             raise MemoryStoreError("v2 event-ledger tail event does not match HEAD")
                         event_pair.verify_event(tail_event_id, event_sha, event_count)
                         if (
-                            not isinstance(catalogue_event_head, Mapping)
+                            not issubclass(type(catalogue_event_head), Mapping)
                             or set(catalogue_event_head) != {"event_id", "event_sha256", "sequence"}
                             or catalogue_event_head.get("sequence") != event_count
                             or catalogue_event_head.get("event_id") != tail_event_id
@@ -3936,7 +3964,7 @@ class MemoryStore:
                         raise MemoryStoreError("idempotent event points to a missing or inconsistent chunk")
                 validate_payload_chunks(head)
                 try:
-                    if record_kind == "interaction_record" and isinstance(supplied.get("transcript_payload"), Mapping):
+                    if record_kind == "interaction_record" and issubclass(type(supplied.get("transcript_payload")), Mapping):
                         for part in supplied["transcript_payload"]["parts"]:
                             event_pair.verify_payload_chunk("interactions", part["sha256"])
                     elif record_kind == "computation_artifact":
@@ -4035,7 +4063,7 @@ class MemoryStore:
                 raise MemoryStoreError("new event unexpectedly resolved as an idempotent replay")
 
             try:
-                if record_kind == "interaction_record" and isinstance(supplied.get("transcript_payload"), Mapping):
+                if record_kind == "interaction_record" and issubclass(type(supplied.get("transcript_payload")), Mapping):
                     for part in supplied["transcript_payload"]["parts"]:
                         event_pair.verify_payload_chunk("interactions", part["sha256"])
                 elif record_kind == "computation_artifact":
@@ -4143,7 +4171,7 @@ class MemoryStore:
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
         except (RecursionError, ValueError) as exc:
-            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+            if issubclass(type(exc), ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError(
                     "interaction transcript exceeds the configured total size limit"
                 ) from None
@@ -4196,7 +4224,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a computation artifact and its chunks atomically in v2."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -4217,10 +4245,10 @@ class MemoryStore:
                 ) from None
             raise
         payload_meta = artifact.get("payload")
-        if not isinstance(payload_meta, Mapping):
+        if not issubclass(type(payload_meta), Mapping):
             raise ValueError("artifact payload metadata must be an object")
         media_type = payload_meta.get("media_type")
-        if not isinstance(media_type, str) or not media_type:
+        if not issubclass(type(media_type), str) or not media_type:
             raise ValueError("artifact media_type is required")
 
         parts: list[dict[str, Any]] = []
@@ -4320,7 +4348,7 @@ class MemoryStore:
                 maximum_bytes_error="interaction transcript exceeds the configured total size limit",
             )
         except (RecursionError, ValueError) as exc:
-            if isinstance(exc, ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
+            if issubclass(type(exc), ValueError) and "configured JSON UTF-8 byte limit" in str(exc):
                 raise MemoryStoreError(
                     "interaction transcript exceeds the configured total size limit"
                 ) from None
@@ -4361,7 +4389,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 computation artifact and its payload chunks."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -4383,10 +4411,10 @@ class MemoryStore:
                 ) from None
             raise
         payload_metadata = artifact.get("payload")
-        if not isinstance(payload_metadata, Mapping):
+        if not issubclass(type(payload_metadata), Mapping):
             raise ValueError("artifact payload metadata must be an object")
         media_type = payload_metadata.get("media_type")
-        if not isinstance(media_type, str) or not media_type.strip():
+        if not issubclass(type(media_type), str) or not media_type.strip():
             raise ValueError("artifact media_type is required")
 
         manifest, additional_objects = _build_candidate_v3_payload_manifest(
