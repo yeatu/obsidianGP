@@ -382,6 +382,111 @@ class BudgetedNetworkAuditPort:
         raise AssertionError("network-backed audit must not use unbudgeted read_file")
 
 
+def test_local_memory_audit_uses_one_snapshot_for_branch_inventory_and_file_readers() -> None:
+    delegate = AuditPort()
+
+    class OneShotLocalAuditPort:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+            self.read_calls = 0
+
+        def _capture(self, name: str, reader):
+            count = self.lookups.get(name, 0) + 1
+            self.lookups[name] = count
+            if count > 1:
+                raise RuntimeError(f"local {name} descriptor was resolved twice")
+            return reader
+
+        @property
+        def branch_head(self):
+            return self._capture("branch_head", delegate.branch_head)
+
+        @property
+        def list_paths(self):
+            return self._capture("list_paths", delegate.list_paths)
+
+        @property
+        def read_file(self):
+            def tracked_read(commit_sha: str, exact_path: str):
+                self.read_calls += 1
+                return delegate.read_file(commit_sha, exact_path)
+            return self._capture("read_file", tracked_read)
+
+        @property
+        def branch_head_with_budget(self):
+            raise AssertionError("explicit local audit must skip budgeted branch reader")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("explicit local audit must skip budgeted exact reader")
+
+        @property
+        def iter_file_entries(self):
+            raise AssertionError("explicit local audit must skip blob-entry iterator")
+
+        @property
+        def read_blob_entry(self):
+            raise AssertionError("explicit local audit must skip blob-entry reader")
+
+    port = OneShotLocalAuditPort()
+    report = MemoryAuditor(port).audit()
+
+    assert report["empty_bootstrap"] is True
+    assert port.lookups == {
+        "branch_head": 1,
+        "list_paths": 1,
+        "read_file": 1,
+    }
+    assert port.read_calls > 0
+    assert delegate.head == INITIAL_HEAD
+
+
+def test_network_memory_audit_snapshots_budgeted_read_capabilities_once() -> None:
+    delegate = BudgetedNetworkAuditPort(AuditPort())
+
+    class OneShotNetworkAuditPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        def __getattr__(self, name: str):
+            if name in {
+                "branch_head_with_budget",
+                "read_file_streaming_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+            }:
+                count = self.lookups.get(name, 0) + 1
+                self.lookups[name] = count
+                if count > 1:
+                    raise RuntimeError(f"network {name} descriptor was resolved twice")
+                return getattr(delegate, name, None)
+            return getattr(delegate, name)
+
+    port = OneShotNetworkAuditPort()
+    report = MemoryAuditor(port).audit()
+
+    assert report["empty_bootstrap"] is True
+    assert report["api_gets_used"] == 2 + delegate.blob_reads
+    assert port.lookups == {
+        "branch_head_with_budget": 1,
+        "read_file_streaming_with_budget": 1,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
+    assert delegate.blob_reads > 0
+    assert delegate.api_budgets
+    assert len({id(budget) for budget in delegate.api_budgets}) == 1
+    assert len(delegate.tree_budgets) == 1
+    tree_budget, api_budget = delegate.tree_budgets[0]
+    assert tree_budget.parent is api_budget
+    assert delegate.api_budgets[0] is api_budget
+
+
 def test_auditor_uses_one_shared_api_budget_for_network_inventory_and_blobs():
     network_port = BudgetedNetworkAuditPort(AuditPort())
 
