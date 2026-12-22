@@ -2451,10 +2451,10 @@ def _seed_v3_assignment_environment(port) -> str:
     [
         pytest.param("actor_id", "x" * MAX_BLOB_BYTES, id="actor-ascii-limit"),
         pytest.param("actor_id", "é" * (MAX_BLOB_BYTES // 2), id="actor-utf8-limit"),
-        pytest.param("actor_id", "\\x01" * (MAX_BLOB_BYTES // 6), id="actor-json-escape-limit"),
-        pytest.param("actor_id", "\\ud800", id="actor-unpaired-surrogate"),
+        pytest.param("actor_id", chr(1) * (MAX_BLOB_BYTES // 6), id="actor-json-escape-limit"),
+        pytest.param("actor_id", chr(0xD800), id="actor-unpaired-surrogate"),
         pytest.param("target_type", "x" * MAX_BLOB_BYTES, id="target-ascii-limit"),
-        pytest.param("target_type", "\\x01" * (MAX_BLOB_BYTES // 6), id="target-json-escape-limit"),
+        pytest.param("target_type", chr(1) * (MAX_BLOB_BYTES // 6), id="target-json-escape-limit"),
     ],
 )
 def test_v3_event_text_fields_are_bounded_before_record_or_branch_reads(
