@@ -109,6 +109,9 @@ class _PreparedPayload:
     has_decisions: bool = False
 
 
+_LAZY_V3_STORE_CAPABILITY = object()
+
+
 class _CapturedV3StorePort:
     """Forward one V3 append through a stable snapshot of adapter capabilities."""
 
@@ -122,7 +125,7 @@ class _CapturedV3StorePort:
     def __init__(
         self,
         delegate: Any,
-        capabilities: Mapping[str, Any],
+        capabilities: dict[str, Any],
         network_backed: bool,
     ) -> None:
         self._delegate = delegate
@@ -132,7 +135,18 @@ class _CapturedV3StorePort:
 
     def __getattr__(self, name: str) -> Any:
         if name in self._capabilities:
-            return self._capabilities[name]
+            value = self._capabilities[name]
+            if value is _LAZY_V3_STORE_CAPABILITY:
+                from .store import MemoryStoreError
+
+                try:
+                    value = getattr(self._delegate, name, None)
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate v3 adapter capability lookup failed"
+                    ) from None
+                self._capabilities[name] = value
+            return value
         return getattr(self._delegate, name)
 
 
@@ -1278,36 +1292,85 @@ def append_record_v3(
             getattr(store.port, "network_backed", None),
             getattr(store.port, "is_network_backed", None),
         )
-        captured_capabilities = {
-            "read_file_streaming_with_budget": getattr(
-                store.port, "read_file_streaming_with_budget", None
-            ),
-            "branch_head_with_budget": getattr(
-                store.port, "branch_head_with_budget", None
-            ),
-            "iter_file_entries": getattr(store.port, "iter_file_entries", None),
-            "read_blob_entry": getattr(store.port, "read_blob_entry", None),
-            "read_file_streaming": None,
-            "read_file": None,
-            "branch_head": None,
-        }
     except Exception:
         raise MemoryStoreError(
             "candidate v3 adapter capability lookup failed"
         ) from None
+
+    known_network_backed = (
+        issubclass(type(store.port), GitHubGitDataPort)
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    captured_capabilities: dict[str, Any] = {
+        "read_file_streaming_with_budget": None,
+        "branch_head_with_budget": None,
+        # Empty namespace inventory is only required when bootstrapping from an
+        # empty EventLedger. Resolve its iterator then, once, not on every
+        # append to an already populated ledger.
+        "iter_file_entries": _LAZY_V3_STORE_CAPABILITY,
+        "read_blob_entry": None,
+        "read_file_streaming": None,
+        "read_file": None,
+        "branch_head": None,
+    }
+    if known_network_backed or not explicitly_local:
+        try:
+            captured_capabilities["read_file_streaming_with_budget"] = getattr(
+                store.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            captured_capabilities["branch_head_with_budget"] = getattr(
+                store.port,
+                "branch_head_with_budget",
+                None,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 adapter capability lookup failed"
+            ) from None
+
+    if not known_network_backed and not explicitly_local:
+        # Unmarked adapters must be classified from one captured capability
+        # snapshot before any I/O. Tree/blob methods are network indicators.
+        try:
+            captured_capabilities["iter_file_entries"] = getattr(
+                store.port,
+                "iter_file_entries",
+                None,
+            )
+            captured_capabilities["read_blob_entry"] = getattr(
+                store.port,
+                "read_blob_entry",
+                None,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 adapter capability lookup failed"
+            ) from None
+
     budgeted_reader = captured_capabilities["read_file_streaming_with_budget"]
     branch_head_reader = captured_capabilities["branch_head_with_budget"]
-    capability_values = (
-        budgeted_reader,
-        branch_head_reader,
-        captured_capabilities["iter_file_entries"],
-        captured_capabilities["read_blob_entry"],
-    )
-    network_backed = is_network_backed_gitdata_port(
-        store.port,
-        marker_values=marker_values,
-        capability_values=capability_values,
-    )
+    if explicitly_local:
+        network_backed = False
+    elif known_network_backed:
+        network_backed = True
+    else:
+        network_backed = is_network_backed_gitdata_port(
+            store.port,
+            marker_values=marker_values,
+            capability_values=(
+                budgeted_reader,
+                branch_head_reader,
+                captured_capabilities["iter_file_entries"],
+                captured_capabilities["read_blob_entry"],
+            ),
+        )
+
     # Local exact-read and moving-head capabilities are only relevant when
     # this adapter has no budgeted exact reader. Do not query optional fallback
     # properties on a path that will never use them.
