@@ -935,20 +935,51 @@ def test_gitdata_public_readers_reject_budget_subclasses_before_http(monkeypatch
             request_budget=api_budget,
         )
 
-    hostile_api_budget = HostileApiBudget(limit=5)
+    with pytest.raises(ValueError, match="exact built-in API budget"):
+        module.GitHubGetRequestBudget(
+            limit=5,
+            parent=HostileApiBudget(limit=5),
+        )
+    with pytest.raises(ValueError, match="exact built-in request budget"):
+        module.GitTreeRequestBudget(
+            limit=5,
+            parent=HostileTreeBudget(limit=5, parent=api_budget),
+        )
+
+    # Mutable budget objects must still be revalidated at every read boundary.
+    # An exact Tree leaf cannot inherit an overridable intermediate parent.
+    hostile_tree_parent = HostileTreeBudget(limit=5, parent=api_budget)
     linked_tree_budget = module.GitTreeRequestBudget(
         limit=5,
-        parent=hostile_api_budget,
+        parent=api_budget,
     )
-    with pytest.raises(ValueError, match="request_budget must be a GitHubGetRequestBudget"):
+    linked_tree_budget.parent = hostile_tree_parent
+    with pytest.raises(ValueError, match="exact built-in Tree budgets"):
         port.read_file_streaming_with_budget(
             fake.branch_head,
             "memory/v1/catalogue/current.json",
             tree_get_budget=linked_tree_budget,
-            request_budget=hostile_api_budget,
+            request_budget=api_budget,
         )
 
-    with pytest.raises(ValueError, match="exact GitHubGetRequestBudget"):
+    # The API budget may also have been mutated after construction to insert
+    # a parent whose consume() bypasses the aggregate request counter.
+    hostile_api_parent = HostileApiBudget(limit=5)
+    mutated_api_budget = module.GitHubGetRequestBudget(limit=5)
+    mutated_api_budget.parent = hostile_api_parent
+    api_linked_tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=mutated_api_budget,
+    )
+    with pytest.raises(ValueError, match="exact built-in API budgets"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=api_linked_tree_budget,
+            request_budget=mutated_api_budget,
+        )
+
+    with pytest.raises(ValueError, match="exact built-in API budgets"):
         port.verify_trusted_memory_commit(
             fake.branch_head,
             request_budget=HostileApiBudget(limit=5),
