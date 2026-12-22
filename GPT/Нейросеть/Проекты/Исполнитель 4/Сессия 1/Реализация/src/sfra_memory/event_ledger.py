@@ -70,6 +70,7 @@ from .facet_assignment_lineage import (
     facet_assignment_lineage_root_path,
     facet_assignment_predecessor_key,
     facet_assignment_sequence_key,
+    validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
     _MAX_CARDINALITY_ASSIGNMENT_SCAN,
 )
@@ -2183,6 +2184,7 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             f"event-ledger payload root contract is invalid: {exc}"
         ) from exc
+    candidate_v3 = payload_root_contract.schema_version == 3
     if (
         payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
@@ -3304,6 +3306,26 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 "cardinality-one assignment has no indexed representative"
                             )
+                        if not candidate_v3:
+                            # V2 preserves its original first-representative value
+                            # equality contract. V3 uses event-order state and
+                            # half-open temporal intervals below.
+                            if representative.sequence > sequence:
+                                raise EventLedgerStreamAuditError(
+                                    "V2 cardinality representative is not prior to its assignment event"
+                                )
+                            if representative.sequence != sequence:
+                                try:
+                                    validate_cardinality_one_assignment(
+                                        lineage,
+                                        payload_record,
+                                        cardinality_one=True,
+                                        load_assignment=lambda digest: read_assignment_object(digest),
+                                    )
+                                except FacetAssignmentLineageError as exc:
+                                    raise EventLedgerStreamAuditError(
+                                        f"facet-assignment event {sequence} V2 cardinality lineage failed: {exc}"
+                                    ) from exc
                         if representative.sequence == sequence:
                             if representative.assignment_sha256 != payload_sha:
                                 raise EventLedgerStreamAuditError(
@@ -3353,7 +3375,7 @@ def audit_event_ledger_stream(
                             predecessor,
                             cardinality_one=cardinality_one,
                         )
-                        if predecessor_group_key is not None:
+                        if candidate_v3 and predecessor_group_key is not None:
                             active_group = cardinality_active_assignments_by_group.get(
                                 predecessor_group_key
                             )
@@ -3363,7 +3385,7 @@ def audit_event_ledger_stream(
                                 )
                             del active_group[predecessor_id]
 
-                    if group_key is not None:
+                    if candidate_v3 and group_key is not None:
                         active_group = cardinality_active_assignments_by_group.setdefault(
                             group_key,
                             {},
