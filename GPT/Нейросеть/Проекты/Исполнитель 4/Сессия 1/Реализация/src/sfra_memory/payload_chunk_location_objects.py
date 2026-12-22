@@ -104,11 +104,11 @@ def parse_payload_chunk_location_object(
     chunk_sha256: str,
 ) -> PayloadChunkLocationObject:
     """Verify descriptor bytes and bind the decoded location to its external key."""
-    if (
-        not isinstance(raw, bytes)
-        or not raw
-        or len(raw) > min(MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES, MAX_BLOB_BYTES)
-    ):
+    if type(raw) is not bytes:
+        raise PayloadChunkLocationObjectError(
+            "payload location object is not exact built-in bytes"
+        )
+    if not raw or len(raw) > min(MAX_PAYLOAD_CHUNK_LOCATION_OBJECT_BYTES, MAX_BLOB_BYTES):
         raise PayloadChunkLocationObjectError(
             "payload location object is missing, empty or oversized"
         )
