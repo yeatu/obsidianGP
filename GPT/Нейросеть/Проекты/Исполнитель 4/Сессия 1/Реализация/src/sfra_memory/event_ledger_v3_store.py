@@ -709,7 +709,10 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+    if (
+        not isinstance(record_kind, str)
+        or record_kind not in ("knowledge_record", "interaction_record", "computation_artifact")
+    ):
         raise ValueError(
             "candidate v3 Store supports knowledge_record, interaction_record, and computation_artifact only"
         )
@@ -739,7 +742,7 @@ def append_record_v3(
         if not isinstance(target_type, str) or not target_type:
             raise ValueError("target_type is required")
         typed_kind = record.get("record_kind")
-        if typed_kind in {"entity", "relation"} and target_type != typed_kind:
+        if typed_kind in ("entity", "relation") and target_type != typed_kind:
             raise ValueError(
                 f"entity/relation knowledge events require target_type={typed_kind!r}"
             )
@@ -875,7 +878,7 @@ def append_record_v3(
 
         if (
             record_kind == "knowledge_record"
-            and supplied.get("record_kind") in {"entity", "relation"}
+            and supplied.get("record_kind") in ("entity", "relation")
         ):
             store._validate_candidate_entity_registry_append(
                 head,
