@@ -598,6 +598,7 @@ def store_catalogue_subject(
     root_bytes_by_family: dict[str, bytes],
     *,
     event_record_bytes: bytes | tuple[bytes, ...] | None = None,
+    event_payload_bytes: bytes | tuple[bytes, ...] | None = None,
     include_empty_lineage: bool = True,
 ) -> None:
     """Materialize a fake immutable commit with exact Catalogue and EventLedger roots.
@@ -640,10 +641,17 @@ def store_catalogue_subject(
             event_sha = content_digest(raw)
             events.append((event["event_id"], event_sha))
             files[event_record_path(event_sha)] = raw
-            payload_raw = (
-                b"synthetic event payload "
-                + str(expected_sequence).encode("ascii")
-            )
+            if type(event_payload_bytes) is bytes:
+                payload_raw = event_payload_bytes
+            elif type(event_payload_bytes) is tuple:
+                if len(event_payload_bytes) != len(event_records):
+                    raise AssertionError("event payload bytes must match the event count")
+                payload_raw = event_payload_bytes[expected_sequence - 1]
+            else:
+                payload_raw = (
+                    b"synthetic event payload "
+                    + str(expected_sequence).encode("ascii")
+                )
             assert content_digest(payload_raw) == event["payload_sha256"]
             files[event_payload_object_path(event["payload_sha256"])] = payload_raw
             previous_event_sha = event_sha
