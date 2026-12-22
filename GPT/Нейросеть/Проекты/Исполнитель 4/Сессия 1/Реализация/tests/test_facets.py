@@ -100,6 +100,9 @@ def test_validate_facet_assignment_snapshots_nested_metadata_and_normalizes_stri
         def __eq__(self, _other):
             raise AssertionError("caller-defined string comparison must not run")
 
+        def __ne__(self, _other):
+            raise AssertionError("caller-defined string inequality must not run")
+
         def __str__(self):
             raise AssertionError("caller-defined string conversion must not run")
 
@@ -176,9 +179,9 @@ def test_assignment_review_transition_snapshots_nested_target_and_review_mapping
     validate_assignment_review_transition(
         candidate,
         [predecessor],
-        actor_type="user",
-        actor_id="owner",
-        event_created_at=event_created_at,
+        actor_type=HostileString("user"),
+        actor_id=HostileString("owner"),
+        event_created_at=HostileString(event_created_at),
     )
 
 
@@ -237,6 +240,60 @@ def test_assignment_review_transition_bounds_nested_transition_mappings(
 
     # The 33rd key is the bounded one-item lookahead. No nested values are
     # read once the mapping exceeds the 32-field transition contract.
+    assert oversized.yielded == 33
+    assert oversized.lookups == 0
+
+
+def test_assignment_review_transition_bounds_predecessor_target_mapping() -> None:
+    from collections.abc import Mapping
+
+    class OversizedMapping(Mapping):
+        def __init__(self) -> None:
+            self.yielded = 0
+            self.lookups = 0
+
+        def __iter__(self):
+            while True:
+                index = self.yielded
+                self.yielded += 1
+                yield f"field-{index}"
+
+        def __getitem__(self, _key):
+            self.lookups += 1
+            return "value"
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+    event_created_at = "2026-12-09T10:05:00Z"
+    predecessor = assignment(state="proposed")
+    oversized = OversizedMapping()
+    predecessor["target"] = oversized
+    candidate = assignment(state="confirmed")
+    candidate.update({
+        "assignment_id": "sha256:" + "f" * 64,
+        "origin": "reviewer",
+        "created_at": event_created_at,
+        "supersedes": predecessor["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": event_created_at,
+            "outcome": "confirmed",
+        },
+    })
+
+    with pytest.raises(
+        FacetValidationError,
+        match="exceeds the configured field-count limit",
+    ):
+        validate_assignment_review_transition(
+            candidate,
+            [predecessor],
+            actor_type="user",
+            actor_id="owner",
+            event_created_at=event_created_at,
+        )
+
     assert oversized.yielded == 33
     assert oversized.lookups == 0
 
