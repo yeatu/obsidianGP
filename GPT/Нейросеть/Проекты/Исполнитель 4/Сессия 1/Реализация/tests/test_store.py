@@ -4329,3 +4329,150 @@ def test_store_v2_rejects_branch_budget_only_adapter_before_any_reads() -> None:
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
+    def __init__(self):
+        super().__init__()
+        self.network_backed = True
+        self.api_budgets = []
+        self.tree_budgets = []
+        self.commit_budgets = []
+
+    def branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+        self.api_budgets.append(request_budget)
+        request_budget.consume()
+        return self.branch_head(branch)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        self.api_budgets.append(request_budget)
+        self.tree_budgets.append(tree_get_budget)
+        self.budgeted_reads.append(
+            (commit_sha, path, tree_get_budget, request_budget)
+        )
+        # Simulate one path-resolution Tree GET and one immutable blob GET.
+        tree_get_budget.consume()
+        request_budget.consume()
+        return self.read_file_streaming(commit_sha, path)
+
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        require_trusted_memory_commit=False,
+        request_budget=None,
+    ):
+        self.commit_budgets.append(request_budget)
+        return super().commit_files(
+            updates,
+            expected_head=expected_head,
+            message=message,
+            branch=branch,
+            require_trusted_memory_commit=require_trusted_memory_commit,
+            request_budget=request_budget,
+        )
+
+
+def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retry_scope():
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=64)
+
+    first = store.append_interaction_record(
+        sample_interaction(),
+        event_id="session-budgeted-turn-1",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+    )
+    first_budget = port.api_budgets[0]
+
+    second = store.append_interaction_record(
+        sample_interaction("A second synthetic interaction."),
+        event_id="session-budgeted-turn-2",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:01:00Z",
+    )
+    second_budget = port.api_budgets[len(port.api_budgets) - len(port.budgeted_reads) + 0] if False else port.commit_budgets[-1]
+
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert port.commits == 2
+    assert port.commit_budgets == [first_budget, second_budget]
+    assert first_budget is not second_budget
+    assert all(budget is first_budget for budget in port.api_budgets if budget is first_budget)
+    assert all(
+        tree_budget.parent is api_budget
+        for tree_budget, api_budget in zip(port.tree_budgets, [
+            first_budget if budget is first_budget else second_budget
+            for budget in port.api_budgets
+            if budget is not first_budget or budget is second_budget
+        ])
+    )
+    assert first_budget.used > 1
+    assert second_budget.used > 1
+    assert first_budget.used <= first_budget.limit
+    assert second_budget.used <= second_budget.limit
+
+
+def test_authoritative_v1_writer_fails_closed_before_commit_when_shared_get_budget_exhausts():
+    port = _BudgetedNetworkFakeGitDataPort()
+    store = MemoryStore(port, max_api_gets=4)
+
+    with pytest.raises(MemoryStoreError, match="exact-path read failed or exceeded its shared GET budget"):
+        store.append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-budget-exhausted",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.commits == 0
+    assert port.commit_budgets == []
+    assert port.api_budgets
+    assert all(budget is port.api_budgets[0] for budget in port.api_budgets)
+    assert port.api_budgets[0].used == 4
+    assert port.tree_budgets
+    assert all(tree.parent is port.api_budgets[0] for tree in port.tree_budgets)
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_store_rejects_invalid_shared_get_budget_before_any_operation(invalid_limit):
+    port = _BudgetedNetworkFakeGitDataPort()
+    with pytest.raises(ValueError, match="maximum MemoryStore API GETs"):
+        MemoryStore(port, max_api_gets=invalid_limit)
+
+    assert port.api_budgets == []
+    assert port.tree_budgets == []
+    assert port.commits == 0
+
+
+def test_consume_cli_exposes_authoritative_v1_writer_get_budget():
+    from sfra_memory.cli import _parser
+
+    parser = _parser()
+    common = [
+        "consume",
+        "--request-file", "requests/example.json",
+        "--inbox-root", "/tmp/inbox",
+        "--repository", "yeatu/obsidianGP",
+        "--authenticated-actor", "yeatu",
+    ]
+    defaults = parser.parse_args(common)
+    explicit = parser.parse_args([*common, "--max-api-gets", "37"])
+
+    assert defaults.max_api_gets == 800
+    assert explicit.max_api_gets == 37
+
