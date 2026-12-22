@@ -5182,3 +5182,34 @@ def test_store_rejects_hostile_bytes_subclass_from_budgeted_candidate_read() -> 
 
     assert tree_budget.used == 1
     assert api_budget.used == 1
+
+
+
+
+def test_v2_store_port_detection_does_not_read_untrusted_class_attribute() -> None:
+    delegate = make_v2_fake_port()
+
+    class HostileClassPort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    result = MemoryStore(HostileClassPort()).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-hostile-class-attribute",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:02:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.budgeted_branch_head_reads
+    assert delegate.budgeted_reads
