@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
 from typing import Iterator
 
 import pytest
@@ -23,6 +22,7 @@ from sfra_memory.catalogue_object_audit import (
     audit_catalogue_object_files,
 )
 from sfra_memory.github_gitdata import (
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MEMORY_BRANCH,
@@ -76,12 +76,7 @@ class OutsideObjectPathFixturePort(FixturePort):
         return super().read_file(commit_sha, path)
 
 
-@dataclass(frozen=True)
-class FakeBlobEntry:
-    commit_sha: str
-    path: str
-    blob_sha: str
-    size: int | None
+FakeBlobEntry = GitBlobEntry
 
 
 class BlobEntryFixturePort(FixturePort):
@@ -918,3 +913,28 @@ def test_catalogue_audit_rejects_bytes_subclasses_before_length_or_decode() -> N
         audit_catalogue_object_files(port, PINNED_COMMIT)
 
     assert port.reads[-1] == (PINNED_COMMIT, object_path)
+
+
+
+def test_catalogue_audit_rejects_blob_entry_subclass_before_attribute_access() -> None:
+    class HostileBlobEntry(GitBlobEntry):
+        def __getattribute__(self, _name):
+            raise AssertionError("caller-defined __getattribute__ must not run")
+
+    class EntryPort:
+        def iter_file_entries(self, _commit_sha: str, _prefix: str):
+            yield HostileBlobEntry(
+                commit_sha=PINNED_COMMIT,
+                path=f"{OBJECT_DIRECTORY_PREFIX}{'d' * 64}.json",
+                blob_sha="e" * 40,
+                size=1,
+            )
+
+        def read_blob_entry(self, _entry: GitBlobEntry) -> bytes:
+            raise AssertionError("hostile entry must be rejected before blob hydration")
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="non-canonical blob entry descriptor",
+    ):
+        next(_iter_object_file_readers(EntryPort(), PINNED_COMMIT))
