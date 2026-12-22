@@ -2510,7 +2510,14 @@ def test_v3_store_appends_typed_knowledge_entity_and_relation_records_atomically
     current_ada = next(item for item in registry["entities"] if item["entity_id"] == ada_id)
     assert current_ada["record_id"] == ada_v2["record_id"]
     assert current_ada["entity"]["preferred_label"] == "Synthetic Ada Lovelace"
-    assert registry["relations"][0]["relation_id"] == relation_record["body"]["relation"]["relation_id"]
+    outgoing = reader.list_entity_relations(
+        ada_id,
+        direction="outgoing",
+        commit_sha=relation.commit_sha,
+    )
+    assert outgoing["match_count"] == 1
+    assert outgoing["relations"][0]["relation_id"] == relation_record["body"]["relation"]["relation_id"]
+    assert outgoing["relations"][0]["target"]["entity_id"] == bob_id
 
     audited = audit_event_ledger_stream(
         port,
@@ -2538,8 +2545,6 @@ def test_v3_store_appends_typed_knowledge_entity_and_relation_records_atomically
 
 
 def test_v3_store_rejects_typed_knowledge_target_mismatch_before_commit():
-    from sfra_memory.store import MemorySchemaError
-
     port = make_v2_fake_port()
     _install_candidate_knowledge_schema(port)
     port = _candidate_port(port)
