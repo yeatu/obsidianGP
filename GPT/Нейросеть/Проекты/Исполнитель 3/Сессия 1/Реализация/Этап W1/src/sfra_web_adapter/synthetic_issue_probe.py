@@ -35,7 +35,7 @@ from sfra_search.runtime import search_structural_database
 
 from .event import parse_synthetic_probe_issue_event, EventRejection
 from .github_api import GitHubREST
-from .handler import handle_opened_event
+from .handler import handle_opened_event, prepare_synthetic_probe_opened_event
 from .content_response import (
     project_search_result,
     project_read_source_result,
@@ -653,6 +653,12 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
                 return project_read_source_result(read_capture.last_result)
             raise SyntheticProbeError("unsupported_content_projection_operation")
 
+        prepared = prepare_synthetic_probe_opened_event(
+            payload,
+            event_name="issues",
+            action="opened",
+            comments=client,
+        )
         outcome = handle_opened_event(
             payload,
             event_name="issues",
@@ -663,6 +669,7 @@ def run_probe(environ: Mapping[str, str]) -> dict[str, object]:
             worker_commit_sha=worker_sha,
             response_projection=response_projection,
             content_snapshot=snapshot,
+            prepared=prepared,
         )
         snapshot.verify_current()
         if outcome != "COMPLETED":
