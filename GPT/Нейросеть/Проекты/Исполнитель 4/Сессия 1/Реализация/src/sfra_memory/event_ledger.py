@@ -473,7 +473,7 @@ class EventLedgerIndexPair:
         network_backed = is_network_backed_gitdata_port(port)
         budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
         if tree_get_budget is None:
-            if request_budget is not None or network_backed:
+            if request_budget is not None:
                 raise EventLedgerIndexError(
                     "event-ledger request requires its exact linked Tree/API GET budget pair"
                 )
