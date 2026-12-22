@@ -2148,10 +2148,6 @@ def audit_event_ledger_stream(
             "to bound exact-prefix EventLedger replay"
         )
 
-    read_exact_file_legacy = getattr(port, "read_file_streaming", None)
-    if not callable(read_exact_file_legacy):
-        read_exact_file_legacy = getattr(port, "read_file", None)
-
     from .github_gitdata import (
         GitHubGetRequestBudget,
         GitHubGitDataPort,
@@ -2161,8 +2157,92 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    # Resolve every adapter capability exactly once. Dynamic descriptors are
+    # not a stable interface: a second lookup can return a different callable
+    # and cause nested index readers to classify the same port differently.
+    original_port = port
+    capability_lookup_failed = False
+
+    def read_port_capability(name: str):
+        nonlocal capability_lookup_failed
+        try:
+            value = getattr(original_port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+        return value if callable(value) else None
+
+    streaming_reader_capability = read_port_capability("read_file_streaming")
+    exact_reader_capability = read_port_capability("read_file")
+    budgeted_exact_read = read_port_capability("read_file_streaming_with_budget")
+    branch_head_with_budget_capability = read_port_capability("branch_head_with_budget")
+    entry_iterator_capability = read_port_capability("iter_file_entries")
+    blob_reader_capability = read_port_capability("read_blob_entry")
+    iter_paths_capability = read_port_capability("iter_paths")
+    read_exact_file_legacy = (
+        streaming_reader_capability
+        if streaming_reader_capability is not None
+        else exact_reader_capability
+    )
+
+    marker_lookup_failed = False
+    try:
+        network_marker_values = (
+            getattr(original_port, "network_backed", None),
+            getattr(original_port, "is_network_backed", None),
+        )
+    except Exception:
+        network_marker_values = (None, None)
+        marker_lookup_failed = True
+
+    if (
+        issubclass(type(original_port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in network_marker_values)
+    ):
+        network_backed = True
+    elif any(value is False for value in network_marker_values):
+        # Explicit local adapters may expose budget-aware methods for
+        # deterministic accounting without issuing GitHub REST requests.
+        network_backed = False
+    elif capability_lookup_failed:
+        # An unreadable capability cannot be used to prove an adapter local.
+        network_backed = True
+    else:
+        network_backed = any(
+            capability is not None
+            for capability in (
+                budgeted_exact_read,
+                branch_head_with_budget_capability,
+                entry_iterator_capability,
+                blob_reader_capability,
+            )
+        )
+
+    captured_capabilities = {
+        "read_file_streaming": streaming_reader_capability,
+        "read_file": exact_reader_capability,
+        "read_file_streaming_with_budget": budgeted_exact_read,
+        "branch_head_with_budget": branch_head_with_budget_capability,
+        "iter_file_entries": entry_iterator_capability,
+        "read_blob_entry": blob_reader_capability,
+        "iter_paths": iter_paths_capability,
+    }
+
+    class CapturedEventLedgerAuditPort:
+        """Read-only view that pins nested readers to this audit's capabilities."""
+
+        network_backed = network_backed
+        is_network_backed = network_backed
+
+        def __getattr__(self, name):
+            if name in captured_capabilities:
+                return captured_capabilities[name]
+            return getattr(original_port, name)
+
+    # All later adapter accesses, including nested B+ index construction and
+    # inventory scans, now use the same immutable capability snapshot.
+    port = CapturedEventLedgerAuditPort()
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     # Only network-backed adapters issue GitHub REST GETs. A local adapter
