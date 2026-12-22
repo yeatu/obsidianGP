@@ -4661,7 +4661,7 @@ def test_v1_store_rejects_duplicate_keys_in_catalogue_or_event_head_before_write
     assert key in raw
     port.snapshots[original_head][path] = raw.replace(key, replacement, 1)
     before_snapshot_count = len(port.snapshots)
-    before_commit_count = port.commit_count
+    before_commit_count = port.commits
 
     with pytest.raises(
         MemoryStoreError,
@@ -4679,7 +4679,7 @@ def test_v1_store_rejects_duplicate_keys_in_catalogue_or_event_head_before_write
 
     assert port.head == original_head
     assert len(port.snapshots) == before_snapshot_count
-    assert port.commit_count == before_commit_count
+    assert port.commits == before_commit_count
 
 
 def test_v1_taxonomy_proposal_rejects_duplicate_keys_in_legacy_event_head() -> None:
@@ -4707,7 +4707,7 @@ def test_v1_taxonomy_proposal_rejects_duplicate_keys_in_legacy_event_head() -> N
         1,
     )
     before_snapshot_count = len(port.snapshots)
-    before_commit_count = port.commit_count
+    before_commit_count = port.commits
 
     with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
         MemoryStore(port).propose_taxonomy(
@@ -4720,7 +4720,7 @@ def test_v1_taxonomy_proposal_rejects_duplicate_keys_in_legacy_event_head() -> N
 
     assert port.head == original_head
     assert len(port.snapshots) == before_snapshot_count
-    assert port.commit_count == before_commit_count
+    assert port.commits == before_commit_count
 
 
 def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() -> None:
@@ -4758,7 +4758,7 @@ def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() ->
     )
     before_head = port.head
     before_snapshot_count = len(port.snapshots)
-    before_commit_count = port.commit_count
+    before_commit_count = port.commits
 
     with pytest.raises(MemoryStoreError, match="event head is not canonical JSON"):
         store.activate_taxonomy(
@@ -4774,4 +4774,4 @@ def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() ->
 
     assert port.head == before_head
     assert len(port.snapshots) == before_snapshot_count
-    assert port.commit_count == before_commit_count
+    assert port.commits == before_commit_count
