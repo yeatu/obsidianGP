@@ -620,6 +620,7 @@ def test_public_v3_audit_charges_head_and_root_bootstrap_reads_to_one_shared_bud
                 commit_sha,
                 prefix,
                 tree_get_budget=local_budget,
+                request_budget=request_budget,
             )
 
     report = audit_event_ledger_stream(
@@ -830,6 +831,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
             prefix: str,
             *,
             tree_get_budget,
+            request_budget=None,
         ):
             attempted_inventory_prefixes.append(prefix)
             if prefix == "memory/v1/ledger/v3/payload-chunk-locations/sha256/":
@@ -843,7 +845,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                     commit_sha,
                     prefix,
                     tree_get_budget=walk_budget,
-                request_budget=request_budget,
+                    request_budget=request_budget,
                 )
                 return
 
@@ -864,7 +866,7 @@ def test_public_v3_audit_keeps_descriptor_and_chunk_namespace_budgets_separate(
                 commit_sha,
                 prefix,
                 tree_get_budget=walk_budget,
-            request_budget=request_budget,
+                request_budget=request_budget,
             )
 
     with pytest.raises(EventLedgerStreamAuditError):
@@ -1052,7 +1054,13 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
     """Expose exact snapshot blobs without simulating network Tree GETs."""
     port.blob_reads = []
 
-    def iter_file_entries(commit_sha: str, prefix: str, *, tree_get_budget=None):
+    def iter_file_entries(
+        commit_sha: str,
+        prefix: str,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
         if commit_sha not in port.snapshots:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
@@ -1064,7 +1072,7 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
                     blob_sha=content_digest(raw),
                 )
 
-    def read_blob_entry(entry) -> bytes:
+    def read_blob_entry(entry, *, request_budget=None) -> bytes:
         snapshot = port.snapshots.get(entry.commit_sha)
         if snapshot is None:
             raise AssertionError("synthetic blob read escaped its immutable commit")
