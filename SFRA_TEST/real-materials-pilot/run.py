@@ -1951,6 +1951,63 @@ def scan_node_id_collisions(vault_root, markdown_files=None):
     }
 
 
+def format_query_summary_row(item):
+    """Render both content-retrieval and filter-only pilot cases safely."""
+    def cell(value):
+        if value is None:
+            return "—"
+        return str(value).replace("|", r"\\|").replace("\\r", " ").replace("\\n", " ")
+
+    case = cell(item.get("case", "unknown"))
+    if item.get("read_outcome") == "NOT_RUN_FILTER_ONLY":
+        filters = []
+        if item.get("excluded_paths"):
+            filters.append("excluded paths")
+        if item.get("literal_line_markers"):
+            filters.append("task markers")
+        filter_label = ", ".join(filters) or "filter-only"
+        context = (
+            filter_label
+            + "; B1="
+            + str(item.get("b1_included_count", 0))
+            + "; W1="
+            + str(item.get("w1_projected_item_count", 0))
+        )
+        return (
+            "| " + case + " | filter-only | not run | not run | "
+            + cell(context) + " | n/a |"
+        )
+
+    required = (
+        "matched_path",
+        "node_read_status",
+        "document_read_status",
+        "context_pack_status",
+        "stable_node_id_on_fresh_build",
+    )
+    if any(key not in item for key in required):
+        raise PilotFailure("content pilot result is missing summary fields")
+    if not isinstance(item["matched_path"], str) or not item["matched_path"]:
+        raise PilotFailure("content pilot result has no matched source path")
+    context = (
+        str(item["context_pack_status"])
+        + " ("
+        + str(item.get("included", 0))
+        + " / "
+        + str(item.get("deferred", 0))
+        + ")"
+    )
+    return (
+        "| " + case
+        + " | " + cell(item["matched_path"])
+        + " | " + cell(item["node_read_status"])
+        + " | " + cell(item["document_read_status"])
+        + " | " + cell(context)
+        + " | " + cell(item["stable_node_id_on_fresh_build"])
+        + " |"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-git-root", type=Path, required=True)
@@ -2267,12 +2324,7 @@ def main():
             "|---|---|---:|---:|---|---:|",
         ]
         for item in results:
-            rows.append(
-                "| " + item["case"] + " | " + item["matched_path"] + " | "
-                + item["node_read_status"] + " | " + item["document_read_status"] + " | "
-                + item["context_pack_status"] + " (" + str(item["included"]) + " / "
-                + str(item["deferred"]) + ") | " + str(item["stable_node_id_on_fresh_build"]) + " |"
-            )
+            rows.append(format_query_summary_row(item))
         rows.extend([
             "",
             "## W1 in-memory Issue flow",
