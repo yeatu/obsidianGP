@@ -7,7 +7,7 @@ import pytest
 import sfra_memory.event_ledger_v3_payload_inventory as inventory_module
 from sfra_memory.canonical import content_digest
 from sfra_memory.event_ledger import EventLedgerStreamAuditError
-from sfra_memory.github_gitdata import GitTreeRequestBudget
+from sfra_memory.github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
 from sfra_memory.event_ledger_payload_index import EventLedgerPayloadChunkIndex
 from sfra_memory.event_ledger_v3_payload_inventory import (
     EventLedgerV3PayloadInventoryError,
@@ -23,6 +23,16 @@ from sfra_memory.payload_chunks import (
     payload_chunk_path,
 )
 from test_event_ledger_v3_payload_index import COMMIT_SHA, make_v3_snapshot
+
+
+def _inventory_budget_pair(limit: int, purpose: str):
+    api_budget = GitHubGetRequestBudget(4096, purpose=f"{purpose} API")
+    tree_budget = GitTreeRequestBudget(
+        limit,
+        purpose=purpose,
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
 
 
 class ExactInventoryPort:
@@ -53,7 +63,14 @@ class ExactInventoryPort:
         path: str,
         *,
         tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> bytes | None:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise AssertionError("v3 inventory exact-path read received an unlinked API/Tree budget")
         if commit_sha != COMMIT_SHA:
             raise AssertionError("v3 inventory budgeted read escaped its exact commit")
         tree_get_budget.consume()
@@ -151,9 +168,9 @@ def _inventory_fixture(count: int = 4, *, same_namespace: bool = False):
 def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
     port, index, entries, chunks, _root_bytes = _inventory_fixture()
     consumed = []
-    invocation_budget = GitTreeRequestBudget(
+    invocation_budget, api_budget = _inventory_budget_pair(
         4096,
-        purpose="synthetic v3 descriptor and chunk inventory",
+        "synthetic v3 descriptor and chunk inventory",
     )
 
     result = audit_event_ledger_v3_payload_locations(
@@ -161,6 +178,7 @@ def test_v3_inventory_reconciles_map_descriptors_and_flat_sharded_chunk_files():
         COMMIT_SHA,
         index,
         tree_get_budget=invocation_budget,
+        request_budget=api_budget,
         consume_inventory_item=consumed.append,
     )
 
@@ -402,7 +420,7 @@ def test_v3_inventory_rejects_an_incomplete_blob_entry_capability():
 
 def test_v3_inventory_uses_one_aggregate_tree_get_budget_across_all_prefixes():
     port, index, _entries, chunks, _root_bytes = _inventory_fixture()
-    budget = GitTreeRequestBudget(2, purpose="synthetic shared prefix budget")
+    budget, api_budget = _inventory_budget_pair(2, "synthetic shared prefix budget")
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
@@ -413,6 +431,7 @@ def test_v3_inventory_uses_one_aggregate_tree_get_budget_across_all_prefixes():
             COMMIT_SHA,
             index,
             tree_get_budget=budget,
+            request_budget=api_budget,
             max_tree_gets=2,
         )
 
@@ -445,7 +464,7 @@ def test_v3_inventory_charges_bplus_map_node_reads_to_shared_tree_budget():
         count=32,
         same_namespace=True,
     )
-    budget = GitTreeRequestBudget(1, purpose="synthetic v3 audit shared budget")
+    budget, api_budget = _inventory_budget_pair(1, "synthetic v3 audit shared budget")
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
@@ -456,6 +475,7 @@ def test_v3_inventory_charges_bplus_map_node_reads_to_shared_tree_budget():
             COMMIT_SHA,
             index,
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
 
     assert budget.used == 1
@@ -466,7 +486,7 @@ def test_v3_inventory_charges_bplus_map_node_reads_to_shared_tree_budget():
 
 def test_v3_inventory_shared_budget_covers_all_three_physical_prefixes():
     port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
-    budget = GitTreeRequestBudget(2, purpose="synthetic shared prefix budget")
+    budget, api_budget = _inventory_budget_pair(2, "synthetic shared prefix budget")
 
     with pytest.raises(
         EventLedgerV3PayloadInventoryError,
@@ -477,6 +497,7 @@ def test_v3_inventory_shared_budget_covers_all_three_physical_prefixes():
             COMMIT_SHA,
             index,
             tree_get_budget=budget,
+            request_budget=api_budget,
         )
 
     # The adapter records the attempted third prefix; the shared budget blocks
@@ -504,13 +525,14 @@ def test_v3_inventory_shared_budget_covers_all_three_physical_prefixes():
 
 def test_v3_inventory_reports_shared_budget_including_bplus_map_reads():
     port, index, entries, chunks, _root_bytes = _inventory_fixture(count=32)
-    budget = GitTreeRequestBudget(4096, purpose="synthetic full v3 audit")
+    budget, api_budget = _inventory_budget_pair(4096, "synthetic full v3 audit")
 
     result = audit_event_ledger_v3_payload_locations(
         port,
         COMMIT_SHA,
         index,
         tree_get_budget=budget,
+        request_budget=api_budget,
     )
 
     assert result.location_reference_count == len(entries)
@@ -549,9 +571,9 @@ def test_v3_inventory_fails_closed_when_budgeted_exact_reader_is_missing():
 
 def test_v3_inventory_rejects_shared_tree_budget_above_invocation_ceiling():
     port, index, _entries, _chunks, _root_bytes = _inventory_fixture()
-    oversized_budget = GitTreeRequestBudget(
+    oversized_budget, oversized_api_budget = _inventory_budget_pair(
         3,
-        purpose="oversized synthetic budget",
+        "oversized synthetic budget",
     )
 
     with pytest.raises(
@@ -564,6 +586,7 @@ def test_v3_inventory_rejects_shared_tree_budget_above_invocation_ceiling():
             index,
             max_tree_gets=2,
             tree_get_budget=oversized_budget,
+            request_budget=oversized_api_budget,
         )
 
     assert oversized_budget.used == 0

@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping
 from .canonical import content_digest
 from .audit_contract import MAX_EVENT_LEDGER_V3_PAYLOAD_MAP_REFERENCES
 from .github_gitdata import (
+    GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_BLOB_BYTES,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -236,6 +237,7 @@ def audit_event_ledger_v3_payload_locations(
     """
     from .event_ledger import (
         EventLedgerStreamAuditError,
+        MAX_EVENT_LEDGER_AUDIT_API_GETS,
         MAX_EVENT_PAYLOAD_CHUNK_BYTES,
         payload_chunk_key,
     )
@@ -266,17 +268,36 @@ def audit_event_ledger_v3_payload_locations(
             f"no greater than {MAX_V3_PAYLOAD_AUDIT_TREE_GETS}"
         )
     if tree_get_budget is None:
+        if request_budget is None:
+            request_budget = GitHubGetRequestBudget(
+                MAX_EVENT_LEDGER_AUDIT_API_GETS,
+                purpose="v3 payload inventory API GETs",
+            )
+        elif type(request_budget) is not GitHubGetRequestBudget:
+            raise EventLedgerV3PayloadInventoryError(
+                "v3 payload inventory requires an exact GitHubGetRequestBudget"
+            )
         tree_get_budget = GitTreeRequestBudget(
             max_tree_gets,
             purpose="v3 descriptor/map/chunk inventory",
+            parent=request_budget,
         )
-    elif not isinstance(tree_get_budget, GitTreeRequestBudget):
+    elif type(tree_get_budget) is not GitTreeRequestBudget:
         raise EventLedgerV3PayloadInventoryError(
-            "v3 payload inventory requires a GitTreeRequestBudget"
+            "v3 payload inventory requires an exact GitTreeRequestBudget"
         )
     elif tree_get_budget.limit > max_tree_gets:
         raise EventLedgerV3PayloadInventoryError(
             "shared v3 payload inventory Tree GET budget exceeds the invocation ceiling"
+        )
+    if request_budget is None:
+        request_budget = tree_get_budget.parent
+    if (
+        type(request_budget) is not GitHubGetRequestBudget
+        or tree_get_budget.parent is not request_budget
+    ):
+        raise EventLedgerV3PayloadInventoryError(
+            "v3 payload inventory requires one exact linked API/Tree GET budget pair"
         )
     if tree_get_budget.used > tree_get_budget.limit:
         raise EventLedgerV3PayloadInventoryError("v3 payload inventory Tree GET budget state is invalid")

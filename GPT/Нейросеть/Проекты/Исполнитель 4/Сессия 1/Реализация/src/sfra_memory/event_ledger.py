@@ -2093,10 +2093,9 @@ def audit_event_ledger_stream(
     network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
-    api_request_budget = (
-        GitHubGetRequestBudget(max_api_gets, purpose="EventLedger audit")
-        if network_backed
-        else None
+    api_request_budget = GitHubGetRequestBudget(
+        max_api_gets,
+        purpose="EventLedger audit",
     )
     bootstrap_tree_get_budget = GitTreeRequestBudget(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
