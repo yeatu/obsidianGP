@@ -2560,6 +2560,37 @@ def _enable_v3_typed_registry_targets(port) -> str:
         pytest.param("created_at", "2" * MAX_BLOB_BYTES, id="timestamp-ascii-limit"),
     ],
 )
+def test_v3_event_text_fields_share_one_serialized_blob_budget_before_branch_reads() -> None:
+    port = _candidate_port()
+    branch_head_calls = []
+
+    def unexpected_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        raise AssertionError("aggregate EventRecord text budget must fail before branch reads")
+
+    port.branch_head = unexpected_branch_head
+    # Each string fits by itself. Together they exceed the single EventRecord
+    # byte budget after JSON quotes and fixed-envelope reserve are accounted for.
+    per_field = (MAX_BLOB_BYTES - 1024) // 2
+    oversized_pair = "a" * per_field
+    with pytest.raises(
+        ValueError,
+        match="candidate v3 EventRecord text fields exceed the configured size budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            {},
+            record_kind="interaction_record",
+            event_id="aggregate-event-text-preflight",
+            actor_type="user",
+            actor_id=oversized_pair,
+            created_at="2026-12-11T12:00:00Z",
+            target_type=oversized_pair,
+        )
+
+    assert branch_head_calls == []
+    assert port.commits == 0
+
+
 def test_v3_event_text_fields_are_bounded_before_record_or_branch_reads(
     field: str,
     value: str,
