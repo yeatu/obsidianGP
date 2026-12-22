@@ -128,19 +128,13 @@ class GitHubGetRequestBudget:
             raise ValueError("GitHub GET request budget parent must be an exact built-in API budget")
 
     def consume(self) -> None:
-        # Budget fields are mutable after construction; revalidate before a
-        # comparison or an error f-string can dispatch to hostile subclasses.
-        if (
-            type(self.limit) is not int
-            or self.limit < 1
-            or type(self.used) is not int
-            or not 0 <= self.used <= self.limit
-            or type(self.purpose) is not str
-            or not self.purpose.strip()
-        ):
-            raise GitDataError("GitHub GET request budget state is invalid")
-        if self.parent is not None and type(self.parent) is not GitHubGetRequestBudget:
-            raise GitDataError("GitHub GET request budget parent is invalid")
+        # Validate the entire mutable parent chain before recursively charging
+        # it. Direct callers must get the same cycle protection as network entry
+        # points, even when they invoke consume() without a port wrapper.
+        try:
+            _validate_api_request_budget_chain(self)
+        except ValueError as exc:
+            raise GitDataError(str(exc)) from None
         if self.used >= self.limit:
             raise GitDataError(
                 f"{self.purpose} exceeded its {self.limit}-request GitHub GET budget"
@@ -188,21 +182,17 @@ class GitTreeRequestBudget:
         )
 
     def consume(self) -> None:
-        # Revalidate mutable state before comparisons and error formatting.
-        if (
-            type(self.limit) is not int
-            or self.limit < 1
-            or type(self.used) is not int
-            or not 0 <= self.used <= self.limit
-            or type(self.purpose) is not str
-            or not self.purpose.strip()
-        ):
-            raise GitDataError("Git tree request budget state is invalid")
-        if self.parent is not None and type(self.parent) not in {
-            GitTreeRequestBudget,
-            GitHubGetRequestBudget,
-        }:
-            raise GitDataError("Git tree request budget parent is invalid")
+        # Validate the full mutable Tree/API ancestry before recursively
+        # charging parents. The direct method permits an API ancestor because
+        # only network entry points can bind it to a particular invocation.
+        try:
+            _validate_tree_request_budget_chain(
+                self,
+                None,
+                require_api_budget=False,
+            )
+        except ValueError as exc:
+            raise GitDataError(str(exc)) from None
         # Check this scope first so an exhausted local ceiling does not consume
         # an invocation-level slot for a request that must not be sent.
         if self.used >= self.limit:
@@ -249,8 +239,10 @@ def _validate_api_request_budget_chain(
 def _validate_tree_request_budget_chain(
     tree_get_budget: GitTreeRequestBudget,
     request_budget: GitHubGetRequestBudget | None,
+    *,
+    require_api_budget: bool = True,
 ) -> None:
-    """Validate every Tree/API ancestor and require the supplied invocation budget."""
+    """Validate every Tree/API ancestor and, when requested, its invocation binding."""
     current: GitTreeRequestBudget = tree_get_budget
     api_parent: GitHubGetRequestBudget | None = None
     seen: set[int] = set()
@@ -287,7 +279,7 @@ def _validate_tree_request_budget_chain(
         )
 
     if request_budget is None:
-        if api_parent is not None:
+        if api_parent is not None and require_api_budget:
             raise ValueError(
                 "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
             )
