@@ -7200,3 +7200,41 @@ def test_public_streaming_auditor_replays_large_event_ledgers_across_bounded_pag
     assert read_summary["all_exact_commit"] is True
     assert read_summary["first_event"] is True
     assert read_summary["last_event"] is True
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_event_ledger_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="synthetic event is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        event_ledger_module._strict_json_object(raw, "synthetic event")
+
+
+def test_event_ledger_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic canonical serialization depth overflow")
+
+    monkeypatch.setattr(event_ledger_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="synthetic event exceeds canonical JSON serialization bounds",
+    ):
+        event_ledger_module._strict_json_object(
+            b'{"value":1}',
+            "synthetic event",
+        )
