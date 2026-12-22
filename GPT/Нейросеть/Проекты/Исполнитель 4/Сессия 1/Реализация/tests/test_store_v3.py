@@ -2499,6 +2499,51 @@ def _enable_v3_typed_registry_targets(port) -> str:
     return taxonomy_sha
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("actor_id", "x" * MAX_BLOB_BYTES, id="actor-ascii-limit"),
+        pytest.param("actor_id", "é" * (MAX_BLOB_BYTES // 2), id="actor-utf8-limit"),
+        pytest.param("actor_id", chr(1) * (MAX_BLOB_BYTES // 6), id="actor-json-escape-limit"),
+        pytest.param("actor_id", chr(0xD800), id="actor-unpaired-surrogate"),
+        pytest.param("target_type", "x" * MAX_BLOB_BYTES, id="target-ascii-limit"),
+        pytest.param("target_type", chr(1) * (MAX_BLOB_BYTES // 6), id="target-json-escape-limit"),
+    ],
+)
+def test_v3_event_text_fields_are_bounded_before_record_or_branch_reads(
+    field: str,
+    value: str,
+) -> None:
+    port = _candidate_port()
+    branch_head_calls = []
+
+    def unexpected_branch_head(branch=BRANCH):
+        branch_head_calls.append(branch)
+        raise AssertionError("oversized EventRecord text must fail before branch reads")
+
+    port.branch_head = unexpected_branch_head
+    kwargs = {
+        "record": {},
+        "record_kind": "interaction_record",
+        "event_id": "bounded-event-text-preflight",
+        "actor_type": "user",
+        "actor_id": "synthetic-owner",
+        "created_at": "2026-12-11T12:00:00Z",
+        "target_type": "interaction",
+    }
+    kwargs[field] = value
+
+    with pytest.raises(
+        ValueError,
+        match="candidate v3 EventRecord text fields exceed the configured size budget",
+    ):
+        MemoryStore(port).append_record_v3(**kwargs)
+
+    assert branch_head_calls == []
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
 def _v3_assignment_args(assignment, event_id, *, actor_type="assistant", actor_id="model"):
     return {
         "record": assignment,
