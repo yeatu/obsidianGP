@@ -36,6 +36,10 @@ from test_store import (
     FakeGitDataPort,
     make_v2_fake_port,
     sample_interaction,
+    _install_candidate_knowledge_schema,
+    _candidate_entity_record,
+    _candidate_relation_record,
+    ENTITY_CREATED_AT,
 )
 
 
@@ -2409,5 +2413,145 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
         )
 
     assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def _append_v3_knowledge_record(store, record, event_id, target_type):
+    return store.append_record_v3(
+        record,
+        record_kind="knowledge_record",
+        event_id=event_id,
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=ENTITY_CREATED_AT,
+        target_type=target_type,
+    )
+
+
+def test_v3_writer_appends_entity_revisions_and_relations_with_exact_registry_validation():
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    ada_v1 = _candidate_entity_record(
+        "sfra", "person", "fixture/person/ada", "Synthetic Ada",
+        [{"value": "A. Example", "kind": "short", "language": "en"}],
+    )
+    bob_v1 = _candidate_entity_record(
+        "sfra", "person", "fixture/person/bob", "Synthetic Bob",
+    )
+    ada_id = ada_v1["body"]["entity"]["entity_id"]
+    bob_id = bob_v1["body"]["entity"]["entity_id"]
+
+    first = _append_v3_knowledge_record(store, ada_v1, "v3-knowledge-ada-v1", "entity")
+    second = _append_v3_knowledge_record(store, bob_v1, "v3-knowledge-bob-v1", "entity")
+    ada_v2 = _candidate_entity_record(
+        "sfra", "person", "fixture/person/ada", "Synthetic Ada Lovelace",
+        [
+            {"value": "Synthetic Ada", "kind": "former", "language": "en"},
+            {"value": "A. Example", "kind": "short", "language": "en"},
+        ],
+        supersedes=ada_v1["record_id"],
+    )
+    revised = _append_v3_knowledge_record(store, ada_v2, "v3-knowledge-ada-v2", "entity")
+    relation = _candidate_relation_record(
+        "member_of", ada_id, bob_id, {"role": "synthetic"},
+    )
+    linked = _append_v3_knowledge_record(store, relation, "v3-knowledge-relation", "relation")
+
+    assert [first.sequence, second.sequence, revised.sequence, linked.sequence] == [1, 2, 3, 4]
+    assert [first.idempotent_replay, second.idempotent_replay, revised.idempotent_replay, linked.idempotent_replay] == [False] * 4
+    assert len(port.snapshots) == 5
+
+    snapshot = port.snapshots[linked.commit_sha]
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["catalogue_indexes"]["knowledge_records"]["count"] == 4
+    assert catalogue["catalogue_indexes"]["interaction_records"]["count"] == 0
+    assert catalogue["catalogue_indexes"]["facet_assignments"]["count"] == 0
+    assert catalogue["catalogue_indexes"]["computation_artifacts"]["count"] == 0
+
+    event = json.loads(snapshot[event_record_path(linked.event_sha256)])
+    assert event["event_type"] == "knowledge_record_added"
+    assert event["target"] == {"target_type": "relation", "target_id": relation["record_id"]}
+    assert event["metadata"] == {"record_kind": "knowledge_record"}
+
+    reader = MemoryReader(port)
+    registry = reader.list_entity_registry(commit_sha=linked.commit_sha)
+    assert registry["memory_commit_sha"] == linked.commit_sha
+    assert registry["entity_count"] == 2
+    assert registry["relation_count"] == 1
+    current_ada = next(item for item in registry["entities"] if item["entity_id"] == ada_id)
+    assert current_ada["record_id"] == ada_v2["record_id"]
+    assert current_ada["entity"]["preferred_label"] == "Synthetic Ada Lovelace"
+    assert registry["relations"][0]["relation_id"] == relation["body"]["relation"]["relation_id"]
+
+    audited = audit_event_ledger_stream(
+        port,
+        linked.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.commit_sha == linked.commit_sha
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.catalogue_object_files_verified == 4
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 4,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+
+def test_v3_knowledge_replay_is_idempotent_and_rechecks_exact_registry_target():
+    from sfra_memory.store import IdempotencyConflict
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    record = _candidate_entity_record(
+        "sfra", "person", "fixture/person/replay", "Synthetic Replay",
+    )
+
+    first = _append_v3_knowledge_record(store, record, "v3-knowledge-replay", "entity")
+    replay = _append_v3_knowledge_record(store, record, "v3-knowledge-replay", "entity")
+    assert first.idempotent_replay is False
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert replay.event_sha256 == first.event_sha256
+    assert port.commits == 1
+    assert len(port.snapshots) == 2
+
+    changed = _candidate_entity_record(
+        "sfra", "person", "fixture/person/replay", "Changed Synthetic Replay",
+    )
+    with pytest.raises(IdempotencyConflict):
+        _append_v3_knowledge_record(store, changed, "v3-knowledge-replay", "entity")
+    assert port.head == first.commit_sha
+    assert port.commits == 1
+
+
+def test_v3_knowledge_rejects_missing_relation_endpoint_before_commit():
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+    relation = _candidate_relation_record(
+        "member_of",
+        "sha256:" + "1" * 64,
+        "sha256:" + "2" * 64,
+        {"role": "synthetic"},
+    )
+    before = port.head
+
+    with pytest.raises(MemoryStoreError, match="candidate entity identity or relation link failed validation"):
+        _append_v3_knowledge_record(store, relation, "v3-knowledge-missing-endpoint", "relation")
+
+    assert port.head == before
     assert port.commits == 0
     assert len(port.snapshots) == 1
