@@ -2738,33 +2738,6 @@ def _verify_event_ledger_index_append_delta(
             raise CatalogueTrustError(
                 "content-addressed EventLedger append node changed immutable bytes"
             )
-    for node_path, expected_raw in expected_payload_node_blobs.items():
-        if node_path in child_node_candidates:
-            continue
-        child_raw = _read_exact_commit_file(
-            port,
-            child_sha,
-            node_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        parent_raw = _read_exact_commit_file(
-            port,
-            parent_sha,
-            node_path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        if type(child_raw) is not bytes or child_raw != expected_raw:
-            raise CatalogueTrustError(
-                "child EventLedger payload index node differs from deterministic parent path-copy output"
-            )
-        if parent_raw is None:
-            expected_node_additions.add(node_path)
-        elif parent_raw != child_raw:
-            raise CatalogueTrustError(
-                "content-addressed EventLedger payload index node changed immutable bytes"
-            )
     exact_namespace_delta(EVENT_LEDGER_NODE_PATH_PREFIX, expected_node_additions)
 
     child_root_path = event_ledger_root_path(content_digest(child_root_bytes))
