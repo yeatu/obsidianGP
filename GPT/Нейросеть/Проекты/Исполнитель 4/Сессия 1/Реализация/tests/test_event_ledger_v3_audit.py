@@ -2453,6 +2453,10 @@ def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader
     class ExplicitLocalPortWithUnavailableBudgetReader:
         network_backed = False
 
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
         def __init__(self) -> None:
             self.read_paths: list[str] = []
             self.budgeted_reader_getter_reads = 0
