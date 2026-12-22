@@ -994,6 +994,7 @@ def validate_cardinality_one_assignment(
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
     candidate_v3: bool = False,
+    current_sequence: int | None = None,
 ) -> bool:
     """Check all active group members and request a fresh representative on append.
 
@@ -1002,6 +1003,8 @@ def validate_cardinality_one_assignment(
     history index. Its cross-root consistency is checked before allowing a
     write, so a missing or orphaned representative cannot bypass validation.
     """
+    if current_sequence is not None:
+        _require_positive_sequence(current_sequence)
     group_key = cardinality_group_key_for_assignment(
         assignment,
         cardinality_one=cardinality_one,
@@ -1061,6 +1064,12 @@ def validate_cardinality_one_assignment(
             and reference.assignment_sha256 == representative.assignment_sha256
         ):
             representative_found = True
+
+        # Public audit replays the final immutable sidecar at each EventLedger
+        # position. Future references participate in root-consistency checks,
+        # but must not be treated as prior assignments for this event.
+        if current_sequence is not None and reference.sequence >= current_sequence:
+            continue
 
         if (
             prior_id == current_id
