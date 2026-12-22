@@ -4299,7 +4299,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a computation artifact and its chunks atomically in v2."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
@@ -4464,7 +4464,7 @@ class MemoryStore:
         created_at: str,
     ) -> AppendResult:
         """Persist a candidate V3 computation artifact and its payload chunks."""
-        if not isinstance(payload, bytes):
+        if not issubclass(type(payload), bytes):
             raise ValueError("artifact payload must be non-empty bytes")
         payload_size = bytes.__len__(payload)
         if payload_size == 0:
