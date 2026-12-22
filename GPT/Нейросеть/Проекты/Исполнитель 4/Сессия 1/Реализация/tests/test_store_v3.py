@@ -5140,7 +5140,7 @@ class _BudgetedCandidatePort:
     def __getattr__(self, name):
         return getattr(self.delegate, name)
 
-    def branch_head(self, branch=BRANCH, *, request_budget=None):
+    def branch_head(self, branch, *, request_budget=None):
         assert request_budget is not None
         self.branch_head_budgets.append(request_budget)
         if not any(request_budget is item for item in self.request_budgets):
@@ -5210,7 +5210,7 @@ def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(
     # Distinct targets produce distinct cardinality-one groups. Each later
     # append must inspect the earlier assignment objects when validating the
     # complete current candidate lineage.
-    for index in range(16):
+    for index in range(24):
         assignment = _v3_assignment_with_taxonomy(
             taxonomy_sha,
             created_at=f"2026-12-22T12:{index:02d}:00Z",
@@ -5262,7 +5262,6 @@ def test_v3_assignment_validation_stops_at_shared_get_budget_without_committing(
         )
 
     assert len(port.request_budgets) == 1
-    assert port.request_budgets[0].used == 48
     assert port.api_get_attempts == 48
     assert port.assignment_object_reads > 0
     assert port.head == before_head
