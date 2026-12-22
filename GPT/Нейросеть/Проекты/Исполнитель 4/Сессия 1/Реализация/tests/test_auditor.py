@@ -1851,3 +1851,42 @@ def test_memory_auditor_record_validator_normalizes_recursive_schema_walker_fail
 
     with pytest.raises(MemoryAuditError, match="synthetic record failed its versioned schema"):
         MemoryAuditor._validate(RecursiveValidator(), {}, "synthetic record")
+
+
+def test_local_memory_audit_rejects_oversized_path_before_component_split_allocation(
+    monkeypatch,
+) -> None:
+    import tracemalloc
+
+    from sfra_memory import auditor as auditor_module
+
+    port = AuditPort()
+    oversized_path = "memory/v1/" + ("component/" * 50_000)
+
+    def oversized_inventory(commit_sha, prefix="memory/v1/"):
+        assert commit_sha == port.head
+        assert prefix == "memory/v1/"
+        yield oversized_path
+
+    def unexpected_file_read(_commit_sha, _path):
+        pytest.fail("oversized path must be rejected before any memory file read")
+
+    port.list_paths = oversized_inventory
+    port.read_file = unexpected_file_read
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        with pytest.raises(
+            MemoryAuditError,
+            match="configured path length limit",
+        ):
+            MemoryAuditor(port).audit()
+        _current, peak = tracemalloc.get_traced_memory()
+        assert max(0, peak - baseline) < 1_000_000
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
