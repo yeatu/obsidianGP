@@ -904,7 +904,10 @@ class PersistentBPlusTree:
             return value if callable(value) else None
 
         try:
-            budgeted_reader, network_backed = capture_network_backed_gitdata_reader(port)
+            budgeted_reader, network_backed = capture_network_backed_gitdata_reader(
+                port,
+                require_budgeted_reader=tree_get_budget is not None,
+            )
         except Exception:
             raise CatalogueIndexError(
                 "persisted B+ tree adapter capability lookup failed"
