@@ -1044,3 +1044,17 @@ def test_budgeted_reader_port_rejects_hostile_bytes_from_nested_index_reads() ->
             "memory/v1/ledger/v3/nodes/hostile.json",
         )
 
+def test_reader_json_object_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile Reader bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile Reader bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile Reader bytes decode executed")
+
+    with pytest.raises(MemoryReadError, match="exact built-in bytes"):
+        MemoryReader._json_object(HostileBytes(b"{}"), "hostile Reader object")
+
