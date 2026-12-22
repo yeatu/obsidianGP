@@ -571,3 +571,56 @@ def test_interaction_transcript_projector_rejects_hostile_bytes_before_decode() 
         projector.feed(HostileBytes(b"[]"))
     assert projected == []
 
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("read_file_streaming", "read_file"),
+)
+def test_reader_normalizes_unreadable_exact_read_capability_properties_before_io(
+    capability: str,
+) -> None:
+    delegate = ReaderPort(sample_record())
+
+    class UnreadableExactReadPort:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        @property
+        def read_file_streaming(self):
+            if capability == "read_file_streaming":
+                raise RuntimeError("untrusted streaming reader capability getter")
+            return None
+
+        @property
+        def read_file(self):
+            if capability == "read_file":
+                raise RuntimeError("untrusted exact reader capability getter")
+            return delegate.read_file
+
+    port = UnreadableExactReadPort()
+    reader = MemoryReader(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory reader capability lookup failed",
+    ) as exc:
+        reader._read_exact_file(HEAD, CATALOGUE)
+
+    assert "untrusted " not in str(exc.value)
+    assert delegate.files[CATALOGUE] is not None
+
+
+def test_reader_normalizes_exact_read_adapter_failures() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class FailingExactReadPort:
+        def read_file_streaming(self, commit_sha: str, path: str):
+            raise RuntimeError("untrusted exact read failure")
+
+        def read_file(self, commit_sha: str, path: str):
+            raise AssertionError("streaming reader should be selected")
+
+    with pytest.raises(MemoryReadError, match="exact-commit memory read failed") as exc:
+        MemoryReader(FailingExactReadPort())._read_exact_file(HEAD, CATALOGUE)
+
+    assert "untrusted " not in str(exc.value)
