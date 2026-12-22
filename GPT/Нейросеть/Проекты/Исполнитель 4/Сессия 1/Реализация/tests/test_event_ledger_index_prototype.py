@@ -80,6 +80,9 @@ def synthetic_id(number: int) -> str:
 
 
 class LedgerPort(CatalogueIndexReadPort):
+    # Immutable in-memory fixture; it never performs GitHub or network I/O.
+    network_backed = False
+
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         self.calls: list[tuple[str, str]] = []
@@ -87,6 +90,17 @@ class LedgerPort(CatalogueIndexReadPort):
     def read_file(self, commit_sha: str, path: str) -> bytes | None:
         self.calls.append((commit_sha, path))
         return self.files.get(path)
+
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        # The fixture is local and therefore consumes no simulated REST GETs.
+        return self.read_file(commit_sha, path)
 
 
 def persist_all_nodes(pair: EventLedgerIndexPair) -> dict[str, bytes]:
@@ -7719,9 +7733,11 @@ def test_event_ledger_root_loader_accepts_nested_tree_budget_with_exact_api_ance
 
     assert loaded.commit_sha == "a" * 40
     assert loaded.event_count == 2
-    assert loaded.event_ids == source_pair.event_ids
-    assert loaded.event_digests == source_pair.event_digests
-    assert loaded.payload_chunks == source_pair.payload_chunks
+    assert loaded.validate() == 2
+    assert loaded.page(0, 2) == [
+        (1, event_sha(1)),
+        (2, event_sha(2)),
+    ]
     assert port.calls
     assert all(call[0] == "a" * 40 for call in port.calls)
     assert exact_path_tree_budget.used == 0
