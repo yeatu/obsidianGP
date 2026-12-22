@@ -126,3 +126,31 @@ def test_parser_rejects_same_blob_rebound_to_another_chunk_digest() -> None:
 def test_location_object_path_rejects_malformed_descriptor_sha() -> None:
     with pytest.raises(PayloadChunkLocationObjectError):
         payload_chunk_location_object_path("not-a-digest")
+
+def test_location_object_parser_rejects_hostile_bytes_before_any_byte_hook():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile decode executed")
+
+    built = build_payload_chunk_location_object(
+        "interactions",
+        "sha256:" + "a" * 64,
+        FLAT_SHA256_V1,
+    )
+    with pytest.raises(
+        PayloadChunkLocationObjectError,
+        match="exact built-in bytes",
+    ):
+        parse_payload_chunk_location_object(
+            HostileBytes(built.raw),
+            expected_object_sha256=built.sha256,
+            namespace="interactions",
+            chunk_sha256=built.location.sha256,
+        )
+
