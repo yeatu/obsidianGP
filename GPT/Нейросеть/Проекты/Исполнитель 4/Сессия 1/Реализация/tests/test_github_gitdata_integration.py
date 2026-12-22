@@ -2614,3 +2614,88 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+
+def test_network_budgeted_path_read_requires_api_parent_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort reads require an exact linked API/Tree GET budget pair",
+    ):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=tree_budget,
+        )
+
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_prefix_iterator_requires_linked_api_tree_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    tree_budget = module.GitTreeRequestBudget(limit=5)
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair",
+    ):
+        list(
+            port.iter_file_entries(
+                fake.branch_head,
+                "memory/v1/",
+                tree_get_budget=tree_budget,
+            )
+        )
+
+    assert tree_budget.used == 0
+    assert fake.calls == []
+
+
+def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    path = "memory/v1/catalogue/current.json"
+    blob_sha = "b" * 40
+    entry = module.GitBlobEntry(
+        commit_sha=fake.branch_head,
+        path=path,
+        blob_sha=blob_sha,
+        size=1,
+        _signature=port._blob_entry_signature(fake.branch_head, path, blob_sha, 1),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort blob reads require an exact API GET budget",
+    ):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
