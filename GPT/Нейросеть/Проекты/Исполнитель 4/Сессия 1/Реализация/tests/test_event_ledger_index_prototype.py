@@ -3942,7 +3942,9 @@ def test_streaming_audit_rejects_partial_exact_commit_blob_capability(
 
 def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() -> None:
     class BlobEntryAtomicEventLedgerPort(AtomicEventLedgerPort):
-        network_backed = True
+        # Seed the immutable snapshot locally; enable network budget enforcement
+        # only after the fixture is complete and the public Auditor is invoked.
+        network_backed = False
 
         def __init__(self, initial_head, initial_files):
             super().__init__(initial_head, initial_files)
@@ -7831,8 +7833,10 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
         ) -> bytes | None:
             assert tree_get_budget is tree_budget
             assert request_budget is api_budget
-            tree_get_budget.consume()
+            # Model the direct commit-tree lookup plus one Tree GET.
+            # The Tree scope consumes its own linked API-parent allowance.
             request_budget.consume()
+            tree_get_budget.consume()
             budgeted_calls.append((commit_sha, exact_path))
             return None
 
@@ -7853,5 +7857,6 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
 
     assert budgeted_calls == [("a" * 40, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)]
     assert unbudgeted_calls == []
-    assert api_budget.used == 1
+    # One direct commit lookup plus one Tree lookup are separate API GETs.
+    assert api_budget.used == 2
     assert tree_budget.used >= 1
