@@ -1458,6 +1458,53 @@ def seed_candidate_assignment_environment(port: FakeGitDataPort) -> str:
     return taxonomy_sha
 
 
+def seed_candidate_typed_assignment_environment(
+    port: FakeGitDataPort,
+    target_type: str,
+) -> str:
+    """Enable one typed target in the synthetic V2 taxonomy/schema fixture."""
+    if target_type not in {"entity", "relation"}:
+        raise ValueError("typed assignment fixture target must be entity or relation")
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    snapshot = port.snapshots[port.head]
+
+    taxonomy_path = "memory/v1/taxonomy/core-v1.json"
+    taxonomy = json.loads(snapshot[taxonomy_path])
+    facet = next(item for item in taxonomy["facets"] if item.get("facet_id") == "artifact.kind")
+    facet["applies_to"] = [target_type]
+    taxonomy_raw = canonical_json_bytes(taxonomy)
+    taxonomy_sha = content_digest(taxonomy_raw)
+    snapshot[taxonomy_path] = taxonomy_raw
+
+    catalogue = json.loads(snapshot[CATALOGUE])
+    catalogue["taxonomy"]["sha256"] = taxonomy_sha
+    snapshot[CATALOGUE] = canonical_json_bytes(catalogue)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(snapshot[assignment_schema_path])
+    target_schema = assignment_schema["properties"]["target"]
+    target_schema["properties"]["target_type"] = {"enum": ["artifact", target_type]}
+    target_schema["required"] = [
+        field for field in target_schema["required"] if field != "content_hash"
+    ]
+    target_schema["properties"]["content_hash"]["type"] = ["string", "null"]
+    snapshot[assignment_schema_path] = canonical_json_bytes(assignment_schema)
+    return taxonomy_sha
+
+
+def _typed_candidate_assignment(target_type, target_id, content_hash, taxonomy_sha):
+    assignment = make_candidate_assignment()
+    assignment["target"] = {
+        "target_type": target_type,
+        "target_id": target_id,
+        "content_hash": content_hash,
+        "source_commit_sha": "a" * 40,
+    }
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    return assignment
+
+
 def make_candidate_assignment(value="artifact.kind.one", *, state="proposed", origin="model",
                               created_at="2026-12-09T10:00:00Z", supersedes=None,
                               review=None):
@@ -3377,3 +3424,192 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+@pytest.mark.parametrize("target_type", ["entity", "relation"])
+@pytest.mark.parametrize(
+    "hash_case",
+    ["mismatched", "missing", "null"],
+)
+def test_v2_writer_requires_exact_immutable_registry_revision_hash_for_typed_assignment(
+    target_type,
+    hash_case,
+):
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_typed_assignment_environment(port, target_type)
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        f"fixture/typed-assignment/{target_type}/a",
+        "Synthetic assignment endpoint A",
+    )
+    entity_a_result = _append_candidate_entity_record(
+        store,
+        entity_a,
+        f"typed-assignment-{target_type}-entity-a",
+        "entity",
+    )
+    if target_type == "entity":
+        target_id = entity_a["body"]["entity"]["entity_id"]
+        correct_hash = entity_a_result.object_sha256
+    else:
+        entity_b = _candidate_entity_record(
+            "sfra",
+            "person",
+            f"fixture/typed-assignment/{target_type}/b",
+            "Synthetic assignment endpoint B",
+        )
+        _append_candidate_entity_record(
+            store,
+            entity_b,
+            f"typed-assignment-{target_type}-entity-b",
+            "entity",
+        )
+        relation = _candidate_relation_record(
+            "member_of",
+            entity_a["body"]["entity"]["entity_id"],
+            entity_b["body"]["entity"]["entity_id"],
+            {"fixture": "typed-assignment"},
+        )
+        relation_result = _append_candidate_entity_record(
+            store,
+            relation,
+            f"typed-assignment-{target_type}-relation",
+            "relation",
+        )
+        target_id = relation["body"]["relation"]["relation_id"]
+        correct_hash = relation_result.object_sha256
+
+    assignment = _typed_candidate_assignment(
+        target_type,
+        target_id,
+        correct_hash,
+        taxonomy_sha,
+    )
+    if hash_case == "mismatched":
+        assignment["target"]["content_hash"] = "sha256:" + "f" * 64
+    elif hash_case == "missing":
+        assignment["target"].pop("content_hash")
+    else:
+        assignment["target"]["content_hash"] = None
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+
+    before_head = port.head
+    before_commits = len(port.commits)
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match=rf"candidate facet assignment {target_type} target content hash does not match an exact knowledge registry revision",
+    ):
+        store.append_record_v2(
+            assignment,
+            record_kind="facet_assignment",
+            event_id=f"typed-assignment-{target_type}-{hash_case}",
+            actor_type="assistant",
+            actor_id="model",
+            created_at=assignment["created_at"],
+            target_type="facet_assignment",
+        )
+
+    assert correct_hash.startswith("sha256:")
+    assert port.head == before_head
+    assert len(port.commits) == before_commits
+    assert len(port.snapshots) == before_snapshots
+
+
+def test_v2_writer_and_reader_bind_assignment_to_a_prior_immutable_entity_revision():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_typed_assignment_environment(port, "entity")
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_v1 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/prior-revision",
+        "Synthetic Entity v1",
+    )
+    first = _append_candidate_entity_record(
+        store,
+        entity_v1,
+        "typed-assignment-prior-entity-v1",
+        "entity",
+    )
+    entity_v2 = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/prior-revision",
+        "Synthetic Entity v2",
+        supersedes=entity_v1["record_id"],
+    )
+    second = _append_candidate_entity_record(
+        store,
+        entity_v2,
+        "typed-assignment-prior-entity-v2",
+        "entity",
+    )
+    assert first.object_sha256 != second.object_sha256
+
+    assignment = _typed_candidate_assignment(
+        "entity",
+        entity_v1["body"]["entity"]["entity_id"],
+        first.object_sha256,
+        taxonomy_sha,
+    )
+    appended = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="typed-assignment-prior-immutable-revision",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    replay = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="typed-assignment-prior-immutable-revision",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == appended.commit_sha
+
+    reader = MemoryReader(port)
+    query = reader.query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert query["memory_commit_sha"] == appended.commit_sha
+    assert query["total_matches"] == 1
+    assert query["results"][0]["record"]["record_id"] == entity_v1["record_id"]
+    assert query["results"][0]["facet_assignments"] == [assignment]
+
+    snapshot = reader._entity_registry_snapshot(appended.commit_sha)
+    old_item = snapshot["item_by_record_id"][entity_v1["record_id"]]
+    latest_item = snapshot["item_by_record_id"][entity_v2["record_id"]]
+    assert old_item["object_sha256"] == first.object_sha256
+    assert old_item["facet_assignments"] == [assignment]
+    assert latest_item["facet_assignments"] == []
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == 3
+    assert audited.facet_assignment_events_verified == 1
