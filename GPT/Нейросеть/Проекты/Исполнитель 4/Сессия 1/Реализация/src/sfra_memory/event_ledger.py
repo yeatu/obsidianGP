@@ -510,7 +510,7 @@ class EventLedgerIndexPair:
                 break
 
         known_network_backed = (
-            isinstance(original_port, GitHubGitDataPort)
+            issubclass(type(original_port), GitHubGitDataPort)
             or marker_lookup_failed
             or any(value is True for value in marker_values)
         )
