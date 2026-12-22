@@ -387,11 +387,16 @@ def _read_regular_file(
                     os.close(child_descriptor)
                     raise
             else:
-                child_descriptor = os.open(
-                    directory_name,
-                    _directory_flags(),
-                    dir_fd=parent_descriptor,
-                )
+                try:
+                    child_descriptor = os.open(
+                        directory_name,
+                        _directory_flags(),
+                        dir_fd=parent_descriptor,
+                    )
+                except OSError:
+                    raise MemoryWriteRequestError(
+                        "inbox input directory changed or is unsafe"
+                    ) from None
                 try:
                     opened_directory = os.fstat(child_descriptor)
                     named_directory = os.stat(
