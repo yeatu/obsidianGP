@@ -8,6 +8,46 @@
 
 # SFRA — оперативная панель проекта
 
+## Current state override — 2026-12-22 (live exact-head checkpoint)
+
+**Main:** `bd68603d3d55cd3251801f52befb602355ea154a` (latest main commit increases the memory Foundation timeout to 40 minutes; no runtime behavior change).  
+**Scope:** SFRA core, durable memory, Catalogue/GitData, Store, Reader, EventLedger, Facet Lineage, Search, B1, Inbox and W1. GitHub Gateway is explicitly excluded and is not a dependency, blocker or active workstream.
+
+### Durable Memory / EventLedger / Trust
+
+All candidate V2/V3 work remains synthetic-only. V1 remains authoritative. Each CI result belongs only to its exact HEAD.
+
+- **#1661 — V2 legacy-history guard:** exact HEAD `74df8872c6f54bf0160f07f5cc28f5eee68409bc`; Producer Integration succeeded, Foundation failed (84 failed / 1,581 passed). The failure is specific to that old SHA. This implementation commit is an ancestor of the newer Trust/V3 chain below; its failed result must not be transferred to descendants, and descendants still require their own Foundation success.
+- **#1664 — EventLedger payload-index delta proof:** exact HEAD `b2235837d34eaf38d14bf17eae533a575a23f3cc`, child of #1661. Producer Integration succeeded; Foundation is queued. The delta-proof implementation commit `7bb0263afc895e28e46092fe16e670d4336c6d34` is the base of the later #1673 stack; the current #1673 candidate adds further fixes and must be validated on its own SHA.
+- **#1673 — V3 audit / snapshot budget integration:** exact HEAD `3789492e0d1265596daa0f8c75453ed26c775cf7`; based on the Trust delta-proof base above. It unifies API/Tree budget ancestry for Catalogue B+ trees, EventLedger and Facet Lineage, and carries exact-commit payload audit changes. Producer Integration succeeded; Foundation is queued. No independent review is recorded.
+- **#1680 — shared API budget propagation through Git Tree reads:** exact HEAD `e367c6743e7ede9d8497a9d51403382405ca05a4`, child of #1673. Producer Integration is in progress; Foundation is queued. Nested Tree GETs are charged to the same API request budget, including Tree cache/read paths.
+- **#1683 — bounded legacy MemoryAuditor:** exact HEAD `69191aac60304384e5e87acae7d60d32e527f556`, child of #1680. Foundation and Producer Integration are queued. Adds shared GET-budget use, streamed exact-commit inventory, canonical path/descriptor checks, a derived inventory file-count ceiling and supported-namespace validation.
+- **#1688 — bounded MemoryReader network reads:** exact HEAD `0ff0157bb688f092de01fa88b0669eff5e21c412`, child of #1683. Foundation and Producer Integration are queued. Reader commands share one bounded API/Tree GET budget per invocation.
+- **#1700 — aggregate MemoryAuditor path-byte ceiling:** exact HEAD `b71d41cf0b79fca4fc6c03b53b34df675439ffdd`, child of #1683 (4 commits ahead / 0 behind; two changed files). Adds a 32 MiB aggregate UTF-8 path-byte limit and regression coverage for malformed dynamic-namespace paths. Foundation and Producer Integration are queued.
+- **#1706 — authoritative V1 MemoryStore write GET budget:** exact HEAD `07400f9d638803723a90f0c19d247be5122d28d6`, child of #1688 (3 commits ahead / 0 behind; three changed files). Uses one ContextVar-scoped API/Tree budget across nested V1 writes and branch-conflict retries; exposes `consume --max-api-gets`. Candidate V2/V3 writers remain on their separate contracts. Foundation and Producer Integration are queued.
+- **Adjacent GitData hardening:** #1669 exact HEAD `235e34c81cf587f1e2a2529c8c5b8ed22669071d` and child #1662 exact HEAD `0ddcd0664603d85c4462b0b694fb0d5b181d9b4c` remain open Draft candidates on their own parent chain. Their Producer Integration checks succeeded; Foundation checks are queued. Do not merge these parallel GitData/budget candidates independently of the overlapping #1673 → #1680 chain without comparing exact file deltas and dependencies.
+
+### Historical Index Auditor hardening
+
+- **#1699 — pre-hydration historical inventory limits:** exact HEAD `b69a3f21bb617a30518c722f65f973f4b5821f41`, based on #1696. Adds file-count, declared-byte and root-descriptor preflight before blob hydration. Foundation and Producer Integration are queued.
+- **#1709 — exact GitBlobEntry boundary:** exact HEAD `10291235405f933134797489749cbef3827c0193`, child of #1699 (3 commits ahead / 0 behind; two changed files). Requires exact GitBlobEntry descriptors and built-in identity/bytes values before blob reads; synthetic regressions cover hostile descriptor, string and bytes subclasses. Foundation and Producer Integration are queued. No independent review is recorded.
+
+### Search / B1 / W1 integration
+
+- **#1701 — combined E2/B1/W1 runtime candidate:** exact HEAD `dd0d210035f8a9a04154e4bbebcd3aa0143228b2`, based on main `bd68603d3d55cd3251801f52befb602355ea154a` (119 commits ahead / 0 behind; 11 changed files). It brings the current Search/E2 adapter, B1 resolver/structured-filter contract and W1 semantic pilot harness into one exact runtime stack. Harness, unit, application-service, lexical, synthetic E2/E3/B1, Producer and other applicable checks are queued. The PR-event `real-materials-pilot` and `synthetic-issue` jobs are skipped by design. No live `ГП/` acceptance is claimed.
+- The real-materials W1 pilot remains manual-only: canonical `main`, explicit source SHA and `confirm_read_only=true`. No manual dispatch or source-Vault read is recorded in this checkpoint.
+
+### Integration, supersession and production gates
+
+- Closed as superseded: #1691/#1698 by the current #1700 restack; #1702 by the writer-only #1706 restack. Supersession preserves useful tests and code in the active candidates; do not reopen the stale branches.
+- Queued, pending, in-progress, skipped, cancelled and failed are not passes. Never transfer CI results between SHAs.
+- No active candidate is merge-ready until the exact current HEAD has all required green checks, independent review, no blocking review threads, and an integrated dependency chain. Current Draft candidates stay Draft pending those gates.
+- V1 remains authoritative. Candidate V2/V3 remains synthetic-only. No production `sfra-memory` writes, migration, taxonomy activation, deployment, credential/permission changes or source Vault writes are included.
+- Source Vault `ГП/` remains immutable. No W1 live-material acceptance, production worker activation or manual pilot has occurred.
+- Gateway implementation, tests, refactors and architectural work are explicitly excluded.
+
+---
+
 ## Current state override — 2026-12-20 (live GitHub state, post-W1 dependency merge)
 
 **Main:** `ed94b9c95603aa927c16c2efbf20c5d82fd73628`.  
