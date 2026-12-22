@@ -294,6 +294,8 @@ class MemoryAuditor:
         *,
         require_canonical: bool = False,
     ) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryAuditError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
