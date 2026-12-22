@@ -1557,6 +1557,7 @@ class MemoryStore:
                         digest,
                     ),
                     candidate_v3=candidate_v3,
+                    current_sequence=next_sequence,
                 )
 
             if state in {"confirmed", "rejected", "disputed"}:
