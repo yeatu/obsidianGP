@@ -623,11 +623,23 @@ class MemoryReader:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
-        head = (
-            self.port.branch_head(MEMORY_BRANCH)
-            if commit_sha is None
-            else commit_sha
-        )
+        if commit_sha is None:
+            try:
+                branch_head_reader = getattr(self.port, "branch_head", None)
+            except Exception:
+                raise MemoryReadError(
+                    "memory branch-head capability lookup failed"
+                ) from None
+            if not callable(branch_head_reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose a branch-head reader"
+                )
+            try:
+                head = branch_head_reader(MEMORY_BRANCH)
+            except Exception:
+                raise MemoryReadError("memory branch-head read failed") from None
+        else:
+            head = commit_sha
         if not isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
