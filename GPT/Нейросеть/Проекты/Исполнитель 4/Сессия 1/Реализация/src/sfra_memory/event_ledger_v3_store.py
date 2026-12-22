@@ -758,9 +758,9 @@ def append_record_v3(
         knowledge_kind = record.get("record_kind")
         if type(knowledge_kind) is not str or not knowledge_kind or len(knowledge_kind) > 64:
             raise MemoryStoreError("candidate V3 Knowledge record_kind is missing or malformed")
-        if knowledge_kind in {"entity", "relation"}:
-            raise MemoryStoreError(
-                "candidate V3 Entity/Relation writes require exact-commit Registry revision validation and are not enabled in the generic Knowledge writer"
+        if knowledge_kind in {"entity", "relation"} and target_type != knowledge_kind:
+            raise ValueError(
+                f"knowledge {knowledge_kind} events require target_type={knowledge_kind!r}"
             )
         # For generic Knowledge, target_type identifies the indexed target
         # (for example document/node/passage); it is distinct from the
@@ -883,6 +883,42 @@ def append_record_v3(
                     raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
             except CatalogueIndexError as exc:
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            if (
+                record_kind == "knowledge_record"
+                and supplied.get("record_kind") in {"entity", "relation"}
+            ):
+                knowledge_kind = supplied["record_kind"]
+                knowledge_body = supplied.get("body")
+                typed_record = (
+                    knowledge_body.get(knowledge_kind)
+                    if isinstance(knowledge_body, Mapping)
+                    else None
+                )
+                target_id_field = f"{knowledge_kind}_id"
+                target_id = (
+                    typed_record.get(target_id_field)
+                    if isinstance(typed_record, Mapping)
+                    else None
+                )
+                if type(target_id) is not str or not target_id:
+                    raise MemoryStoreError(
+                        "idempotent Knowledge replay has no stable Entity Registry target identity"
+                    )
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    index_pair,
+                    old_pointer["count"],
+                    None,
+                    lambda exact_head, exact_path: _read_exact(
+                        store,
+                        exact_head,
+                        exact_path,
+                    ),
+                    expected_target={
+                        "target_type": knowledge_kind,
+                        "target_id": target_id,
+                    },
+                )
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
@@ -893,6 +929,22 @@ def append_record_v3(
                 event_sha256=prior_event_sha,
                 sequence=prior_event["sequence"],
                 idempotent_replay=True,
+            )
+
+        if (
+            record_kind == "knowledge_record"
+            and supplied.get("record_kind") in {"entity", "relation"}
+        ):
+            store._validate_candidate_entity_registry_append(
+                head,
+                index_pair,
+                old_pointer["count"],
+                supplied,
+                lambda exact_head, exact_path: _read_exact(
+                    store,
+                    exact_head,
+                    exact_path,
+                ),
             )
 
         sequence = writer.event_count + 1
