@@ -934,3 +934,38 @@ def test_handler_accepts_only_digest_bound_live_title_rejection_from_core():
     )
     with pytest.raises(ValueError):
         _bind_status_to_event(result_bearing, request, worker_sha)
+
+    # Every adapter/core preflight rejection is terminal and carries no
+    # request projection. Only request_body_changed may bind a different digest.
+    invalid_issue = dict(rejected, error_code="invalid_issue_record")
+    _bind_status_to_event(invalid_issue, request, worker_sha)
+
+    changed_invalid_issue = dict(
+        invalid_issue,
+        request_body_sha256="sha256:" + "0" * 64,
+    )
+    with pytest.raises(ValueError, match="body digest differs"):
+        _bind_status_to_event(changed_invalid_issue, request, worker_sha)
+
+    for field, value in (
+        ("request_id", "forged-request"),
+        ("operation", "search_vault"),
+        ("result", {"operation": "search_vault"}),
+    ):
+        nonterminal_invalid_issue = dict(invalid_issue, **{field: value})
+        with pytest.raises(ValueError, match="preflight rejection"):
+            _bind_status_to_event(nonterminal_invalid_issue, request, worker_sha)
+
+    body_changed = dict(
+        invalid_issue,
+        error_code="request_body_changed",
+        request_body_sha256="sha256:" + "0" * 64,
+    )
+    _bind_status_to_event(body_changed, request, worker_sha)
+
+    result_bearing_body_change = dict(
+        body_changed,
+        result={"operation": "search_vault"},
+    )
+    with pytest.raises(ValueError, match="preflight rejection"):
+        _bind_status_to_event(result_bearing_body_change, request, worker_sha)
