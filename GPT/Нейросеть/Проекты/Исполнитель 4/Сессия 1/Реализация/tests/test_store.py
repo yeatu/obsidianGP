@@ -5789,3 +5789,25 @@ def test_v2_writer_normalizes_recursive_packaged_catalogue_schema_before_commit(
     assert port.commits == 0
 
 
+
+
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-object-key"),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_store_json_object_rejects_ambiguous_and_non_finite_values(
+    raw: bytes,
+) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted object is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "persisted object")
