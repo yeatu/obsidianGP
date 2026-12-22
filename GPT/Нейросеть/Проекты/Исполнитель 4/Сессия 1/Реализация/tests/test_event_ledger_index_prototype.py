@@ -1825,6 +1825,27 @@ def make_valid_candidate_taxonomy_history() -> AtomicEventLedgerPort:
     return port
 
 
+def test_streaming_event_audit_accepts_formatted_persisted_taxonomy_schema() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    seed_candidate_taxonomy_catalogue(port)
+    schema_path = "memory/v1/schemas/facet-taxonomy.schema.json"
+    port.snapshots[port.head][schema_path] = json.dumps(
+        candidate_taxonomy_schema(),
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+
+    report = audit_event_ledger_stream(
+        port,
+        port.head,
+        page_size=1,
+        scan_orphan_taxonomy_snapshots=True,
+    )
+
+    assert report.complete is True
+    assert report.taxonomy_snapshots_verified == 1
+
+
 def test_streaming_event_audit_rejects_duplicate_keys_in_persisted_taxonomy_schema() -> None:
     port, _root = make_empty_atomic_ledger_port()
     seed_candidate_taxonomy_catalogue(port)
