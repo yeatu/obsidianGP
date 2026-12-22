@@ -2705,7 +2705,12 @@ def _verify_event_ledger_index_append_delta(
         )
 
     expected_node_additions: set[str] = set()
-    for node_path in child_node_candidates:
+    # The EventLedger root binds three event indexes plus a fourth payload-chunk
+    # index. Its deterministic path-copy nodes are reconstructed above from the
+    # exact event manifest and must participate in the same commit-tree delta
+    # proof; otherwise every valid new payload-map node appears "unexpected".
+    all_child_node_candidates = child_node_candidates | set(expected_payload_node_blobs)
+    for node_path in sorted(all_child_node_candidates):
         child_raw = _read_exact_commit_file(
             port,
             child_sha,
