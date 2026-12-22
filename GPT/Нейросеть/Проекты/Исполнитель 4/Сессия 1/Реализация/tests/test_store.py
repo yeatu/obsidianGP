@@ -3,9 +3,15 @@ import sqlite3
 
 import pytest
 
+import sfra_memory.store as store_module
+
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.catalogue_index import (
+    FORMAT_NODE,
+    FORMAT_ROOT,
     INDEX_NODE_PATH_PREFIX,
+    CatalogueIndexPair,
+    PersistentBPlusTree,
     catalogue_index_node_path,
     build_catalogue_indexes,
 )
@@ -144,10 +150,26 @@ class FakeGitDataPort:
         }
         self.commits = 0
         self.force_used = False
+        self.budgeted_reads = []
+        self.provenance_reads = []
+        self.trusted_memory_commit = True
+        self.trusted_commit_publications = 0
 
     def branch_head(self, branch=BRANCH):
         assert branch == BRANCH
         return self.head
+
+    def verify_trusted_memory_commit(
+        self,
+        commit_sha,
+        *,
+        expected_parent_sha=None,
+        request_budget=None,
+    ):
+        self.provenance_reads.append((commit_sha, expected_parent_sha, request_budget))
+        if request_budget is not None:
+            request_budget.consume()
+        return self.trusted_memory_commit
 
     def read_file(self, commit_sha, path):
         return self.snapshots[commit_sha].get(path)
@@ -155,9 +177,21 @@ class FakeGitDataPort:
     def read_file_streaming(self, commit_sha, path):
         return self.read_file(commit_sha, path)
 
-    def read_file_streaming_with_budget(self, commit_sha, path, *, tree_get_budget):
-        # This in-memory fixture performs no network Tree GET. It implements
-        # the explicit budget-aware capability without charging a fictitious request.
+    def read_file_streaming_with_budget(
+        self,
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget=None,
+    ):
+        # This in-memory fixture has no directory Tree GETs, but each immutable
+        # node blob read still consumes the shared API request budget.
+        self.budgeted_reads.append(
+            (commit_sha, path, tree_get_budget, request_budget)
+        )
+        if request_budget is not None:
+            request_budget.consume()
         return self.read_file_streaming(commit_sha, path)
 
     def iter_paths(self, commit_sha, prefix):
@@ -165,11 +199,26 @@ class FakeGitDataPort:
             if path.startswith(prefix):
                 yield path
 
-    def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+    def commit_files(
+        self,
+        updates,
+        *,
+        expected_head,
+        message,
+        branch=BRANCH,
+        require_trusted_memory_commit=False,
+        request_budget=None,
+    ):
         assert branch == BRANCH
         if expected_head != self.head:
             raise BranchConflict("stale")
         next_sha = f"{self.commits + 1:040x}"
+        if require_trusted_memory_commit:
+            assert self.trusted_memory_commit is True
+            self.trusted_commit_publications += 1
+            self.provenance_reads.append((next_sha, expected_head, request_budget))
+            if request_budget is not None:
+                request_budget.consume()
         current = dict(self.snapshots[self.head])
         current.update(updates)
         self.snapshots[next_sha] = current
@@ -1014,7 +1063,12 @@ def test_exact_idempotent_replay_does_not_require_revalidating_immutable_schema(
 
 
 
-def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
+def make_v2_fake_port(
+    port=None,
+    *,
+    sharded_catalogue_nodes=False,
+    height_metadata_enabled=True,
+):
     port = port or FakeGitDataPort()
     snapshot = port.snapshots[port.branch_head(BRANCH)]
     families = (
@@ -1025,7 +1079,20 @@ def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     )
     catalogue_indexes = {}
     for family in families:
-        _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        if height_metadata_enabled:
+            _ordered, _membership, root_bytes = build_catalogue_indexes([])
+        else:
+            _ordered = PersistentBPlusTree.bulk_load(
+                "ordered",
+                [],
+                height_metadata_enabled=False,
+            )
+            _membership = PersistentBPlusTree.bulk_load(
+                "membership",
+                [],
+                height_metadata_enabled=False,
+            )
+            root_bytes = CatalogueIndexPair(_ordered, _membership).root_descriptor()
         # Seed the exact initial commit with both empty leaf nodes and the
         # family root descriptor. The lazy writer reads those immutable blobs
         # by digest before it can path-copy them.
@@ -1069,6 +1136,81 @@ def make_v2_fake_port(port=None, *, sharded_catalogue_nodes=False):
     return port
 
 
+
+
+
+def test_v2_store_append_preserves_legacy_catalogue_index_format() -> None:
+    port = make_v2_fake_port(height_metadata_enabled=False)
+    initial_catalogue = json.loads(port.snapshots[port.head][CATALOGUE])
+    for pointer in initial_catalogue["catalogue_indexes"].values():
+        root_bytes = port.snapshots[port.head][pointer["path"]]
+        root = json.loads(root_bytes)
+        assert root["format"] == FORMAT_ROOT
+        assert root["schema_version"] == 2
+
+    result = MemoryStore(port).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-legacy-v2-catalogue-root",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-20T12:00:00Z",
+        target_type="interaction",
+    )
+
+    snapshot = port.snapshots[result.commit_sha]
+    catalogue = json.loads(snapshot[CATALOGUE])
+    for family, pointer in catalogue["catalogue_indexes"].items():
+        root_bytes = snapshot[pointer["path"]]
+        root = json.loads(root_bytes)
+        assert root["format"] == FORMAT_ROOT
+        assert root["schema_version"] == 2
+        assert "height" not in root["ordered_root"]
+        assert "height" not in root["membership_root"]
+
+        pair = CatalogueIndexPair.from_root_descriptor(
+            port,
+            result.commit_sha,
+            root_bytes,
+        )
+        expected_count = 1 if family == "interaction_records" else 0
+        assert pair.validate() == expected_count
+        assert pair.ordered._height_metadata_enabled is False
+        assert pair.membership._height_metadata_enabled is False
+        for tree in (pair.ordered, pair.membership):
+            for raw in tree.nodes.values():
+                node = json.loads(raw)
+                assert node["format"] == FORMAT_NODE
+                assert node["schema_version"] == 2
+                assert "height" not in node
+
+
+def test_v3_store_refuses_an_untrusted_exact_parent_commit_before_commit():
+    port = make_v2_fake_port()
+    port.trusted_memory_commit = False
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="verified single-parent GitHub Actions commit",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v3-untrusted-parent-provenance",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-20T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.provenance_reads) == 1
+    assert port.provenance_reads[0][0] == original_head
+    assert port.trusted_commit_publications == 0
+
+
 def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
     port = make_v2_fake_port()
     calls = []
@@ -1091,6 +1233,50 @@ def test_v2_writer_uses_streaming_exact_path_reads_for_persisted_index_nodes():
 
     assert result.sequence == 1
     assert any(path.startswith(INDEX_NODE_PATH_PREFIX) for _, path in calls)
+    assert port.budgeted_reads
+
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    tree_budget = next(iter(tree_budgets.values()))
+    api_budget = next(iter(api_budgets.values()))
+    assert tree_budget.limit == store_module.MAX_CATALOGUE_INDEX_TREE_GETS
+    assert api_budget.limit == store_module.MAX_CATALOGUE_INDEX_API_GETS
+    assert tree_budget.parent is api_budget
+    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert len(port.provenance_reads) == 2
+    assert port.trusted_commit_publications == 1
+
+
+def test_v2_writer_fails_closed_when_catalogue_index_api_budget_is_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(store_module, "MAX_CATALOGUE_INDEX_API_GETS", 1)
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="lazy path-copy validation",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-26-index-read-budget",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.budgeted_reads) == 2
+    api_budget = port.budgeted_reads[0][3]
+    assert api_budget is not None
+    assert all(item[3] is api_budget for item in port.budgeted_reads)
+    assert api_budget.used == 1
 
 
 def test_v2_writer_commits_record_event_ledger_nodes_and_root_atomically():
@@ -1253,7 +1439,16 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
             super().__init__()
             self.fail_once = True
 
-        def commit_files(self, updates, *, expected_head, message, branch=BRANCH):
+        def commit_files(
+            self,
+            updates,
+            *,
+            expected_head,
+            message,
+            branch=BRANCH,
+            require_trusted_memory_commit=False,
+            request_budget=None,
+        ):
             if self.fail_once:
                 self.fail_once = False
                 raise BranchConflict("synthetic expected-head race")
@@ -1262,6 +1457,8 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
                 expected_head=expected_head,
                 message=message,
                 branch=branch,
+                require_trusted_memory_commit=require_trusted_memory_commit,
+                request_budget=request_budget,
             )
 
     port = make_v2_fake_port(ConflictOncePort())
@@ -1276,6 +1473,14 @@ def test_v2_writer_retries_a_fast_forward_conflict_from_a_fresh_exact_head():
     )
     assert result.sequence == 1
     assert len(port.snapshots) == 2
+    assert len(port.budgeted_reads) >= 4
+    tree_budgets = {id(item[2]): item[2] for item in port.budgeted_reads}
+    api_budgets = {id(item[3]): item[3] for item in port.budgeted_reads}
+    assert len(tree_budgets) == 1
+    assert len(api_budgets) == 1
+    api_budget = next(iter(api_budgets.values()))
+    assert api_budget.used == len(port.budgeted_reads) + len(port.provenance_reads)
+    assert port.trusted_commit_publications == 1
 
 
 @pytest.mark.parametrize(
