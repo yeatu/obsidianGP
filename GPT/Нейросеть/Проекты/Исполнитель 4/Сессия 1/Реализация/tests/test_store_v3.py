@@ -2552,6 +2552,7 @@ def _enable_v3_typed_registry_targets(port) -> str:
     ("field", "value"),
     [
         pytest.param("actor_id", "x" * MAX_BLOB_BYTES, id="actor-ascii-limit"),
+        pytest.param("created_at", "2" * MAX_BLOB_BYTES, id="timestamp-ascii-limit"),
         pytest.param("actor_id", "é" * (MAX_BLOB_BYTES // 2), id="actor-utf8-limit"),
         pytest.param("actor_id", chr(1) * (MAX_BLOB_BYTES // 6), id="actor-json-escape-limit"),
         pytest.param("actor_id", chr(0xD800), id="actor-unpaired-surrogate"),
