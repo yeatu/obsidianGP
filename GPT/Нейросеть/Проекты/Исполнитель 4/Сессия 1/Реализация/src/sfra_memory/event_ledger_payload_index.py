@@ -13,7 +13,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .github_gitdata import GitDataError
 
 from .catalogue_index import (
     CatalogueIndexError,
@@ -136,6 +135,25 @@ class EventLedgerPayloadChunkIndex:
         self._payload_chunks = payload_chunks
         self._tree_get_budget = None
         self._request_budget = None
+        # The persisted B+ tree captured these exact-commit readers when its
+        # root was opened. Reuse those same callables for location-descriptor
+        # blobs instead of resolving a dynamic port property for every chunk.
+        self._budgeted_reader = getattr(
+            payload_chunks,
+            "_read_budgeted_reader",
+            None,
+        )
+        self._streaming_reader = getattr(
+            payload_chunks,
+            "_read_streaming_reader",
+            None,
+        )
+        self._exact_reader = getattr(
+            payload_chunks,
+            "_read_file_reader",
+            None,
+        )
+        self._budgeted_reader_captured = callable(self._budgeted_reader)
         if tree_get_budget is not None:
             self.bind_tree_get_budget(tree_get_budget, request_budget=request_budget)
         elif request_budget is not None:
@@ -200,7 +218,10 @@ class EventLedgerPayloadChunkIndex:
                 # B+ node format is unchanged; reuse immutable v2 node paths.
                 node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
                 node_path_sharded=True,
-                read_path_streaming=True,
+                # The local no-budget path uses the persisted tree's captured
+                # direct reader. Streaming/budgeted readers are enabled only
+                # when the caller supplied the Tree budget that requires them.
+                read_path_streaming=(tree_get_budget is not None),
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
@@ -234,7 +255,16 @@ class EventLedgerPayloadChunkIndex:
         request_budget: Any | None = None,
     ) -> None:
         """Bind the shared Tree/API budgets to B+ node and descriptor reads."""
-        if not callable(getattr(self._port, "read_file_streaming_with_budget", None)):
+        if not self._budgeted_reader_captured:
+            try:
+                reader = getattr(self._port, "read_file_streaming_with_budget", None)
+            except Exception:
+                raise EventLedgerPayloadIndexError(
+                    "bounded v3 payload adapter capability lookup failed"
+                ) from None
+            self._budgeted_reader = reader if callable(reader) else None
+            self._budgeted_reader_captured = True
+        if not callable(self._budgeted_reader):
             raise EventLedgerPayloadIndexError(
                 "bounded v3 payload auditing requires read_file_streaming_with_budget()"
             )
@@ -243,6 +273,8 @@ class EventLedgerPayloadChunkIndex:
             self._request_budget = request_budget
         self._payload_chunks._read_tree_get_budget = tree_get_budget
         self._payload_chunks._read_api_request_budget = self._request_budget
+        self._payload_chunks._read_budgeted_reader = self._budgeted_reader
+        self._payload_chunks._read_path_streaming = True
 
     def clear_cache(self) -> None:
         """Drop lazy B+ node/reference caches after one bounded audit page."""
@@ -326,11 +358,12 @@ class EventLedgerPayloadChunkIndex:
         descriptor_path = payload_chunk_location_object_path(value)
         active_budget = tree_get_budget if tree_get_budget is not None else self._tree_get_budget
         if active_budget is not None:
-            bounded_read = getattr(
-                self._port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            if not self._budgeted_reader_captured:
+                self.bind_tree_get_budget(
+                    active_budget,
+                    request_budget=self._request_budget,
+                )
+            bounded_read = self._budgeted_reader
             if not callable(bounded_read):
                 raise EventLedgerPayloadIndexError(
                     "bounded v3 descriptor reads require read_file_streaming_with_budget()"
@@ -340,17 +373,30 @@ class EventLedgerPayloadChunkIndex:
                 if self._request_budget is not None:
                     read_kwargs["request_budget"] = self._request_budget
                 raw = bounded_read(self.commit_sha, descriptor_path, **read_kwargs)
-            except GitDataError as exc:
+            except Exception:
                 raise EventLedgerPayloadIndexError(
-                    f"payload location descriptor read exceeded its Tree GET budget: {exc}"
-                ) from exc
+                    "payload location descriptor read exceeded its Tree GET budget or could not be read"
+                ) from None
         else:
-            exact_read = getattr(self._port, "read_file_streaming", None)
+            exact_read = (
+                self._streaming_reader
+                if callable(self._streaming_reader)
+                else self._exact_reader
+            )
             if not callable(exact_read):
-                exact_read = getattr(self._port, "read_file", None)
-            if not callable(exact_read):
-                raise EventLedgerPayloadIndexError("Git-data port has no exact-path file reader")
-            raw = exact_read(self.commit_sha, descriptor_path)
+                raise EventLedgerPayloadIndexError(
+                    "Git-data port has no captured exact-path file reader"
+                )
+            try:
+                raw = exact_read(self.commit_sha, descriptor_path)
+            except Exception:
+                raise EventLedgerPayloadIndexError(
+                    "payload location descriptor exact-commit read failed"
+                ) from None
+        if raw is not None and type(raw) is not bytes:
+            raise EventLedgerPayloadIndexError(
+                "payload location descriptor read did not return exact bytes"
+            )
         try:
             location_object = parse_payload_chunk_location_object(
                 raw,
