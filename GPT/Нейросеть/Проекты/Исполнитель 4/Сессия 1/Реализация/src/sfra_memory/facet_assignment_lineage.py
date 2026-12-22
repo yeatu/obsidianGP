@@ -11,6 +11,7 @@ The live v1 Store/Auditor contract remains authoritative. No migration is perfor
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -120,6 +121,11 @@ class FacetAssignmentLineageReference:
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -128,16 +134,35 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    def reject_non_finite_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
     try:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError, ValueError):
         raise FacetAssignmentLineageError(
-            f"{label} is not valid unambiguous UTF-8 JSON"
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
         ) from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+    if type(value) is not dict:
+        raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, UnicodeError, ValueError):
+        raise FacetAssignmentLineageError(
+            f"{label} cannot be represented as bounded canonical JSON"
+        ) from None
+    if canonical != raw:
         raise FacetAssignmentLineageError(f"{label} is not a canonical JSON object")
     return value
 
@@ -340,21 +365,19 @@ class FacetAssignmentLineageIndex:
         request_budget: Any | None = None,
         network_backed: bool = False,
     ) -> "FacetAssignmentLineageIndex":
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+        if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
             raise FacetAssignmentLineageError("lineage memory commit SHA is invalid")
         from .github_gitdata import (
             GitHubGetRequestBudget,
-            GitHubGitDataPort,
             GitTreeRequestBudget,
+            is_network_backed_gitdata_port,
         )
 
         if type(network_backed) is not bool:
             raise FacetAssignmentLineageError("network-backed lineage reader marker is invalid")
         network_backed = (
             network_backed
-            or isinstance(port, GitHubGitDataPort)
-            or getattr(port, "network_backed", False) is True
-            or getattr(port, "is_network_backed", False) is True
+            or is_network_backed_gitdata_port(port)
         )
         if tree_get_budget is not None and not isinstance(tree_get_budget, GitTreeRequestBudget):
             raise FacetAssignmentLineageError("lineage reader Tree GET budget is invalid")
@@ -379,8 +402,8 @@ class FacetAssignmentLineageIndex:
                 "network-backed facet-assignment lineage requires an invocation Tree GET budget "
                 "and aggregate GitHub API GET budget plus read_file_streaming_with_budget()"
             )
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
-            raise FacetAssignmentLineageError("lineage root is empty or oversized")
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+            raise FacetAssignmentLineageError("lineage root is not exact, non-empty bounded bytes")
         root = _strict_json_object(root_bytes, "facet-assignment lineage root")
         required = {
             "assignment_event_count",
@@ -571,8 +594,14 @@ class FacetAssignmentLineageIndex:
                     if callable(streaming_reader)
                     else port.read_file(self.commit_sha, path)
                 )
-        if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
-            raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
+        if (
+            raw is None
+            or type(raw) is not bytes
+            or not raw
+            or len(raw) > MAX_BLOB_BYTES
+            or content_digest(raw) != digest
+        ):
+            raise FacetAssignmentLineageError("lineage reference object is missing, non-exact or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
 
     @staticmethod
@@ -878,7 +907,7 @@ def build_facet_assignment_lineage_head(
         raise FacetAssignmentLineageError("event ledger count is invalid")
     _require_sha256(event_ledger_root_sha256, "event-ledger root digest")
     if (
-        not isinstance(lineage_root_bytes, bytes)
+        type(lineage_root_bytes) is not bytes
         or not lineage_root_bytes
         or len(lineage_root_bytes) > MAX_BLOB_BYTES
     ):
