@@ -62,9 +62,6 @@ _EVENT_TYPES_BY_KIND = {
     "computation_artifact": {"computation_artifact_added"},
     "facet_assignment": {"facet_assignment_proposed", "facet_assignment_reviewed"},
 }
-_MAX_EVENTS = 20_000
-_MAX_OBJECTS = 50_000
-_MAX_CHUNKS = 50_000
 _MEMORY_SCHEMA_NAMES = frozenset(
     {
         "catalogue.schema.json",
