@@ -572,7 +572,7 @@ def test_submit_preflights_oversized_existing_inbox_files_without_unbounded_read
         raise AssertionError("local inbox replay must use descriptor-backed bounded reads")
 
     monkeypatch.setattr(Path, "read_bytes", forbidden_read_bytes)
-    with pytest.raises(CaptureError, match="local inbox.*configured byte limit"):
+    with pytest.raises(CaptureError, match="local inbox.*unreadable or oversized"):
         submit_capture_bundle(bundle, inbox)
 
     first_request = requests_dir / f"{artifacts[0][0]['request_id']}.json"
