@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,17 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise InboxPlanError("rejection JSON contains duplicate object keys")
         result[key] = value
     return result
+
+
+def _reject_non_finite_constant(token: str) -> None:
+    raise ValueError(f"rejection JSON contains a non-standard numeric constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("rejection JSON contains a non-finite floating-point number")
+    return value
 
 
 def _iter_inbox_tree_entries(root_descriptor: int) -> Any:
@@ -344,6 +356,8 @@ def _load_rejection(
         value = json.loads(
             raw,
             object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
         )
     except InboxPlanError:
         raise
