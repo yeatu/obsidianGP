@@ -554,6 +554,8 @@ class GhAttestationVerifier:
                 "attestation",
                 "verify",
                 str(subject_path),
+                "--hostname",
+                "github.com",
                 "--repo",
                 policy.repository,
                 "--predicate-type",
@@ -574,9 +576,12 @@ class GhAttestationVerifier:
                 bundle_path.write_bytes(bundle)
                 command.extend(["--bundle", str(bundle_path)])
             command.extend(["--format", "json"])
-            environment = None
+            # Pin both the explicit CLI target and its default host. Do not
+            # let an inherited GH_HOST redirect the verifier (and GH_TOKEN)
+            # away from github.com when --repo is expressed as owner/name.
+            environment = os.environ.copy()
+            environment["GH_HOST"] = "github.com"
             if bundle is None:
-                environment = os.environ.copy()
                 environment["GH_TOKEN"] = self._token
             returncode, stdout = _run_bounded_attestation_verifier(
                 command,

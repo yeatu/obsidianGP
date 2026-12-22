@@ -1102,7 +1102,8 @@ def test_signed_bootstrap_attestation_requires_trusted_signer_and_exact_subject(
         )
 
 
-def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type():
+def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_type(monkeypatch):
+    monkeypatch.setenv("GH_HOST", "attacker.example")
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
@@ -1141,6 +1142,8 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
     assert process.wait_timeouts == [ATTESTATION_VERIFY_TIMEOUT_SECONDS]
     assert process.stdout.closed is True
     assert command[0:3] == ["gh", "attestation", "verify"]
+    assert command[command.index("--hostname") + 1] == "github.com"
+    assert kwargs["env"]["GH_HOST"] == "github.com"
     assert command[command.index("--repo") + 1] == policy.repository
     assert command[command.index("--signer-workflow") + 1] == policy.signer_workflow
     assert command[command.index("--signer-digest") + 1] == policy.signer_digest
@@ -1152,7 +1155,8 @@ def test_gh_attestation_verifier_pins_repository_signer_digest_and_predicate_typ
     assert verified.transparency_verified is True
 
 
-def test_gh_attestation_verifier_supports_bounded_online_lookup():
+def test_gh_attestation_verifier_supports_bounded_online_lookup(monkeypatch):
+    monkeypatch.setenv("GH_HOST", "attacker.example")
     subject = make_subject("7" * 40)
     profile, _report, _historical = make_audit_evidence(subject)
     policy = make_policy(profile.sha256)
@@ -1199,6 +1203,8 @@ def test_gh_attestation_verifier_supports_bounded_online_lookup():
     assert command[command.index("--signer-digest") + 1] == policy.signer_digest
     assert command[command.index("--predicate-type") + 1] == policy.predicate_type
     assert command[command.index("--limit") + 1] == str(MAX_ONLINE_ATTESTATION_LOOKUP_RESULTS)
+    assert command[command.index("--hostname") + 1] == "github.com"
+    assert kwargs["env"]["GH_HOST"] == "github.com"
     assert kwargs["env"]["GH_TOKEN"] == "synthetic-github-token"
     assert "--deny-self-hosted-runners" in command
     assert "--bundle" not in command
