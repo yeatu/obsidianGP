@@ -2892,7 +2892,15 @@ class MemoryStore:
                 schema = json.loads(schema_path.read_text(encoding="utf-8"))
                 Draft202012Validator.check_schema(schema)
                 Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
-            except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+            except (
+                OSError,
+                json.JSONDecodeError,
+                SchemaError,
+                ValidationError,
+                TypeError,
+                ValueError,
+                RecursionError,
+            ) as exc:
                 raise MemorySchemaError(
                     f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
                 ) from None
