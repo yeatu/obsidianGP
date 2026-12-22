@@ -1511,6 +1511,25 @@ class MemoryStore:
             return streaming_reader(head, path)
         return self.port.read_file(head, path)
 
+    def _reject_v1_write_after_successor_event_ledger(self, head: str) -> None:
+        """Prevent legacy V1 writers from forking a bootstrapped successor ledger.
+
+        Candidate V2/V3 EventLedger writers publish this separate immutable HEAD
+        in the same commit as their catalogue/ledger transition. Its presence,
+        including an empty bootstrap HEAD, is the cutover marker: legacy V1
+        writes must stop rather than append to the parallel ledger/HEAD.json.
+        """
+        try:
+            successor_head = self.port.read_file(head, EVENT_LEDGER_HEAD_PATH)
+        except Exception:
+            raise MemoryStoreError(
+                "successor EventLedger state could not be checked; refusing legacy V1 write"
+            ) from None
+        if successor_head is not None:
+            raise MemoryStoreError(
+                "legacy V1 writes are disabled after a successor EventLedger HEAD is present"
+            )
+
     @staticmethod
     def _clear_event_pair_caches(event_pair: EventLedgerIndexPair) -> None:
         for tree in (
@@ -2231,6 +2250,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
+            self._reject_v1_write_after_successor_event_ledger(head)
             try:
                 self._validate_taxonomy_snapshot(head, candidate)
                 candidate_bytes = canonical_json_bytes(candidate)
@@ -2317,6 +2337,7 @@ class MemoryStore:
         expected_metadata = {"reviewer": reviewer, "reviewed_at": reviewed_at}
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
+            self._reject_v1_write_after_successor_event_ledger(head)
             replay = self._replay_taxonomy_event(
                 head,
                 event_id=event_id,
@@ -2841,6 +2862,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
+            self._reject_v1_write_after_successor_event_ledger(head)
             prior_event = self.port.read_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")

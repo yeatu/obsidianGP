@@ -434,6 +434,106 @@ def test_append_record_writes_object_event_head_and_catalogue_atomically():
     assert result.object_sha256 in catalogue["interaction_records"]
 
 
+@pytest.mark.parametrize(
+    "writer",
+    ("append_record", "propose_taxonomy", "activate_taxonomy"),
+)
+def test_legacy_v1_writers_stop_after_successor_event_ledger_bootstrap(writer: str):
+    port = FakeGitDataPort()
+    successor_root_sha = "sha256:" + "a" * 64
+    port.snapshots[HEAD_1][EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 0,
+        "event_id_key": None,
+        "event_sha256": None,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": event_ledger_root_path(successor_root_sha),
+        "root_sha256": successor_root_sha,
+        "schema_version": 2,
+        "sequence": 0,
+    })
+    store = MemoryStore(port)
+    timestamp = "2026-12-22T12:00:00Z"
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="legacy V1 writes are disabled after a successor EventLedger HEAD",
+    ):
+        if writer == "append_record":
+            store.append_record(
+                sample_interaction(),
+                record_kind="interaction_record",
+                event_id="legacy-after-successor-bootstrap",
+                actor_type="user",
+                actor_id="owner",
+                created_at="2026-12-09T12:00:00Z",
+                target_type="interaction",
+            )
+        elif writer == "propose_taxonomy":
+            store.propose_taxonomy(
+                {
+                    "taxonomy_id": "sfra.core",
+                    "version": 2,
+                    "status": "review",
+                    "created_at": timestamp,
+                    "review": None,
+                },
+                event_id="taxonomy-after-successor-bootstrap",
+                actor_type="user",
+                actor_id="owner",
+                created_at=timestamp,
+            )
+        else:
+            store.activate_taxonomy(
+                taxonomy_id="sfra.core",
+                version=2,
+                reviewer="owner",
+                reviewed_at=timestamp,
+                event_id="activation-after-successor-bootstrap",
+                actor_type="user",
+                actor_id="owner",
+                created_at=timestamp,
+            )
+
+    # The successor HEAD is the only file read: no V1 event, catalogue,
+    # taxonomy, schema or payload reads may begin after the cutover marker.
+    assert port.read_paths == [EVENT_LEDGER_HEAD_PATH]
+    assert port.commits == 0
+    assert port.head == HEAD_1
+
+
+def test_legacy_v1_writer_fails_closed_when_successor_head_cannot_be_read():
+    port = FakeGitDataPort()
+    original_read_file = port.read_file
+
+    def unreadable_successor_head(commit_sha, exact_path):
+        if exact_path == EVENT_LEDGER_HEAD_PATH:
+            raise RuntimeError("untrusted adapter exception detail")
+        return original_read_file(commit_sha, exact_path)
+
+    port.read_file = unreadable_successor_head
+    store = MemoryStore(port)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="successor EventLedger state could not be checked; refusing legacy V1 write",
+    ) as exc:
+        store.append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="legacy-after-unreadable-successor-head",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert "untrusted adapter exception detail" not in str(exc.value)
+    assert port.read_paths == []
+    assert port.commits == 0
+    assert port.head == HEAD_1
+
+
 def test_replaying_same_idempotency_key_is_safe_and_does_not_add_a_commit():
     port = FakeGitDataPort()
     store = MemoryStore(port)
