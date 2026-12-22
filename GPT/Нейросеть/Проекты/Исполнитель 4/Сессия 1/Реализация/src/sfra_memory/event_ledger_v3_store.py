@@ -279,6 +279,22 @@ def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
     return store._json_object(raw, label)
 
 
+def _matches_persisted_canonical_json(
+    value: Any,
+    raw: bytes,
+    *,
+    error_message: str,
+) -> bool:
+    """Compare persisted JSON to its canonical form without leaking serializer bounds."""
+    from .store import MemoryStoreError
+
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, ValueError):
+        raise MemoryStoreError(error_message) from None
+    return canonical == raw
+
+
 def _validate_catalogue(catalogue: dict[str, Any]) -> None:
     schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
     try:
@@ -742,7 +758,11 @@ def _load_v3_writer(
     tail = _parse_object(store, tail_bytes, "candidate v3 EventLedger tail event")
     tail_id = tail.get("event_id")
     if (
-        canonical_json_bytes(tail) != tail_bytes
+        not _matches_persisted_canonical_json(
+            tail,
+            tail_bytes,
+            error_message="candidate v3 EventLedger tail event does not match HEAD",
+        )
         or tail.get("format") != "sfra.memory.event.v1"
         or type(tail.get("schema_version")) is not int
         or tail.get("schema_version") != 1
@@ -1575,7 +1595,11 @@ def append_record_v3(
             raise MemoryStoreError("candidate v2 catalogue is missing")
         catalogue = _parse_object(store, catalogue_raw, "candidate v2 catalogue")
         if (
-            canonical_json_bytes(catalogue) != catalogue_raw
+            not _matches_persisted_canonical_json(
+                catalogue,
+                catalogue_raw,
+                error_message="candidate v3 writer requires an exact canonical v2 catalogue",
+            )
             or catalogue.get("format") != "sfra.memory.catalogue.v2"
             or type(catalogue.get("schema_version")) is not int
             or catalogue.get("schema_version") != 2
@@ -1647,7 +1671,11 @@ def append_record_v3(
                 raise MemoryStoreError("idempotent v3 event record is missing or corrupt")
             prior_event = _parse_object(store, prior_event_bytes, "existing v3 event")
             if (
-                canonical_json_bytes(prior_event) != prior_event_bytes
+                not _matches_persisted_canonical_json(
+                    prior_event,
+                    prior_event_bytes,
+                    error_message="idempotent v3 event identity or canonical form is invalid",
+                )
                 or prior_event.get("format") != "sfra.memory.event.v1"
                 or type(prior_event.get("schema_version")) is not int
                 or prior_event.get("schema_version") != 1
