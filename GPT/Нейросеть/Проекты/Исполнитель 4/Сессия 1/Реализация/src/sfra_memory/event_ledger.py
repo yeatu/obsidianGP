@@ -71,7 +71,13 @@ from .facet_assignment_lineage import (
     validate_cardinality_one_assignment,
     validate_facet_assignment_lineage_head,
 )
-from .github_gitdata import MEMORY_ROOT
+from .github_gitdata import (
+    MEMORY_ROOT,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     parse_payload_chunk_manifest,
@@ -88,6 +94,7 @@ from .catalogue_index import (
     CatalogueIndexReadPort,
     GIT_SHA_RE,
     _normalize_commit_sha,
+    _validate_tree_group_snapshot_binding,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
     NodeRef,
@@ -360,6 +367,9 @@ class EventLedgerIndexPair:
         commit_sha: str | None = None,
         root_sha: str | None = None,
     ) -> None:
+        trees = (ordered, event_ids, event_digests, payload_chunks)
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise EventLedgerIndexError("event ledger requires exact built-in B+ tree instances")
         if (
             ordered.kind != "ordered"
             or event_ids.kind != "mapping"
@@ -383,6 +393,22 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger memory commit SHA is invalid"
                 ) from None
+        try:
+            _validate_tree_group_snapshot_binding(
+                (ordered, event_ids, event_digests, payload_chunks),
+                commit_sha,
+                label="event-ledger index group",
+                expected_path_config=(
+                    EVENT_LEDGER_NODE_PATH_PREFIX,
+                    True,
+                    ordered._read_tree_get_budget is not None,
+                ),
+            )
+        except CatalogueIndexError as exc:
+            raise EventLedgerIndexError(
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
+            ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
         ):
@@ -394,6 +420,27 @@ class EventLedgerIndexPair:
         self.commit_sha = commit_sha
         self.root_sha = root_sha
 
+    def _validate_snapshot_binding(self) -> None:
+        trees = (self.ordered, self.event_ids, self.event_digests, self.payload_chunks)
+        if any(type(tree) is not PersistentBPlusTree for tree in trees):
+            raise EventLedgerIndexError("event ledger requires exact built-in B+ tree instances")
+        try:
+            _validate_tree_group_snapshot_binding(
+                trees,
+                self.commit_sha,
+                label="event-ledger index group",
+                expected_path_config=(
+                    EVENT_LEDGER_NODE_PATH_PREFIX,
+                    True,
+                    self.ordered._read_tree_get_budget is not None,
+                ),
+            )
+        except CatalogueIndexError as exc:
+            raise EventLedgerIndexError(
+                "event-ledger indexes are not pinned to one exact shared memory snapshot: "
+                f"{exc}"
+            ) from None
+
     @classmethod
     def from_root_descriptor(
         cls,
@@ -401,6 +448,7 @@ class EventLedgerIndexPair:
         commit_sha: str,
         root_bytes: bytes,
         *,
+        read_path_streaming: bool | None = None,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
@@ -411,6 +459,29 @@ class EventLedgerIndexPair:
             raise EventLedgerIndexError(
                 "event-ledger memory commit SHA is invalid"
             ) from None
+        from .github_gitdata import GitHubGetRequestBudget, GitTreeRequestBudget
+
+        if read_path_streaming is None:
+            read_path_streaming = tree_get_budget is not None
+        elif type(read_path_streaming) is not bool:
+            raise EventLedgerIndexError("event-ledger streaming-read flag must be boolean")
+        if tree_get_budget is not None and not read_path_streaming:
+            raise EventLedgerIndexError(
+                "event-ledger linked Tree/API budgets require streaming persisted reads"
+            )
+        if tree_get_budget is None:
+            if request_budget is not None:
+                raise EventLedgerIndexError(
+                    "event-ledger request budget requires its exact linked Tree GET budget"
+                )
+        elif (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+        ):
+            raise EventLedgerIndexError(
+                "event-ledger reader requires an exact linked Tree/API GET budget pair"
+            )
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
@@ -467,66 +538,72 @@ class EventLedgerIndexPair:
         )
         leaf_capacity = root["leaf_capacity"]
         fanout = root["fanout"]
-        ordered = PersistentBPlusTree.from_persisted_root(
-            "ordered",
-            ordered_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        event_ids = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            id_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        event_digests = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            digest_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        payload_chunks = PersistentBPlusTree.from_persisted_root(
-            "mapping",
-            chunk_ref,
-            leaf_capacity=leaf_capacity,
-            fanout=fanout,
-            port=port,
-            commit_sha=commit_sha,
-            node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
-            node_path_sharded=True,
-            read_path_streaming=True,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-        return cls(
-            ordered,
-            event_ids,
-            event_digests,
-            payload_chunks,
-            commit_sha=commit_sha,
-            root_sha=content_digest(root_bytes),
-        )
+        try:
+            ordered = PersistentBPlusTree.from_persisted_root(
+                "ordered",
+                ordered_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=read_path_streaming,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            event_ids = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                id_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=read_path_streaming,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            event_digests = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                digest_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=read_path_streaming,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            payload_chunks = PersistentBPlusTree.from_persisted_root(
+                "mapping",
+                chunk_ref,
+                leaf_capacity=leaf_capacity,
+                fanout=fanout,
+                port=port,
+                commit_sha=commit_sha,
+                node_path_prefix=EVENT_LEDGER_NODE_PATH_PREFIX,
+                node_path_sharded=True,
+                read_path_streaming=read_path_streaming,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+            return cls(
+                ordered,
+                event_ids,
+                event_digests,
+                payload_chunks,
+                commit_sha=commit_sha,
+                root_sha=content_digest(root_bytes),
+            )
+
+        except CatalogueIndexError as exc:
+            raise EventLedgerIndexError(
+                f"persisted event-ledger root initialization failed: {exc}"
+            ) from None
 
     @property
     def event_count(self) -> int:
@@ -537,6 +614,7 @@ class EventLedgerIndexPair:
         return self.payload_chunks.root.count
 
     def verify_payload_chunk(self, namespace: str, digest: str) -> None:
+        self._validate_snapshot_binding()
         key = payload_chunk_key(namespace, digest)
         if self.payload_chunks.get(key) != digest:
             raise EventLedgerIndexError("payload chunk reference index does not match the manifest")
@@ -569,6 +647,7 @@ class EventLedgerIndexPair:
         chunk_refs: Sequence[tuple[str, str]] = (),
     ) -> bool:
         """Append one event and all newly referenced chunks as one four-root mutation."""
+        self._validate_snapshot_binding()
         id_key = event_id_key(event_id)
         if not isinstance(event_sha256, str) or not SHA256_REF_RE.fullmatch(event_sha256):
             raise EventLedgerIndexError("event payload digest must be a full SHA-256 reference")
@@ -673,6 +752,7 @@ class EventLedgerIndexPair:
 
     def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
         """Verify one event against ordered, ID and digest roots."""
+        self._validate_snapshot_binding()
         id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
         if self.ordered.get(sequence - 1) != event_sha256:
             raise EventLedgerIndexError("event sequence index does not match the streamed event")
@@ -690,17 +770,20 @@ class EventLedgerIndexPair:
         membership. Repeating an ordered point lookup here performs the same
         B+ descent and leaf validation a second time for every streamed event.
         """
+        self._validate_snapshot_binding()
         id_key = self._validate_event_lookup(event_id, event_sha256, sequence)
         self._verify_event_mapping_roots(id_key, event_sha256, sequence)
 
     def page(self, start: int, limit: int) -> list[tuple[int, str]]:
         """Return a bounded sequence page using one-based ledger sequence numbers."""
+        self._validate_snapshot_binding()
         return [
             (sequence + 1, digest)
             for sequence, digest in self.ordered.page(start, limit)
         ]
 
     def _require_persisted_snapshot(self) -> None:
+        self._validate_snapshot_binding()
         if self.commit_sha is None or self.root_sha is None:
             raise EventLedgerIndexError("event-ledger cursor requires a persisted exact-commit snapshot")
         if content_digest(self.root_descriptor()) != self.root_sha:
@@ -730,6 +813,7 @@ class EventLedgerIndexPair:
 
     def validate(self) -> int:
         """Verify tree structure and point-check sequence/digest correspondence."""
+        self._validate_snapshot_binding()
         counts = (
             self.ordered.validate().count,
             self.event_ids.validate().count,
@@ -765,6 +849,7 @@ class EventLedgerIndexPair:
 
     def root_descriptor(self) -> bytes:
         """Serialize the bounded root descriptor that a versioned ledger head references."""
+        self._validate_snapshot_binding()
         root = canonical_json_bytes(
             {
                 "event_count": self.event_count,
@@ -910,15 +995,54 @@ def _prepare_payload_chunk_refs(
             "atomic chunk update set must contain exactly the newly referenced payload chunks"
         )
 
-    if pair.payload_chunks._read_port is None or pair.commit_sha != expected_head_sha:
+    read_port = getattr(pair, "_sidecar_read_port", None)
+    if read_port is None:
+        read_port = pair.payload_chunks._read_port
+    if read_port is None or pair.commit_sha != expected_head_sha:
         if parts:
             raise EventLedgerIndexError("payload chunk reuse requires a persisted exact-commit reader")
 
-    read_port = pair.payload_chunks._read_port
-    streaming_reader = getattr(read_port, "read_file_streaming", None) if read_port is not None else None
-    read_exact = streaming_reader if callable(streaming_reader) else (
-        read_port.read_file if read_port is not None else None
+    tree_get_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+    if tree_get_budget is None:
+        tree_get_budget = getattr(pair.payload_chunks, "_read_tree_get_budget", None)
+    request_budget = getattr(pair, "_sidecar_read_request_budget", None)
+    if request_budget is None:
+        request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
+    budgeted_reader = (
+        getattr(read_port, "read_file_streaming_with_budget", None)
+        if read_port is not None
+        else None
     )
+    if tree_get_budget is not None:
+        if (
+            type(tree_get_budget) is not GitTreeRequestBudget
+            or type(request_budget) is not GitHubGetRequestBudget
+            or tree_get_budget.parent is not request_budget
+            or not callable(budgeted_reader)
+        ):
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair and budgeted reader"
+            )
+        def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
+            if exact_commit_sha != expected_head_sha:
+                raise EventLedgerIndexError(
+                    "payload chunk reuse attempted to leave the exact EventLedger commit"
+                )
+            return budgeted_reader(
+                exact_commit_sha,
+                exact_path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+    else:
+        streaming_reader = (
+            getattr(read_port, "read_file_streaming", None)
+            if read_port is not None
+            else None
+        )
+        read_exact = streaming_reader if callable(streaming_reader) else (
+            read_port.read_file if read_port is not None else None
+        )
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
@@ -995,25 +1119,76 @@ def prepare_event_ledger_commit(
         ) from None
     if pair_commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    try:
+        _validate_tree_group_snapshot_binding(
+            (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks),
+            expected_head_sha,
+            label="event-ledger index group",
+            expected_path_config=(
+                EVENT_LEDGER_NODE_PATH_PREFIX,
+                True,
+                pair.ordered._read_tree_get_budget is not None,
+            ),
+        )
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "event-ledger indexes are not pinned to one exact shared memory snapshot"
+        ) from None
     # These public draft objects are mutable. A caller may replace a field
     # after construction, so detach the pinned identity again at the prepare
     # boundary before any callback, lookup or equality operation can touch it.
     pair.commit_sha = pair_commit_sha
     if facet_assignment_lineage is None:
-        exact_port = getattr(pair.ordered, "_read_port", None)
+        exact_port = getattr(pair, "_sidecar_read_port", None)
+        sidecar_tree_budget = getattr(pair, "_sidecar_read_tree_get_budget", None)
+        sidecar_api_budget = getattr(pair, "_sidecar_read_request_budget", None)
+        if exact_port is None:
+            exact_port = getattr(pair.ordered, "_read_port", None)
+            sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
+            sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
-            sidecar_reader = getattr(exact_port, "read_file_streaming", None)
-            if not callable(sidecar_reader):
-                sidecar_reader = getattr(exact_port, "read_file", None)
-            if callable(sidecar_reader):
-                existing_sidecar_head = sidecar_reader(
+            budgeted_sidecar_reader = getattr(
+                exact_port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+            if sidecar_tree_budget is not None:
+                if (
+                    type(sidecar_tree_budget) is not GitTreeRequestBudget
+                    or type(sidecar_api_budget) is not GitHubGetRequestBudget
+                    or sidecar_tree_budget.parent is not sidecar_api_budget
+                    or not callable(budgeted_sidecar_reader)
+                ):
+                    raise EventLedgerIndexError(
+                        "facet-assignment sidecar read requires the exact linked Tree/API GET budget pair"
+                    )
+                existing_sidecar_head = budgeted_sidecar_reader(
                     expected_head_sha,
                     FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                    tree_get_budget=sidecar_tree_budget,
+                    request_budget=sidecar_api_budget,
                 )
-                if existing_sidecar_head is not None:
+            else:
+                network_backed = is_network_backed_gitdata_port(exact_port)
+                if sidecar_api_budget is not None or network_backed:
                     raise EventLedgerIndexError(
-                        "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+                        "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
                     )
+                sidecar_reader = getattr(exact_port, "read_file_streaming", None)
+                if not callable(sidecar_reader):
+                    sidecar_reader = getattr(exact_port, "read_file", None)
+                existing_sidecar_head = (
+                    sidecar_reader(
+                        expected_head_sha,
+                        FACET_ASSIGNMENT_LINEAGE_HEAD_PATH,
+                    )
+                    if callable(sidecar_reader)
+                    else None
+                )
+            if existing_sidecar_head is not None:
+                raise EventLedgerIndexError(
+                    "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
+                )
     if facet_assignment_lineage is not None:
         if facet_assignment_lineage.commit_sha is not None:
             try:
@@ -1029,6 +1204,26 @@ def prepare_event_ledger_commit(
                     "facet-assignment lineage index is not pinned to the exact expected commit"
                 )
             facet_assignment_lineage.commit_sha = lineage_commit_sha
+        try:
+            _validate_tree_group_snapshot_binding(
+                (
+                    facet_assignment_lineage.assignment_sequences,
+                    facet_assignment_lineage.assignment_ids,
+                    facet_assignment_lineage.reviewed_successors,
+                    facet_assignment_lineage.cardinality_groups,
+                ),
+                expected_head_sha,
+                label="facet-assignment lineage index group",
+                expected_path_config=(
+                    FACET_ASSIGNMENT_LINEAGE_NODE_PATH_PREFIX,
+                    True,
+                    facet_assignment_lineage.assignment_sequences._read_tree_get_budget is not None,
+                ),
+            )
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "facet-assignment lineage indexes are not pinned to one exact shared memory snapshot"
+            ) from None
         if (
             facet_assignment_lineage.root_sha is not None
             and content_digest(facet_assignment_lineage.root_descriptor())
@@ -1911,11 +2106,7 @@ def audit_event_ledger_stream(
     )
 
     budgeted_exact_read = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = (
-        isinstance(port, GitHubGitDataPort)
-        or getattr(port, "network_backed", False) is True
-        or getattr(port, "is_network_backed", False) is True
-    )
+    network_backed = is_network_backed_gitdata_port(port)
     # Tree GETs have a narrower path-resolution ceiling and consume this parent.
     # Direct commit/blob GETs consume the same invocation-wide API allowance.
     api_request_budget = (
@@ -4810,6 +5001,8 @@ def empty_event_ledger_pair_for_commit(
     *,
     leaf_capacity: int = 256,
     fanout: int = 128,
+    tree_get_budget: GitTreeRequestBudget | None = None,
+    request_budget: GitHubGetRequestBudget | None = None,
 ) -> EventLedgerIndexPair:
     """Create an empty four-root bootstrap draft pinned to one exact base commit.
 
@@ -4825,6 +5018,26 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
+    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+    network_backed = is_network_backed_gitdata_port(port)
+    if tree_get_budget is None:
+        if request_budget is not None:
+            raise EventLedgerIndexError(
+                "event-ledger bootstrap API request budget requires its exact linked Tree GET budget"
+            )
+        if network_backed:
+            raise EventLedgerIndexError(
+                "network-backed event-ledger bootstrap requires linked Tree/API GET budgets"
+            )
+    elif (
+        type(tree_get_budget) is not GitTreeRequestBudget
+        or type(request_budget) is not GitHubGetRequestBudget
+        or tree_get_budget.parent is not request_budget
+        or not callable(budgeted_reader)
+    ):
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap requires an exact linked Tree/API GET budget pair"
+        )
     pair, _root_bytes = build_event_ledger_indexes(
         [],
         leaf_capacity=leaf_capacity,
@@ -4832,10 +5045,10 @@ def empty_event_ledger_pair_for_commit(
     )
     pair.commit_sha = commit_sha
     pair.root_sha = None
-    for tree in (pair.ordered, pair.event_ids, pair.event_digests, pair.payload_chunks):
-        tree._read_port = port
-        tree._read_commit_sha = commit_sha
-        tree._read_node_path_prefix = EVENT_LEDGER_NODE_PATH_PREFIX
-        tree._read_node_path_sharded = True
-        tree._read_path_streaming = True
+    pair._sidecar_read_port = port
+    pair._sidecar_read_tree_get_budget = tree_get_budget
+    pair._sidecar_read_request_budget = request_budget
+    # Keep an empty bootstrap pair purely in-memory until publication. The
+    # exact read port belongs only to the sidecar reuse path, not to the four
+    # unpublished B+ trees.
     return pair
