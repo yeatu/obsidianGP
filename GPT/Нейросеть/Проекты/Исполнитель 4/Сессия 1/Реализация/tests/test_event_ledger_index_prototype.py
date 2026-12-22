@@ -8005,3 +8005,32 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert unbudgeted_calls == []
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+def test_public_v2_local_audit_skips_unused_budgeted_reader_getter() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class ExplicitLocalPortWithUnavailableBudgetReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError(
+                "local V2 audit must not resolve its unused budgeted reader"
+            )
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    result = audit_event_ledger_stream(port, delegate.head, page_size=1)
+
+    assert result.commit_sha == delegate.head
+    assert result.event_count == 0
+    assert result.page_count == 0
+    assert port.budgeted_getter_reads == 0
+
