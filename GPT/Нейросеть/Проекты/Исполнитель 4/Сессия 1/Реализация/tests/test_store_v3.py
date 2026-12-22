@@ -32,6 +32,7 @@ from sfra_memory.github_gitdata import (
     PAYLOAD_LOCATION_DESCRIPTOR_DIRECTORY,
     BranchConflict,
     GitHubGetRequestBudget,
+    GitBlobEntry,
     GitHubGitDataPort,
     GitTreeRequestBudget,
 )
@@ -196,7 +197,7 @@ def _candidate_port(port=None):
             raw = candidate.snapshots[commit_sha].get(exact_path)
             if raw is None:
                 raise KeyError(exact_path)
-            yield SimpleNamespace(
+            yield GitBlobEntry(
                 commit_sha=commit_sha,
                 path=exact_path,
                 blob_sha=git_blob_sha(raw),
