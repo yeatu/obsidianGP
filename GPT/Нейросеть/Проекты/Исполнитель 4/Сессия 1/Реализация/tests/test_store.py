@@ -4943,3 +4943,114 @@ def test_memory_store_json_object_accepts_exact_canonical_persisted_bytes() -> N
         "nested": {"enabled": True},
     }
 
+
+
+def test_store_rejects_hostile_bytes_subclass_from_direct_adapter_read() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = FakeGitDataPort()
+    read_calls = []
+
+    def hostile_read(commit_sha, path):
+        read_calls.append((commit_sha, path))
+        return HostileBytes(b"x")
+
+    port.read_file = hostile_read
+    store = MemoryStore(port)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter read did not return exact bytes",
+    ):
+        store._replay_taxonomy_event(
+            HEAD_1,
+            event_id="hostile-bytes-replay",
+            event_type="facet_taxonomy_proposed",
+            taxonomy_id="sfra.core",
+            version=2,
+            actor_type="user",
+            actor_id="test-owner",
+        )
+
+    assert read_calls == [
+        (HEAD_1, "memory/v1/events/hostile-bytes-replay.json")
+    ]
+
+
+def test_store_rejects_hostile_bytes_subclass_from_streaming_adapter_read() -> None:
+    class HostileBytes(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = FakeGitDataPort()
+
+    def hostile_streaming_read(commit_sha, path):
+        assert commit_sha == HEAD_1
+        assert path == "memory/v1/synthetic.json"
+        return HostileBytes(b"x")
+
+    port.read_file_streaming = hostile_streaming_read
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter read did not return exact bytes",
+    ):
+        MemoryStore(port)._read_exact_candidate_file(
+            HEAD_1,
+            "memory/v1/synthetic.json",
+        )
+
+
+def test_store_rejects_hostile_bytes_subclass_from_budgeted_candidate_read() -> None:
+    from sfra_memory.github_gitdata import (
+        GitHubGetRequestBudget,
+        GitTreeRequestBudget,
+    )
+
+    class HostileBytes(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = FakeGitDataPort()
+
+    def hostile_budgeted_read(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        assert commit_sha == HEAD_1
+        assert path == "memory/v1/synthetic.json"
+        tree_get_budget.consume()
+        request_budget.consume()
+        return HostileBytes(b"x")
+
+    port.read_file_streaming_with_budget = hostile_budgeted_read
+    api_budget = GitHubGetRequestBudget(8)
+    tree_budget = GitTreeRequestBudget(8, parent=api_budget)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate exact-path read exceeded the shared index GET budget or could not be read",
+    ):
+        MemoryStore(port)._read_exact_candidate_file(
+            HEAD_1,
+            "memory/v1/synthetic.json",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert tree_budget.used == 1
+    assert api_budget.used == 1
