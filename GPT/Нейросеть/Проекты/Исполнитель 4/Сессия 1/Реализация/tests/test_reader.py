@@ -4,6 +4,11 @@ import sys
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
+from sfra_memory.payload_chunk_manifest import (
+    PayloadChunkManifestPart,
+    build_payload_chunk_manifest_v2,
+)
+from sfra_memory.payload_chunks import SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.reader import MemoryReadError, MemoryReader
 
 
@@ -18,6 +23,58 @@ class ReaderPort:
         raw = canonical_json_bytes(record)
         digest = content_digest(raw)
         self.files[f"memory/v1/objects/sha256/{digest.split(':', 1)[1]}.json"] = raw
+        self.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+        "entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["entry_id", "entry_type", "created_at", "content"],
+                "properties": {
+                    "entry_id": {"type": "string", "minLength": 1},
+                    "entry_type": {
+                        "enum": [
+                            "message", "summary", "decision", "open_question",
+                            "intent", "constraint", "correction", "tool_event",
+                            "attachment_ref"
+                        ]
+                    },
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "speaker_id": {"type": ["string", "null"]},
+                    "content": {"type": "string"},
+                    "content_format": {
+                        "enum": ["plain_text", "markdown", "json", "reference"]
+                    },
+                    "reply_to": {"type": ["string", "null"]},
+                    "attachments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["media_type", "reference"],
+                            "properties": {
+                                "media_type": {"type": "string"},
+                                "reference": {"type": "string"},
+                                "sha256": {
+                                    "type": ["string", "null"],
+                                    "pattern": "^sha256:[0-9a-f]{64}$"
+                                },
+                                "byte_size": {
+                                    "type": ["integer", "null"],
+                                    "minimum": 0
+                                }
+                            }
+                        }
+                    },
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                }
+            }
+        }
+    }
+})
         self.files[CATALOGUE] = canonical_json_bytes({
             "format": "sfra.memory.catalogue.v1",
             "schema_version": 1,
@@ -739,3 +796,120 @@ def test_reader_rejects_hostile_bytes_subclasses_before_any_byte_hooks() -> None
         match="exact-commit memory reader returned non-exact bytes",
     ):
         MemoryReader(port)._read_exact_file(HEAD, CATALOGUE)
+
+
+def _reader_chunked_manifest(entries_raw):
+    digest = content_digest(entries_raw)
+    path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+    manifest = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=digest,
+        byte_size=len(entries_raw),
+        parts=[
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(entries_raw),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        ],
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+    return path, manifest
+
+
+def _reader_port_with_chunked_interaction_entry(entry):
+    record = sample_record()
+    record["entries"] = []
+    entries_raw = canonical_json_bytes([entry])
+    path, manifest = _reader_chunked_manifest(entries_raw)
+    record["transcript_payload"] = manifest
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    port = ReaderPort(record)
+    port.files[path] = entries_raw
+    return port
+
+
+def test_reader_rejects_inline_interaction_entry_outside_exact_commit_schema():
+    record = sample_record()
+    record["entries"][0]["unexpected"] = "not in the persisted entry schema"
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    reader = MemoryReader(ReaderPort(record))
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript entry failed its exact-commit schema",
+    ):
+        reader.restore_session("session-restored")
+
+
+def test_reader_rejects_chunked_interaction_entry_outside_exact_commit_schema():
+    entry = {
+        "entry_id": "invalid-attachment",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "attached file",
+        "attachments": [{
+            "media_type": "application/pdf",
+            "reference": "attachments/file.pdf",
+            "unexpected": True,
+        }],
+    }
+    reader = MemoryReader(_reader_port_with_chunked_interaction_entry(entry))
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript entry failed its exact-commit schema",
+    ):
+        reader.restore_session("session-restored")
+
+
+def test_reader_decision_projection_validates_every_chunked_entry():
+    valid_decision = {
+        "entry_id": "decision",
+        "entry_type": "decision",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "valid",
+    }
+    invalid_message = {
+        "entry_id": "message",
+        "entry_type": "message",
+        "created_at": "2026-12-09T12:00:00Z",
+        "content": "invalid",
+        "unrecognized": "must fail even when projecting decisions",
+    }
+    # The first chunk contains a decision, but the full stream must still be
+    # validated before a partial decision projection is returned.
+    entries_raw = canonical_json_bytes([valid_decision, invalid_message])
+    record = sample_record()
+    record["entries"] = []
+    path, manifest = _reader_chunked_manifest(entries_raw)
+    record["transcript_payload"] = manifest
+    record["interaction_id"] = logical_record_id(record, "interaction_id")
+    port = ReaderPort(record)
+    port.files[path] = entries_raw
+
+    reader = MemoryReader(port)
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction transcript entry failed its exact-commit schema",
+    ):
+        reader.build_recent_context(limit=5, include_transcripts=False)
+
+
+def test_reader_requires_exact_commit_interaction_item_schema():
+    port = ReaderPort(sample_record())
+    port.files["memory/v1/schemas/interaction-record.schema.json"] = canonical_json_bytes({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"entries": {"type": "array"}},
+    })
+    reader = MemoryReader(port)
+
+    with pytest.raises(
+        MemoryReadError,
+        match="interaction record schema has no valid exact entries.items contract",
+    ):
+        reader.restore_session("session-restored")
+
