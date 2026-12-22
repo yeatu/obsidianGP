@@ -3187,6 +3187,12 @@ class MemoryStore:
             if catalogue_raw is None:
                 raise MemoryStoreError("memory catalogue is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
+            try:
+                canonical_catalogue_raw = canonical_json_bytes(catalogue)
+            except (TypeError, ValueError):
+                raise MemoryStoreError("candidate v2 catalogue is not canonical JSON") from None
+            if canonical_catalogue_raw != catalogue_raw:
+                raise MemoryStoreError("candidate v2 catalogue is not canonical JSON")
             if (
                 catalogue.get("format") != "sfra.memory.catalogue.v2"
                 or type(catalogue.get("schema_version")) is not int
@@ -3402,6 +3408,7 @@ class MemoryStore:
                 or legacy_head.get("event_id") is not None
                 or legacy_head.get("event_sha256") is not None
                 or legacy_head.get("previous_event_sha256") is not None
+                or canonical_json_bytes(legacy_head) != legacy_head_raw
             ):
                 raise MemoryStoreError(
                     "v2 event ledger is missing; only a verified empty candidate catalogue may bootstrap it"
@@ -3477,6 +3484,7 @@ class MemoryStore:
                     or not isinstance(root_sha, str)
                     or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", root_sha)
                     or event_ledger_head.get("root_path") != event_ledger_root_path(root_sha)
+                    or canonical_json_bytes(event_ledger_head) != event_ledger_head_raw
                 ):
                     raise MemoryStoreError("v2 event-ledger HEAD is malformed or diverges from catalogue generation")
 

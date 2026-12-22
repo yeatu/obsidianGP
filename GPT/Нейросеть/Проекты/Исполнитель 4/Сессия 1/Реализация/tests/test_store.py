@@ -3095,6 +3095,113 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
 
 
+def test_v2_writer_rejects_duplicate_keys_in_empty_legacy_event_head_before_write():
+    port = make_v2_fake_port()
+    original_head = port.head
+    legacy_raw = port.snapshots[original_head][LEDGER]
+    assert b'"sequence":0' in legacy_raw
+    # json.loads() would keep the final zero and make this look like an empty
+    # ledger. The V2 writer must reject the non-canonical duplicate-key bytes.
+    port.snapshots[original_head][LEDGER] = legacy_raw.replace(
+        b'"sequence":0',
+        b'"sequence":1,"sequence":0',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="only a verified empty candidate catalogue",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-duplicate-legacy-head-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_v2_writer_rejects_duplicate_keys_in_candidate_catalogue_before_write():
+    port = make_v2_fake_port()
+    original_head = port.head
+    raw = port.snapshots[original_head][CATALOGUE]
+    assert b'"generation":0' in raw
+    port.snapshots[original_head][CATALOGUE] = raw.replace(
+        b'"generation":0',
+        b'"generation":1,"generation":0',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(MemoryStoreError, match="candidate v2 catalogue is not canonical JSON"):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-duplicate-catalogue-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
+def test_v2_writer_rejects_duplicate_keys_in_existing_event_ledger_head_before_write():
+    port = make_v2_fake_port()
+    store = MemoryStore(port)
+    first = store.append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-33-canonical-v2-head-first",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-09T12:00:00Z",
+        target_type="interaction",
+    )
+    assert first.sequence == 1
+    snapshot = port.snapshots[first.commit_sha]
+    raw = snapshot[EVENT_LEDGER_HEAD_PATH]
+    assert b'"sequence":1' in raw
+    snapshot[EVENT_LEDGER_HEAD_PATH] = raw.replace(
+        b'"sequence":1',
+        b'"sequence":2,"sequence":1',
+        1,
+    )
+
+    before_head = port.head
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+    with pytest.raises(
+        MemoryStoreError,
+        match="v2 event-ledger HEAD is malformed or diverges from catalogue generation",
+    ):
+        store.append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-33-canonical-v2-head-second",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:01:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == before_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
+
+
 def test_v2_idempotent_replay_requires_identical_event_metadata():
     port = make_v2_fake_port()
     store = MemoryStore(port)
