@@ -152,6 +152,7 @@ def test_synthetic_probe_parser_is_confined_to_explicit_probe_handler_path():
     assert "prepare_synthetic_probe_opened_event" not in production_worker
     assert "prepare_opened_event(" in production_worker
     assert "prepare_synthetic_probe_opened_event" in handler
-    assert "synthetic_probe= False" not in handler
+    assert "synthetic_probe=False" in handler
+    assert "synthetic_probe=True" in handler
     assert "prepare_synthetic_probe_opened_event(" in synthetic_probe
     assert "prepared=prepared" in synthetic_probe
