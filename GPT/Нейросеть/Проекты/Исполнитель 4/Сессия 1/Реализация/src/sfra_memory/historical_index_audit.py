@@ -788,26 +788,34 @@ def _read_exact(
     try:
         if callable(budgeted_reader):
             if network_backed:
-                return budgeted_reader(
+                raw = budgeted_reader(
                     commit_sha,
                     path,
                     tree_get_budget=tree_get_budget,
                     request_budget=request_budget,
                 )
-            return budgeted_reader(
-                commit_sha,
-                path,
-                tree_get_budget=tree_get_budget,
-            )
-        if network_backed:
+            else:
+                raw = budgeted_reader(
+                    commit_sha,
+                    path,
+                    tree_get_budget=tree_get_budget,
+                )
+        else:
+            if network_backed:
+                raise HistoricalIndexAuditError(
+                    "network-backed historical root-anchor reads require "
+                    "read_file_streaming_with_budget()"
+                )
+            reader = getattr(port, "read_file_streaming", None)
+            if not callable(reader):
+                reader = port.read_file
+            raw = reader(commit_sha, path)
+
+        if raw is not None and (type(raw) is not bytes or len(raw) > MAX_BLOB_BYTES):
             raise HistoricalIndexAuditError(
-                "network-backed historical root-anchor reads require "
-                "read_file_streaming_with_budget()"
+                "historical exact-commit root-anchor read is invalid or oversized"
             )
-        reader = getattr(port, "read_file_streaming", None)
-        if not callable(reader):
-            reader = port.read_file
-        return reader(commit_sha, path)
+        return raw
     except HistoricalIndexAuditError:
         raise
     except Exception:
