@@ -917,7 +917,13 @@ class PersistentBPlusTree:
         file_reader = None
         if tree_get_budget is None and not network_backed:
             if read_path_streaming:
-                streaming_reader = read_port_capability("read_file_streaming")
+                # The local streaming method is optional even when the caller
+                # requests streaming-compatible reads. If its descriptor is
+                # unavailable, retain the exact-file fallback for every node.
+                try:
+                    streaming_reader = read_port_capability("read_file_streaming")
+                except CatalogueIndexError:
+                    streaming_reader = None
             if not callable(streaming_reader):
                 file_reader = read_port_capability("read_file")
 
