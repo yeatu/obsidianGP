@@ -2036,8 +2036,21 @@ def test_require_expected_search_content_rejects_terms_hidden_from_visible_markd
         "<pre><code>hidden-evidence-token</code></pre>",
         "<iframe>hidden-evidence-token</iframe>",
         "<noscript>hidden-evidence-token</noscript>",
+        "<div hidden>hidden-evidence-token</div>",
+        '<span hidden="">hidden-evidence-token</span>',
+        '<span style="display: none">hidden-evidence-token</span>',
+        '<span style="display:none !important">hidden-evidence-token</span>',
+        '<div style="visibility: hidden">hidden-evidence-token</div>',
+        '<div style="visibility:collapse">hidden-evidence-token</div>',
+        '<div style="content-visibility: hidden">hidden-evidence-token</div>',
+        "<dialog>hidden-evidence-token</dialog>",
     ],
-    ids=("script", "style", "template", "head-title", "pre-code", "iframe", "noscript"),
+    ids=(
+        "script", "style", "template", "head-title", "pre-code", "iframe",
+        "noscript", "hidden-attribute", "empty-hidden-attribute", "display-none",
+        "display-none-important", "visibility-hidden", "visibility-collapse",
+        "content-visibility-hidden", "closed-dialog",
+    ),
 )
 def test_require_expected_search_content_rejects_terms_hidden_in_raw_html_blocks(
     hidden_markup: str,
