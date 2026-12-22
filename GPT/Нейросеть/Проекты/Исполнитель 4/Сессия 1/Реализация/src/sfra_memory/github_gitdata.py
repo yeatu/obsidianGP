@@ -2246,6 +2246,8 @@ def is_network_backed_gitdata_port(
 
     if marker_lookup_failed:
         return True
+    if any(value is not None and type(value) is not bool for value in marker_values):
+        return True
     if any(value is True for value in marker_values):
         return True
     if any(value is False for value in marker_values):
