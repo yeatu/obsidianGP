@@ -1357,30 +1357,98 @@ def _validate_catalogue_transition_budgets(
     *,
     tree_get_budget: Any | None,
     request_budget: Any | None,
-) -> None:
-    """Require exact, shared GET budgets whenever a transition can reach GitHub."""
+) -> tuple[Any, Any, Any]:
+    """Capture exact-read capabilities once and enforce the shared GET budget."""
     from .github_gitdata import (
         GitHubGetRequestBudget,
         GitHubGitDataPort,
         GitTreeRequestBudget,
-        is_network_backed_gitdata_port,
     )
 
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
-    if tree_get_budget is None and request_budget is None:
-        if network_backed:
-            raise CatalogueTrustError("network-backed Catalogue transitions require shared API and Tree GET budgets")
-        return
-    if (
-        type(request_budget) is not GitHubGetRequestBudget
-        or type(tree_get_budget) is not GitTreeRequestBudget
-        or tree_get_budget.parent is not request_budget
-        or not callable(budgeted_reader)
-    ):
-        raise CatalogueTrustError(
-            "budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget()"
+    markers: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            markers.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    known_network_backed = (
+        issubclass(type(port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in markers)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in markers)
+    )
+    budgets_supplied = tree_get_budget is not None or request_budget is not None
+    capability_lookup_failed = False
+
+    def capture(name: str) -> Any:
+        nonlocal capability_lookup_failed
+        try:
+            return getattr(port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+
+    # An explicitly local adapter must not have to implement or even resolve
+    # network-only Tree/API methods when this proof has no request budget.
+    if explicitly_local and not budgets_supplied:
+        budgeted_reader = None
+        branch_head_reader = None
+        entry_iterator = None
+        blob_reader = None
+        network_backed = False
+    else:
+        budgeted_reader = capture("read_file_streaming_with_budget")
+        branch_head_reader = capture("branch_head_with_budget")
+        entry_iterator = capture("iter_file_entries")
+        blob_reader = capture("read_blob_entry")
+        network_backed = (
+            known_network_backed
+            or capability_lookup_failed
+            or any(
+                callable(value)
+                for value in (
+                    budgeted_reader,
+                    branch_head_reader,
+                    entry_iterator,
+                    blob_reader,
+                )
+            )
         )
+
+    if budgets_supplied:
+        if (
+            type(request_budget) is not GitHubGetRequestBudget
+            or type(tree_get_budget) is not GitTreeRequestBudget
+            or tree_get_budget.parent is not request_budget
+            or not callable(budgeted_reader)
+        ):
+            raise CatalogueTrustError(
+                "budgeted Catalogue transitions require an exact linked API/Tree pair and read_file_streaming_with_budget()"
+            )
+        return budgeted_reader, None, None
+
+    if network_backed:
+        raise CatalogueTrustError(
+            "network-backed Catalogue transitions require shared API and Tree GET budgets"
+        )
+
+    try:
+        streaming_reader = getattr(port, "read_file_streaming", None)
+    except Exception:
+        streaming_reader = None
+    try:
+        exact_reader = getattr(port, "read_file", None)
+    except Exception:
+        exact_reader = None
+    if not callable(streaming_reader) and not callable(exact_reader):
+        raise CatalogueTrustError("local Catalogue transition adapter has no exact-commit reader")
+    return budgeted_reader, streaming_reader, exact_reader
 
 
 def _charge_online_attestation_lookup(request_budget: Any | None) -> None:
@@ -1403,7 +1471,11 @@ class _CountingReadPort:
         tree_get_budget: Any | None,
         request_budget: Any | None,
     ) -> None:
-        _validate_catalogue_transition_budgets(
+        (
+            self.budgeted_reader,
+            self.streaming_reader,
+            self.exact_reader,
+        ) = _validate_catalogue_transition_budgets(
             port,
             tree_get_budget=tree_get_budget,
             request_budget=request_budget,
@@ -1418,28 +1490,29 @@ class _CountingReadPort:
         key = (commit_sha, path)
         if key in self.cache:
             return self.cache[key]
-        budgeted = getattr(self.port, "read_file_streaming_with_budget", None)
         if self.tree_get_budget is not None or self.request_budget is not None:
             if (
                 self.tree_get_budget is None
                 or self.request_budget is None
-                or not callable(budgeted)
+                or not callable(self.budgeted_reader)
             ):
                 raise CatalogueTrustError(
                     "budgeted Catalogue path-copy read requires the exact budget-aware adapter"
                 )
-            value = budgeted(
+            value = self.budgeted_reader(
                 commit_sha,
                 path,
                 tree_get_budget=self.tree_get_budget,
                 request_budget=self.request_budget,
             )
+        elif callable(self.streaming_reader):
+            value = self.streaming_reader(commit_sha, path)
+        elif callable(self.exact_reader):
+            value = self.exact_reader(commit_sha, path)
         else:
-            streaming = getattr(self.port, "read_file_streaming", None)
-            value = streaming(commit_sha, path) if callable(streaming) else self.port.read_file(
-                commit_sha,
-                path,
-            )
+            raise CatalogueTrustError("local Catalogue path-copy exact read is unavailable")
+        if value is not None and type(value) is not bytes:
+            raise CatalogueTrustError("Catalogue path-copy adapter read did not return exact bytes")
         self.cache[key] = value
         self.read_order.append(key)
         return value
@@ -1775,32 +1848,38 @@ def _read_exact_commit_file(
     tree_get_budget: Any | None,
     request_budget: Any | None,
 ) -> bytes | None:
-    _validate_catalogue_transition_budgets(
+    budgeted, streaming, reader = _validate_catalogue_transition_budgets(
         port,
         tree_get_budget=tree_get_budget,
         request_budget=request_budget,
     )
     if type(path) is not str or not path.startswith("memory/v1/") or ".." in path.split("/"):
         raise CatalogueTrustError("exact commit file path is outside memory/v1")
-    budgeted = getattr(port, "read_file_streaming_with_budget", None)
     if tree_get_budget is not None or request_budget is not None:
-        if not callable(budgeted):
-            raise CatalogueTrustError(
-                "budgeted exact commit read requires read_file_streaming_with_budget()"
+        try:
+            raw = budgeted(
+                commit_sha,
+                path,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
-        return budgeted(
-            commit_sha,
-            path,
-            tree_get_budget=tree_get_budget,
-            request_budget=request_budget,
-        )
-    streaming = getattr(port, "read_file_streaming", None)
-    if callable(streaming):
-        return streaming(commit_sha, path)
-    reader = getattr(port, "read_file", None)
-    if not callable(reader):
+        except Exception:
+            raise CatalogueTrustError("budgeted exact commit read failed") from None
+    elif callable(streaming):
+        try:
+            raw = streaming(commit_sha, path)
+        except Exception:
+            raise CatalogueTrustError("exact commit streaming read failed") from None
+    elif callable(reader):
+        try:
+            raw = reader(commit_sha, path)
+        except Exception:
+            raise CatalogueTrustError("exact commit read failed") from None
+    else:
         raise CatalogueTrustError("exact commit read port is unavailable")
-    return reader(commit_sha, path)
+    if raw is not None and type(raw) is not bytes:
+        raise CatalogueTrustError("exact commit adapter read did not return exact bytes")
+    return raw
 
 
 def _load_exact_event_ledger_head(
