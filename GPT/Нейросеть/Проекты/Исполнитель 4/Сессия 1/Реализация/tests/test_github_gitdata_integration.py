@@ -3935,6 +3935,78 @@ def test_network_backed_classification_requires_explicit_opt_out_for_network_cap
 
 
 
+def test_capture_network_reader_classifies_from_one_capability_snapshot() -> None:
+    from sfra_memory.github_gitdata import capture_network_backed_gitdata_reader
+
+    class OneShotCapabilities:
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be inspected")
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                self.lookups[name] = self.lookups.get(name, 0) + 1
+                return None
+            if name in {
+                "read_file_streaming_with_budget",
+                "branch_head_with_budget",
+                "iter_file_entries",
+                "read_blob_entry",
+            }:
+                self.lookups[name] = self.lookups.get(name, 0) + 1
+                if self.lookups[name] > 1:
+                    raise RuntimeError(f"{name} descriptor was resolved twice")
+                return lambda *_args, **_kwargs: None
+            raise AttributeError(name)
+
+    port = OneShotCapabilities()
+    reader, network_backed = capture_network_backed_gitdata_reader(port)
+
+    assert callable(reader)
+    assert network_backed is True
+    assert port.lookups == {
+        "read_file_streaming_with_budget": 1,
+        "network_backed": 1,
+        "is_network_backed": 1,
+        "branch_head_with_budget": 1,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+    }
+
+
+def test_capture_network_reader_respects_explicit_local_marker_without_extra_probes() -> None:
+    from sfra_memory.github_gitdata import capture_network_backed_gitdata_reader
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.forbidden_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            return None
+
+        def __getattr__(self, name):
+            if name in {"branch_head_with_budget", "iter_file_entries", "read_blob_entry"}:
+                self.forbidden_lookups += 1
+                raise AssertionError("explicit local adapter must not probe network capabilities")
+            raise AttributeError(name)
+
+    port = ExplicitLocalPort()
+    reader, network_backed = capture_network_backed_gitdata_reader(port)
+
+    assert reader is None
+    assert network_backed is False
+    assert port.budgeted_reader_lookups == 0
+    assert port.forbidden_lookups == 0
+
+
 def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
     class HostileString(str):
         def __hash__(self):
@@ -4142,3 +4214,31 @@ def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_
     # GETs. Reject the incomplete budget pair before any request is made.
     assert tree_budget.used == 0
     assert fake.calls == []
+
+
+def test_capture_network_reader_can_capture_local_budgeted_reader_when_tree_budgeted() -> None:
+    from sfra_memory.github_gitdata import capture_network_backed_gitdata_reader
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            return self._budgeted_reader
+
+        def _budgeted_reader(self, *_args, **_kwargs):
+            return b"local"
+
+    port = ExplicitLocalPort()
+    reader, network_backed = capture_network_backed_gitdata_reader(
+        port,
+        require_budgeted_reader=True,
+    )
+
+    assert callable(reader)
+    assert network_backed is False
+    assert port.budgeted_reader_lookups == 1
