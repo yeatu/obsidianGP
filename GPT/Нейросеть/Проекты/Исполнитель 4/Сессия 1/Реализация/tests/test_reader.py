@@ -722,3 +722,28 @@ def test_unmarked_network_reader_with_incomplete_capabilities_fails_closed_befor
     with pytest.raises(MemoryReadError, match="budget-aware branch-head reader"):
         reader.port.branch_head(BRANCH)
     assert port.local_reads == 0
+
+
+def test_memory_reader_network_classification_does_not_read_untrusted_class_attribute() -> None:
+    from sfra_memory.reader import _memory_reader_network_capabilities
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def branch_head_with_budget(self, *args, **kwargs):
+            raise AssertionError("classification must not execute branch-head reads")
+
+        def read_file_streaming_with_budget(self, *args, **kwargs):
+            raise AssertionError("classification must not execute exact-path reads")
+
+    network_backed, branch_reader, file_reader = _memory_reader_network_capabilities(
+        HostilePort()
+    )
+    assert network_backed is True
+    assert callable(branch_reader)
+    assert callable(file_reader)
+
