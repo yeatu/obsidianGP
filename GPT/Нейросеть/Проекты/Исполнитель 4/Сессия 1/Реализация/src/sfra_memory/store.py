@@ -1519,8 +1519,9 @@ class MemoryStore:
                 raise FacetValidationError("assignment facet does not exist in the current taxonomy")
             cardinality_one = facet.get("cardinality") == "one"
 
-            if cardinality_one:
-                validate_cardinality_one_assignment(
+            replace_cardinality_group = False
+            if cardinality_one and replay_reference is None:
+                replace_cardinality_group = validate_cardinality_one_assignment(
                     lineage,
                     assignment,
                     cardinality_one=True,
@@ -1561,7 +1562,7 @@ class MemoryStore:
                     actor_id=actor_id,
                     event_created_at=event_created_at,
                 )
-            return cardinality_one
+            return cardinality_one, replace_cardinality_group
         except MemoryStoreError:
             raise
         except (FacetValidationError, FacetAssignmentLineageError) as exc:
