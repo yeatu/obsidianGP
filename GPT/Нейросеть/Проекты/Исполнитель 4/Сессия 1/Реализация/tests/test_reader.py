@@ -1644,7 +1644,7 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
     from sfra_memory.entity_registry import entity_id_for, relation_id_for
 
     port = ReaderPort(sample_record())
-    created_at = "2026-12-09T12:00:00Z"
+    taxonomy_created_at = "2026-12-09T12:00:00Z"
     taxonomy = {
         "format": "sfra.facet-taxonomy.v1",
         "schema_version": 1,
@@ -1689,7 +1689,13 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
         ] = raw
         return digest
 
-    def make_entity(identity_key: str, label: str):
+    def make_entity(
+        identity_key: str,
+        label: str,
+        created_at: str,
+        *,
+        supersedes: str | None = None,
+    ):
         identity = {
             "namespace": "reader-fixture",
             "entity_type": "person",
@@ -1715,12 +1721,28 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
             "facet_assignments": [],
             "provenance": [{"origin": "synthetic_reader_test"}],
         }
+        if supersedes is not None:
+            record["supersedes"] = supersedes
         record["record_id"] = logical_record_id(record, "record_id")
         return record
 
-    ada = make_entity("reader/person/ada", "Synthetic Ada")
-    bob = make_entity("reader/person/bob", "Synthetic Bob")
-    ada_id = ada["body"]["entity"]["entity_id"]
+    ada_v1 = make_entity(
+        "reader/person/ada",
+        "Synthetic Ada",
+        "2026-12-09T11:00:00Z",
+    )
+    ada_v2 = make_entity(
+        "reader/person/ada",
+        "Synthetic Ada Lovelace",
+        "2026-12-09T12:00:00Z",
+        supersedes=ada_v1["record_id"],
+    )
+    bob = make_entity(
+        "reader/person/bob",
+        "Synthetic Bob",
+        "2026-12-09T12:00:00Z",
+    )
+    ada_id = ada_v1["body"]["entity"]["entity_id"]
     bob_id = bob["body"]["entity"]["entity_id"]
 
     relation_type = "member_of"
@@ -1729,7 +1751,7 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
         "format": "sfra.knowledge-record.v1",
         "schema_version": 1,
         "record_kind": "relation",
-        "created_at": created_at,
+        "created_at": taxonomy_created_at,
         "source": None,
         "body": {
             "label": "Synthetic membership relation",
@@ -1750,11 +1772,18 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
         "record_id",
     )
 
+    ada_v1_digest = add_object(ada_v1)
+    ada_v2_digest = add_object(ada_v2)
+    bob_digest = add_object(bob)
+    relation_digest = add_object(relation_record)
+
     def make_assignment(
         target_type: str,
         target_id: str,
         facet_id: str,
         value: str,
+        *,
+        content_hash: str | None = None,
     ):
         assignment = {
             "format": "sfra.facet-assignment.v1",
@@ -1762,7 +1791,7 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
             "target": {
                 "target_type": target_type,
                 "target_id": target_id,
-                "content_hash": None,
+                "content_hash": content_hash,
                 "source_commit_sha": None,
             },
             "taxonomy": {
@@ -1775,7 +1804,7 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
             "state": "proposed",
             "origin": "model",
             "confidence": 0.91,
-            "created_at": created_at,
+            "created_at": taxonomy_created_at,
             "valid_from": None,
             "valid_until": None,
             "supersedes": None,
@@ -1788,28 +1817,28 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
         )
         return assignment
 
+    # Legacy hashless references resolve only onto the latest stable revision.
     entity_assignment = make_assignment(
         "entity",
         ada_id,
         "entity.kind",
         "person",
     )
+    # New references bind to the exact immutable object, not just the stable ID.
     relation_assignment = make_assignment(
         "relation",
         relation_id,
         "relation.kind",
         "membership",
+        content_hash=relation_digest,
     )
     entity_assignment_digest = add_object(entity_assignment)
     relation_assignment_digest = add_object(relation_assignment)
 
-    ada_digest = add_object(ada)
-    bob_digest = add_object(bob)
-    relation_digest = add_object(relation_record)
     port.files[CATALOGUE] = canonical_json_bytes({
         "format": "sfra.memory.catalogue.v1",
         "schema_version": 1,
-        "generation": 1,
+        "generation": 6,
         "branch": BRANCH,
         "root": "memory/v1",
         "taxonomy": {
@@ -1821,7 +1850,12 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
         },
         "source_snapshots": [],
         "computation_artifacts": [],
-        "knowledge_records": [ada_digest, bob_digest, relation_digest],
+        "knowledge_records": [
+            ada_v1_digest,
+            ada_v2_digest,
+            bob_digest,
+            relation_digest,
+        ],
         "interaction_records": [],
         "facet_assignments": [
             entity_assignment_digest,
@@ -1832,14 +1866,17 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
             "event_id": "reader-typed-assignment-test",
             "event_sha256": "sha256:" + "d" * 64,
         },
-        "updated_at": created_at,
+        "updated_at": taxonomy_created_at,
     })
 
     records = MemoryReader(port).list_knowledge_records()
     by_id = {item["record"]["record_id"]: item for item in records}
-    assert by_id[ada["record_id"]]["facet_assignments"] == [entity_assignment]
+    assert by_id[ada_v1["record_id"]]["facet_assignments"] == []
+    assert by_id[ada_v2["record_id"]]["facet_assignments"] == [entity_assignment]
     assert by_id[relation_record["record_id"]]["facet_assignments"] == [relation_assignment]
     assert by_id[bob["record_id"]]["facet_assignments"] == []
+
+
 
 
 def test_assignment_targets_entity_record_require_matching_type_and_stable_id() -> None:
