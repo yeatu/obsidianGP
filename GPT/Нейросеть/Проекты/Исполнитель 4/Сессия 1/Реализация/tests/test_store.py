@@ -4466,3 +4466,32 @@ def test_v2_writer_classifies_from_one_captured_budgeted_reader_capability() -> 
     assert port.read_calls == []
     assert delegate.head == original_head
     assert delegate.commits == 0
+
+
+def test_v2_writer_classification_does_not_read_caller_controlled_instance_class() -> None:
+    delegate = make_v2_fake_port()
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    result = MemoryStore(HostileLocalPort()).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-hostile-instance-class",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:45:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.budgeted_reads == []
+    assert delegate.read_paths
