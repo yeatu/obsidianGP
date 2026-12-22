@@ -3065,6 +3065,24 @@ def test_v3_cardinality_one_releases_rejected_proposal_for_new_value() -> None:
     assert port.head == appended.commit_sha
     assert port.commits == 3
 
+    # The final V3 lineage root points at event 3. Replay must validate the
+    # earlier prefix without allowing this future representative to alter it.
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.facet_assignment_events_verified == 3
+    assert audited.facet_assignment_reviews_verified == 1
+    assert audited.facet_assignment_cardinality_groups_verified == 1
+
 
 def test_v3_cardinality_one_allows_non_overlapping_windows_and_still_rejects_overlap() -> None:
     port = _candidate_port()
@@ -3100,6 +3118,23 @@ def test_v3_cardinality_one_allows_non_overlapping_windows_and_still_rejects_ove
 
     assert first_result.sequence == 1
     assert adjacent_result.sequence == 2
+
+    # The final representative is event 2. Replay event 1 against its prefix
+    # and accept the adjacent half-open interval boundary.
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    audited = audit_event_ledger_stream(
+        port,
+        adjacent_result.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 2
+    assert audited.facet_assignment_events_verified == 2
+    assert audited.facet_assignment_cardinality_groups_verified == 1
 
     overlapping = _v3_assignment_with_taxonomy(
         taxonomy_sha,

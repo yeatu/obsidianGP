@@ -2140,6 +2140,7 @@ def audit_event_ledger_stream(
         payload_index,
         scan_orphan_payload_chunks=scan_orphan_payload_chunks,
     )
+    candidate_v3 = payload_index.schema_version == 3
 
     # Keep both the event-index trees and the version-aware fourth-root cache
     # bounded. For v2 they share the same tree; for v3 the payload map is a
@@ -3167,17 +3168,33 @@ def audit_event_ledger_stream(
                         )
                         if group_key is not None:
                             representative = lineage.get_cardinality_representative(group_key)
-                            if representative is None or representative.sequence > sequence:
+                            if representative is None or (
+                                not candidate_v3 and representative.sequence > sequence
+                            ):
                                 raise FacetAssignmentLineageError(
-                                    "cardinality-one assignment has no prior indexed representative"
+                                    "cardinality-one assignment has no valid indexed representative"
                                 )
                             if representative.sequence == sequence:
                                 if representative.assignment_sha256 != payload_sha:
                                     raise FacetAssignmentLineageError(
-                                        "first cardinality representative does not match its event"
+                                        "cardinality representative does not match its event"
                                     )
                                 facet_assignment_cardinality_groups_verified += 1
-                            else:
+
+                            if candidate_v3:
+                                # V3 may replace the representative with a
+                                # later active event. Replay cardinality against
+                                # only the prefix preceding this event, never
+                                # against future assignments/successors.
+                                validate_cardinality_one_assignment(
+                                    lineage,
+                                    payload_record,
+                                    cardinality_one=True,
+                                    load_assignment=lambda digest: read_assignment_object(digest),
+                                    candidate_v3=True,
+                                    before_sequence=sequence,
+                                )
+                            elif representative.sequence != sequence:
                                 validate_cardinality_one_assignment(
                                     lineage,
                                     payload_record,

@@ -994,14 +994,27 @@ def validate_cardinality_one_assignment(
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
     candidate_v3: bool = False,
+    before_sequence: int | None = None,
 ) -> bool:
-    """Check all active group members and request a fresh representative on append.
+    """Check active group members, optionally as they existed before one event.
 
     Candidate V3 resolves the bounded assignment-ID tree because the
     cardinality-group root is only a representative index, not a complete
-    history index. Its cross-root consistency is checked before allowing a
-    write, so a missing or orphaned representative cannot bypass validation.
+    history index. Cross-root consistency is checked before allowing a write.
+    When before_sequence is supplied, ignore references at or after that event
+    and successors not yet present then, so the public auditor can replay a
+    final V3 snapshot without future assignments changing earlier decisions.
     """
+    if type(candidate_v3) is not bool:
+        raise FacetAssignmentLineageError("candidate_v3 flag must be boolean")
+    if before_sequence is not None and (
+        not candidate_v3
+        or type(before_sequence) is not int
+        or before_sequence < 1
+    ):
+        raise FacetAssignmentLineageError(
+            "event-time cardinality cutoff requires a positive V3 event sequence"
+        )
     group_key = cardinality_group_key_for_assignment(
         assignment,
         cardinality_one=cardinality_one,
@@ -1042,6 +1055,15 @@ def validate_cardinality_one_assignment(
                 "cardinality assignment history exceeds the configured scan limit"
             )
         reference = index.read_reference(reference_sha)
+        if (
+            representative is not None
+            and reference.assignment_sha256 == representative.assignment_sha256
+        ):
+            representative_found = True
+        if before_sequence is not None and reference.sequence >= before_sequence:
+            # The index is pinned to the final snapshot. Future events must not
+            # influence the cardinality decision being replayed at this event.
+            continue
         prior = load_assignment(reference.assignment_sha256)
         if not isinstance(prior, Mapping):
             raise FacetAssignmentLineageError(
@@ -1057,12 +1079,6 @@ def validate_cardinality_one_assignment(
 
         group_found = True
         if (
-            representative is not None
-            and reference.assignment_sha256 == representative.assignment_sha256
-        ):
-            representative_found = True
-
-        if (
             prior_id == current_id
             or prior.get("state") not in _ACTIVE_CARDINALITY_STATES
         ):
@@ -1073,7 +1089,10 @@ def validate_cardinality_one_assignment(
         # entry is checked separately during this same bounded scan.
         if prior.get("state") == "proposed":
             successor_reference = index.get_reviewed_successor_reference(prior_id)
-            if successor_reference is not None:
+            if successor_reference is not None and (
+                before_sequence is None
+                or successor_reference.sequence < before_sequence
+            ):
                 successor = load_assignment(successor_reference.assignment_sha256)
                 if (
                     not isinstance(successor, Mapping)
