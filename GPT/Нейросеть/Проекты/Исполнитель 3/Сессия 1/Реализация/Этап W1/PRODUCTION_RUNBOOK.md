@@ -236,7 +236,7 @@ This checkpoint supersedes the older W1 branch-order and exact-head status snaps
 
 The three components share the exact main base and their changed paths are disjoint. The standalone W1 PR #1648 and duplicate hidden-HTML PR #1675 were closed unmerged after their code was carried into the newer W1 line and then into #1701. Do not treat those closed PRs as merged commits.
 
-Exact-head checks for #1701: E2 lexical benchmark **SUCCESS**; W1 harness, Web-adapter fixture, W1 synthetic round-trip, B1 unit, Producer, E3 application and remaining applicable benchmark jobs **QUEUED**. The PR-event `real-materials-pilot` and `synthetic-issue` jobs are **SKIPPED** by the workflow guard. There is no combined-head Foundation/Producer acceptance or real-source pilot acceptance yet.
+Exact-head checks for #1701: E2 lexical benchmark, search-kernel synthetic tests and E3 V2.1 application tests **SUCCESS**. E3 V2.2 core tests, B1 tests and W1 synthetic round-trip remain **QUEUED**. Producer Integration, synthetic gold benchmark and read-only pilot top-level runs are **CANCELLED**; the PR-event `real-materials-pilot` and live `synthetic-issue` jobs are **SKIPPED** by the workflow guard. There is no combined-head Producer acceptance or real-source pilot acceptance.
 
 ### Production synthetic-Issue isolation
 
