@@ -25,6 +25,7 @@ from .event_ledger import (
     EventIdempotencyConflict as EventLedgerIdempotencyConflict,
     EventLedgerIndexError,
     EventLedgerIndexPair,
+    _validated_event_record,
     empty_event_ledger_pair_for_commit,
     event_id_key,
     event_payload_object_path,
@@ -1323,11 +1324,12 @@ class MemoryStore:
         head: str,
         event_pair: EventLedgerIndexPair,
     ) -> bool:
-        """Detect assignment history through any authoritative EventRecord marker.
+        """Strictly audit the bounded historical EventLedger prefix for assignment markers.
 
-        The exact historical prefix is read in bounded pages. The metadata,
-        event-type and target markers are all checked because older candidate
-        envelopes may predate the final metadata convention.
+        Before bootstrapping lineage, validate each immutable EventRecord against
+        its strict v1 envelope, one-based ordered position, all EventLedger index
+        roots and the previous-event hash chain. Continue through the entire
+        bounded prefix even after an assignment marker is found.
         """
         event_count = event_pair.event_count
         if (
@@ -1341,41 +1343,55 @@ class MemoryStore:
             )
 
         page_size = 128
+        previous_event_sha: str | None = None
+        found_any = False
         for start in range(0, event_count, page_size):
-            found = False
-            for sequence, digest in event_pair.page(start, page_size):
-                raw = self._read_exact_candidate_file(head, event_record_path(digest))
-                if (
-                    not isinstance(raw, bytes)
-                    or content_digest(raw) != digest
-                ):
-                    raise MemoryStoreError(
-                        f"candidate event history record {sequence} is missing or corrupt"
-                    )
-                event = self._json_object(raw, "candidate historical event")
-                if canonical_json_bytes(event) != raw:
-                    raise MemoryStoreError("candidate historical event is not canonical")
-                metadata = event.get("metadata")
-                target = event.get("target")
-                if not isinstance(metadata, Mapping) or not isinstance(target, Mapping):
-                    raise MemoryStoreError(
-                        f"candidate historical event record {sequence} is invalid"
-                    )
-                event_type = event.get("event_type")
-                target_type = target.get("target_type")
-                if (
-                    metadata.get("record_kind") == "facet_assignment"
-                    or (
-                        isinstance(event_type, str)
-                        and event_type.startswith("facet_assignment_")
-                    )
-                    or target_type == "facet_assignment"
-                ):
-                    found = True
-            self._clear_event_pair_caches(event_pair)
-            if found:
-                return True
-        return False
+            try:
+                for sequence, digest in event_pair.page(start, page_size):
+                    raw = self._read_exact_candidate_file(head, event_record_path(digest))
+                    if not isinstance(raw, bytes) or content_digest(raw) != digest:
+                        raise MemoryStoreError(
+                            f"candidate event history record {sequence} is missing or corrupt"
+                        )
+                    try:
+                        event = _validated_event_record(raw)
+                    except EventLedgerIndexError as exc:
+                        raise MemoryStoreError(
+                            f"candidate historical EventRecord {sequence} failed strict v1 event envelope validation: {exc}"
+                        ) from exc
+                    if event["sequence"] != sequence:
+                        raise MemoryStoreError(
+                            f"candidate historical EventRecord {sequence} disagrees with its ordered index position"
+                        )
+                    if event.get("previous_event_sha256") != previous_event_sha:
+                        raise MemoryStoreError(
+                            f"candidate historical EventRecord {sequence} breaks the previous-event hash chain"
+                        )
+                    try:
+                        event_pair.verify_event(event["event_id"], digest, sequence)
+                    except EventLedgerIndexError as exc:
+                        raise MemoryStoreError(
+                            f"candidate historical EventRecord {sequence} event-ID index membership failed: {exc}"
+                        ) from exc
+
+                    metadata = event.get("metadata")
+                    target = event.get("target")
+                    event_type = event.get("event_type")
+                    target_type = target.get("target_type")
+                    if (
+                        metadata.get("record_kind") == "facet_assignment"
+                        or (
+                            isinstance(event_type, str)
+                            and event_type.startswith("facet_assignment_")
+                        )
+                        or target_type == "facet_assignment"
+                    ):
+                        found_any = True
+                    previous_event_sha = digest
+            finally:
+                self._clear_event_pair_caches(event_pair)
+
+        return found_any
 
     def _load_candidate_facet_assignment_lineage(
         self,
