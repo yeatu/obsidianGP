@@ -33,6 +33,7 @@ from sfra_memory.catalogue_index import (
 from sfra_memory.catalogue_object_audit import CATALOGUE_FAMILIES, OBJECT_DIRECTORY_PREFIX
 from sfra_memory.github_gitdata import (
     BranchConflict,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitTreeRequestBudget,
     MAX_PAYLOAD_CHUNK_NAMESPACE_TREE_GETS,
@@ -4042,7 +4043,7 @@ def test_streaming_audit_uses_exact_commit_blob_entries_for_chunk_inventory() ->
                 raise ValueError("unknown immutable commit")
             for path in sorted(snapshot):
                 if path.startswith(prefix):
-                    yield SimpleNamespace(
+                    yield GitBlobEntry(
                         commit_sha=commit_sha,
                         path=path,
                         size=len(snapshot[path]),
@@ -4237,7 +4238,7 @@ def test_v2_payload_replay_and_physical_walk_share_one_namespace_tree_budget(
             snapshot = self.snapshots[commit_sha]
             for path in sorted(snapshot):
                 if path.startswith(prefix):
-                    yield SimpleNamespace(
+                    yield GitBlobEntry(
                         commit_sha=commit_sha,
                         path=path,
                         size=len(snapshot[path]),
@@ -5030,7 +5031,7 @@ def test_assignment_reference_inventory_uses_budgeted_blob_entries_without_path_
         for reference_path in sorted(snapshot):
             if reference_path.startswith(prefix):
                 raw = snapshot[reference_path]
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=reference_path,
                     size=len(raw),
@@ -5300,7 +5301,7 @@ def test_network_terminal_path_inventories_share_invocation_tree_budget() -> Non
         tree_get_budget.consume()
         for entry_path in sorted(snapshot):
             if entry_path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=entry_path,
                     blob_sha="a" * 40,
@@ -6670,7 +6671,7 @@ def test_network_event_ledger_exact_reads_and_all_index_roots_share_invocation_t
         tree_get_budget.consume()
         for path in sorted(snapshot):
             if path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     size=len(snapshot[path]),
