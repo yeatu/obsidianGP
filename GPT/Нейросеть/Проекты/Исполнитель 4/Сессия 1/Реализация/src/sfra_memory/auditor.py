@@ -16,7 +16,15 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+    GitBlobEntry,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    is_network_backed_gitdata_port,
+)
 from .entity_registry_stream import EntityRegistryStreamAudit, EntityRegistryStreamAuditError
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -58,6 +66,8 @@ _MAX_EVENTS = 20_000
 _MAX_OBJECTS = 50_000
 _MAX_CHUNKS = 50_000
 _MAX_TOTAL_PAYLOAD_BYTES = 20 * 1024 * 1024
+DEFAULT_MEMORY_AUDIT_API_GETS = 800
+MAX_MEMORY_AUDIT_API_GETS = 4_096
 
 
 class MemoryAuditPort(Protocol):
@@ -68,6 +78,100 @@ class MemoryAuditPort(Protocol):
 
 class MemoryAuditError(RuntimeError):
     """A memory snapshot failed one or more integrity invariants."""
+
+
+class _BudgetedMemoryAuditPort:
+    """Expose one network snapshot through a shared, invocation-wide GET budget."""
+
+    network_backed = False
+
+    def __init__(self, port: Any, max_api_gets: int) -> None:
+        self._port = port
+        self._request_budget = GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="Memory snapshot audit",
+        )
+        self._tree_get_budget = GitTreeRequestBudget(
+            max_api_gets,
+            purpose="Memory snapshot audit Tree GET",
+            parent=self._request_budget,
+        )
+        self._commit_sha: str | None = None
+        self._entries: dict[str, GitBlobEntry] = {}
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        reader = getattr(self._port, "branch_head_with_budget", None)
+        if not callable(reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires a budget-aware branch-head reader"
+            )
+        try:
+            return reader(branch, request_budget=self._request_budget)
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit could not resolve the branch head within its shared GET budget"
+            ) from None
+
+    def list_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+    ) -> tuple[str, ...]:
+        iterator = getattr(self._port, "iter_file_entries", None)
+        if not callable(iterator):
+            raise MemoryAuditError(
+                "network-backed memory audit requires exact-commit Git blob-entry streaming"
+            )
+        paths: list[str] = []
+        entries: dict[str, GitBlobEntry] = {}
+        try:
+            for entry in iterator(
+                commit_sha,
+                prefix,
+                tree_get_budget=self._tree_get_budget,
+                request_budget=self._request_budget,
+            ):
+                if (
+                    type(entry) is not GitBlobEntry
+                    or type(entry.commit_sha) is not str
+                    or entry.commit_sha != commit_sha
+                    or type(entry.path) is not str
+                    or not entry.path.startswith(prefix)
+                ):
+                    raise MemoryAuditError(
+                        "network-backed memory audit received an invalid exact-commit blob entry"
+                    )
+                paths.append(entry.path)
+                entries[entry.path] = entry
+        except MemoryAuditError:
+            raise
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit could not enumerate the exact snapshot within its shared GET budget"
+            ) from None
+        self._commit_sha = commit_sha
+        self._entries = entries
+        return tuple(paths)
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        if commit_sha != self._commit_sha or type(path) is not str:
+            raise MemoryAuditError(
+                "memory audit attempted a read outside its enumerated exact snapshot"
+            )
+        entry = self._entries.get(path)
+        if entry is None:
+            return None
+        reader = getattr(self._port, "read_blob_entry", None)
+        if not callable(reader):
+            raise MemoryAuditError(
+                "network-backed memory audit requires the exact Git blob reader"
+            )
+        try:
+            return reader(entry, request_budget=self._request_budget)
+        except Exception:
+            raise MemoryAuditError(
+                "memory audit blob read failed or exceeded its shared GitHub GET budget"
+            ) from None
 
 
 class MemoryAuditor:
@@ -266,8 +370,26 @@ class MemoryAuditor:
                 raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
 
-    def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
+    def audit(
+        self,
+        commit_sha: str | None = None,
+        *,
+        max_api_gets: int = DEFAULT_MEMORY_AUDIT_API_GETS,
+    ) -> dict[str, Any]:
         """Audit one immutable memory commit and return a deterministic summary."""
+        if (
+            type(max_api_gets) is not int
+            or not 1 <= max_api_gets <= MAX_MEMORY_AUDIT_API_GETS
+        ):
+            raise MemoryAuditError(
+                f"maximum memory audit API GETs must be in [1, {MAX_MEMORY_AUDIT_API_GETS}]"
+            )
+        if is_network_backed_gitdata_port(self.port):
+            bounded_port = _BudgetedMemoryAuditPort(self.port, max_api_gets)
+            return MemoryAuditor(bounded_port).audit(
+                commit_sha,
+                max_api_gets=max_api_gets,
+            )
         if commit_sha is None:
             head = self.port.branch_head(MEMORY_BRANCH)
         else:
