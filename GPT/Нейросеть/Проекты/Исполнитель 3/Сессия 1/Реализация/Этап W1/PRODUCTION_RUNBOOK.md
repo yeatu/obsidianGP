@@ -185,3 +185,8 @@ Current PR #1640 exact HEAD: `ba37d5ae9c22178b0065b895e12a98d5176ba9f9`.
 - Production parser rejection is now tested against a port that throws on both `list_comments()` and `create_comment()`, proving the reserved synthetic title is rejected before ledger read/write.
 - Exact-head synthetic round-trip #50988011148 and Web adapter fixture #50988011249 are **PENDING**. Read-only pilot harness #50988011304 is **QUEUED**; the actual real-materials job is skipped for this PR event.
 - No current exact-head pass, live-source acceptance, production worker execution or Gateway implementation is claimed.
+
+
+### Synthetic title drift guard — 22 December 2026
+
+PR #1640 exact HEAD is `89875c5c1b0f545a9712f6bc581763d0e7dd1629`. A static contract regression now ties the reserved title string across the workflow expression, parser constant and probe constant, and asserts the production worker does not reference the synthetic parser or preparer. Exact-head fixture #50988152714 and synthetic round-trip #50988152654 are **PENDING**; harness #50988152730 is **QUEUED**, with its real-materials job skipped for this PR event. No exact-head pass, live-source acceptance, worker activation or Gateway work is claimed.
