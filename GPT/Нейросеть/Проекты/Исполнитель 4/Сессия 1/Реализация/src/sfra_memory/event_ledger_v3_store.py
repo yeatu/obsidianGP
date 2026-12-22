@@ -806,7 +806,7 @@ def append_record_v3(
             if assignment_state == "proposed" and supplied.get("supersedes") is not None:
                 raise MemorySchemaError(
                     "candidate v3 proposed assignments cannot carry a supersedes predecessor; "
-                    "predecessor edges are reserved for explicit confirmed/rejected/disputed review successors"
+                    "predecessor edges are reserved for explicit confirmed/rejected/disputed/superseded owner decisions"
                 )
 
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
