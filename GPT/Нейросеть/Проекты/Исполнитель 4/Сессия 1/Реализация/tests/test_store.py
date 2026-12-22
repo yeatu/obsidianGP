@@ -51,7 +51,11 @@ from sfra_memory.capture import (
     build_e2_retrieval_result_request,
     write_computation_artifact_to_inbox,
 )
-from sfra_memory.github_gitdata import BranchConflict
+from sfra_memory.github_gitdata import (
+    BranchConflict,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+)
 from sfra_memory.entity_registry import entity_id_for, relation_id_for
 from sfra_memory.reader import MemoryReader
 from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStore, MemoryStoreError
@@ -5035,3 +5039,119 @@ def test_store_rejects_hostile_bytes_subclass_from_streaming_adapter_read() -> N
     with pytest.raises(MemoryStoreError, match="GitData adapter read did not return exact bytes"):
         MemoryStore(port)._read_exact_candidate_file(HEAD_1, "memory/v1/synthetic.json")
 
+
+
+@pytest.mark.parametrize(
+    ("capability", "reader_method"),
+    [
+        ("read_file", "_read_port_file"),
+        ("read_file_streaming", "_read_exact_candidate_file"),
+        ("read_file_streaming_with_budget", "_read_exact_candidate_file"),
+    ],
+)
+def test_store_normalizes_unreadable_exact_read_capabilities_before_io(
+    capability: str,
+    reader_method: str,
+) -> None:
+    class UnreadableExactReadPort:
+        def __init__(self) -> None:
+            self.read_calls: list[tuple[str, str]] = []
+
+        def _read(self, head: str, path: str) -> bytes:
+            self.read_calls.append((head, path))
+            return b"{}"
+
+        @property
+        def read_file(self):
+            if capability == "read_file":
+                raise RuntimeError("untrusted read_file capability getter")
+            return self._read
+
+        @property
+        def read_file_streaming(self):
+            if capability == "read_file_streaming":
+                raise RuntimeError("untrusted streaming capability getter")
+            return None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted budgeted capability getter")
+            return None
+
+    port = UnreadableExactReadPort()
+    store = MemoryStore(port)
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter exact-path reader capability lookup failed",
+    ) as exc:
+        if reader_method == "_read_port_file":
+            store._read_port_file(HEAD_1, "memory/v1/synthetic.json")
+        elif capability == "read_file_streaming_with_budget":
+            api_budget = GitHubGetRequestBudget(limit=8)
+            tree_budget = GitTreeRequestBudget(limit=8, parent=api_budget)
+            store._read_exact_candidate_file(
+                HEAD_1,
+                "memory/v1/synthetic.json",
+                tree_get_budget=tree_budget,
+                request_budget=api_budget,
+            )
+        else:
+            store._read_exact_candidate_file(
+                HEAD_1,
+                "memory/v1/synthetic.json",
+            )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.read_calls == []
+
+
+@pytest.mark.parametrize(
+    "reader_kind",
+    ("read_file", "read_file_streaming"),
+)
+def test_store_normalizes_exact_read_adapter_call_failures(reader_kind: str) -> None:
+    class FailingExactReadPort:
+        def read_file(self, head: str, path: str) -> bytes:
+            if reader_kind == "read_file":
+                raise RuntimeError("untrusted direct read failure")
+            return b"unused"
+
+        def read_file_streaming(self, head: str, path: str) -> bytes:
+            if reader_kind == "read_file_streaming":
+                raise RuntimeError("untrusted streaming read failure")
+            return b"unused"
+
+    store = MemoryStore(FailingExactReadPort())
+    with pytest.raises(MemoryStoreError) as exc:
+        if reader_kind == "read_file":
+            store._read_port_file(HEAD_1, "memory/v1/synthetic.json")
+        else:
+            store._read_exact_candidate_file(
+                HEAD_1,
+                "memory/v1/synthetic.json",
+            )
+
+    assert str(exc.value) in {
+        "GitData adapter exact-path read failed",
+        "candidate exact-path read failed",
+    }
+    assert "untrusted " not in str(exc.value)
+
+
+def test_store_streaming_capability_detection_normalizes_unreadable_properties() -> None:
+    class UnreadableStreamingPort:
+        @property
+        def read_file_streaming(self):
+            raise RuntimeError("untrusted streaming getter")
+
+        def read_file(self, head: str, path: str) -> bytes:
+            raise AssertionError("capability detection must not perform reads")
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="GitData adapter exact-path reader capability lookup failed",
+    ) as exc:
+        MemoryStore(UnreadableStreamingPort())._supports_exact_path_streaming()
+
+    assert "untrusted " not in str(exc.value)
