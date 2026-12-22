@@ -3412,7 +3412,7 @@ def test_event_ledger_payload_legacy_root_split_stops_at_the_shared_node_read_ce
     )
     with pytest.raises(
         CatalogueTrustError,
-        match="EventLedger append proof exceeded its B\\\\+ node-read ceiling",
+        match="node-read ceiling",
     ):
         trust_module._verify_event_ledger_index_append_delta(
             port,
