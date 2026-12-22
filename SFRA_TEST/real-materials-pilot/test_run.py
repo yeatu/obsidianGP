@@ -1023,3 +1023,17 @@ def test_indented_code_blocks_cannot_supply_semantic_or_structural_evidence(inde
     assert "hidden-evidence-token" not in project(raw_text).casefold()
     assert headings(raw_text) == {"Visible heading"}
     assert bullets(raw_text) == ("- [ ] Visible task",)
+
+
+def test_indented_html_block_content_remains_semantically_visible():
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "<div>\n"
+        "    visible-html-content-token\n"
+        "</div>\n\n"
+        "    hidden-indented-code-token"
+    )
+    visible = project(raw_text).casefold()
+
+    assert "visible-html-content-token" in visible
+    assert "hidden-indented-code-token" not in visible
