@@ -751,6 +751,39 @@ def test_reader_attaches_entity_and_relation_assignments_to_exact_typed_records(
         ] = raw
         return digest
 
+    # Keep every pre-existing v1 assignment pinned to the exact taxonomy
+    # bytes used by this expanded synthetic fixture, then readdress the
+    # containing records so no stale assignment-object digest remains.
+    assignment_remap = {}
+    for previous_digest in catalogue["facet_assignments"]:
+        previous_path = (
+            f"memory/v1/objects/sha256/{previous_digest.split(':', 1)[1]}.json"
+        )
+        previous_assignment = json.loads(port.files[previous_path])
+        previous_assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_digest
+        assignment_remap[previous_digest] = add_object(previous_assignment)
+
+    catalogue["facet_assignments"] = [
+        assignment_remap[digest]
+        for digest in catalogue["facet_assignments"]
+    ]
+    record_remap = {}
+    for previous_digest in catalogue["knowledge_records"]:
+        previous_path = (
+            f"memory/v1/objects/sha256/{previous_digest.split(':', 1)[1]}.json"
+        )
+        previous_record = json.loads(port.files[previous_path])
+        previous_record["facet_assignments"] = [
+            assignment_remap.get(digest, digest)
+            for digest in previous_record.get("facet_assignments", [])
+        ]
+        record_remap[previous_digest] = add_object(previous_record)
+
+    catalogue["knowledge_records"] = [
+        record_remap[digest]
+        for digest in catalogue["knowledge_records"]
+    ]
+
     def make_entity(identity_key: str, label: str):
         identity = {
             "namespace": "reader-fixture",
