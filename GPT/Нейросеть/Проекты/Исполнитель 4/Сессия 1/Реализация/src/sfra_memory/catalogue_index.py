@@ -562,24 +562,18 @@ class PersistentBPlusTree:
                         "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                     )
             else:
-                if type(tree_get_budget) is not GitTreeRequestBudget:
-                    raise CatalogueIndexError(
-                        "persisted B+ tree Tree GET budget has an invalid type"
+                try:
+                    from .github_gitdata import _validate_tree_request_budget_chain
+
+                    _validate_tree_request_budget_chain(
+                        tree_get_budget,
+                        request_budget,
                     )
-                if request_budget is None:
-                    ancestor = tree_get_budget.parent
-                    while ancestor is not None and not isinstance(
-                        ancestor, GitHubGetRequestBudget
-                    ):
-                        ancestor = ancestor.parent
-                    if network_backed or ancestor is not None:
-                        raise CatalogueIndexError(
-                            "persisted B+ tree lost its exact linked API/Tree GET budget pair"
-                        )
-                elif (
-                    type(request_budget) is not GitHubGetRequestBudget
-                    or tree_get_budget.parent is not request_budget
-                ):
+                except ValueError:
+                    raise CatalogueIndexError(
+                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                    ) from None
+                if network_backed and request_budget is None:
                     raise CatalogueIndexError(
                         "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                     )
@@ -616,20 +610,19 @@ class PersistentBPlusTree:
                     raise CatalogueIndexError(
                         "persisted B+ tree Tree GET budget has an invalid type"
                     )
-                if request_budget is None:
-                    ancestor = tree_get_budget.parent
-                    while ancestor is not None and not isinstance(
-                        ancestor, GitHubGetRequestBudget
-                    ):
-                        ancestor = ancestor.parent
-                    if is_network_backed_gitdata_port(self._read_port) or ancestor is not None:
-                        raise CatalogueIndexError(
-                            "persisted B+ tree lost its exact linked API/Tree GET budget pair"
-                        )
-                elif (
-                    type(request_budget) is not GitHubGetRequestBudget
-                    or tree_get_budget.parent is not request_budget
-                ):
+                network_backed = is_network_backed_gitdata_port(self._read_port)
+                try:
+                    from .github_gitdata import _validate_tree_request_budget_chain
+
+                    _validate_tree_request_budget_chain(
+                        tree_get_budget,
+                        request_budget,
+                    )
+                except ValueError:
+                    raise CatalogueIndexError(
+                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
+                    ) from None
+                if network_backed and request_budget is None:
                     raise CatalogueIndexError(
                         "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                     )
