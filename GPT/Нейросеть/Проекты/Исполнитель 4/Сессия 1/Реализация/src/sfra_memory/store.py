@@ -1792,6 +1792,8 @@ class MemoryStore:
         if raw_schema is None:
             raise MemorySchemaError("required facet taxonomy schema is missing")
         schema = self._json_object(raw_schema, "facet taxonomy schema")
+        if canonical_json_bytes(schema) != raw_schema:
+            raise MemorySchemaError("facet taxonomy schema is not canonical JSON")
         try:
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema, format_checker=FormatChecker()).validate(taxonomy)
@@ -1849,6 +1851,8 @@ class MemoryStore:
         if expected_digest is not None and content_digest(raw) != expected_digest:
             raise MemoryStoreError("current taxonomy snapshot digest does not match the catalogue")
         taxonomy = self._json_object(raw, "current taxonomy")
+        if canonical_json_bytes(taxonomy) != raw:
+            raise MemoryStoreError("current taxonomy snapshot is not canonical JSON")
         if (
             taxonomy.get("taxonomy_id") != taxonomy_ref.get("taxonomy_id")
             or taxonomy.get("version") != taxonomy_ref.get("version")
@@ -1921,6 +1925,8 @@ class MemoryStore:
         if observed is None or content_digest(observed) != digest:
             raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
         taxonomy = self._json_object(observed, "existing taxonomy snapshot")
+        if canonical_json_bytes(taxonomy) != observed:
+            raise MemoryStoreError("existing taxonomy snapshot is not canonical JSON")
         expected_status = "review" if event_type == "facet_taxonomy_proposed" else "active"
         if (
             taxonomy.get("taxonomy_id") != taxonomy_id
