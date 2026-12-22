@@ -258,21 +258,22 @@ def _validate_facet_assignment_registry_target(
     entity_registry: EntityRegistryStreamAudit,
 ) -> None:
     """Require typed Entity/Relation assignment targets to exist earlier in this EventLedger."""
-    if not isinstance(target, Mapping):
+    # Assignment targets come from the strict EventLedger JSON parser. Require
+    # builtin containers/scalars here so callers cannot execute __class__/hash
+    # hooks before prior-event membership is checked.
+    if type(target) is not dict:
         raise EventLedgerStreamAuditError("facet assignment target is malformed")
     target_type = target.get("target_type")
     target_id = target.get("target_id")
-    if target_type == "entity" and not (
-        isinstance(target_id, str)
-        and entity_registry.contains_entity(target_id)
-    ):
+    if type(target_type) is not str or target_type not in {"entity", "relation"}:
+        raise EventLedgerStreamAuditError("facet assignment target type is malformed")
+    if type(target_id) is not str:
+        raise EventLedgerStreamAuditError("facet assignment target identity is malformed")
+    if target_type == "entity" and not entity_registry.contains_entity(target_id):
         raise EventLedgerStreamAuditError(
             "facet assignment entity target is missing from prior Entity Registry events"
         )
-    if target_type == "relation" and not (
-        isinstance(target_id, str)
-        and entity_registry.contains_relation(target_id)
-    ):
+    if target_type == "relation" and not entity_registry.contains_relation(target_id):
         raise EventLedgerStreamAuditError(
             "facet assignment relation target is missing from prior Entity Registry events"
         )
