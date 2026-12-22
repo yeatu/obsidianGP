@@ -1183,6 +1183,51 @@ def test_artifact_batch_detaches_each_request_before_later_sequence_callbacks() 
 
 
 
+
+
+
+def test_artifact_batch_detaches_earlier_request_before_later_mapping_callbacks() -> None:
+    from collections.abc import Mapping
+
+    payload = b"cross-request mapping callback payload"
+    first = build_computation_artifact_request(
+        request_id="capture-cross-request-mapping-first",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    first["record"]["callback_snapshot"] = {"state": ["before"]}
+    second_backing = build_computation_artifact_request(
+        request_id="capture-cross-request-mapping-second",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+
+    class MutatingRequest(Mapping):
+        def __iter__(self):
+            return iter(second_backing)
+
+        def __len__(self):
+            raise AssertionError("caller Mapping.__len__ must not run")
+
+        def __getitem__(self, key):
+            first["record"]["callback_snapshot"]["state"].append("after")
+            return second_backing[key]
+
+    snapshot = _snapshot_artifact_batch([
+        (first, payload),
+        (MutatingRequest(), payload),
+    ])
+
+    assert first["record"]["callback_snapshot"]["state"] == ["before", "after"]
+    assert snapshot[0][0]["record"]["callback_snapshot"]["state"] == ["before"]
+    assert snapshot[0][0] is not first
+
 def test_e2_retrieval_report_is_detached_before_mapping_get_callbacks() -> None:
     report_data = {
         "runtime": "one-shot-memory",
