@@ -579,3 +579,142 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
         )
 
     assert requests == []
+
+
+def append_assignment_event(index, record, records, sequence: int):
+    raw = canonical_json_bytes(record)
+    object_sha = content_digest(raw)
+    records[object_sha] = record
+    state = record.get("state")
+    predecessor_id = (
+        record.get("supersedes")
+        if state in {"confirmed", "rejected", "disputed"}
+        else None
+    )
+    index.append_assignment_event(
+        sequence=sequence,
+        event_sha256=sha(f"event-{sequence}".encode("ascii")),
+        assignment_sha256=object_sha,
+        assignment_id=record["assignment_id"],
+        predecessor_assignment_id=predecessor_id,
+        cardinality_group_key=cardinality_group_key_for_assignment(
+            record,
+            cardinality_one=True,
+        ),
+    )
+    return object_sha
+
+
+def test_rejected_cardinality_one_review_releases_group_when_no_other_proposal_remains():
+    index = make_index()
+    records = {}
+    proposal = assignment(
+        assignment_id=sha(b"rejected-proposal-id"),
+        value="author",
+    )
+    append_assignment_event(index, proposal, records, 1)
+
+    rejected = assignment(
+        assignment_id=sha(b"rejected-review-id"),
+        state="rejected",
+        value="author",
+    )
+    rejected["supersedes"] = proposal["assignment_id"]
+    append_assignment_event(index, rejected, records, 2)
+
+    replacement = assignment(
+        assignment_id=sha(b"replacement-proposal-id"),
+        value="editor",
+    )
+    validate_cardinality_one_assignment(
+        index,
+        replacement,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+    )
+
+
+def test_rejected_cardinality_one_review_keeps_slot_reserved_by_parallel_same_value_proposal():
+    index = make_index()
+    records = {}
+    first = assignment(
+        assignment_id=sha(b"parallel-proposal-first"),
+        value="author",
+    )
+    second = assignment(
+        assignment_id=sha(b"parallel-proposal-second"),
+        value="author",
+    )
+    append_assignment_event(index, first, records, 1)
+    append_assignment_event(index, second, records, 2)
+
+    rejected_first = assignment(
+        assignment_id=sha(b"parallel-review-first"),
+        state="rejected",
+        value="author",
+    )
+    rejected_first["supersedes"] = first["assignment_id"]
+    append_assignment_event(index, rejected_first, records, 3)
+
+    different_value = assignment(
+        assignment_id=sha(b"parallel-proposal-different"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different_value,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+        )
+
+    rejected_second = assignment(
+        assignment_id=sha(b"parallel-review-second"),
+        state="rejected",
+        value="author",
+    )
+    rejected_second["supersedes"] = second["assignment_id"]
+    append_assignment_event(index, rejected_second, records, 4)
+
+    validate_cardinality_one_assignment(
+        index,
+        different_value,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+    )
+
+
+def test_confirmed_cardinality_one_review_continues_to_reserve_its_value():
+    index = make_index()
+    records = {}
+    proposal = assignment(
+        assignment_id=sha(b"confirmed-proposal-id"),
+        value="author",
+    )
+    append_assignment_event(index, proposal, records, 1)
+
+    confirmed = assignment(
+        assignment_id=sha(b"confirmed-review-id"),
+        state="confirmed",
+        value="author",
+    )
+    confirmed["supersedes"] = proposal["assignment_id"]
+    append_assignment_event(index, confirmed, records, 2)
+
+    different_value = assignment(
+        assignment_id=sha(b"confirmed-different-value"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different_value,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+        )
