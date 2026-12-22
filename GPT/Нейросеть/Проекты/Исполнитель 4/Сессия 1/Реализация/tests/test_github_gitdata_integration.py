@@ -3098,3 +3098,66 @@ def test_budget_consume_handles_long_acyclic_parent_chains_without_recursion() -
     assert all(budget.used == 1 for budget in tree_chain)
     assert api_root.used == 2
 
+
+
+
+def test_gitdata_exact_path_reader_propagates_linked_api_budget_to_tree_get(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = GitHubGetRequestBudget(limit=10)
+    tree_budget = GitTreeRequestBudget(limit=5, parent=api_budget)
+
+    result = port.read_file_streaming_with_budget(
+        fake.branch_head,
+        "memory/v1/missing.json",
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+    assert result is None
+    assert tree_budget.used == 1
+    assert api_budget.used == 2  # commit metadata plus the non-recursive Tree GET
+    assert [call[1] for call in fake.calls] == [
+        f"/repos/yeatu/obsidianGP/git/commits/{fake.branch_head}",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+    ]
+
+
+def test_gitdata_prefix_iterator_propagates_linked_api_budget_to_tree_get(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+    api_budget = GitHubGetRequestBudget(limit=10)
+    tree_budget = GitTreeRequestBudget(limit=5, parent=api_budget)
+
+    entries = list(
+        port.iter_file_entries(
+            fake.branch_head,
+            "memory/v1/",
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+    )
+
+    assert entries == []
+    assert tree_budget.used == 1
+    assert api_budget.used == 2  # commit metadata plus the non-recursive Tree GET
+    assert [call[1] for call in fake.calls] == [
+        f"/repos/yeatu/obsidianGP/git/commits/{fake.branch_head}",
+        f"/repos/yeatu/obsidianGP/git/trees/{fake.initial_tree}",
+    ]

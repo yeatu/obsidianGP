@@ -777,6 +777,7 @@ class GitHubGitDataPort:
         tree_sha: str,
         *,
         tree_get_budget: _TreeGetBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
         if type(tree_sha) is not str or not _SHA_RE.fullmatch(tree_sha):
@@ -788,14 +789,22 @@ class GitHubGitDataPort:
             return list(cached[0])
         tree_route = f"{self._repo_api}/git/trees/{tree_sha}"
         if tree_get_budget is None:
-            # Preserve the existing _request call contract for ordinary memory
-            # traversals and tests that replace it with the legacy three-arg shim.
-            tree = self._request("GET", tree_route)
+            if request_budget is None:
+                # Preserve the legacy _request call contract for ordinary
+                # unmetered compatibility traversals and three-argument shims.
+                tree = self._request("GET", tree_route)
+            else:
+                tree = self._request(
+                    "GET",
+                    tree_route,
+                    request_budget=request_budget,
+                )
         else:
             tree = self._request(
                 "GET",
                 tree_route,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
@@ -967,6 +976,7 @@ class GitHubGitDataPort:
             return self._tree_entries(
                 tree_sha,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
 
         tree_sha = (
@@ -1209,6 +1219,7 @@ class GitHubGitDataPort:
             entries = self._tree_entries(
                 tree_sha,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
             entry = next((item for item in entries if item["path"] == name), None)
             if entry is None:
