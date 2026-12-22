@@ -4989,3 +4989,55 @@ def test_store_json_object_rejects_non_finite_json_numbers() -> None:
         store._json_object(b'{"value":NaN}', "synthetic object")
     with pytest.raises(MemoryStoreError, match="is not valid UTF-8 JSON"):
         store._json_object(b'{"value":1e10000}', "synthetic object")
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":1,"value":2}',
+        b'{\n  "value": 1\n}\n',
+    ],
+    ids=("duplicate-object-key", "noncanonical-whitespace"),
+)
+def test_memory_store_json_object_rejects_noncanonical_persisted_bytes(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted test object is not canonical JSON",
+    ):
+        MemoryStore._json_object(raw, "persisted test object")
+
+
+def test_memory_store_json_object_accepts_exact_canonical_persisted_bytes() -> None:
+    raw = canonical_json_bytes({"value": 1, "nested": {"enabled": True}})
+    assert MemoryStore._json_object(raw, "persisted test object") == {
+        "value": 1,
+        "nested": {"enabled": True},
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":NaN}',
+        b'{"value":Infinity}',
+        b'{"value":-Infinity}',
+        b'{"value":1e10000}',
+    ],
+    ids=("nan", "positive-infinity", "negative-infinity", "float-overflow"),
+)
+def test_memory_store_json_object_rejects_non_finite_json_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted test object is not valid UTF-8 JSON",
+    ):
+        MemoryStore._json_object(raw, "persisted test object")
+
+
+def test_memory_store_json_object_normalizes_recursion_limit_failure() -> None:
+    nested = b"[" * 2_000 + b"0" + b"]" * 2_000
+    raw = b'{"value":' + nested + b"}"
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted test object is not valid UTF-8 JSON",
+    ):
+        MemoryStore._json_object(raw, "persisted test object")
+
