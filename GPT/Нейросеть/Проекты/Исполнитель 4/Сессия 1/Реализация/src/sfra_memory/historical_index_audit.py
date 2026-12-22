@@ -265,9 +265,12 @@ def _iter_exact_files(
                     blob_reader(entry, request_budget=request_budget)
                     if network_backed else blob_reader(entry)
                 )
+                if type(raw) is not bytes:
+                    raise HistoricalIndexAuditError(
+                        f"{label} blob did not return exact built-in bytes"
+                    )
                 if (
-                    not isinstance(raw, bytes)
-                    or not raw
+                    not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or (size is not None and len(raw) != size)
                 ):
