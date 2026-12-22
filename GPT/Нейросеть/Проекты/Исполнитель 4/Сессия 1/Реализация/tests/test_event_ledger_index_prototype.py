@@ -8608,9 +8608,13 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
             raise AssertionError("path-only local inventory must not require a budgeted reader")
 
         @property
+        def read_file_streaming(self):
+            raise AssertionError("path-only local inventory may use direct read_file fallback")
+
+        @property
         def iter_file_entries(self):
             lookups["iter_file_entries"] += 1
-            return None
+            raise AssertionError("optional local GitBlobEntry iterator is unavailable")
 
         @property
         def read_blob_entry(self):
@@ -8698,4 +8702,61 @@ def test_event_ledger_pair_from_root_descriptor_skips_unused_local_budget_reader
     assert opened.event_count == 0
     assert port.read_paths
     assert port.budgeted_reader_getter_reads == 0
+
+
+
+def test_public_v2_local_inventory_falls_back_when_blob_entry_pair_is_partial() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    prefixes = []
+
+    def iter_entries(commit_sha, prefix, **_kwargs):
+        assert commit_sha == delegate.head
+        prefixes.append(prefix)
+        return ()
+
+    class ExplicitLocalPartialBlobPair:
+        network_backed = False
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        @property
+        def iter_file_entries(self):
+            return iter_entries
+
+        @property
+        def read_blob_entry(self):
+            raise AssertionError("local partial blob-entry pair must fall back")
+
+        @property
+        def iter_paths(self):
+            def paths(commit_sha, prefix):
+                assert commit_sha == delegate.head
+                prefixes.append(prefix)
+                return ()
+            return paths
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("local inventory may fall back without budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            raise AssertionError("local inventory may use read_file instead")
+
+    report = audit_event_ledger_stream(
+        ExplicitLocalPartialBlobPair(),
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert prefixes == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
 
