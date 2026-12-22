@@ -101,7 +101,6 @@ class MemoryAuditError(RuntimeError):
 
 
 _AUDIT_CAPABILITY_LOOKUP_FAILED = object()
-_MEMORY_AUDIT_SNAPSHOT_TYPES: tuple[type, ...] = ()
 
 
 def _capture_memory_audit_capability(port: object, name: str) -> Any:
@@ -640,6 +639,13 @@ class MemoryAuditor:
 
     def audit(self, commit_sha: str | None = None) -> dict[str, Any]:
         """Audit one immutable memory commit and return a deterministic summary."""
+
+        # Validate a caller-supplied commit before resolving any dynamic
+        # adapter descriptor. Invalid identities must not trigger callbacks.
+        if commit_sha is not None and (
+            type(commit_sha) is not str or not _GIT_SHA_RE.fullmatch(commit_sha)
+        ):
+            raise MemoryAuditError("memory commit SHA is invalid")
 
         # Pin every adapter callable once for this immutable audit. The
         # wrapper types are module-owned and intentionally bypass re-snapshotting
