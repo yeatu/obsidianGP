@@ -549,6 +549,10 @@ def _load_payload(
         parent_descriptors=parent_descriptors,
         parent_signatures=parent_signatures,
     )
+    if type(payload) is not bytes:
+        raise MemoryWriteRequestError(
+            "payload file is not exact built-in bytes"
+        )
     _scan_sensitive_bytes(payload)
     if len(payload) != payload_ref.get("byte_size"):
         raise MemoryWriteRequestError("payload byte size does not match the request manifest")
