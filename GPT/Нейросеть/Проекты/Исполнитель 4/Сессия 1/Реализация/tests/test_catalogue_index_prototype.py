@@ -2751,8 +2751,6 @@ def test_persisted_bplus_revalidates_exact_budget_pair_before_direct_node_reads(
     assert tree_budget.used == tree_used_before
 
 
-
-
 def test_persisted_tree_rejects_cyclic_local_budget_chain_before_any_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
