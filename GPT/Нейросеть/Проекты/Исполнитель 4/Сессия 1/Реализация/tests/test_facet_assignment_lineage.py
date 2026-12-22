@@ -599,3 +599,33 @@ def test_candidate_v3_cardinality_history_scan_fails_closed_above_limit() -> Non
             load_assignment=lambda _digest: pytest.fail("no payload should be loaded"),
             candidate_v3=True,
         )
+
+
+def test_candidate_v3_cardinality_scan_rejects_missing_group_representative() -> None:
+    existing = assignment(assignment_id=sha(b"existing-cardinality-assignment"))
+
+    class InconsistentIndex:
+        assignment_id_count = 1
+
+        def get_cardinality_representative(self, _group_key):
+            return None
+
+        def iter_assignment_id_items(self):
+            yield ("assignment-key", "reference-digest")
+
+        def read_reference(self, _reference_digest):
+            return type("Reference", (), {
+                "assignment_sha256": sha(b"existing-cardinality-object"),
+            })()
+
+        def get_reviewed_successor_reference(self, _assignment_id):
+            return None
+
+    with pytest.raises(FacetAssignmentLineageError, match="missing its representative"):
+        validate_cardinality_one_assignment(
+            InconsistentIndex(),  # type: ignore[arg-type]
+            assignment(assignment_id=sha(b"new-cardinality-assignment")),
+            cardinality_one=True,
+            load_assignment=lambda _digest: existing,
+            candidate_v3=True,
+        )
