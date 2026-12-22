@@ -3567,12 +3567,63 @@ class MemoryStore:
                     "read_file_streaming_with_budget",
                     None,
                 )
-                streaming_file_reader = getattr(self.port, "read_file_streaming", None)
-                exact_file_reader = getattr(self.port, "read_file", None)
-                branch_head_reader = getattr(self.port, "branch_head_with_budget", None)
-                iter_entries_reader = getattr(self.port, "iter_file_entries", None)
-                blob_entry_reader = getattr(self.port, "read_blob_entry", None)
-                local_branch_head_reader = None
+                branch_head_reader = getattr(
+                    self.port,
+                    "branch_head_with_budget",
+                    None,
+                )
+                known_network_by_marker = (
+                    marker_values_invalid
+                    or issubclass(type(self.port), GitHubGitDataPort)
+                    or any(value is True for value in marker_values)
+                )
+                if known_network_by_marker:
+                    # An explicit network marker or the concrete GitHub port
+                    # already classifies the adapter. Candidate V2 appends do
+                    # not need physical inventory readers, so never resolve
+                    # those optional descriptors during this write.
+                    iter_entries_reader = None
+                    blob_entry_reader = None
+                    network_backed_hint = True
+                else:
+                    # Unmarked adapters need these GitData signals to be
+                    # classified fail-closed before ordinary local readers
+                    # are considered.
+                    iter_entries_reader = getattr(
+                        self.port,
+                        "iter_file_entries",
+                        None,
+                    )
+                    blob_entry_reader = getattr(
+                        self.port,
+                        "read_blob_entry",
+                        None,
+                    )
+                    network_backed_hint = is_network_backed_gitdata_port(
+                        self.port,
+                        marker_values=marker_values,
+                        capability_values=(
+                            budgeted_file_reader,
+                            branch_head_reader,
+                            iter_entries_reader,
+                            blob_entry_reader,
+                        ),
+                    )
+                if network_backed_hint:
+                    # Network reads must use the budgeted exact reader. These
+                    # legacy and path-only capabilities are never used by the
+                    # bounded candidate V2 write path.
+                    streaming_file_reader = None
+                    exact_file_reader = None
+                    local_branch_head_reader = None
+                else:
+                    streaming_file_reader = getattr(
+                        self.port,
+                        "read_file_streaming",
+                        None,
+                    )
+                    exact_file_reader = getattr(self.port, "read_file", None)
+                    local_branch_head_reader = None
         except Exception:
             raise MemoryStoreError(
                 "candidate index adapter capability lookup failed"
