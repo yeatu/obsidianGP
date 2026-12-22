@@ -629,3 +629,226 @@ def test_candidate_v3_cardinality_scan_rejects_missing_group_representative() ->
             load_assignment=lambda _digest: existing,
             candidate_v3=True,
         )
+
+
+def append_assignment_event(
+    index: FacetAssignmentLineageIndex,
+    record: dict,
+    records: dict[str, dict],
+    sequence: int,
+    *,
+    replace_cardinality_group: bool = False,
+) -> str:
+    raw = canonical_json_bytes(record)
+    object_sha = content_digest(raw)
+    records[object_sha] = record
+    predecessor_id = record.get("supersedes")
+    index.append_assignment_event(
+        sequence=sequence,
+        event_sha256=sha(f"event-{sequence}".encode("ascii")),
+        assignment_sha256=object_sha,
+        assignment_id=record["assignment_id"],
+        predecessor_assignment_id=predecessor_id,
+        cardinality_group_key=cardinality_group_key_for_assignment(
+            record,
+            cardinality_one=True,
+        ),
+        replace_cardinality_group=replace_cardinality_group,
+    )
+    return object_sha
+
+
+def reject_assignment(proposal: dict, assignment_id: str) -> dict:
+    rejected = dict(proposal)
+    rejected["assignment_id"] = assignment_id
+    rejected["state"] = "rejected"
+    rejected["supersedes"] = proposal["assignment_id"]
+    rejected["review"] = {"outcome": "rejected", "reviewer": "owner"}
+    return rejected
+
+
+def test_v2_cardinality_releases_slot_after_single_rejected_proposal():
+    index = make_index()
+    records = {}
+    proposal = assignment(assignment_id=sha(b"v2-release-single-proposal"))
+    proposal_sha = append_assignment_event(index, proposal, records, 1)
+
+    rejected = reject_assignment(
+        proposal,
+        sha(b"v2-release-single-rejected"),
+    )
+    append_assignment_event(index, rejected, records, 2)
+
+    replacement = assignment(
+        assignment_id=sha(b"v2-release-single-replacement"),
+        value="editor",
+    )
+    replace_group = validate_cardinality_one_assignment(
+        index,
+        replacement,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+        current_sequence=3,
+    )
+    assert replace_group is True
+
+    replacement_sha = append_assignment_event(
+        index,
+        replacement,
+        records,
+        3,
+        replace_cardinality_group=replace_group,
+    )
+    representative = index.get_cardinality_representative(
+        cardinality_group_key_for_assignment(replacement, cardinality_one=True)
+    )
+    assert representative is not None
+    assert representative.sequence == 3
+    assert representative.assignment_sha256 == replacement_sha
+    assert proposal_sha != replacement_sha
+
+
+def test_v2_cardinality_preserves_parallel_same_value_proposals_until_all_are_rejected():
+    index = make_index()
+    records = {}
+    first = assignment(assignment_id=sha(b"v2-parallel-first"), value="author")
+    first_sha = append_assignment_event(index, first, records, 1)
+
+    second = assignment(assignment_id=sha(b"v2-parallel-second"), value="author")
+    replace_group = validate_cardinality_one_assignment(
+        index,
+        second,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+        current_sequence=2,
+    )
+    assert replace_group is True
+    second_sha = append_assignment_event(
+        index,
+        second,
+        records,
+        2,
+        replace_cardinality_group=replace_group,
+    )
+
+    first_rejection = reject_assignment(
+        first,
+        sha(b"v2-parallel-first-rejected"),
+    )
+    append_assignment_event(index, first_rejection, records, 3)
+
+    different = assignment(
+        assignment_id=sha(b"v2-parallel-different"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+            current_sequence=4,
+        )
+
+    second_rejection = reject_assignment(
+        second,
+        sha(b"v2-parallel-second-rejected"),
+    )
+    append_assignment_event(index, second_rejection, records, 4)
+
+    replace_group = validate_cardinality_one_assignment(
+        index,
+        different,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+        current_sequence=5,
+    )
+    assert replace_group is True
+    different_sha = append_assignment_event(
+        index,
+        different,
+        records,
+        5,
+        replace_cardinality_group=replace_group,
+    )
+    representative = index.get_cardinality_representative(
+        cardinality_group_key_for_assignment(different, cardinality_one=True)
+    )
+    assert representative is not None
+    assert representative.sequence == 5
+    assert representative.assignment_sha256 == different_sha
+    assert first_sha != second_sha
+
+
+def test_v2_cardinality_confirmed_review_keeps_its_value_reserved():
+    index = make_index()
+    records = {}
+    proposal = assignment(assignment_id=sha(b"v2-confirmed-proposal"))
+    append_assignment_event(index, proposal, records, 1)
+
+    confirmed = dict(proposal)
+    confirmed["assignment_id"] = sha(b"v2-confirmed-review")
+    confirmed["state"] = "confirmed"
+    confirmed["supersedes"] = proposal["assignment_id"]
+    confirmed["review"] = {"outcome": "confirmed", "reviewer": "owner"}
+    replace_group = validate_cardinality_one_assignment(
+        index,
+        confirmed,
+        cardinality_one=True,
+        load_assignment=records.__getitem__,
+        current_sequence=2,
+    )
+    assert replace_group is True
+    append_assignment_event(
+        index,
+        confirmed,
+        records,
+        2,
+        replace_cardinality_group=replace_group,
+    )
+
+    different = assignment(
+        assignment_id=sha(b"v2-confirmed-different"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageConflict,
+        match="different active value",
+    ):
+        validate_cardinality_one_assignment(
+            index,
+            different,
+            cardinality_one=True,
+            load_assignment=records.__getitem__,
+            current_sequence=3,
+        )
+
+
+def test_v2_cardinality_inactive_review_scan_fails_closed_above_limit():
+    class OverLimitIndex:
+        assignment_id_count = 5001
+
+        def get_cardinality_representative(self, _group_key):
+            return None
+
+        def iter_assignment_id_items(self):
+            raise AssertionError("an over-limit history must fail before iteration")
+
+    current = assignment(
+        assignment_id=sha(b"v2-cardinality-over-limit-current"),
+        value="editor",
+    )
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="history exceeds the configured scan limit",
+    ):
+        validate_cardinality_one_assignment(
+            OverLimitIndex(),  # type: ignore[arg-type]
+            current,
+            cardinality_one=True,
+            load_assignment=lambda _digest: pytest.fail("no payload should be loaded"),
+            current_sequence=1,
+        )
