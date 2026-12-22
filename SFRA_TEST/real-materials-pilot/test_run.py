@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import runpy
@@ -508,3 +509,221 @@ def test_resolve_path_without_symlinks_rejects_leaf_symlink(tmp_path: Path) -> N
 def test_resolve_path_without_symlinks_normalizes_missing_path(tmp_path: Path) -> None:
     with pytest.raises(PilotFailure, match="cannot be resolved safely"):
         resolve_path_without_symlinks(tmp_path / "missing", "source root")
+
+
+def test_find_candidate_requires_the_requested_heading_and_semantic_terms() -> None:
+    find_candidate = _RUNNER_NAMESPACE["find_candidate"]
+    requested = SimpleNamespace(
+        source_path="Хоггвартс/Состояние учеников.md",
+        heading_path=("Модель состояния учеников", "7. Что установлено и что ещё требует решения"),
+        raw_text="Сохраняются ли приобретённые привычки и практические навыки.",
+    )
+    sibling = SimpleNamespace(
+        source_path="Хоггвартс/Состояние учеников.md",
+        heading_path=("Модель состояния учеников", "6. Что позволит ученикам сопротивляться саботажу"),
+        raw_text="Приобретённые привычки не упоминаются здесь.",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[sibling, requested]))
+
+    selected, count = find_candidate(
+        result,
+        "Хоггвартс/Состояние учеников.md",
+        expected_heading="7. Что установлено и что ещё требует решения",
+        expected_content_terms=("приобретённые привычки", "практические навыки"),
+    )
+
+    assert selected is requested
+    assert count == 2
+
+
+def test_find_candidate_rejects_a_matching_path_with_the_wrong_heading() -> None:
+    find_candidate = _RUNNER_NAMESPACE["find_candidate"]
+    sibling = SimpleNamespace(
+        source_path="Хоггвартс/Состояние учеников.md",
+        heading_path=("Модель состояния учеников", "6. Что позволит ученикам сопротивляться саботажу"),
+        raw_text="Содержимое другого раздела.",
+    )
+    result = SimpleNamespace(batch=SimpleNamespace(candidates=[sibling]))
+
+    with pytest.raises(PilotFailure, match="expected path and heading not retrieved"):
+        find_candidate(
+            result,
+            "Хоггвартс/Состояние учеников.md",
+            expected_heading="7. Что установлено и что ещё требует решения",
+        )
+
+
+def test_build_search_vault_payload_preserves_typed_structured_filters() -> None:
+    build_payload = _RUNNER_NAMESPACE["build_search_vault_payload"]
+    excluded_paths = [
+        "Хоггвартс/Устройство Хогвартса.md",
+        "разобрать/Не использовать.md",
+    ]
+    markers = ["- [ ] ", "- [x] ", "TODO:", "FIXME:"]
+    spec = {
+        "label": "typed-filter-contract",
+        "query": "Search prose intentionally says nothing about filters",
+        "search_budget_tokens": 4500,
+        "excluded_paths": excluded_paths,
+        "literal_line_markers": markers,
+    }
+
+    payload = build_payload(spec)
+
+    assert payload == {
+        "query": spec["query"],
+        "task": "Read-only W1 quality pilot typed-filter-contract",
+        "budget_tokens": 4500,
+        "excluded_paths": excluded_paths,
+        "literal_line_markers": markers,
+    }
+    assert payload["excluded_paths"] is not excluded_paths
+    assert payload["literal_line_markers"] is not markers
+
+
+def test_structured_filter_projection_accepts_only_included_marker_matches() -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    items = [
+        SimpleNamespace(
+            source_path="Проекты/Задачи.md",
+            raw_text="## План\n- [ ] Первая задача\n",
+        ),
+        {
+            "source_path": "Работа/Очередь.md",
+            "raw_text": "TODO: проверить интеграцию\n",
+        },
+    ]
+
+    assert verify(
+        "synthetic-filter",
+        items,
+        excluded_paths=("Хоггвартс/Устройство Хогвартса.md",),
+        literal_line_markers=("- [ ] ", "TODO:"),
+    ) == 2
+
+
+@pytest.mark.parametrize(
+    ("items", "excluded_paths", "markers", "expected"),
+    [
+        (
+            [{"source_path": "Хоггвартс/Устройство Хогвартса.md", "raw_text": "- [ ] задача"}],
+            ("Хоггвартс/Устройство Хогвартса.md",),
+            ("- [ ] ",),
+            "explicitly excluded path",
+        ),
+        (
+            [{"source_path": "Проекты/Задачи.md", "raw_text": "- обычный пункт"}],
+            (),
+            ("- [ ] ", "TODO:"),
+            "does not contain a requested literal task marker",
+        ),
+        (
+            [{"source_path": "", "raw_text": "- [ ] задача"}],
+            (),
+            ("- [ ] ",),
+            "no canonical source path",
+        ),
+    ],
+)
+def test_structured_filter_projection_rejects_exclusions_and_false_positives(
+    items, excluded_paths, markers, expected
+) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+    with pytest.raises(PilotFailure, match=expected):
+        verify(
+            "synthetic-filter",
+            items,
+            excluded_paths=excluded_paths,
+            literal_line_markers=markers,
+        )
+
+
+def test_semantic_acceptance_requires_same_exact_node_in_b1_and_w1() -> None:
+    verify = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    raw_text = (
+        "#### 7.1. Магическая система и факультеты\n"
+        "- first task\n- second task\n"
+        "#### 7.2. Кубок\n"
+    )
+    candidate = SimpleNamespace(
+        node_id="node-1",
+        source_path="Хоггвартс/Устройство Хогвартса.md",
+        heading_path=(heading,),
+        raw_text=raw_text,
+        content_hash="sha256:" + "a" * 64,
+    )
+    b1_item = {
+        "node_id": candidate.node_id,
+        "source_path": candidate.source_path,
+        "heading_path": [heading],
+        "raw_text": raw_text,
+        "content_hash": candidate.content_hash,
+    }
+    w1_item = dict(b1_item)
+
+    result = verify(
+        "synthetic-register",
+        candidate,
+        [b1_item],
+        [w1_item],
+        "included",
+        expected_heading=heading,
+        expected_bullet_count=2,
+        expected_subheadings=("7.1. Магическая система и факультеты", "7.2. Кубок"),
+    )
+
+    assert result["included_in_b1"] is True
+    assert result["included_in_w1"] is True
+    assert result["exact_node_identity_preserved"] is True
+    assert result["task_bullet_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("included", "projected", "content_status", "expected"),
+    [
+        (
+            [{"node_id": "sibling", "source_path": "Хоггвартс/Устройство Хогвартса.md"}],
+            [{"node_id": "node-1", "source_path": "Хоггвартс/Устройство Хогвартса.md"}],
+            "included",
+            "selected node must appear exactly once in B1 Context Pack",
+        ),
+        (
+            [{"node_id": "node-1", "source_path": "Хоггвартс/Устройство Хогвартса.md", "heading_path": ["7. Открытые вопросы и направления дальнейшей работы"], "raw_text": "truncated", "content_hash": "sha256:" + "a" * 64}],
+            [],
+            "included",
+            "selected node content is missing or changed in B1 Context Pack",
+        ),
+        (
+            [{"node_id": "node-1", "source_path": "Хоггвартс/Устройство Хогвартса.md", "heading_path": ["7. Открытые вопросы и направления дальнейшей работы"], "raw_text": "complete", "content_hash": "sha256:" + "a" * 64}],
+            [{"node_id": "node-1", "source_path": "Хоггвартс/Устройство Хогвартса.md", "heading_path": ["7. Открытые вопросы и направления дальнейшей работы"], "raw_text": "complete", "content_hash": "sha256:" + "a" * 64}],
+            "omitted_too_large",
+            "W1 search projection does not expose included content",
+        ),
+    ],
+)
+def test_semantic_acceptance_rejects_missing_or_truncated_projection(
+    included, projected, content_status, expected
+) -> None:
+    verify = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    complete = "#### 7.1. One\n- first\n- second\n"
+    candidate = SimpleNamespace(
+        node_id="node-1",
+        source_path="Хогвартс/Устройство Хогвартса.md",
+        heading_path=(heading,),
+        raw_text=complete,
+        content_hash="sha256:" + "a" * 64,
+    )
+
+    with pytest.raises(PilotFailure, match=expected):
+        verify(
+            "synthetic-register",
+            candidate,
+            included,
+            projected,
+            content_status,
+            expected_heading=heading,
+            expected_bullet_count=2,
+            expected_subheadings=("7.1. One",),
+        )
