@@ -893,6 +893,39 @@ def _fake_git_blob_sha(content):
     return hashlib.sha1(header + content).hexdigest()
 
 
+def test_gitdata_tree_cache_hit_still_requires_exact_api_budget_binding(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=8)
+    tree_budget = GitTreeRequestBudget(limit=8, parent=api_budget)
+
+    first = port._tree_entries(
+        fake.initial_tree,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+    calls_after_miss = len(fake.calls)
+
+    assert first == []
+    assert calls_after_miss == 1
+    assert api_budget.used == 1
+    assert tree_budget.used == 1
+
+    with pytest.raises(
+        GitDataError,
+        match="request_budget is required when tree_get_budget has a GitHub GET budget ancestor",
+    ):
+        port._tree_entries(
+            fake.initial_tree,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert len(fake.calls) == calls_after_miss
+    assert api_budget.used == 1
+    assert tree_budget.used == 1
+
+
 def test_gitdata_budgeted_exact_path_reader_forwards_shared_api_budget(monkeypatch):
     fake = FakeGitHubApi()
     content = b'{"value":"budgeted exact path"}'
