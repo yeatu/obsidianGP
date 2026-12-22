@@ -2043,6 +2043,43 @@ def test_require_expected_search_content_rejects_hidden_subheadings_and_task_bul
         check(expected_bullet_count=2)
 
 
+
+
+def test_structural_inventory_preserves_visible_task_text_around_inline_hidden_html() -> None:
+    raw_text = "- [ ] Visible before <script>hidden payload</script> visible after\n"
+
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] Visible before  visible after",
+    )
+
+
+def test_structural_inventory_does_not_promote_markdown_after_hidden_html_prefix() -> None:
+    raw_text = (
+        "<script>hidden payload</script>## Hidden heading\n"
+        "<script>hidden payload</script>- [ ] Hidden task\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == set()
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == ()
+
+
+def test_structural_inventory_preserves_markdown_lines_after_hidden_html_block() -> None:
+    raw_text = (
+        "<script>\n"
+        "## Hidden heading\n"
+        "- [ ] Hidden task\n"
+        "</script>\n"
+        "## Visible heading\n"
+        "- [ ] Visible task\n"
+    )
+
+    assert _RUNNER_NAMESPACE["_markdown_heading_texts"](raw_text) == {
+        "Visible heading"
+    }
+    assert _RUNNER_NAMESPACE["_markdown_bullet_inventory"](raw_text) == (
+        "- [ ] Visible task",
+    )
+
 def test_visible_semantic_projection_keeps_prose_around_hidden_html_blocks() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (

@@ -1261,21 +1261,72 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
     return parser.visible_text()
 
 
+class _VisibleStructuralHTMLParser(_VisibleSemanticHTMLParser):
+    """Hide raw HTML content without changing visible Markdown line structure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._line_has_visible_non_whitespace = False
+
+    def _append_visible(self, text: str) -> None:
+        self._visible_parts.append(text)
+        for character in text:
+            if character in "\r\n":
+                self._line_has_visible_non_whitespace = False
+            elif not character.isspace():
+                self._line_has_visible_non_whitespace = True
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in self._HIDDEN_TAGS:
+            if not self._hidden_tags and not self._line_has_visible_non_whitespace:
+                # The hidden tag itself occupies the Markdown line. Preserve a
+                # non-whitespace barrier so its visible suffix cannot become
+                # a synthetic heading or task bullet.
+                self._visible_parts.append("\x00")
+            self._hidden_tags.append(tag)
+            return
+        if not self._hidden_tags and tag in self._BLOCK_TAGS:
+            self._append_visible("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._HIDDEN_TAGS:
+            for index in range(len(self._hidden_tags) - 1, -1, -1):
+                if self._hidden_tags[index] == tag:
+                    del self._hidden_tags[index:]
+                    break
+            # Also barrier an unmatched close tag or visible suffix on the
+            # closing tag's physical line.
+            if not self._line_has_visible_non_whitespace:
+                self._visible_parts.append("\x00")
+            return
+        if not self._hidden_tags and tag in self._BLOCK_TAGS:
+            self._append_visible("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._hidden_tags:
+            # Hidden data remains invisible, but its physical line endings are
+            # preserved so later visible Markdown keeps its original position.
+            for character in data:
+                if character in "\r\n":
+                    self._append_visible(character)
+            return
+        self._append_visible(data)
+
+
 def _visible_markdown_lines_for_structural_checks(raw_text):
-    """Return exact Markdown lines after hidden raw HTML is removed."""
+    """Return exact Markdown lines with hidden HTML removed."""
     markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
     protected_lines = [
         _protect_markdown_code_spans_from_html_parsing(line)
         for line in markdown_lines
     ]
-    parser = _VisibleSemanticHTMLParser()
+    parser = _VisibleStructuralHTMLParser()
     parser.feed("\n".join(protected_lines))
     parser.close()
     return _markdown_lines_outside_fenced_blocks(parser.visible_text())
 
-
 def _markdown_bullet_inventory(raw_text):
-    """Return exact top-level Markdown task bullets outside fenced examples."""
+    """Return exact visible top-level Markdown task bullets."""
     return tuple(
         line for line in _visible_markdown_lines_for_structural_checks(raw_text)
         if line.startswith("- ")
@@ -1283,7 +1334,7 @@ def _markdown_bullet_inventory(raw_text):
 
 
 def _markdown_heading_texts(raw_text):
-    """Return exact ATX Markdown heading titles, excluding prose and fenced examples."""
+    """Return exact visible ATX Markdown heading titles."""
     headings = set()
     for line in _visible_markdown_lines_for_structural_checks(raw_text):
         stripped = line.lstrip(" ")
