@@ -710,19 +710,55 @@ def extract_json_section(comment, heading):
             "W1 in-memory comment is missing " + heading
             + "; safe headings=" + repr(safe_headings)
         )
-    fence = chr(96) * 3 + "json"
-    fence_pos = comment.find(fence, heading_pos + len(heading))
-    if fence_pos < 0:
-        raise PilotFailure("W1 in-memory section has no JSON fence: " + heading)
-    payload_start = comment.find("\n", fence_pos)
-    if payload_start < 0:
-        raise PilotFailure("W1 in-memory JSON section has no payload line: " + heading)
-    payload_end = comment.find(chr(96) * 3, payload_start + 1)
-    if payload_end < 0:
-        raise PilotFailure("W1 in-memory JSON section has no closing fence: " + heading)
-    encoded = comment[payload_start + 1:payload_end].strip("\r\n")
-    return json.loads(encoded)
 
+    opening_pattern = r"[ \t]{0,3}" + chr(96) * 3 + r"json[ \t]*"
+    closing_pattern = r"[ \t]{0,3}" + chr(96) * 3 + r"+[ \t]*"
+
+    def next_line(start):
+        line_end = comment.find("\n", start)
+        if line_end < 0:
+            line = comment[start:]
+            next_start = None
+        else:
+            line = comment[start:line_end]
+            next_start = line_end + 1
+        if line.endswith("\r"):
+            line = line[:-1]
+        return line, next_start
+
+    # Markdown fences delimit whole lines. A raw_text JSON string may itself
+    # contain triple backticks, so a substring search can truncate valid JSON.
+    line_start = comment.find("\n", heading_pos + len(heading))
+    if line_start < 0:
+        raise PilotFailure("W1 in-memory section has no JSON fence: " + heading)
+    cursor = line_start + 1
+    payload_start = None
+    while cursor is not None:
+        line, next_start = next_line(cursor)
+        if re.fullmatch(opening_pattern, line):
+            if next_start is None:
+                raise PilotFailure("W1 in-memory JSON section has no payload line: " + heading)
+            payload_start = next_start
+            break
+        cursor = next_start
+
+    if payload_start is None:
+        raise PilotFailure("W1 in-memory section has no JSON fence: " + heading)
+
+    payload_end = None
+    cursor = payload_start
+    while cursor is not None:
+        line, next_start = next_line(cursor)
+        if re.fullmatch(closing_pattern, line):
+            payload_end = cursor
+            break
+        cursor = next_start
+
+    if payload_end is None:
+        raise PilotFailure("W1 in-memory section has no closing fence: " + heading)
+
+    encoded = comment[payload_start:payload_end].strip("\r\n")
+    return json.loads(encoded)
 def _projection_item_value(item, key):
     if isinstance(item, dict):
         return item.get(key)

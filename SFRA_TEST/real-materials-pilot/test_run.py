@@ -173,6 +173,27 @@ def test_extract_json_section_handles_crlf_comment_lines() -> None:
     assert parsed == payload
 
 
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_extract_json_section_ignores_triple_backticks_inside_json_strings(
+    line_ending: str,
+) -> None:
+    payload = {
+        "content_status": "included",
+        "items": [{"raw_text": "A literal " + chr(96) * 3 + " fence marker inside source text."}],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).replace("\n", line_ending)
+    comment = line_ending.join([
+        "SFRA source content v1",
+        chr(96) * 3 + "json",
+        encoded,
+        chr(96) * 3,
+        "",
+    ])
+
+    assert extract_json_section(comment, "SFRA source content v1") == payload
+
+
 def test_pilot_workflow_sparse_checkouts_keep_source_out_of_harness_checkout() -> None:
     repository_root = Path(__file__).resolve().parents[2]
     workflow = (
