@@ -911,27 +911,21 @@ class PersistentBPlusTree:
                     "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                 )
         else:
-            if type(tree_get_budget) is not GitTreeRequestBudget:
-                raise CatalogueIndexError(
-                    "tree_get_budget must be an exact GitTreeRequestBudget"
+            # Namespace-level reads may use a child Tree budget whose parent is
+            # another Tree budget. Validate the entire chain instead of requiring
+            # the supplied invocation API budget to be the immediate parent.
+            try:
+                from .github_gitdata import _validate_tree_request_budget_chain
+
+                _validate_tree_request_budget_chain(
+                    tree_get_budget,
+                    request_budget,
                 )
-            if request_budget is None:
-                ancestor = tree_get_budget.parent
-                while ancestor is not None and not isinstance(
-                    ancestor, GitHubGetRequestBudget
-                ):
-                    ancestor = ancestor.parent
-                if ancestor is not None or network_backed:
-                    raise CatalogueIndexError(
-                        "request_budget must be an exact GitHubGetRequestBudget"
-                    )
-            elif type(request_budget) is not GitHubGetRequestBudget:
+            except ValueError as exc:
+                raise CatalogueIndexError(str(exc)) from None
+            if network_backed and request_budget is None:
                 raise CatalogueIndexError(
                     "request_budget must be an exact GitHubGetRequestBudget"
-                )
-            elif tree_get_budget.parent is not request_budget:
-                raise CatalogueIndexError(
-                    "Tree GET budget must be parented to the same API GET budget"
                 )
             if not callable(budgeted_reader):
                 raise CatalogueIndexError(
