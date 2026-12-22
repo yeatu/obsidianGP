@@ -79,6 +79,15 @@ def _rate_limit_backoff_guidance(error: HTTPError) -> str:
     )
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("GitHub response JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
 class GitDataError(RuntimeError):
     """A GitHub Git-data operation failed safely."""
 
@@ -308,9 +317,14 @@ class GitHubGitDataPort:
         if raw is None:
             raise GitDataError("GitHub Git-data request returned no response")
         try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise GitDataError("GitHub returned an invalid JSON response") from None
+            value = json.loads(
+                raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            raise GitDataError(
+                "GitHub returned an invalid JSON response or exceeded parser bounds"
+            ) from None
         if not isinstance(value, dict):
             raise GitDataError("GitHub returned an unexpected response shape")
         return value
