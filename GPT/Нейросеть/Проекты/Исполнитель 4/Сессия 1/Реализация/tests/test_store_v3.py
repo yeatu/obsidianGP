@@ -4010,3 +4010,27 @@ def test_v3_writer_validates_relation_facet_assignment_targets_against_exact_reg
     assert port.head == before_head
     assert port.commits == before_commits
     assert len(port.snapshots) == before_snapshots
+
+
+
+def test_v3_lineage_bootstrap_rejects_history_over_audit_work_limit_before_page_reads() -> None:
+    from sfra_memory.audit_contract import MAX_AUDIT_ITEMS_PER_INVOCATION
+
+    class OverLimitEventPair:
+        event_count = MAX_AUDIT_ITEMS_PER_INVOCATION + 1
+
+        def page(self, *_args, **_kwargs):
+            pytest.fail("over-limit bootstrap must reject before traversing an EventLedger page")
+
+    port = _candidate_port()
+    store = MemoryStore(port)
+
+    def unexpected_file_read(_head, _path):
+        pytest.fail("over-limit bootstrap must reject before reading an EventRecord")
+
+    store._read_exact_candidate_file = unexpected_file_read
+    with pytest.raises(MemoryStoreError, match="EventRecord work limit"):
+        store._candidate_event_history_has_facet_assignments(
+            port.head,
+            OverLimitEventPair(),
+        )
