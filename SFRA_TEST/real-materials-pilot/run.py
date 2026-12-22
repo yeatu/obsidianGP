@@ -1956,7 +1956,7 @@ def format_query_summary_row(item):
     def cell(value):
         if value is None:
             return "—"
-        return str(value).replace("|", r"\\|").replace("\\r", " ").replace("\\n", " ")
+        return str(value).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
 
     case = cell(item.get("case", "unknown"))
     if item.get("read_outcome") == "NOT_RUN_FILTER_ONLY":
