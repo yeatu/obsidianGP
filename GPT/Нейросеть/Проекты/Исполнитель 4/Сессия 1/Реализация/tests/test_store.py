@@ -4725,3 +4725,22 @@ def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None
     assert shared_budget.used == len(port.shared_budgets)
     assert port.commits == 1
     assert store.port is port
+
+
+
+def test_v1_store_port_classification_does_not_read_untrusted_class_attribute() -> None:
+    class HostilePort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    from sfra_memory.store import _v1_memory_store_network_capabilities
+
+    assert _v1_memory_store_network_capabilities(HostilePort()) == (
+        False,
+        None,
+        None,
+    )
+
