@@ -151,3 +151,17 @@ This runbook does not authorize or implement:
 - broader permissions, PAT, OIDC, deployment or secret handling;
 - memory V1 migration, Catalogue activation, taxonomy activation or W1 scope expansion;
 - Gateway implementation.
+
+
+
+## Current W1 status addendum — 22 December 2026
+
+This addendum supersedes older W1 candidate-head and check-status snapshots in Section 2; historical run links above remain historical.
+
+- Canonical `main` remains `bd68603d3d55cd3251801f52befb602355ea154a`.
+- PR #1640 exact HEAD is `1f00bceee3493931e4fad3af43c18fedc85192e0`. Its workflow-level negative title guard is now mirrored in `parse_opened_issue_event()`; the parser rejects the reserved synthetic prefix before comment-ledger or worker activity. The exact-head synthetic and pilot-harness runs are queued; fixture tests are in progress. The PR-event real-materials job is skipped by design. Earlier green checks on `c29f6d01850f6f0e5ddadd366e01975658fd387d` do not validate this later parser change.
+- PR #1648 exact HEAD is `faee53fbe038b9b2ae8c14f65d7046a8aec21169`. It includes safe rendering of filter-only results in both report tables, corrected search/read-pair counts, strict structured-filter preflight, and a linear-time visible-text scanner for many inline HTML comments. Exact-head harness run [#50986745900](https://github.com/yeatu/obsidianGP/actions/runs/50986745900) is queued; its PR-event `real-materials-pilot` job is skipped.
+- PR #1637 remains open on exact HEAD `f65a2ded29f4b51793e5ae1c6e897ab9e47f527d`. All seven applicable PR workflow runs completed successfully. Its pilot workflow run [#50762781183](https://github.com/yeatu/obsidianGP/actions/runs/50762781183) passed `harness-tests`, while the actual `real-materials-pilot` job was skipped. No independent review is recorded.
+- The workflow's production variable and effective Actions retention settings remain unverified. No current-main/source-SHA manual read-only pilot has been evidenced. Do not treat a PR harness pass or skipped live pilot as source acceptance.
+
+All queued, running, skipped and successful states above refer to their exact named commits/runs. This addendum does not alter workflow triggers or permissions and does not activate the production worker.
