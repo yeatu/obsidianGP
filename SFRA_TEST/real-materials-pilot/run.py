@@ -1261,10 +1261,23 @@ def _visible_markdown_text_for_semantic_checks(raw_text: str) -> str:
     return parser.visible_text()
 
 
+def _visible_markdown_lines_for_structural_checks(raw_text):
+    """Return exact Markdown lines after hidden raw HTML is removed."""
+    markdown_lines = _markdown_lines_outside_fenced_blocks(raw_text)
+    protected_lines = [
+        _protect_markdown_code_spans_from_html_parsing(line)
+        for line in markdown_lines
+    ]
+    parser = _VisibleSemanticHTMLParser()
+    parser.feed("\n".join(protected_lines))
+    parser.close()
+    return _markdown_lines_outside_fenced_blocks(parser.visible_text())
+
+
 def _markdown_bullet_inventory(raw_text):
     """Return exact top-level Markdown task bullets outside fenced examples."""
     return tuple(
-        line for line in _markdown_lines_outside_fenced_blocks(raw_text)
+        line for line in _visible_markdown_lines_for_structural_checks(raw_text)
         if line.startswith("- ")
     )
 
@@ -1272,7 +1285,7 @@ def _markdown_bullet_inventory(raw_text):
 def _markdown_heading_texts(raw_text):
     """Return exact ATX Markdown heading titles, excluding prose and fenced examples."""
     headings = set()
-    for line in _markdown_lines_outside_fenced_blocks(raw_text):
+    for line in _visible_markdown_lines_for_structural_checks(raw_text):
         stripped = line.lstrip(" ")
         if len(line) - len(stripped) > 3:
             continue

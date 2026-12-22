@@ -1965,6 +1965,84 @@ def test_require_expected_search_content_rejects_terms_hidden_in_raw_html_blocks
         )
 
 
+def test_markdown_structural_inventories_ignore_hidden_raw_html(hidden_tag: str) -> None:
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "## Visible heading\n"
+        + "<" + hidden_tag + ">\n"
+        + "## Hidden subheading\n"
+        + "- [ ] hidden task\n"
+        + "</" + hidden_tag + ">\n"
+        + "- [ ] visible task"
+    )
+
+    headings = heading_inventory(raw_text)
+    bullets = bullet_inventory(raw_text)
+
+    assert "Visible heading" in headings
+    assert "Hidden subheading" not in headings
+    assert bullets == ("- [ ] visible task",)
+
+
+def test_require_expected_search_content_rejects_hidden_subheadings_and_task_bullets() -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    raw_text = (
+        "Visible summary.\n"
+        "<script>\n"
+        "## Hidden subheading\n"
+        "- [ ] hidden task\n"
+        "</script>\n"
+        "- [ ] visible task"
+    )
+    digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        content_hash=digest,
+        heading_path=("Expected heading",),
+        raw_text=raw_text,
+    )
+    b1_item = {
+        "node_id": "selected-node",
+        "content_hash": digest,
+        "heading_path": ["Expected heading"],
+        "raw_text": raw_text,
+    }
+    w1_item = {
+        "node_id": "selected-node",
+        "content_hash": digest,
+        "heading_path": ["Expected heading"],
+        "raw_text": raw_text,
+    }
+
+    def check(**expectations):
+        require(
+            "hidden-structural-evidence",
+            candidate,
+            [b1_item],
+            [w1_item],
+            **expectations,
+        )
+
+    with pytest.raises(
+        PilotFailure,
+        match="SearchVault result omitted expected Markdown subheading Hidden subheading",
+    ):
+        check(expected_subheadings=("Hidden subheading",))
+
+    with pytest.raises(
+        PilotFailure,
+        match="SearchVault result task bullet inventory does not match the exact expected list",
+    ):
+        check(expected_bullets=("- [ ] hidden task",))
+
+    with pytest.raises(
+        PilotFailure,
+        match="SearchVault result expected 2 task bullets, got 1",
+    ):
+        check(expected_bullet_count=2)
+
+
 def test_visible_semantic_projection_keeps_prose_around_hidden_html_blocks() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (
