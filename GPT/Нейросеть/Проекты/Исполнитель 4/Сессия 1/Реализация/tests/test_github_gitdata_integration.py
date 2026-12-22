@@ -3869,6 +3869,19 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
 
 
 
+def test_network_backed_classification_does_not_read_caller_controlled_class_attribute() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    assert is_network_backed_gitdata_port(HostileLocalPort()) is False
+
+
 def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
     class HostileString(str):
         def __hash__(self):
