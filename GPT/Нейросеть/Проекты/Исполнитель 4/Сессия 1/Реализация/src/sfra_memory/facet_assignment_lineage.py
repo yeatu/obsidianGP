@@ -993,6 +993,7 @@ def validate_cardinality_one_assignment(
     *,
     cardinality_one: bool,
     load_assignment: Callable[[str], Mapping[str, Any]],
+    candidate_v3: bool = False,
 ) -> bool:
     """Check all active group members and request a fresh representative on append.
 
@@ -1007,7 +1008,21 @@ def validate_cardinality_one_assignment(
     )
     if group_key is None:
         return False
-    if index.get_cardinality_representative(group_key) is None:
+    representative = index.get_cardinality_representative(group_key)
+    if representative is None:
+        return False
+
+    if not candidate_v3:
+        # Preserve the candidate V2 writer's original cardinality contract.
+        prior = load_assignment(representative.assignment_sha256)
+        if not isinstance(prior, Mapping):
+            raise FacetAssignmentLineageError("cardinality representative object is invalid")
+        prior_id = prior.get("assignment_id")
+        current_id = assignment.get("assignment_id")
+        if prior_id != current_id and prior.get("value") != assignment.get("value"):
+            raise FacetAssignmentLineageConflict(
+                "single-cardinality facet already has a different active value"
+            )
         return False
 
     assignment_count = index.assignment_id_count
