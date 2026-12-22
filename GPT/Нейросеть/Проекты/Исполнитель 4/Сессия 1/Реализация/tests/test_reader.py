@@ -647,3 +647,49 @@ def test_generic_knowledge_record_cannot_match_typed_registry_targets() -> None:
         {"target": {"target_type": "entity", "target_id": record["record_id"]}},
         record,
     )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_reader_json_object_rejects_non_finite_numbers(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryReadError,
+        match="not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryReader._json_object(raw, "synthetic reader object")
+
+
+def test_memory_reader_rejects_hostile_bytes_subclass_at_exact_read_boundary() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    port = ReaderPort(sample_record())
+    original_read = port.read_file
+
+    def hostile_read(commit_sha, path):
+        raw = original_read(commit_sha, path)
+        if path == CATALOGUE and raw is not None:
+            return HostileBytes(raw)
+        return raw
+
+    port.read_file = hostile_read
+    with pytest.raises(
+        MemoryReadError,
+        match="exact-commit memory read did not return exact bytes",
+    ):
+        MemoryReader(port).list_interactions()
+
