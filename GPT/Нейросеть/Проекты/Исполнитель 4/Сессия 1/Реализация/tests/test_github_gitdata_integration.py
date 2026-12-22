@@ -1,5 +1,7 @@
+import ast
 import base64
 import hashlib
+import inspect
 import io
 import json
 from urllib.error import HTTPError
@@ -3808,3 +3810,27 @@ def test_gitdata_constructor_normalizes_builtin_integer_timeout():
 
     assert type(port.timeout) is float
     assert port.timeout == 1.0
+
+def test_gitdata_tree_cache_helpers_have_one_effective_definition() -> None:
+    source = inspect.getsource(GitHubGitDataPort)
+    module = ast.parse(source)
+    class_node = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == "GitHubGitDataPort"
+    )
+    expected = {
+        "_commit_tree_sha",
+        "_tree_index_from_subtrees",
+        "_tree_index",
+        "_tree_entries",
+    }
+    counts = {
+        name: sum(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+            for node in class_node.body
+        )
+        for name in expected
+    }
+    assert counts == {name: 1 for name in expected}
