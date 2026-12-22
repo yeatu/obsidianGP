@@ -474,6 +474,38 @@ def test_integrity_validation_fails_closed_on_missing_or_modified_nodes() -> Non
         modified_tree.validate()
 
 
+def test_historical_reachability_rejects_duplicate_keys_in_digest_valid_node() -> None:
+    tree = PersistentBPlusTree.bulk_load(
+        "ordered",
+        [(0, digest_for(1))],
+    )
+    old_root = tree.root
+    raw = tree.nodes[old_root.sha256]
+    assert b'"leaf":true' in raw
+    ambiguous = raw.replace(
+        b'"leaf":true',
+        b'"leaf":false,"leaf":true',
+        1,
+    )
+    new_sha = content_digest(ambiguous)
+    tree.nodes = {new_sha: ambiguous}
+    tree.root = NodeRef(
+        new_sha,
+        old_root.minimum,
+        old_root.maximum,
+        old_root.count,
+        old_root.height,
+    )
+
+    # The digest and root reference are both valid for these ambiguous bytes.
+    # Historical reachability must still reject the duplicate JSON key.
+    with pytest.raises(
+        CatalogueIndexError,
+        match="historical catalogue index node is not valid unambiguous UTF-8 JSON",
+    ):
+        tree.reachable_node_hashes()
+
+
 def test_cursor_is_bound_to_exact_memory_commit_and_catalogue_root() -> None:
     commit_a = "a" * 40
     root_a = "sha256:" + "b" * 64
