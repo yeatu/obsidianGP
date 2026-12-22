@@ -122,23 +122,88 @@ class FacetAssignmentLineageReference:
         return cls(sequence, event_sha, assignment_sha)
 
 
-def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
-    if type(raw) is not bytes:
-        raise FacetAssignmentLineageError(f"{label} is not valid unambiguous UTF-8 JSON")
 
-    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
+_MAX_FACET_LINEAGE_JSON_DEPTH = 64
+_MAX_FACET_LINEAGE_INTEGER_TOKEN_DIGITS = 4_300
+
+
+def _preflight_facet_lineage_json_depth(text: str) -> None:
+    """Apply a stable JSON nesting limit before the recursive stdlib decoder."""
+    if type(text) is not str:
+        raise ValueError("facet-assignment lineage JSON text must be an exact built-in string")
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_FACET_LINEAGE_JSON_DEPTH:
+                raise ValueError("facet-assignment lineage JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            depth -= 1
+
+
+def _parse_facet_lineage_integer_token(token: str) -> int:
+    """Parse bounded integer tokens independently of CPython's global digit setting."""
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _MAX_FACET_LINEAGE_INTEGER_TOKEN_DIGITS:
+        raise ValueError("facet-assignment lineage JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if token.startswith("-") else value
+
+
+def _parse_facet_lineage_float_token(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("facet-assignment lineage JSON float is not finite")
+    return value
+
+
+def _reject_facet_lineage_json_constant(token: str) -> None:
+    raise ValueError(f"facet-assignment lineage JSON contains a non-standard constant: {token}")
+
+
+def _reject_duplicate_facet_lineage_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("facet-assignment lineage JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _loads_bounded_facet_lineage_json(text: str) -> Any:
+    _preflight_facet_lineage_json_depth(text)
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_facet_lineage_pairs,
+        parse_int=_parse_facet_lineage_integer_token,
+        parse_float=_parse_facet_lineage_float_token,
+        parse_constant=_reject_facet_lineage_json_constant,
+    )
+
+
+def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise FacetAssignmentLineageError(
+            f"{label} is empty, oversized or not valid unambiguous UTF-8 JSON"
+        )
 
     try:
-        value = json.loads(
-            raw.decode("utf-8", errors="strict"),
-            object_pairs_hook=reject_duplicate_keys,
-        )
+        value = _loads_bounded_facet_lineage_json(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise FacetAssignmentLineageError(
             f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
