@@ -2267,7 +2267,9 @@ def is_network_backed_gitdata_port(
         return True
 
     if capability_values is None:
-        resolved_capabilities: list[object] = []
+        # Keep the original short-circuit behavior for ordinary callers: once
+        # one network-capable method is found, later descriptors are irrelevant
+        # and must not be evaluated unnecessarily.
         for capability in (
             "read_file_streaming_with_budget",
             "branch_head_with_budget",
@@ -2275,12 +2277,13 @@ def is_network_backed_gitdata_port(
             "read_blob_entry",
         ):
             try:
-                resolved_capabilities.append(getattr(port, capability, None))
+                if callable(getattr(port, capability, None)):
+                    return True
             except Exception:
                 # An unreadable capability is ambiguous; retain the fail-closed rule.
                 return True
-        capability_values = tuple(resolved_capabilities)
-    elif type(capability_values) is not tuple or len(capability_values) != 4:
+        return False
+    if type(capability_values) is not tuple or len(capability_values) != 4:
         return True
 
     return any(callable(value) for value in capability_values)
