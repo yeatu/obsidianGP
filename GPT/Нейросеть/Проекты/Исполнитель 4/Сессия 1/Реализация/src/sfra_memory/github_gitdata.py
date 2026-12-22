@@ -1803,10 +1803,11 @@ class GitHubGitDataPort:
         self,
         commit_sha: str,
         *,
-        request_budget: GitHubGetRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget,
     ) -> str:
-        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+        if type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        _validate_api_request_budget_chain(request_budget)
         try:
             commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         except ValueError:
@@ -1818,14 +1819,10 @@ class GitHubGitDataPort:
         if cached is not None:
             self._commit_tree_cache.move_to_end(commit_sha)
             return cached
-        value = (
-            self._request("GET", f"{self._repo_api}/git/commits/{commit_sha}")
-            if request_budget is None
-            else self._request(
-                "GET",
-                f"{self._repo_api}/git/commits/{commit_sha}",
-                request_budget=request_budget,
-            )
+        value = self._request(
+            "GET",
+            f"{self._repo_api}/git/commits/{commit_sha}",
+            request_budget=request_budget,
         )
         tree_sha = value.get("tree", {}).get("sha")
         try:
@@ -1839,7 +1836,13 @@ class GitHubGitDataPort:
             self._commit_tree_cache.popitem(last=False)
         return tree_sha
 
-    def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
+    def _tree_index_from_subtrees(
+        self,
+        root_tree_sha: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget,
+    ) -> dict[str, dict[str, Any]]:
         """Build the exact path index using bounded non-recursive tree reads."""
         try:
             root_tree_sha = _builtin_text(root_tree_sha, "root tree SHA", maximum_length=40)
@@ -1852,7 +1855,11 @@ class GitHubGitDataPort:
 
         while pending:
             prefix, tree_sha = pending.pop()
-            tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}")
+            tree = self._tree_entries(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
             if tree.get("truncated") is True:
                 raise GitDataError("memory subtree response was truncated")
             entries = tree.get("tree")
@@ -1899,7 +1906,21 @@ class GitHubGitDataPort:
 
         return index
 
-    def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+    def _tree_index(
+        self,
+        commit_sha: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget,
+        request_budget: GitHubGetRequestBudget,
+    ) -> dict[str, dict[str, Any]]:
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
         try:
             commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         except ValueError:
@@ -1912,12 +1933,24 @@ class GitHubGitDataPort:
             self._tree_cache.move_to_end(commit_sha)
             return cached
 
-        tree_sha = self._commit_tree_sha(commit_sha)
-        tree = self._request("GET", f"{self._repo_api}/git/trees/{tree_sha}?recursive=1")
+        tree_sha = self._commit_tree_sha(
+            commit_sha,
+            request_budget=request_budget,
+        )
+        tree = self._request(
+            "GET",
+            f"{self._repo_api}/git/trees/{tree_sha}?recursive=1",
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if tree.get("truncated") is True:
             # GitHub caps recursive tree responses. Rebuild the complete index from
             # immutable child trees instead of using the partial recursive response.
-            index = self._tree_index_from_subtrees(tree_sha)
+            index = self._tree_index_from_subtrees(
+                tree_sha,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
         else:
             entries = tree.get("tree")
             if not isinstance(entries, list):
@@ -1956,37 +1989,26 @@ class GitHubGitDataPort:
             raise GitDataError("Git tree identity is invalid") from None
         if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
-        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
-            raise GitDataError("request budget must be an exact GitHubGetRequestBudget")
-        if tree_get_budget is not None:
-            try:
-                _validate_tree_request_budget_chain(tree_get_budget, request_budget)
-            except ValueError as exc:
-                raise GitDataError(str(exc)) from None
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise GitDataError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise GitDataError("request_budget must be an exact GitHubGetRequestBudget")
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise GitDataError(str(exc)) from None
         # Snapshot before cache lookup; budget binding is checked even on cache hits.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
             return list(cached[0])
         tree_route = f"{self._repo_api}/git/trees/{tree_sha}"
-        if tree_get_budget is None:
-            # Preserve the legacy call shape when no budget is supplied, while
-            # still charging an aggregate API-only budget when one is present.
-            if request_budget is None:
-                tree = self._request("GET", tree_route)
-            else:
-                tree = self._request(
-                    "GET",
-                    tree_route,
-                    request_budget=request_budget,
-                )
-        else:
-            tree = self._request(
-                "GET",
-                tree_route,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-            )
+        tree = self._request(
+            "GET",
+            tree_route,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
         entries = tree.get("tree")
