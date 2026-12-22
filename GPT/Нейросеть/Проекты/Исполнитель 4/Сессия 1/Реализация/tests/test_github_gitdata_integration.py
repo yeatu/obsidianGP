@@ -4308,3 +4308,45 @@ def test_capture_network_reader_can_capture_local_budgeted_reader_when_tree_budg
     assert callable(reader)
     assert network_backed is False
     assert port.budgeted_reader_lookups == 1
+
+
+class _HostileBooleanFlag:
+    def __bool__(self):
+        raise AssertionError("caller-controlled failure flag truthiness must not run")
+
+
+@pytest.mark.parametrize(
+    "flag_name",
+    ["marker_lookup_failed", "capability_lookup_failed"],
+)
+def test_network_classifier_rejects_non_builtin_failure_flags_without_truthiness(
+    flag_name: str,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+    kwargs = {
+        "marker_values": (False, None),
+        "capability_values": (None, None, None, None),
+        flag_name: _HostileBooleanFlag(),
+    }
+
+    assert is_network_backed_gitdata_port(ExplicitLocalPort(), **kwargs) is True
+
+
+def test_capture_network_reader_rejects_non_builtin_budget_requirement_without_truthiness() -> None:
+    from sfra_memory.github_gitdata import capture_network_backed_gitdata_reader
+
+    class HostilePort:
+        def __getattr__(self, _name):
+            raise AssertionError("malformed requirement must fail before adapter lookup")
+
+    reader, network_backed = capture_network_backed_gitdata_reader(
+        HostilePort(),
+        require_budgeted_reader=_HostileBooleanFlag(),
+    )
+
+    assert reader is None
+    assert network_backed is True
