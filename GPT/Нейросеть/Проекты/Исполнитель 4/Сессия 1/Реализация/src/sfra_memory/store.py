@@ -3584,11 +3584,13 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append an interaction or artifact to the candidate EventLedger v3 atomically.
+        """Append one supported record to the candidate EventLedger v3 atomically.
 
-        This explicit opt-in path is separate from the authoritative v1 Store
-        and candidate v2 writer. Populated v2 EventLedger roots are never
-        migrated or reinterpreted.
+        Knowledge, Interaction, Computation Artifact and FacetAssignment writes
+        share the candidate V3 catalogue, EventLedger and lineage commit. This
+        explicit opt-in path is separate from the authoritative v1 Store and
+        candidate v2 writer. Populated v2 EventLedger roots are never migrated
+        or reinterpreted.
         """
         from .event_ledger_v3_store import append_record_v3
 
