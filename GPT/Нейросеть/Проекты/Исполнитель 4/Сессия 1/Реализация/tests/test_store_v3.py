@@ -2709,7 +2709,10 @@ def test_v3_store_appends_assignment_proposal_review_and_refreshes_lineage_ancho
         "assignment_id",
     )
     before_successor_conflict_commits = port.commits
-    with pytest.raises(MemoryStoreError, match="only one reviewed successor"):
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate facet assignment failed taxonomy, cardinality or review validation",
+    ):
         store.append_record_v3(**_v3_assignment_args(
             conflicting_review,
             "store-v3-facet-second-review-successor",
