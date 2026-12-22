@@ -1926,6 +1926,47 @@ def test_structured_search_filter_projection_accepts_only_allowed_marker_nodes(
 
 
 @pytest.mark.parametrize(
+    ("filter_kwargs", "expected"),
+    [
+        (
+            {"excluded_paths": ("../outside.md",), "check_markers": False},
+            "excluded paths must contain canonical source paths",
+        ),
+        (
+            {"excluded_paths": ("C:/outside.md",), "check_markers": False},
+            "excluded paths must contain canonical source paths",
+        ),
+        (
+            {"excluded_paths": (123,), "check_markers": False},
+            "excluded paths must contain canonical source paths",
+        ),
+        (
+            {"literal_line_markers": ("",)},
+            "literal task markers must be a list of non-empty strings",
+        ),
+        (
+            {"literal_line_markers": (123,)},
+            "literal task markers must be a list of non-empty strings",
+        ),
+        (
+            {"literal_line_markers": ("TODO:",), "check_markers": "false"},
+            "task-marker validation flag must be a boolean",
+        ),
+    ],
+)
+def test_structured_search_filter_projection_preflights_filter_inputs_even_for_empty_results(
+    filter_kwargs,
+    expected: str,
+) -> None:
+    verify = _RUNNER_NAMESPACE["verify_structured_search_filter_projection"]
+
+    # Empty retrieval output must not turn malformed exclusions or markers
+    # into a vacuous pass. These inputs are validated before iterating results.
+    with pytest.raises(PilotFailure, match=expected):
+        verify("empty-filter-regression", [], **filter_kwargs)
+
+
+@pytest.mark.parametrize(
     ("items", "excluded_paths", "markers", "expected"),
     [
         (
