@@ -100,6 +100,119 @@ def test_write_to_inbox_is_append_only_and_reuses_exact_payload(tmp_path):
     assert payload_path.read_bytes() == payload
 
 
+
+
+
+def _write_existing_payload_for_hard_link_test(tmp_path: Path):
+    payload = b"immutable shared payload"
+    root = tmp_path / "inbox" / "v1"
+    first = build_computation_artifact_request(
+        request_id="hardlink-seed-request",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    _request_path, payload_path = write_computation_artifact_to_inbox(root, first, payload)
+    second = build_computation_artifact_request(
+        request_id="hardlink-reuse-request",
+        artifact_kind="other",
+        source_binding=_source_binding(),
+        producer={"component": "fixture", "version": "1"},
+        payload_bytes=payload,
+        media_type="application/octet-stream",
+    )
+    return root, payload_path, second, payload
+
+
+def test_capture_writer_rejects_existing_payload_with_external_hard_link_before_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root, payload_path, request, payload = _write_existing_payload_for_hard_link_test(tmp_path)
+    outside = tmp_path / "outside-content-addressed-payload.bin"
+    os.link(payload_path, outside)
+    assert payload_path.stat().st_nlink == 2
+
+    original_read = os.read
+    body_reads: list[int] = []
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(capture_module.os, "read", observe_read)
+    with pytest.raises(CaptureError, match="single-link"):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert body_reads == []
+    assert not (root / "requests" / "hardlink-reuse-request.json").exists()
+    assert outside.samefile(payload_path)
+
+
+def test_capture_writer_rejects_hard_link_added_after_stat_before_payload_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root, payload_path, request, payload = _write_existing_payload_for_hard_link_test(tmp_path)
+    outside = tmp_path / "outside-raced-payload-before-open.bin"
+    original_open = os.open
+    original_read = os.read
+    linked = False
+    body_reads: list[int] = []
+    payload_name = payload_path.name
+
+    def add_link_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal linked
+        if dir_fd is not None and file == payload_name and not linked:
+            os.link(payload_name, outside, src_dir_fd=dir_fd)
+            linked = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(capture_module.os, "open", add_link_before_open)
+    monkeypatch.setattr(capture_module.os, "read", observe_read)
+    with pytest.raises(CaptureError, match="unstable|single-link"):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert linked is True
+    assert outside.samefile(payload_path)
+    assert body_reads == []
+    assert not (root / "requests" / "hardlink-reuse-request.json").exists()
+
+
+def test_capture_writer_rejects_hard_link_added_during_payload_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root, payload_path, request, payload = _write_existing_payload_for_hard_link_test(tmp_path)
+    outside = tmp_path / "outside-raced-payload-during-read.bin"
+    original_read = os.read
+    linked = False
+    read_bytes: list[int] = []
+
+    def add_link_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal linked
+        chunk = original_read(descriptor, size)
+        if chunk and not linked:
+            os.link(payload_path, outside)
+            linked = True
+        read_bytes.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(capture_module.os, "read", add_link_after_read)
+    with pytest.raises(CaptureError, match="changed while it was being read"):
+        write_computation_artifact_to_inbox(root, request, payload)
+
+    assert linked is True
+    assert outside.samefile(payload_path)
+    assert read_bytes and sum(read_bytes) <= len(payload) + 1
+    assert not (root / "requests" / "hardlink-reuse-request.json").exists()
+
 def test_e1_snapshot_adapter_bundles_verified_manifest_and_database(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
