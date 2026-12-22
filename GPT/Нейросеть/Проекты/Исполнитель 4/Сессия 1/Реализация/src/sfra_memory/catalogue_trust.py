@@ -2482,6 +2482,52 @@ def _verify_event_ledger_index_append_delta(
             "EventLedger payload index is not bound to the exact parent/child snapshots"
         )
 
+    # The payload-map proof shares the same invocation ceiling as the three
+    # event indexes above. Its initial root reads have already happened while
+    # opening the parent/child EventLedger snapshots, so include those cached
+    # nodes before permitting any further lazy read.
+    remaining_payload_node_reads = (
+        MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS - node_reads_used
+    )
+
+    def current_payload_tree_node_reads() -> int:
+        return (
+            len(old_payload_tree.nodes) - len(old_payload_tree.created_nodes)
+            + len(new_payload_tree.nodes) - len(new_payload_tree.created_nodes)
+        )
+
+    if current_payload_tree_node_reads() > remaining_payload_node_reads:
+        raise CatalogueTrustError(
+            "successor payload map proof exceeded its shared B+ node-read ceiling"
+        )
+
+    # Guard the actual lazy-load boundary rather than checking only after all
+    # manifest lookups and insertions. This also covers a legacy root split's
+    # maximum-height scan, which otherwise could read thousands of nodes before
+    # the post-hoc proof count ran.
+    for payload_tree in (old_payload_tree, new_payload_tree):
+        original_load = payload_tree._load
+
+        def bounded_payload_node_load(
+            ref: NodeRef,
+            *,
+            is_root: bool | None = None,
+            _tree: Any = payload_tree,
+            _load: Any = original_load,
+        ) -> dict[str, Any]:
+            if (
+                ref.sha256 not in _tree.nodes
+                and current_payload_tree_node_reads() >= remaining_payload_node_reads
+            ):
+                raise CatalogueTrustError(
+                    "successor payload map proof exceeded its shared B+ node-read ceiling"
+                )
+            return _load(ref, is_root=is_root)
+
+        # These two opened trees are private to this proof invocation. Replacing
+        # their loader keeps every later get()/insert() read under the same cap.
+        payload_tree._load = bounded_payload_node_load
+
     payload_insertions: list[tuple[str, str]] = []
     payload_values: dict[str, str] = {}
     for map_key, part in sorted(manifest_parts.items()):
@@ -2539,9 +2585,9 @@ def _verify_event_ledger_index_append_delta(
         len(old_payload_tree.nodes) - len(old_payload_tree.created_nodes)
         + len(new_payload_tree.nodes) - len(new_payload_tree.created_nodes)
     )
-    if payload_tree_node_reads > MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS:
+    if payload_tree_node_reads > remaining_payload_node_reads:
         raise CatalogueTrustError(
-            "successor payload map proof exceeded its B+ node-read ceiling"
+            "successor payload map proof exceeded its shared B+ node-read ceiling"
         )
 
     expected_payload_node_blobs: dict[str, bytes] = {}
