@@ -117,17 +117,15 @@ def test_synthetic_issue_probe_title_is_excluded_from_production_worker():
     )
     exclusion = "!" + synthetic_prefix
     synthetic_title_prefix = synthetic_prefix.split("'", maxsplit=2)[1]
-    event_parser = (
-        _repo_root()
-        / "src"
-        / "sfra_web_adapter"
-        / "event.py"
-    ).read_text(encoding="utf-8")
+    adapter_root = _repo_root() / "src" / "sfra_web_adapter"
+    event_parser = (adapter_root / "event.py").read_text(encoding="utf-8")
+    synthetic_probe = (adapter_root / "synthetic_issue_probe.py").read_text(encoding="utf-8")
     assert synthetic_prefix in synthetic_job
     assert (
         f'SYNTHETIC_TEST_TITLE_PREFIX = "{synthetic_title_prefix}"'
         in event_parser
     )
+    assert f'PROBE_TITLE_PREFIX = "{synthetic_title_prefix}"' in synthetic_probe
     assert header.count("  issues:\n    types: [opened]") == 1
     assert exclusion in admission_job
     assert exclusion in worker_job
