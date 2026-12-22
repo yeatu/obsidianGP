@@ -1178,7 +1178,7 @@ def append_record_v3(
         _prepare_bounded_record_payload,
     )
 
-    if isinstance(store.port, GitHubGitDataPort):
+    if issubclass(type(store.port), GitHubGitDataPort):
         raise MemoryStoreError(
             "candidate v3 Store writes are disabled for GitHubGitDataPort and for ports without "
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
