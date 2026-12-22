@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -55,6 +56,17 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise MemoryWriteRequestError(_DUPLICATE_KEY_ERROR)
         result[key] = value
     return result
+
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise ValueError(f"JSON contains a non-standard numeric constant: {token}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("JSON contains a non-finite floating-point number")
+    return value
 
 
 def _scan_sensitive_value(value: Any) -> None:
@@ -419,6 +431,8 @@ def _read_regular_file(
             not stat.S_ISREG(before.st_mode)
             or not stat.S_ISREG(named_before.st_mode)
             or stat.S_ISLNK(named_before.st_mode)
+            or before.st_nlink != 1
+            or named_before.st_nlink != 1
             or _stat_signature(before) != _stat_signature(named_before)
         ):
             raise MemoryWriteRequestError("inbox input is not a stable regular file")
@@ -448,6 +462,8 @@ def _read_regular_file(
         if (
             total_bytes <= 0
             or total_bytes != after.st_size
+            or after.st_nlink != 1
+            or named_after.st_nlink != 1
             or _stat_signature(after) != _stat_signature(before)
             or _stat_signature(named_after) != _stat_signature(before)
         ):
@@ -518,6 +534,8 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
         value = json.loads(
             raw.decode("utf-8", errors="strict"),
             object_pairs_hook=_reject_duplicate_pairs,
+            parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except MemoryWriteRequestError:
         raise
