@@ -8007,30 +8007,61 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     assert tree_budget.used >= 1
 
 
-def test_public_v2_local_audit_skips_unused_budgeted_reader_getter() -> None:
+def test_public_v2_local_audit_skips_unused_network_only_capability_getters() -> None:
     delegate, _root = make_empty_atomic_ledger_port()
 
-    class ExplicitLocalPortWithUnavailableBudgetReader:
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities:
         network_backed = False
 
         def __init__(self) -> None:
-            self.budgeted_getter_reads = 0
+            self.getter_reads = {
+                "read_file_streaming_with_budget": 0,
+                "branch_head_with_budget": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+                "iter_paths": 0,
+            }
+
+        def _unavailable(self, name: str):
+            self.getter_reads[name] += 1
+            raise AssertionError(
+                f"unused local V2 audit capability was resolved: {name}"
+            )
 
         @property
         def read_file_streaming_with_budget(self):
-            self.budgeted_getter_reads += 1
-            raise AssertionError(
-                "local V2 audit must not resolve its unused budgeted reader"
-            )
+            return self._unavailable("read_file_streaming_with_budget")
+
+        @property
+        def branch_head_with_budget(self):
+            return self._unavailable("branch_head_with_budget")
+
+        @property
+        def iter_file_entries(self):
+            return self._unavailable("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._unavailable("read_blob_entry")
+
+        @property
+        def iter_paths(self):
+            return self._unavailable("iter_paths")
 
         def __getattr__(self, name):
             return getattr(delegate, name)
 
-    port = ExplicitLocalPortWithUnavailableBudgetReader()
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
     result = audit_event_ledger_stream(port, delegate.head, page_size=1)
 
     assert result.commit_sha == delegate.head
     assert result.event_count == 0
     assert result.page_count == 0
-    assert port.budgeted_getter_reads == 0
+    assert port.getter_reads == {
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
 
