@@ -877,18 +877,13 @@ def append_record_v3(
             record_kind == "knowledge_record"
             and supplied.get("record_kind") in {"entity", "relation"}
         ):
-            try:
-                store._validate_candidate_entity_registry_append(
-                    head,
-                    index_pair,
-                    old_pointer["count"],
-                    supplied,
-                    lambda commit_sha, path: _read_exact(store, commit_sha, path),
-                )
-            except Exception:
-                # The Store validator already normalizes registry failures to
-                # MemorySchemaError. Do not mask unexpected programming errors.
-                raise
+            store._validate_candidate_entity_registry_append(
+                head,
+                index_pair,
+                old_pointer["count"],
+                supplied,
+                lambda commit_sha, path: _read_exact(store, commit_sha, path),
+            )
 
         sequence = writer.event_count + 1
         try:
