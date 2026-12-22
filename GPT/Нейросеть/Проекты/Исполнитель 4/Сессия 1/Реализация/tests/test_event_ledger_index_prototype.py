@@ -8387,3 +8387,260 @@ def test_event_ledger_audit_normalizes_unreadable_capability_before_any_read(
 
     assert delegate.read_calls == []
     assert delegate.path_scan_calls == []
+
+
+def test_public_v2_local_audit_skips_unused_network_only_capability_getters() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class ExplicitLocalPortWithUnavailableNetworkCapabilities:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.getter_reads = {
+                "read_file_streaming_with_budget": 0,
+                "branch_head_with_budget": 0,
+                "iter_file_entries": 0,
+                "read_blob_entry": 0,
+                "iter_paths": 0,
+            }
+
+        def _unavailable(self, name: str):
+            self.getter_reads[name] += 1
+            raise AssertionError(
+                f"unused local V2 audit capability was resolved: {name}"
+            )
+
+        @property
+        def read_file_streaming_with_budget(self):
+            return self._unavailable("read_file_streaming_with_budget")
+
+        @property
+        def branch_head_with_budget(self):
+            return self._unavailable("branch_head_with_budget")
+
+        @property
+        def iter_file_entries(self):
+            return self._unavailable("iter_file_entries")
+
+        @property
+        def read_blob_entry(self):
+            return self._unavailable("read_blob_entry")
+
+        @property
+        def iter_paths(self):
+            return self._unavailable("iter_paths")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkCapabilities()
+    result = audit_event_ledger_stream(port, delegate.head, page_size=1)
+
+    assert result.commit_sha == delegate.head
+    assert result.event_count == 0
+    assert result.page_count == 0
+    assert port.getter_reads == {
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+
+
+def test_public_v2_local_audit_keeps_plain_budget_reader_for_tree_accounting() -> None:
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    delegate, _root = make_empty_atomic_ledger_port()
+
+    class ExplicitLocalPortWithBudgetedMethod:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reads = 0
+            self.tree_budgets = []
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            assert request_budget is None
+            self.budgeted_reads += 1
+            self.tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithBudgetedMethod()
+    result = audit_event_ledger_stream(port, delegate.head, page_size=1)
+
+    assert result.commit_sha == delegate.head
+    assert result.event_count == 0
+    assert port.budgeted_reads > 0
+    assert port.tree_budgets
+    assert all(type(budget) is GitTreeRequestBudget for budget in port.tree_budgets)
+    assert all(budget.used > 0 for budget in set(port.tree_budgets))
+
+
+def test_public_v2_local_inventory_captures_only_requested_budgeted_capabilities() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    lookups = {
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+    prefixes = []
+    tree_budgets = []
+
+    def iter_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        assert commit_sha == delegate.head
+        prefixes.append(prefix)
+        if False:
+            yield None
+
+    def read_blob_entry(_entry, *, request_budget=None):
+        raise AssertionError("an empty local inventory must not hydrate blobs")
+
+    class ExplicitLocalInventoryPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            lookups["read_file_streaming_with_budget"] += 1
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            assert request_budget is None
+            tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            return delegate.read_file_streaming(commit_sha, path)
+
+        @property
+        def branch_head_with_budget(self):
+            lookups["branch_head_with_budget"] += 1
+            raise AssertionError("pinned local audit must not resolve branch-head reader")
+
+        @property
+        def iter_file_entries(self):
+            lookups["iter_file_entries"] += 1
+            return iter_entries
+
+        @property
+        def read_blob_entry(self):
+            lookups["read_blob_entry"] += 1
+            return read_blob_entry
+
+        @property
+        def iter_paths(self):
+            lookups["iter_paths"] += 1
+            raise AssertionError("iter_paths is unused when iter_file_entries exists")
+
+    port = ExplicitLocalInventoryPort()
+    report = audit_event_ledger_stream(
+        port,
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert report.event_record_file_count == 0
+    assert report.payload_chunk_file_count == 0
+    assert prefixes == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+    assert lookups == {
+        "read_file_streaming_with_budget": 1,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "iter_paths": 0,
+    }
+    assert tree_budgets
+    assert all(budget.used > 0 for budget in set(tree_budgets))
+
+
+def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    lookups = {
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+    prefixes = []
+
+    class ExplicitLocalPathOnlyPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        @property
+        def iter_file_entries(self):
+            lookups["iter_file_entries"] += 1
+            return None
+
+        @property
+        def read_blob_entry(self):
+            lookups["read_blob_entry"] += 1
+            raise AssertionError("path-only local inventory must not resolve blob reader")
+
+        @property
+        def iter_paths(self):
+            lookups["iter_paths"] += 1
+            return self._iter_paths
+
+        def _iter_paths(self, commit_sha, prefix):
+            assert commit_sha == delegate.head
+            prefixes.append(prefix)
+            return ()
+
+    port = ExplicitLocalPathOnlyPort()
+    report = audit_event_ledger_stream(
+        port,
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert lookups == {
+        "iter_file_entries": 1,
+        "read_blob_entry": 0,
+        "iter_paths": 1,
+    }
+    assert prefixes == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
