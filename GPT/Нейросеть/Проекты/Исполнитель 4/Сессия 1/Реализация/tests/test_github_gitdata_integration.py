@@ -3017,3 +3017,84 @@ def test_gitdata_rejects_hostile_tree_and_commit_shas_returned_by_writer(
     assert not any(method == "PATCH" for method, _route in calls)
     if hostile_response == "tree":
         assert not any(route.endswith("/git/commits") for _method, route in calls)
+
+def test_api_budget_consume_rejects_parent_cycles_before_recursion() -> None:
+    self_cycle = GitHubGetRequestBudget(limit=4)
+    self_cycle.parent = self_cycle
+
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        self_cycle.consume()
+    assert self_cycle.used == 0
+
+    first = GitHubGetRequestBudget(limit=4)
+    second = GitHubGetRequestBudget(limit=4, parent=first)
+    first.parent = second
+
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        second.consume()
+    assert first.used == 0
+    assert second.used == 0
+
+
+def test_tree_budget_consume_rejects_parent_cycles_before_recursion() -> None:
+    self_cycle = GitTreeRequestBudget(limit=4)
+    self_cycle.parent = self_cycle
+
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        self_cycle.consume()
+    assert self_cycle.used == 0
+
+    first = GitTreeRequestBudget(limit=4)
+    second = GitTreeRequestBudget(limit=4, parent=first)
+    first.parent = second
+
+    with pytest.raises(GitDataError, match="Git tree budget chain contains a cycle"):
+        second.consume()
+    assert first.used == 0
+    assert second.used == 0
+
+
+def test_tree_budget_consume_rejects_cyclic_api_ancestor_without_partial_charge() -> None:
+    api_budget = GitHubGetRequestBudget(limit=4)
+    api_budget.parent = api_budget
+    tree_budget = GitTreeRequestBudget(limit=4, parent=api_budget)
+
+    with pytest.raises(GitDataError, match="GitHub GET budget chain contains a cycle"):
+        tree_budget.consume()
+
+    assert tree_budget.used == 0
+    assert api_budget.used == 0
+
+
+def test_tree_budget_direct_consume_preserves_valid_linked_api_accounting() -> None:
+    api_budget = GitHubGetRequestBudget(limit=4)
+    root_budget = GitTreeRequestBudget(limit=4, parent=api_budget)
+    child_budget = root_budget.child(2, purpose="nested test walk")
+
+    child_budget.consume()
+
+    assert child_budget.used == 1
+    assert root_budget.used == 1
+    assert api_budget.used == 1
+
+
+def test_budget_consume_handles_long_acyclic_parent_chains_without_recursion() -> None:
+    api_root = GitHubGetRequestBudget(limit=4)
+    api_chain = [api_root]
+    for _ in range(1200):
+        api_chain.append(GitHubGetRequestBudget(limit=4, parent=api_chain[-1]))
+
+    api_chain[-1].consume()
+    assert all(budget.used == 1 for budget in api_chain)
+
+    tree_root = GitTreeRequestBudget(limit=4, parent=api_root)
+    tree_chain = [tree_root]
+    for _ in range(1200):
+        tree_chain.append(
+            GitTreeRequestBudget(limit=4, parent=tree_chain[-1])
+        )
+
+    tree_chain[-1].consume()
+    assert all(budget.used == 1 for budget in tree_chain)
+    assert api_root.used == 2
+
