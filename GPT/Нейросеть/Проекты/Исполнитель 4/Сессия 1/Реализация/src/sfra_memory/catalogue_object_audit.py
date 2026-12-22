@@ -377,10 +377,11 @@ def audit_catalogue_object_files(
         )
     if network_backed and (
         tree_get_budget is None
+        or request_budget is None
         or not callable(getattr(port, "read_file_streaming_with_budget", None))
     ):
         raise CatalogueObjectAuditError(
-            "network-backed catalogue object audit requires a shared Tree GET budget and read_file_streaming_with_budget()"
+            "network-backed catalogue object audit requires a linked API/Tree GET budget pair and read_file_streaming_with_budget()"
         )
     if not callable(entry_iterator) and not callable(getattr(port, "iter_paths", None)):
         raise CatalogueObjectAuditError(
