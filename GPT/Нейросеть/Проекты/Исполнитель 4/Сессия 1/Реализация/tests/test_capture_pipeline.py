@@ -1198,6 +1198,100 @@ def test_inbox_reader_rejects_hard_link_added_before_open(tmp_path, monkeypatch)
     assert body_reads == []
 
 
+def test_inbox_reader_rejects_intermediate_directory_symlink_swap_before_open(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    requests = root / "requests"
+    outside = tmp_path / "outside-requests"
+    requests.mkdir(parents=True)
+    outside.mkdir()
+    target = requests / "request.json"
+    (outside / "request.json").write_bytes(b'{"request":"outside"}')
+    target.write_bytes(b'{"request":"inside"}')
+
+    original_open = os.open
+    original_read = os.read
+    swapped = False
+    body_reads: list[int] = []
+
+    def swap_requests_before_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if dir_fd is not None and file == "requests" and not swapped:
+            os.rename(requests, root / "requests-original")
+            os.symlink(outside, requests, target_is_directory=True)
+            swapped = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def recording_read(descriptor: int, size: int) -> bytes:
+        body_reads.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(write_request_module.os, "open", swap_requests_before_open)
+    monkeypatch.setattr(write_request_module.os, "read", recording_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input directory changed or is unsafe",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert swapped is True
+    assert (root / "requests").is_symlink()
+    assert body_reads == []
+
+
+def test_inbox_reader_revalidates_intermediate_directory_after_body_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+
+    from sfra_memory import write_request as write_request_module
+    from sfra_memory.write_request import MemoryWriteRequestError, _read_regular_file
+
+    root = tmp_path / "inbox"
+    requests = root / "requests"
+    outside = tmp_path / "outside-requests-after-read"
+    requests.mkdir(parents=True)
+    outside.mkdir()
+    target = requests / "request.json"
+    target.write_bytes(b'{"request":"directory replaced after open"}')
+    (outside / "request.json").write_bytes(b'{"request":"outside"}')
+
+    original_read = os.read
+    replaced = False
+    observed: list[int] = []
+
+    def replace_requests_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal replaced
+        chunk = original_read(descriptor, size)
+        if chunk and not replaced:
+            os.rename(requests, root / "requests-original")
+            os.symlink(outside, requests, target_is_directory=True)
+            replaced = True
+        observed.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(write_request_module.os, "read", replace_requests_after_read)
+
+    with pytest.raises(
+        MemoryWriteRequestError,
+        match="inbox input directory changed while the file was being read",
+    ):
+        _read_regular_file(target, root, max_bytes=1024)
+
+    assert replaced is True
+    assert (root / "requests").is_symlink()
+    assert sum(observed) == len(b'{"request":"directory replaced after open"}')
+
+
 def test_inbox_reader_rejects_hard_link_added_during_read(tmp_path, monkeypatch) -> None:
     import os
 
