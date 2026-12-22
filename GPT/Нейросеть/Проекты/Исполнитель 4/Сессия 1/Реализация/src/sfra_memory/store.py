@@ -1667,6 +1667,14 @@ class MemoryStore:
                 request_budget=request_budget,
             )
 
+    @staticmethod
+    def _require_exact_candidate_read_bytes(raw: Any, path: str) -> bytes | None:
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                f"candidate exact-path read for {path} did not return exact built-in bytes"
+            )
+        return raw
+
     def _read_exact_candidate_file(
         self,
         head: str,
@@ -1691,7 +1699,7 @@ class MemoryStore:
                     "budgeted candidate exact-path reads require an exact linked Tree/API budget pair and read_file_streaming_with_budget()"
                 )
             try:
-                return budgeted_reader(
+                raw = budgeted_reader(
                     head,
                     path,
                     tree_get_budget=tree_get_budget,
@@ -1701,10 +1709,16 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "candidate exact-path read exceeded the shared index GET budget or could not be read"
                 ) from None
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return streaming_reader(head, path)
-        return self.port.read_file(head, path)
+        else:
+            try:
+                streaming_reader = getattr(self.port, "read_file_streaming", None)
+                if callable(streaming_reader):
+                    raw = streaming_reader(head, path)
+                else:
+                    raw = self.port.read_file(head, path)
+            except Exception:
+                raise MemoryStoreError("candidate exact-path read failed") from None
+        return self._require_exact_candidate_read_bytes(raw, path)
 
     def _reject_v1_write_after_successor_event_ledger(self, head: str) -> None:
         """Prevent legacy V1 writers from forking a bootstrapped successor ledger.
@@ -3322,24 +3336,23 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        budgeted_file_reader = None
+        streaming_file_reader = None
+        exact_file_reader = None
+
         def read_exact(head: str, path: str) -> bytes | None:
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
             if index_tree_get_budget is not None or index_api_get_budget is not None:
                 if (
                     type(index_tree_get_budget) is not GitTreeRequestBudget
                     or type(index_api_get_budget) is not GitHubGetRequestBudget
                     or index_tree_get_budget.parent is not index_api_get_budget
-                    or not callable(budgeted_reader)
+                    or not callable(budgeted_file_reader)
                 ):
                     raise MemoryStoreError(
                         "candidate exact-path reads require the exact linked Tree/API budget pair and budget-aware reader"
                     )
                 try:
-                    return budgeted_reader(
+                    raw = budgeted_file_reader(
                         head,
                         path,
                         tree_get_budget=index_tree_get_budget,
@@ -3349,10 +3362,21 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate exact-path read exceeded the shared index GET budget or could not be read"
                     ) from None
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+            else:
+                try:
+                    if callable(streaming_file_reader):
+                        raw = streaming_file_reader(head, path)
+                    elif callable(exact_file_reader):
+                        raw = exact_file_reader(head, path)
+                    else:
+                        raise MemoryStoreError(
+                            "candidate exact-path adapter does not expose a callable reader"
+                        )
+                except MemoryStoreError:
+                    raise
+                except Exception:
+                    raise MemoryStoreError("candidate exact-path read failed") from None
+            return self._require_exact_candidate_read_bytes(raw, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -3470,21 +3494,36 @@ class MemoryStore:
         ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
         schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
 
-        # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
-        # reads. Reuse one pair across all exact-path reads and fast-forward
-        # retries so one append cannot reset its read ceiling by retrying.
-        budgeted_file_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
-        network_backed = (
-            isinstance(self.port, GitHubGitDataPort)
-            or any(
-                getattr(self.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
+        # Snapshot V2 read capabilities once. The nested read_exact closure uses
+        # these captured callables for every object/chunk and retry.
+        try:
+            budgeted_file_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
             )
-            or callable(getattr(self.port, "branch_head_with_budget", None))
+            streaming_file_reader = getattr(self.port, "read_file_streaming", None)
+            exact_file_reader = getattr(self.port, "read_file", None)
+            branch_head_reader = getattr(self.port, "branch_head_with_budget", None)
+            iter_entries_reader = getattr(self.port, "iter_file_entries", None)
+            blob_entry_reader = getattr(self.port, "read_blob_entry", None)
+            marker_values = (
+                getattr(self.port, "network_backed", None),
+                getattr(self.port, "is_network_backed", None),
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate index adapter capability lookup failed"
+            ) from None
+        network_backed = is_network_backed_gitdata_port(
+            self.port,
+            marker_values=marker_values,
+            capability_values=(
+                budgeted_file_reader,
+                branch_head_reader,
+                iter_entries_reader,
+                blob_entry_reader,
+            ),
         )
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
@@ -3506,11 +3545,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             if index_api_get_budget is not None:
-                budgeted_branch_head = getattr(
-                    self.port,
-                    "branch_head_with_budget",
-                    None,
-                )
+                budgeted_branch_head = branch_head_reader
                 if not callable(budgeted_branch_head):
                     raise MemoryStoreError(
                         "budgeted candidate index reads require branch_head_with_budget()"
@@ -3919,8 +3954,8 @@ class MemoryStore:
                     head,
                     root_bytes,
                     read_path_streaming=(
-                        callable(getattr(self.port, "read_file_streaming", None))
-                        or callable(getattr(self.port, "read_file_streaming_with_budget", None))
+                        callable(streaming_file_reader)
+                        or callable(budgeted_file_reader)
                     ),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
