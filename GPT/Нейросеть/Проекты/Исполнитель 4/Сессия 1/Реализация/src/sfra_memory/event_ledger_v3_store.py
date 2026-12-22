@@ -1,8 +1,8 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module deliberately supports only interaction and computation-artifact
-records. It leaves the existing v1 Store and candidate v2 writer unchanged.
-A populated v2 EventLedger is read-only to this writer: no implicit migration
+This module supports Knowledge, Interaction and Computation Artifact records.
+It leaves the authoritative v1 Store and candidate v2 writer unchanged. A
+populated v2 EventLedger is read-only to this writer: no implicit migration
 or reinterpretation is attempted.
 """
 from __future__ import annotations
@@ -63,6 +63,14 @@ _FAMILY_NAMES = {
     "computation_artifacts",
 }
 _KIND_METADATA = {
+    "knowledge_record": (
+        "record_id",
+        "knowledge-record.schema.json",
+        "knowledge_records",
+        "knowledge_record_added",
+        None,
+        None,
+    ),
     "interaction_record": (
         "interaction_id",
         "interaction-record.schema.json",
@@ -700,8 +708,10 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact"}:
-        raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
+    if record_kind not in {"knowledge_record", "interaction_record", "computation_artifact"}:
+        raise ValueError(
+            "candidate v3 Store supports knowledge_record, interaction_record and computation_artifact"
+        )
     if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
@@ -724,8 +734,16 @@ def append_record_v3(
             raise MemoryStoreError("record exceeds the single-object size limit") from None
         raise MemoryStoreError(str(exc)) from None
     expected_target = _KIND_METADATA[record_kind][4]
-    if target_type != expected_target:
+    if not isinstance(target_type, str) or not target_type:
+        raise ValueError("target_type is required")
+    if expected_target is not None and target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
+    if (
+        record_kind == "knowledge_record"
+        and supplied.get("record_kind") in {"entity", "relation"}
+        and target_type != supplied.get("record_kind")
+    ):
+        raise ValueError("Entity/Relation knowledge events require a matching target_type")
     if not isinstance(created_at, str):
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
@@ -766,19 +784,29 @@ def append_record_v3(
         if writer.event_count != catalogue["generation"]:
             raise MemoryStoreError("candidate catalogue generation and v3 EventLedger count diverged")
 
-        try:
-            payload = _prepare_payload(
-                store,
-                head,
-                writer,
-                record_kind,
-                supplied,
-                additional_objects,
+        if record_kind == "knowledge_record":
+            if additional_objects is not None:
+                raise MemoryStoreError("knowledge records cannot add payload chunk objects")
+            payload = _PreparedPayload(
+                namespace="knowledge",
+                manifest=None,
+                location_refs=(),
+                updates={},
             )
-        except MemoryStoreError:
-            raise
-        except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
-            raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
+        else:
+            try:
+                payload = _prepare_payload(
+                    store,
+                    head,
+                    writer,
+                    record_kind,
+                    supplied,
+                    additional_objects,
+                )
+            except MemoryStoreError:
+                raise
+            except (PayloadChunkManifestError, PayloadChunkLocationObjectError) as exc:
+                raise MemoryStoreError(f"candidate v3 payload preparation failed: {exc}") from None
 
         event_type = (
             "decision_recorded"
@@ -842,6 +870,28 @@ def append_record_v3(
                     raise MemoryStoreError("idempotent v3 event is missing its catalogue membership entry")
             except CatalogueIndexError as exc:
                 raise MemoryStoreError(f"idempotent v3 catalogue index verification failed: {exc}") from exc
+            if (
+                record_kind == "knowledge_record"
+                and supplied.get("record_kind") in {"entity", "relation"}
+            ):
+                kind = supplied["record_kind"]
+                body = supplied.get("body")
+                typed_record = body.get(kind) if isinstance(body, Mapping) else None
+                target_id = (
+                    typed_record.get(f"{kind}_id")
+                    if isinstance(typed_record, Mapping)
+                    else None
+                )
+                if not isinstance(target_id, str) or not target_id:
+                    raise MemoryStoreError("idempotent Knowledge target identity is missing")
+                store._validate_candidate_entity_registry_append(
+                    head,
+                    index_pair,
+                    old_pointer["count"],
+                    None,
+                    lambda exact_head, path: _read_exact(store, exact_head, path),
+                    expected_target={"target_type": kind, "target_id": target_id},
+                )
             return AppendResult(
                 branch=MEMORY_BRANCH,
                 commit_sha=head,
@@ -852,6 +902,18 @@ def append_record_v3(
                 event_sha256=prior_event_sha,
                 sequence=prior_event["sequence"],
                 idempotent_replay=True,
+            )
+
+        if (
+            record_kind == "knowledge_record"
+            and supplied.get("record_kind") in {"entity", "relation"}
+        ):
+            store._validate_candidate_entity_registry_append(
+                head,
+                index_pair,
+                old_pointer["count"],
+                supplied,
+                lambda exact_head, path: _read_exact(store, exact_head, path),
             )
 
         sequence = writer.event_count + 1
