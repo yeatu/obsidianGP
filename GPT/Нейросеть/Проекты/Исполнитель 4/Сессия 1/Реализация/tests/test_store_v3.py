@@ -56,6 +56,24 @@ from test_store import (
 )
 
 
+def test_memory_store_json_object_rejects_bytes_subclasses_before_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("bytes subclass length must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode must not run")
+
+    with pytest.raises(MemoryStoreError):
+        MemoryStore._json_object(
+            HostileBytes(b'{"value":1}'),
+            "synthetic Store object",
+        )
+
+
 def test_event_ledger_strict_json_parser_enforces_stable_bounds() -> None:
     previous_digit_limit = sys.get_int_max_str_digits()
     try:
