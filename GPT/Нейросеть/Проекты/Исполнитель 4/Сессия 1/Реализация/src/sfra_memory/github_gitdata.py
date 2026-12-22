@@ -279,6 +279,93 @@ class GitTreeRequestBudget:
 _TreeGetBudget = GitTreeRequestBudget
 
 
+def _validate_api_request_budget_chain(
+    request_budget: GitHubGetRequestBudget,
+) -> None:
+    """Reject mutable API-budget chains containing cycles or invalid state."""
+    current: GitHubGetRequestBudget | None = request_budget
+    seen: set[int] = set()
+    while current is not None:
+        if type(current) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "GitHub GET budget chain must contain exact built-in API budgets"
+            )
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("GitHub GET request budget state is invalid")
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("GitHub GET budget chain contains a cycle")
+        seen.add(identity)
+        current = current.parent
+
+
+def _validate_tree_request_budget_chain(
+    tree_get_budget: GitTreeRequestBudget,
+    request_budget: GitHubGetRequestBudget | None,
+) -> None:
+    """Validate Tree/API ancestry before a caller traverses or consumes budgets."""
+    current: GitTreeRequestBudget = tree_get_budget
+    api_parent: GitHubGetRequestBudget | None = None
+    seen: set[int] = set()
+    while True:
+        if type(current) is not GitTreeRequestBudget:
+            raise ValueError(
+                "Git tree budget chain must contain exact built-in Tree budgets"
+            )
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("Git tree request budget state is invalid")
+        identity = id(current)
+        if identity in seen:
+            raise ValueError("Git tree budget chain contains a cycle")
+        seen.add(identity)
+        parent = current.parent
+        if parent is None:
+            break
+        if type(parent) is GitTreeRequestBudget:
+            current = parent
+            continue
+        if type(parent) is GitHubGetRequestBudget:
+            api_parent = parent
+            _validate_api_request_budget_chain(parent)
+            break
+        raise ValueError(
+            "Git tree budget chain contains a non-canonical parent"
+        )
+
+    if request_budget is None:
+        if api_parent is not None:
+            raise ValueError(
+                "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
+            )
+        return
+
+    if type(request_budget) is not GitHubGetRequestBudget:
+        raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+    _validate_api_request_budget_chain(request_budget)
+    current_api = api_parent
+    while current_api is not None and current_api is not request_budget:
+        current_api = current_api.parent
+    if current_api is None:
+        raise ValueError(
+            "tree and GitHub GET budgets must share the same parent chain"
+        )
+
+
+
 # A v3 inventory invocation shares this cap across payload-map B+ node reads,
 # descriptor resolution, the descriptor directory, and both physical chunk
 # namespace walks. The 787-request layout maximum (263 + 262 + 262) leaves a
@@ -1879,26 +1966,16 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
         if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
             raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
-        if request_budget is not None:
-            if tree_get_budget is None:
+        if tree_get_budget is None:
+            if request_budget is not None:
                 raise ValueError(
                     "request_budget requires tree_get_budget for commit tree diff traversal"
                 )
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and ancestor is not request_budget:
-                ancestor = ancestor.parent
-            if ancestor is None:
-                raise ValueError(
-                    "tree and GitHub GET budgets must share the same parent chain"
-                )
-        elif tree_get_budget is not None:
-            ancestor = tree_get_budget.parent
-            while ancestor is not None and type(ancestor) is not GitHubGetRequestBudget:
-                ancestor = ancestor.parent
-            if ancestor is not None:
-                raise ValueError(
-                    "request_budget is required when tree_get_budget has a GitHub GET budget ancestor"
-                )
+        else:
+            _validate_tree_request_budget_chain(
+                tree_get_budget,
+                request_budget,
+            )
 
         network_backed = (
             isinstance(self, GitHubGitDataPort)
