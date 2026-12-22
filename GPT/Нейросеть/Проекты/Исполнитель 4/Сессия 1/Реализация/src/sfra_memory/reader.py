@@ -36,7 +36,14 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+    GitHubGetRequestBudget,
+    GitHubGitDataPort,
+    GitTreeRequestBudget,
+)
 from .store import GitDataPort
 from .entity_registry import (
     EntityRegistryValidationError,
@@ -86,6 +93,140 @@ _ARTIFACT_KINDS = frozenset({
 
 class MemoryReadError(RuntimeError):
     """A durable memory object is missing or fails integrity checks."""
+
+
+DEFAULT_MEMORY_READER_API_GETS = 800
+MAX_MEMORY_READER_API_GETS = 4_096
+
+_MEMORY_READER_CAPABILITY_LOOKUP_FAILED = object()
+
+
+def _capture_memory_reader_capability(port: Any, name: str) -> Any:
+    try:
+        return getattr(port, name, None)
+    except Exception:
+        return _MEMORY_READER_CAPABILITY_LOOKUP_FAILED
+
+
+def _memory_reader_network_capabilities(
+    port: Any,
+) -> tuple[bool, Any, Any]:
+    """Classify a Reader port and capture its branch/file methods in one pass."""
+    if issubclass(type(port), GitHubGitDataPort):
+        return (
+            True,
+            _capture_memory_reader_capability(port, "branch_head_with_budget"),
+            _capture_memory_reader_capability(port, "read_file_streaming_with_budget"),
+        )
+
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    if marker_lookup_failed or any(value is True for value in marker_values):
+        network_backed = True
+    elif any(value is False for value in marker_values):
+        # An explicit local adapter marker means this budgeted capability is unused.
+        return False, None, None
+    else:
+        branch_reader = _capture_memory_reader_capability(
+            port,
+            "branch_head_with_budget",
+        )
+        file_reader = _capture_memory_reader_capability(
+            port,
+            "read_file_streaming_with_budget",
+        )
+        network_backed = any(
+            capability is _MEMORY_READER_CAPABILITY_LOOKUP_FAILED
+            or callable(capability)
+            for capability in (branch_reader, file_reader)
+        )
+        if not network_backed:
+            return False, None, None
+        return True, branch_reader, file_reader
+
+    return (
+        True,
+        _capture_memory_reader_capability(port, "branch_head_with_budget"),
+        _capture_memory_reader_capability(port, "read_file_streaming_with_budget"),
+    )
+
+
+class _BudgetedMemoryReaderPort:
+    """Route one Reader instance's exact-path reads through a shared GET budget."""
+
+    network_backed = False
+
+    def __init__(
+        self,
+        port: Any,
+        max_api_gets: int,
+        *,
+        branch_head_reader: Any,
+        exact_path_reader: Any,
+    ) -> None:
+        self._port = port
+        self._branch_head_reader = branch_head_reader
+        self._exact_path_reader = exact_path_reader
+        self._request_budget = GitHubGetRequestBudget(
+            max_api_gets,
+            purpose="MemoryReader exact-snapshot reads",
+        )
+        self._tree_get_budget = GitTreeRequestBudget(
+            max_api_gets,
+            purpose="MemoryReader exact-snapshot Tree GET",
+            parent=self._request_budget,
+        )
+
+    @staticmethod
+    def _checked_reader(reader: Any, label: str) -> Any:
+        if reader is _MEMORY_READER_CAPABILITY_LOOKUP_FAILED:
+            raise MemoryReadError(
+                "network-backed MemoryReader capability lookup failed"
+            ) from None
+        if not callable(reader):
+            raise MemoryReadError(
+                f"network-backed MemoryReader requires {label}"
+            )
+        return reader
+
+    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+        reader = self._checked_reader(
+            self._branch_head_reader,
+            "a budget-aware branch-head reader",
+        )
+        try:
+            return reader(branch, request_budget=self._request_budget)
+        except Exception:
+            raise MemoryReadError(
+                "memory branch-head read failed or exceeded its shared GitHub GET budget"
+            ) from None
+
+    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+        reader = self._checked_reader(
+            self._exact_path_reader,
+            "read_file_streaming_with_budget()",
+        )
+        try:
+            return reader(
+                commit_sha,
+                path,
+                tree_get_budget=self._tree_get_budget,
+                request_budget=self._request_budget,
+            )
+        except Exception:
+            raise MemoryReadError(
+                "exact memory file read failed or exceeded its shared GitHub GET budget"
+            ) from None
+
+    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+        return self.read_file_streaming(commit_sha, path)
 
 
 @lru_cache(maxsize=1)
@@ -333,8 +474,32 @@ class _JsonArrayObjectProjector:
 class MemoryReader:
     """Read immutable memory records from one exact sfra-memory commit."""
 
-    def __init__(self, port: GitDataPort) -> None:
-        self.port = port
+    def __init__(
+        self,
+        port: GitDataPort,
+        *,
+        max_api_gets: int = DEFAULT_MEMORY_READER_API_GETS,
+    ) -> None:
+        if (
+            type(max_api_gets) is not int
+            or not 1 <= max_api_gets <= MAX_MEMORY_READER_API_GETS
+        ):
+            raise MemoryReadError(
+                f"maximum MemoryReader API GETs must be in [1, {MAX_MEMORY_READER_API_GETS}]"
+            )
+        network_backed, branch_head_reader, exact_path_reader = (
+            _memory_reader_network_capabilities(port)
+        )
+        self.port = (
+            _BudgetedMemoryReaderPort(
+                port,
+                max_api_gets,
+                branch_head_reader=branch_head_reader,
+                exact_path_reader=exact_path_reader,
+            )
+            if network_backed
+            else port
+        )
         # Cache only immutable exact-commit metadata and payload roots. Both maps
         # are deliberately small so a long-lived Reader cannot accumulate an
         # unbounded history of snapshots.
