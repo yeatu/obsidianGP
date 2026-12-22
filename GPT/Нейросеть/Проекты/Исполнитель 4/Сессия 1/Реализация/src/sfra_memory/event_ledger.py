@@ -175,6 +175,8 @@ class DuplicateEventDigest(EventLedgerIndexError):
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON")
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -197,7 +199,7 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
 
 def _validated_event_record(raw: bytes) -> dict[str, Any]:
     """Validate the strict canonical v1 event envelope shared by planner and auditor."""
-    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
         raise EventLedgerIndexError("event JSON must be non-empty and within the Git blob size limit")
     event = _strict_json_object(raw, "event record")
     required_fields = {
@@ -264,7 +266,7 @@ def _validated_event_record(raw: bytes) -> dict[str, Any]:
 
 def event_id_key(event_id: str) -> str:
     """Return an opaque, domain-separated SHA-256 key for a stable event ID."""
-    if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
+    if type(event_id) is not str or not EVENT_ID_RE.fullmatch(event_id):
         raise EventLedgerIndexError("event ID must be a stable 1-128 character identifier")
     return content_digest(EVENT_ID_DOMAIN + event_id.encode("ascii"))
 
@@ -279,9 +281,9 @@ def event_sequence_key(sequence: int) -> str:
 
 def payload_chunk_key(namespace: str, digest: str) -> str:
     """Return a domain-separated key for one chunk digest in one payload namespace."""
-    if not isinstance(namespace, str) or namespace not in {"interactions", "artifacts"}:
+    if type(namespace) is not str or namespace not in {"interactions", "artifacts"}:
         raise EventLedgerIndexError("payload chunk namespace is invalid")
-    if not isinstance(digest, str) or not SHA256_REF_RE.fullmatch(digest):
+    if type(digest) is not str or not SHA256_REF_RE.fullmatch(digest):
         raise EventLedgerIndexError("payload chunk digest is invalid")
     return content_digest(
         EVENT_CHUNK_REF_DOMAIN
@@ -496,7 +498,7 @@ class EventLedgerIndexPair:
                 raise EventLedgerIndexError(
                     "event-ledger reader requires an exact linked Tree/API GET budget pair"
                 )
-        if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
+        if type(root_bytes) is not bytes or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
         required = {
@@ -1292,7 +1294,7 @@ def prepare_event_ledger_commit(
     id_key = event_id_key(event_id)
     event_sha = content_digest(event_bytes)
     payload_sha = event["payload_sha256"]
-    if not isinstance(payload_object_bytes, bytes) or not payload_object_bytes:
+    if type(payload_object_bytes) is not bytes or not payload_object_bytes:
         raise EventLedgerIndexError("event payload object must be non-empty canonical JSON")
     payload_record = _strict_json_object(payload_object_bytes, "event payload object")
     if content_digest(payload_object_bytes) != payload_sha:
@@ -1348,9 +1350,9 @@ def prepare_event_ledger_commit(
     extras = dict(additional_blobs or {})
     validated_extras: dict[str, bytes] = {}
     for extra_path, extra_bytes in extras.items():
-        if not isinstance(extra_path, str) or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
+        if type(extra_path) is not str or not _EVENT_CHUNK_PATH_RE.fullmatch(extra_path):
             raise EventLedgerIndexError("additional event blobs are restricted to content-addressed memory chunks")
-        if not isinstance(extra_bytes, bytes) or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
+        if type(extra_bytes) is not bytes or not extra_bytes or len(extra_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("additional event chunks must be non-empty bounded byte strings")
         expected = content_digest(extra_bytes).split(":", 1)[1]
         if not extra_path.endswith("/" + expected + ".bin"):
@@ -1452,7 +1454,7 @@ def prepare_event_ledger_commit(
             ) from exc
 
     for update_path, update_bytes in updates.items():
-        if not isinstance(update_path, str) or not isinstance(update_bytes, bytes) or not update_bytes:
+        if type(update_path) is not str or type(update_bytes) is not bytes or not update_bytes:
             raise EventLedgerIndexError("event-ledger commit plan contains an invalid path or blob")
         if len(update_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger commit plan contains an oversized blob")
@@ -2517,7 +2519,7 @@ def audit_event_ledger_stream(
                             raise EventLedgerStreamAuditError(
                                 f"{phase} blob entry is not pinned to the audited commit"
                             )
-                        if not isinstance(entry_path, str) or not entry_path.startswith(prefix):
+                        if type(entry_path) is not str or not entry_path.startswith(prefix):
                             raise EventLedgerStreamAuditError(
                                 f"{phase} blob entry returned a path outside its exact prefix"
                             )
