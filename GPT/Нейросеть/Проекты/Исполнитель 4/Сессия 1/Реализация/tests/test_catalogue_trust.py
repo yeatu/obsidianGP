@@ -3987,7 +3987,7 @@ def test_event_ledger_payload_delta_proves_v2_artifact_reuses_immutable_chunks()
 
 
 
-def test_event_ledger_payload_delta_accepts_positive_deep_v2_legacy_root_split() -> None:
+def test_event_ledger_payload_delta_accepts_positive_legacy_v2_root_split_scan() -> None:
     port = FakeGitDataPort()
     candidate_chunks = [
         (
@@ -4004,19 +4004,18 @@ def test_event_ledger_payload_delta_accepts_positive_deep_v2_legacy_root_split()
         candidate_chunks,
         key=lambda item: payload_chunk_key("interactions", item[0]),
     )
+    # Six sorted references fill three leaves and the legacy root's full
+    # fanout. The seventh (largest) key must split the rightmost leaf and root.
     prior_chunk_refs = [
         ("interactions", digest)
-        for digest, _raw in ordered_candidates[:4]
+        for digest, _raw in ordered_candidates[:6]
     ]
-    child_chunk_sha, child_chunk_raw = ordered_candidates[4]
+    child_chunk_sha, child_chunk_raw = ordered_candidates[6]
     chunk_path = (
         "memory/v1/interactions/chunks/"
         + child_chunk_sha.split(":", 1)[1]
         + ".bin"
     )
-    manifest_raw = canonical_json_bytes([
-        {"role": "user", "content": "new legacy payload-map entry"}
-    ])
     record = {
         "entries": [],
         "transcript_payload": {
