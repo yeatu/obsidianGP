@@ -935,7 +935,7 @@ def test_inline_code_is_visible_semantically_but_not_counted_as_markdown_structu
     headings = _RUNNER_NAMESPACE["_markdown_heading_texts"]
     bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
     raw_text = (
-        "Visible \`inline token\` and \`<script>literal code token</script>\`.\n"
+        "Visible `inline token` and `<script>literal code token</script>`.\n"
         "<code>## not a heading</code>\n"
         "<code>- [ ] not a task</code>\n"
         "## Visible heading\n"
