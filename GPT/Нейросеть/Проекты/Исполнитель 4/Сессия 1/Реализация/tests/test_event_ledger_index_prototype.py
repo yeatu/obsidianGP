@@ -7777,7 +7777,7 @@ def test_event_ledger_root_loader_rejects_network_port_before_node_reads_without
 
     with pytest.raises(
         CatalogueIndexError,
-        match="persisted B\+ tree lost its exact linked API/Tree GET budget pair",
+        match="network-backed persisted index reads require linked Tree/API GET budgets",
     ):
         EventLedgerIndexPair.from_root_descriptor(
             port,
