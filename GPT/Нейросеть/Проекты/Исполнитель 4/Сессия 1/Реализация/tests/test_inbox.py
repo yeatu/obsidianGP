@@ -267,6 +267,35 @@ def test_rejection_file_read_is_bounded_even_when_fstat_size_is_stale(
     assert sum(read_bytes) <= inbox_module._MAX_REJECTION_BYTES + 1
 
 
+def test_plan_rejects_directory_entry_added_after_inventory_before_final_recheck(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["existing"])
+    original_iterator = inbox_module._iter_inbox_tree_entries
+    added_request = root / "requests" / "late-arrival.json"
+
+    def add_request_after_inventory(root_descriptor):
+        yield from original_iterator(root_descriptor)
+        added_request.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        inbox_module,
+        "_iter_inbox_tree_entries",
+        add_request_after_inventory,
+    )
+
+    with pytest.raises(
+        InboxPlanError,
+        match="inbox directory changed during plan construction",
+    ):
+        build_inbox_plan(root)
+
+    assert added_request.is_file()
+
+
 def test_plan_normalizes_lazy_tree_enumeration_failures(tmp_path, monkeypatch):
     import sfra_memory.inbox as inbox_module
 
