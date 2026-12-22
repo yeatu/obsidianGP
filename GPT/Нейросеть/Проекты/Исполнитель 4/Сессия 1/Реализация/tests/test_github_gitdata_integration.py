@@ -3604,3 +3604,78 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
     assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+
+
+
+def test_effective_git_tree_cache_methods_snapshot_hostile_sha_before_lookup(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+        def startswith(self, *_args, **_kwargs):
+            raise AssertionError("caller-defined startswith must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    builtin_commit_sha = fake.branch_head
+    builtin_tree_sha = fake.initial_tree
+
+    commit_routes = []
+
+    def commit_request(method, route, *args, **kwargs):
+        commit_routes.append(route)
+        return {"tree": {"sha": HostileString(builtin_tree_sha)}}
+
+    monkeypatch.setattr(port, "_request", commit_request)
+    returned_tree_sha = port._commit_tree_sha(HostileString(builtin_commit_sha))
+    assert type(returned_tree_sha) is str
+    assert returned_tree_sha == builtin_tree_sha
+    assert type(next(iter(port._commit_tree_cache))) is str
+    assert port._commit_tree_cache[builtin_commit_sha] == builtin_tree_sha
+    assert commit_routes == [f"/repos/yeatu/obsidianGP/git/commits/{builtin_commit_sha}"]
+
+    tree_routes = []
+
+    def tree_request(method, route, *args, **kwargs):
+        tree_routes.append(route)
+        return {"truncated": False, "tree": []}
+
+    monkeypatch.setattr(port, "_request", tree_request)
+    assert port._tree_index_from_subtrees(HostileString(builtin_tree_sha)) == {}
+    assert tree_routes == [f"/repos/yeatu/obsidianGP/git/trees/{builtin_tree_sha}"]
+
+    assert port._tree_entries(HostileString(builtin_tree_sha)) == []
+    assert tree_routes[-1] == f"/repos/yeatu/obsidianGP/git/trees/{builtin_tree_sha}"
+    assert type(next(iter(port._tree_entry_cache))) is str
+
+
+def test_effective_tree_index_normalizes_hostile_commit_before_cache_lookup(monkeypatch):
+    class HostileString(str):
+        def __hash__(self):
+            raise AssertionError("caller-defined __hash__ must not run")
+
+        def __str__(self):
+            raise AssertionError("caller-defined __str__ must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    seen = []
+
+    def commit_tree(commit_sha):
+        assert type(commit_sha) is str
+        seen.append(commit_sha)
+        return fake.initial_tree
+
+    monkeypatch.setattr(port, "_commit_tree_sha", commit_tree)
+    monkeypatch.setattr(
+        port,
+        "_request",
+        lambda method, route, *args, **kwargs: {"truncated": False, "tree": []},
+    )
+
+    assert port._tree_index(HostileString(fake.branch_head)) == {}
+    assert seen == [fake.branch_head]
+    assert type(next(iter(port._tree_cache))) is str
