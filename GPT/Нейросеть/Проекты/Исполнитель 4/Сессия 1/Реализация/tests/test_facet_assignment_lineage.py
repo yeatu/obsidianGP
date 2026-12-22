@@ -1209,3 +1209,27 @@ def test_lineage_snapshot_accepts_local_streaming_reads_without_rest_budgets() -
     assert all(tree._read_api_request_budget is None for tree in trees)
     assert port.read_calls
     assert all(commit_sha == COMMIT for commit_sha, _path in port.read_calls)
+
+
+
+def test_lineage_root_bytes_are_rejected_before_any_adapter_capability_lookup() -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined root __len__ must not run")
+
+    class Port:
+        @property
+        def network_backed(self):
+            raise AssertionError("invalid root must be rejected before adapter capability access")
+
+        @property
+        def is_network_backed(self):
+            raise AssertionError("invalid root must be rejected before adapter capability access")
+
+    with pytest.raises(FacetAssignmentLineageError, match="lineage root is empty or oversized"):
+        FacetAssignmentLineageIndex.from_root_descriptor(
+            Port(),
+            COMMIT,
+            HostileBytes(b"{}"),
+        )
+
