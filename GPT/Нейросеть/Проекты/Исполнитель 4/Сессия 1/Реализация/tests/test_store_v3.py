@@ -34,7 +34,11 @@ from sfra_memory.store import MemoryStore, MemoryStoreError, MemorySchemaError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
-from sfra_memory.event_ledger_v3_store import _load_v3_writer
+from sfra_memory.event_ledger_v3_store import (
+    _CanonicalInteractionEntriesError,
+    _CanonicalInteractionEntriesProjector,
+    _load_v3_writer,
+)
 from sfra_memory.payload_chunk_location_objects import build_payload_chunk_location_object
 from types import SimpleNamespace
 
@@ -99,6 +103,26 @@ def test_event_ledger_rejects_bytes_subclasses_before_user_hooks() -> None:
         _strict_json_object(raw, "synthetic event")
     with pytest.raises(EventLedgerIndexError):
         _validated_event_record(raw)
+
+
+def test_store_and_v3_projector_reject_bytes_subclasses_before_user_hooks() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("bytes subclass truthiness must not run")
+
+        def __len__(self):
+            raise AssertionError("bytes subclass length must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("bytes subclass decode must not run")
+
+    raw = HostileBytes(b"{}")
+    with pytest.raises(MemoryStoreError):
+        MemoryStore._json_object(raw, "synthetic Store object")
+
+    projector = _CanonicalInteractionEntriesProjector()
+    with pytest.raises(_CanonicalInteractionEntriesError):
+        projector.feed(raw)
 
 
 @pytest.mark.parametrize(
