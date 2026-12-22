@@ -811,16 +811,24 @@ def test_v3_writer_rejects_legacy_history_after_v3_bootstrap_without_commit(
             "event_id": "preexisting-v1-event",
             "event_sha256": "sha256:" + ("a" * 64),
         })
-        snapshot[legacy_path] = canonical_json_bytes(legacy)
+        mutated_legacy_raw = canonical_json_bytes(legacy)
     else:
         assert b'"sequence":0' in legacy_raw
-        snapshot[legacy_path] = legacy_raw.replace(
+        mutated_legacy_raw = legacy_raw.replace(
             b'"sequence":0',
             b'"sequence":1,"sequence":0',
             1,
         )
 
+    # A Git commit is immutable. Model a later candidate commit that introduces
+    # a legacy V1 HEAD without changing the already-published V3 bootstrap SHA.
+    simulated_legacy_head = port.commit_files(
+        {legacy_path: mutated_legacy_raw},
+        expected_head=first.commit_sha,
+        message="synthetic concurrent legacy V1 history update",
+    )
     before_head = port.head
+    assert before_head == simulated_legacy_head
     before_snapshot_count = len(port.snapshots)
     before_commit_count = port.commits
     reads_before = len(port.budgeted_reads)
@@ -862,13 +870,20 @@ def test_v3_writer_rejects_duplicate_keys_in_existing_event_ledger_head_before_w
     assert b'"sequence":1' in raw
     # The parser would retain sequence=1 and accept the logical fields, but
     # these bytes are ambiguous and cannot be a canonical V2/V3 EventLedger HEAD.
-    snapshot[EVENT_LEDGER_HEAD_PATH] = raw.replace(
-        b'"sequence":1',
-        b'"sequence":2,"sequence":1',
-        1,
+    mutated_ledger_head = port.commit_files(
+        {
+            EVENT_LEDGER_HEAD_PATH: raw.replace(
+                b'"sequence":1',
+                b'"sequence":2,"sequence":1',
+                1,
+            )
+        },
+        expected_head=first.commit_sha,
+        message="synthetic concurrent EventLedger HEAD mutation",
     )
 
     before_head = port.head
+    assert before_head == mutated_ledger_head
     before_snapshot_count = len(port.snapshots)
     before_commit_count = port.commits
     next_record, next_chunks = _chunked_interaction()
