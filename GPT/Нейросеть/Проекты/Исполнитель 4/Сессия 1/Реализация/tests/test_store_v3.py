@@ -203,7 +203,9 @@ def _candidate_port(port=None):
                 size=len(raw),
             )
 
-    def read_blob_entry(entry):
+    def read_blob_entry(entry, *, request_budget=None):
+        if request_budget is not None:
+            request_budget.consume()
         # Model the real GitHub adapter's exact commit/path/blob identity and
         # declared-size checks before returning the in-memory blob bytes.
         commit_sha = getattr(entry, "commit_sha", None)
