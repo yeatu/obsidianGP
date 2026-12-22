@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from dataclasses import dataclass
@@ -188,6 +189,44 @@ class EventIdempotencyConflict(EventLedgerIndexError):
 
 class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
+
+
+def _parse_unambiguous_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    """Parse persisted schemas/snapshots without canonical whitespace requirements."""
+    if type(raw) is not bytes:
+        raise EventLedgerIndexError(f"{label} is not exact built-in bytes")
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_non_finite_constant(token: str) -> None:
+        raise ValueError(f"{token} is not a JSON number")
+
+    def parse_finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("JSON number is outside the finite float range")
+        return value
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_finite_constant,
+            parse_float=parse_finite_float,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if type(value) is not dict:
+        raise EventLedgerIndexError(f"{label} is not a JSON object")
+    return value
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -3345,23 +3384,13 @@ def audit_event_ledger_stream(
                 f"required {record_kind} schema is missing or oversized"
             )
         try:
-            def reject_duplicate_schema_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError("duplicate JSON key")
-                    result[key] = value
-                return result
-
-            schema = json.loads(
-                schema_bytes.decode("utf-8", errors="strict"),
-                object_pairs_hook=reject_duplicate_schema_keys,
+            schema = _parse_unambiguous_json_object(
+                schema_bytes,
+                f"{record_kind} schema",
             )
-            if not isinstance(schema, dict):
-                raise ValueError("schema must be a JSON object")
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        except (UnicodeDecodeError, json.JSONDecodeError, SchemaError, TypeError, ValueError, RecursionError):
+        except (EventLedgerIndexError, SchemaError, TypeError, ValueError, RecursionError):
             raise EventLedgerStreamAuditError(
                 f"required {record_kind} schema is invalid"
             ) from None
@@ -3408,11 +3437,10 @@ def audit_event_ledger_stream(
                     "facet-assignment schema is missing or oversized"
                 )
             try:
-                assignment_schema = json.loads(
-                    schema_bytes.decode("utf-8", errors="strict")
+                assignment_schema = _parse_unambiguous_json_object(
+                    schema_bytes,
+                    "facet-assignment schema",
                 )
-                if not isinstance(assignment_schema, dict):
-                    raise ValueError("facet-assignment schema must be an object")
                 Draft202012Validator.check_schema(assignment_schema)
                 facet_assignment_schema_validator = Draft202012Validator(
                     assignment_schema,
@@ -3441,7 +3469,10 @@ def audit_event_ledger_stream(
         if schema_bytes is None or len(schema_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("facet taxonomy schema is missing or oversized")
         try:
-            schema = json.loads(schema_bytes.decode("utf-8", errors="strict"))
+            schema = _parse_unambiguous_json_object(
+                schema_bytes,
+                "facet taxonomy schema",
+            )
             Draft202012Validator.check_schema(schema)
             taxonomy_schema_validator = Draft202012Validator(
                 schema,
@@ -3454,9 +3485,10 @@ def audit_event_ledger_stream(
         if initial_bytes is None or len(initial_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerStreamAuditError("initial facet taxonomy snapshot is missing or oversized")
         try:
-            initial = json.loads(initial_bytes.decode("utf-8", errors="strict"))
-            if not isinstance(initial, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            initial = _parse_unambiguous_json_object(
+                initial_bytes,
+                "initial facet taxonomy snapshot",
+            )
             taxonomy_schema_validator.validate(initial)
             validate_taxonomy(initial)
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, FacetValidationError, ValueError, RecursionError):
@@ -3505,9 +3537,10 @@ def audit_event_ledger_stream(
                 "taxonomy event payload snapshot is missing, oversized or corrupt"
             )
         try:
-            snapshot = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(snapshot, dict):
-                raise ValueError("taxonomy snapshot must be an object")
+            snapshot = _parse_unambiguous_json_object(
+                raw,
+                "taxonomy event snapshot",
+            )
             assert taxonomy_schema_validator is not None
             taxonomy_schema_validator.validate(snapshot)
             validate_taxonomy(snapshot)
