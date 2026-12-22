@@ -2597,3 +2597,38 @@ def test_event_ledger_local_audit_skips_unused_branch_head_budget_descriptor() -
     assert port.branch_head_getter_reads == 0
     assert port.budgeted_reads > 0
 
+
+def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap():
+    delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
+    original_budgeted_reader = delegate.read_file_streaming_with_budget
+
+    class ExplicitLocalV3Port:
+        network_backed = False
+
+        def __init__(self):
+            self.budget_reader_getter_reads = 0
+            self.budgeted_reads = []
+
+        def read_file(self, commit_sha, path):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def read_file_streaming(self, commit_sha, path):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budget_reader_getter_reads += 1
+            if self.budget_reader_getter_reads != 1:
+                raise AssertionError("V3 budget reader capability must be captured once")
+            return original_budgeted_reader
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalV3Port()
+    report = audit_event_ledger_stream(port, result.commit_sha, page_size=1)
+
+    assert report.commit_sha == result.commit_sha
+    assert report.event_count == 1
+    assert port.budget_reader_getter_reads == 1
+
