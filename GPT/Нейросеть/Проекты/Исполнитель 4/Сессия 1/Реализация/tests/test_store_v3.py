@@ -3519,3 +3519,65 @@ def test_v3_writer_all_production_adapter_guards_avoid_instance_class_hooks() ->
     assert delegate.commits == 1
     assert delegate.head != HEAD_1
     assert len(delegate.snapshots[result.commit_sha]) > 0
+
+
+def test_v3_public_append_snapshots_hostile_mapping_and_string_subclasses_without_instance_class_hooks():
+    from collections.abc import Mapping
+
+    class HostileText(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled string __class__ must not be read")
+
+    class HostileRecordMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled record __class__ must not be read")
+
+        def __init__(self, source):
+            self._items = tuple(
+                (HostileText(key), value)
+                for key, value in source.items()
+            )
+            self._lookups = []
+
+        def __iter__(self):
+            return (key for key, _value in self._items)
+
+        def __len__(self):
+            return len(self._items)
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self._lookups.append(key)
+            for original_key, value in self._items:
+                if str.__eq__(original_key, key):
+                    return value
+            raise KeyError(key)
+
+    record, chunks = _chunked_interaction()
+    hostile_record = HostileRecordMapping(record)
+    hostile_additional_objects = HostileRecordMapping(chunks)
+    args = _append_args(
+        HostileText("store-v3-hostile-instance-class-input"),
+        hostile_record,
+        hostile_additional_objects,
+    )
+    args["record_kind"] = HostileText("interaction_record")
+    args["actor_type"] = HostileText("user")
+    args["actor_id"] = HostileText("synthetic-owner")
+    args["created_at"] = HostileText("2026-12-11T12:00:00Z")
+    args["target_type"] = HostileText("interaction")
+
+    port = _candidate_port()
+    result = MemoryStore(port).append_record_v3(**args)
+
+    stored = json.loads(port.snapshots[result.commit_sha][result.object_path])
+    assert result.sequence == 1
+    assert stored["entries"] == record["entries"]
+    assert hostile_record._lookups
+    assert all(type(key) is str for key in hostile_record._lookups)
+    assert hostile_additional_objects._lookups
+    assert all(type(key) is str for key in hostile_additional_objects._lookups)
+    assert port.commits == 1
+

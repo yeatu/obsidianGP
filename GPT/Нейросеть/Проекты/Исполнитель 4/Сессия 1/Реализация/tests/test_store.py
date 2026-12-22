@@ -5302,3 +5302,53 @@ def test_v2_store_port_detection_does_not_read_untrusted_class_attribute() -> No
     assert delegate.commits == 1
     assert delegate.budgeted_branch_head_reads
     assert delegate.budgeted_reads
+
+
+def test_store_bounded_json_snapshot_avoids_caller_controlled_instance_class_hooks() -> None:
+    from collections.abc import Mapping
+    import sfra_memory.store as store_module
+
+    class HostileText(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled string __class__ must not be read")
+
+    class HostileMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled mapping __class__ must not be read")
+
+        def __init__(self) -> None:
+            self._key = HostileText("metadata")
+            self._value = HostileText("synthetic-value")
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            yield self._key
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key: str):
+            assert type(key) is str
+            self.lookups.append(key)
+            return self._value
+
+    mapping = HostileMapping()
+    normalized = store_module._copy_bounded_json_value(
+        mapping,
+        label="hostile instance-class JSON mapping",
+        maximum_bytes=1024,
+    )
+
+    assert normalized == {"metadata": "synthetic-value"}
+    assert type(next(iter(normalized))) is str
+    assert type(normalized["metadata"]) is str
+    assert mapping.lookups == ["metadata"]
+
+    record = store_module._copy_bounded_record_mapping(
+        mapping,
+        label="hostile instance-class record",
+    )
+    assert record == {"metadata": mapping._value}
+

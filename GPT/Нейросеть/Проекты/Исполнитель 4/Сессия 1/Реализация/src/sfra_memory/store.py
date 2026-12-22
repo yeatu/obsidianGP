@@ -237,7 +237,7 @@ def _copy_bounded_write_mapping(
     maximum_key_bytes_per_entry: int | None = None,
 ) -> dict[str, Any]:
     """Copy an untrusted write Mapping with hard item and optional key-byte ceilings."""
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         raise ValueError(f"{label} must be a mapping")
     item_limit = _MAX_WRITE_MAPPING_ITEMS if maximum_items is None else maximum_items
     if type(item_limit) is not int or item_limit < 0:
@@ -256,7 +256,7 @@ def _copy_bounded_write_mapping(
     copied: dict[str, Any] = {}
     copied_key_bytes = 0
     try:
-        if isinstance(value, dict):
+        if issubclass(type(value), dict):
             iterator = iter(dict.items(value))
             is_builtin_dict = True
         else:
@@ -269,7 +269,7 @@ def _copy_bounded_write_mapping(
                 key, item_value = entry
             else:
                 key, item_value = entry, None
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 raise ValueError(f"{label} contains a non-string or duplicate key")
             remaining_aggregate = (
                 None if maximum_key_bytes is None
@@ -317,7 +317,7 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if not isinstance(chunk, bytes):
+        if not issubclass(type(chunk), bytes):
             continue
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
@@ -339,7 +339,7 @@ def _copy_bounded_record_mapping(
     """Copy the shallow record envelope before validating special nested inputs."""
     maximum_items = (
         _MAX_WRITE_RECORD_FIELDS
-        if isinstance(value, dict)
+        if issubclass(type(value), dict)
         else None
     )
     return _copy_bounded_write_mapping(
@@ -352,13 +352,13 @@ def _copy_bounded_record_mapping(
 
 def _validate_high_level_interaction_entries(entries: Any) -> None:
     """Validate bounded interaction entries without invoking container subclass overrides."""
-    if not isinstance(entries, list):
+    if not issubclass(type(entries), list):
         raise ValueError("interaction entries must be a list")
     entry_count = list.__len__(entries)
     if entry_count > _MAX_WRITE_JSON_ITEMS:
         raise ValueError("interaction entries exceed the configured JSON item-count limit")
     for index in range(entry_count):
-        if not isinstance(list.__getitem__(entries, index), dict):
+        if not issubclass(type(list.__getitem__(entries, index)), dict):
             raise ValueError("interaction entries must contain objects")
 
 
@@ -439,14 +439,14 @@ def _copy_bounded_json_value(
             # children. The bounded copy runs after this graph snapshot.
             if (
                 current_depth >= _MAX_WRITE_JSON_DEPTH
-                and isinstance(current, (dict, list, tuple))
+                and issubclass(type(current), (dict, list, tuple))
             ):
                 raise ValueError(
                     f"{label} exceeds the configured JSON nesting limit"
                 )
             if current_depth > _MAX_WRITE_JSON_DEPTH:
                 continue
-            if not isinstance(current, (dict, list, tuple)):
+            if not issubclass(type(current), (dict, list, tuple)):
                 # Custom Mapping/Sequence objects stay opaque until the normal
                 # bounded copy obtains values through their public contract.
                 continue
@@ -455,7 +455,7 @@ def _copy_bounded_json_value(
                 continue
             guarded_builtin_ids.add(identity)
 
-            if isinstance(current, dict):
+            if issubclass(type(current), dict):
                 expected_size = dict.__len__(current)
                 if expected_size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(
@@ -491,7 +491,7 @@ def _copy_bounded_json_value(
                     (child, current_depth + 1)
                     for _key, child in expected_entries
                 )
-            elif isinstance(current, list):
+            elif issubclass(type(current), list):
                 size = list.__len__(current)
                 if size > _MAX_WRITE_JSON_ITEMS - guarded_builtin_items:
                     raise ValueError(
@@ -563,7 +563,7 @@ def _copy_bounded_json_value(
         if type(item) is bool:
             charge(4 if item else 5)
             return item
-        if isinstance(item, str):
+        if issubclass(type(item), str):
             remaining = content_limit - content_bytes
             content_bytes += _bounded_utf8_string_size(item, remaining, label)
             charge(_bounded_json_string_bytes(
@@ -572,13 +572,13 @@ def _copy_bounded_json_value(
                 label=label,
             ))
             return str.__str__(item)
-        if isinstance(item, int):
+        if issubclass(type(item), int):
             remaining = content_limit - content_bytes
             integer_bytes = _bounded_integer_decimal_size(item, remaining, label)
             content_bytes += integer_bytes
             charge(integer_bytes)
             return int.__int__(item)
-        if isinstance(item, float):
+        if issubclass(type(item), float):
             # Use the builtin representation of the exact normalized float:
             # json.dumps uses the same shortest-roundtrip decimal form. Count
             # every decimal byte in the shared content and total-byte budgets
@@ -594,10 +594,10 @@ def _copy_bounded_json_value(
         # Match the canonical streaming encoder: JSON scalars may sit at
         # depth 64, but another Mapping/list/tuple container at that depth
         # would exceed the shared nesting contract even when it is empty.
-        if depth >= _MAX_WRITE_JSON_DEPTH and isinstance(item, (Mapping, list, tuple)):
+        if depth >= _MAX_WRITE_JSON_DEPTH and issubclass(type(item), (Mapping, list, tuple)):
             raise ValueError(f"{label} exceeds the configured JSON nesting limit")
 
-        if isinstance(item, Mapping):
+        if issubclass(type(item), Mapping):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON mapping")
@@ -605,7 +605,7 @@ def _copy_bounded_json_value(
             copied: dict[str, Any] = {}
             charge(2)
             try:
-                if isinstance(item, dict):
+                if issubclass(type(item), dict):
                     iterator = iter(dict.items(item))
                     is_builtin_dict = True
                 else:
@@ -624,7 +624,7 @@ def _copy_bounded_json_value(
                         expected_entries.append((key, child))
                     else:
                         key, child = entry, None
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise ValueError(f"{label} contains a non-string or duplicate key")
                     remaining = content_limit - content_bytes
                     content_bytes += _bounded_utf8_string_size(key, remaining, label)
@@ -652,7 +652,7 @@ def _copy_bounded_json_value(
                 active.remove(identity)
             return copied
 
-        if isinstance(item, list):
+        if issubclass(type(item), list):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -688,7 +688,7 @@ def _copy_bounded_json_value(
             finally:
                 active.remove(identity)
 
-        if isinstance(item, tuple):
+        if issubclass(type(item), tuple):
             identity = id(item)
             if identity in active:
                 raise ValueError(f"{label} contains a circular JSON sequence")
@@ -756,7 +756,7 @@ def _iter_canonical_json_bytes(
         type(maximum_bytes) is not int or maximum_bytes < 0
     ):
         raise ValueError("maximum_bytes must be a non-negative integer or None")
-    if not isinstance(maximum_bytes_error, str) or not maximum_bytes_error:
+    if not issubclass(type(maximum_bytes_error), str) or not maximum_bytes_error:
         raise ValueError("maximum_bytes_error must be a non-empty string")
     if type(initial_depth) is not int or initial_depth < 0:
         raise ValueError("initial_depth must be a non-negative integer")
@@ -915,9 +915,9 @@ def _iter_canonical_json_bytes(
             yield emit(b"true")
         elif item is False:
             yield emit(b"false")
-        elif isinstance(item, str):
+        elif issubclass(type(item), str):
             yield from encode_string(item)
-        elif isinstance(item, int):
+        elif issubclass(type(item), int):
             if maximum_bytes is not None:
                 # Convert no large integer to decimal before proving its output
                 # can fit in the remaining byte budget. For b-bit integers,
@@ -946,7 +946,7 @@ def _iter_canonical_json_bytes(
             except (TypeError, ValueError):
                 raise CanonicalizationError("integer exceeds canonical JSON parser bounds") from None
             yield emit(encoded.encode("ascii"))
-        elif isinstance(item, float):
+        elif issubclass(type(item), float):
             try:
                 encoded = json.dumps(
                     item,
@@ -957,7 +957,7 @@ def _iter_canonical_json_bytes(
             except (TypeError, ValueError):
                 raise CanonicalizationError("non-finite or unsupported numeric value") from None
             yield emit(encoded.encode("ascii"))
-        elif isinstance(item, dict):
+        elif issubclass(type(item), dict):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -980,7 +980,7 @@ def _iter_canonical_json_bytes(
                     raise MemoryStoreError(maximum_bytes_error)
                 try:
                     for key in dict.keys(item):
-                        if not isinstance(key, str):
+                        if not issubclass(type(key), str):
                             raise CanonicalizationError("object has a non-string key")
                         minimum_object_bytes += str.__len__(key)
                         if minimum_object_bytes > remaining_bytes:
@@ -1008,7 +1008,7 @@ def _iter_canonical_json_bytes(
                         raise CanonicalizationError(
                             "object keys changed during canonical JSON serialization"
                         )
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise CanonicalizationError("object has a non-string key")
                     key_length = str.__len__(key)
                     if remaining_bytes is not None:
@@ -1050,7 +1050,7 @@ def _iter_canonical_json_bytes(
                 depth,
                 expected_by_identity,
             ))
-        elif isinstance(item, list):
+        elif issubclass(type(item), list):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
@@ -1062,7 +1062,7 @@ def _iter_canonical_json_bytes(
             item_count = list.__len__(item)
             yield emit(b"[")
             pending.append(("sequence-next", item, 0, "list", item_count, depth))
-        elif isinstance(item, tuple):
+        elif issubclass(type(item), tuple):
             if depth >= _MAX_STREAMING_JSON_DEPTH:
                 raise CanonicalizationError(
                     "JSON nesting exceeds the configured streaming depth limit"
