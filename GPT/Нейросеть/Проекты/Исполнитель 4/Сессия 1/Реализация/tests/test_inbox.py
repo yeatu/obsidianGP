@@ -567,6 +567,88 @@ def test_tree_inventory_is_anchored_when_root_path_is_swapped_and_restored(
     assert (outside / "requests" / "linked.json").is_file()
 
 
+
+
+@pytest.mark.parametrize(
+    ("subdirectory", "filename"),
+    [
+        ("requests", "one.json"),
+        ("payloads", ("a" * 64) + ".bin"),
+        ("rejections", "bad.json"),
+    ],
+)
+def test_plan_rejects_hard_linked_inbox_entries_before_reading_tombstones(
+    tmp_path,
+    monkeypatch,
+    subdirectory: str,
+    filename: str,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["one", "bad", "good"])
+    target_directory = root / subdirectory
+    target_directory.mkdir(exist_ok=True)
+    target = target_directory / filename
+    if target.exists():
+        target.unlink()
+    outside = tmp_path / "outside-private-file.bin"
+    outside.write_bytes(b"not an inbox-owned inode")
+    os.link(outside, target)
+    assert target.stat().st_nlink == 2
+
+    original_read = os.read
+    read_sizes: list[int] = []
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        read_sizes.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(inbox_module.os, "read", observe_read)
+    with pytest.raises(InboxPlanError, match="hard-linked"):
+        build_inbox_plan(root)
+
+    assert read_sizes == []
+
+
+def test_rejection_reader_rechecks_link_count_after_inventory_before_read(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import sfra_memory.inbox as inbox_module
+
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    outside = tmp_path / "outside-rejection-link.json"
+    original_open = os.open
+    original_read = os.read
+    linked = False
+    read_sizes: list[int] = []
+
+    def add_link_before_rejection_open(file, flags, mode=0o777, *, dir_fd=None):
+        nonlocal linked
+        if dir_fd is not None and file == rejection.name and not linked:
+            os.link(rejection, outside)
+            linked = True
+        return original_open(file, flags, mode, dir_fd=dir_fd)
+
+    def observe_read(descriptor: int, size: int) -> bytes:
+        read_sizes.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(inbox_module.os, "open", add_link_before_rejection_open)
+    monkeypatch.setattr(inbox_module.os, "read", observe_read)
+    with pytest.raises(
+        InboxPlanError,
+        match="single-link regular file",
+    ):
+        build_inbox_plan(root)
+
+    assert linked is True
+    assert outside.samefile(rejection)
+    assert read_sizes == []
+
 def test_rejection_file_replacement_after_inventory_is_rejected(
     tmp_path,
     monkeypatch,
