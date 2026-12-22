@@ -968,9 +968,12 @@ def _snapshot_transition_prior_assignments(
                     )
                 if not issubclass(type(item), Mapping):
                     raise ValueError("existing facet assignments must contain mapping objects")
-                observed.append(item)
+                # Detach each yielded record before requesting the next item.
+                # A caller-controlled generator may mutate an earlier record as
+                # a side effect of advancing its iterator.
+                observed.append(_snapshot_effective_facet_assignments((item,))[0])
 
-            base_snapshot = _snapshot_effective_facet_assignments(tuple(observed))
+            base_snapshot = observed
 
         return [
             _snapshot_transition_assignment(item, f"existing facet assignments[{index}]")
