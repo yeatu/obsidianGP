@@ -499,6 +499,37 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     )
 
 
+def test_gitdata_does_not_publish_when_trusted_readback_budget_is_exhausted(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    original_head = fake.branch_head
+    # The first three GETs establish the old HEAD, staging HEAD and signed
+    # commit provenance. The remaining budget is deliberately too small to
+    # resolve and read the complete nested path from the unpublished commit.
+    budget = GitHubGetRequestBudget(limit=5)
+
+    with pytest.raises(GitDataError, match="GitHub GET request budget"):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=original_head,
+            message="insufficient read-back budget must not publish",
+            require_trusted_memory_commit=True,
+            request_budget=budget,
+        )
+
+    assert budget.used == budget.limit
+    assert fake.branch_head == original_head
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert not any(
+        method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+    assert not any(
+        method == "GET" and "/git/blobs/" in route
+        for method, route, *_ in fake.calls
+    )
+
+
 def test_gitdata_trusted_write_requires_the_authenticated_actions_bot_before_creating_staging_ref(monkeypatch):
     fake = FakeGitHubApi()
     fake.graphql_viewer_login = "yeatu"
