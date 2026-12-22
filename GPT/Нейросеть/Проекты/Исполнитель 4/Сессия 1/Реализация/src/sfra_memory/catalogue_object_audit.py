@@ -214,6 +214,9 @@ def _validate_object_directory_path(object_path: object) -> str:
     return object_path
 
 
+_UNSNAPSHOTTED_CAPABILITY = object()
+
+
 def _iter_object_file_readers(
     port: CatalogueObjectAuditPort,
     commit_sha: str,
@@ -221,10 +224,10 @@ def _iter_object_file_readers(
     network_backed: bool = False,
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
-    entry_iterator: Any | None = None,
-    blob_reader: Any | None = None,
-    iter_paths: Any | None = None,
-    exact_read: Callable[[str, str], bytes | None] | None = None,
+    entry_iterator: Any = _UNSNAPSHOTTED_CAPABILITY,
+    blob_reader: Any = _UNSNAPSHOTTED_CAPABILITY,
+    iter_paths: Any = _UNSNAPSHOTTED_CAPABILITY,
+    exact_read: Any = _UNSNAPSHOTTED_CAPABILITY,
 ):
     """Yield validated exact-commit object paths with deferred blob readers.
 
@@ -232,7 +235,56 @@ def _iter_object_file_readers(
     budget before invoking each reader, and can inspect one next path without
     hydrating its blob when deciding whether a batch cursor is necessary.
     """
-    # Use the audit-wide capability snapshot supplied by the caller.
+    # Direct helper callers retain the original convenience behavior. The full
+    # audit passes explicit values (including None) so descriptors are never
+    # re-resolved after the preflight snapshot.
+    if entry_iterator is _UNSNAPSHOTTED_CAPABILITY:
+        entry_iterator = _callable_capability(
+            port,
+            "iter_file_entries",
+            label="catalogue object inventory",
+        )
+    if blob_reader is _UNSNAPSHOTTED_CAPABILITY:
+        blob_reader = _callable_capability(
+            port,
+            "read_blob_entry",
+            label="catalogue object inventory",
+        )
+    if iter_paths is _UNSNAPSHOTTED_CAPABILITY:
+        iter_paths = _callable_capability(
+            port,
+            "iter_paths",
+            label="catalogue object inventory",
+        )
+    if exact_read is _UNSNAPSHOTTED_CAPABILITY:
+        legacy_budgeted = _callable_capability(
+            port,
+            "read_file_streaming_with_budget",
+            label="catalogue object inventory",
+        )
+        legacy_streaming = _callable_capability(
+            port,
+            "read_file_streaming",
+            label="catalogue object inventory",
+        )
+        legacy_exact = _callable_capability(
+            port,
+            "read_file",
+            label="catalogue object inventory",
+        )
+
+        def exact_read(commit: str, exact_path: str) -> bytes | None:
+            return _read_exact(
+                port,
+                commit,
+                exact_path,
+                network_backed=network_backed,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                budgeted_reader=legacy_budgeted,
+                streaming_reader=legacy_streaming,
+                exact_reader=legacy_exact,
+            )
     has_iterator = entry_iterator is not None
     has_reader = blob_reader is not None
     if has_iterator != has_reader:
@@ -452,9 +504,10 @@ def audit_catalogue_object_files(
         budgeted_reader = capabilities.get("read_file_streaming_with_budget")
     else:
         try:
-            streaming_reader = capture("read_file_streaming")
+            streaming_reader = getattr(port, "read_file_streaming", None)
         except Exception:
             streaming_reader = None
+        streaming_reader = streaming_reader if callable(streaming_reader) else None
         # A local streaming capability is optional; the direct exact reader is
         # the fallback when the streaming getter is absent or unreadable.
         try:
@@ -486,7 +539,11 @@ def audit_catalogue_object_files(
     if network_backed:
         iter_paths = None
     else:
-        iter_paths = capture("iter_paths")
+        try:
+            iter_paths = getattr(port, "iter_paths", None)
+        except Exception:
+            iter_paths = None
+        iter_paths = iter_paths if callable(iter_paths) else None
         if iter_paths is None and entry_iterator is None:
             raise CatalogueObjectAuditError(
                 "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
