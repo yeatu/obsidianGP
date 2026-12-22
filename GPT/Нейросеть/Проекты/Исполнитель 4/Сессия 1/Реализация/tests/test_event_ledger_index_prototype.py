@@ -8746,3 +8746,85 @@ def test_event_ledger_network_classifier_does_not_read_untrusted_class_attribute
             raise AssertionError("caller-controlled __class__ must not be read")
 
     assert is_network_backed_gitdata_port(HostilePort()) is True
+
+
+def test_prepare_payload_chunk_refs_falls_back_to_local_exact_reader_when_streaming_getter_fails() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+    transcript = canonical_json_bytes(
+        [{
+            "entry_id": "reused-local-chunk",
+            "entry_type": "message",
+            "created_at": "2026-12-10T00:00:00Z",
+            "speaker_id": "owner",
+            "content": "local payload reuse regression",
+            "content_format": "plain_text",
+        }]
+    )
+    digest = content_digest(transcript)
+    chunk_path = (
+        "memory/v1/interactions/chunks/"
+        + digest.split(":", 1)[1]
+        + ".bin"
+    )
+    record = json.loads(event_payload(1))
+    record["transcript_payload"] = {
+        "media_type": "application/vnd.sfra.interaction-entries+json",
+        "sha256": digest,
+        "byte_size": len(transcript),
+        "parts": [{
+            "path": chunk_path,
+            "sha256": digest,
+            "byte_size": len(transcript),
+        }],
+    }
+    payload = canonical_json_bytes(record)
+    payload_sha = content_digest(payload)
+    event_bytes = event_record(synthetic_id(1), 1, payload_sha, None)
+
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event_bytes,
+        payload_object_bytes=payload,
+        additional_blobs={chunk_path: transcript},
+    )
+    assert plan is not None
+    commit_sha = port.commit_files(
+        plan.updates,
+        expected_head=plan.expected_head_sha,
+        message=plan.message,
+        branch=MEMORY_BRANCH,
+    )
+    persisted_pair = load_pair_from_atomic_port(port)
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_lookups = 0
+            self.reads: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_lookups += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        def read_file(self, exact_commit_sha: str, exact_path: str):
+            self.reads.append((exact_commit_sha, exact_path))
+            return port.read_file(exact_commit_sha, exact_path)
+
+    local_port = ExplicitLocalPortWithUnavailableStreamingReader()
+    persisted_pair.payload_chunks._read_port = local_port
+
+    refs = event_ledger_module._prepare_payload_chunk_refs(
+        record,
+        record_kind="interaction_record",
+        pair=persisted_pair,
+        expected_head_sha=commit_sha,
+        additional_blobs={},
+    )
+
+    assert refs == [("interactions", digest)]
+    assert local_port.streaming_lookups == 1
+    assert local_port.reads == [(commit_sha, chunk_path)]
