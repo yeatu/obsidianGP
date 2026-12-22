@@ -1431,7 +1431,15 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "candidate exact-path read exceeded the shared index GET budget or could not be read"
                 ) from None
-        streaming_reader = self._read_port_capability("read_file_streaming")
+        if network_backed:
+            streaming_reader = self._read_port_capability("read_file_streaming")
+        else:
+            try:
+                streaming_reader = self._read_port_capability("read_file_streaming")
+            except MemoryStoreError:
+                # A local adapter may omit the optional streaming capability;
+                # use its exact read_file() path instead.
+                streaming_reader = None
         if callable(streaming_reader):
             try:
                 raw = streaming_reader(head, path)
@@ -3086,9 +3094,14 @@ class MemoryStore:
                     raise MemoryStoreError(
                         "candidate exact-path read exceeded the shared index GET budget or could not be read"
                     ) from None
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return self._require_exact_adapter_bytes(streaming_reader(head, path))
+            if callable(streaming_file_reader):
+                try:
+                    raw = streaming_file_reader(head, path)
+                except Exception:
+                    raise MemoryStoreError(
+                        "GitData adapter streaming exact-path read failed"
+                    ) from None
+                return self._require_exact_adapter_bytes(raw)
             return self._read_port_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
@@ -3216,6 +3229,15 @@ class MemoryStore:
             if network_backed
             else None
         )
+        if network_backed:
+            streaming_file_reader = None
+        else:
+            try:
+                streaming_file_reader = self._read_port_capability(
+                    "read_file_streaming"
+                )
+            except MemoryStoreError:
+                streaming_file_reader = None
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
                 "network-backed candidate index reads require read_file_streaming_with_budget()"
@@ -3236,10 +3258,8 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             if index_api_get_budget is not None:
-                budgeted_branch_head = getattr(
-                    self.port,
-                    "branch_head_with_budget",
-                    None,
+                budgeted_branch_head = self._read_port_capability(
+                    "branch_head_with_budget"
                 )
                 if not callable(budgeted_branch_head):
                     raise MemoryStoreError(
@@ -3655,8 +3675,8 @@ class MemoryStore:
                     head,
                     root_bytes,
                     read_path_streaming=(
-                        callable(getattr(self.port, "read_file_streaming", None))
-                        or callable(getattr(self.port, "read_file_streaming_with_budget", None))
+                        callable(streaming_file_reader)
+                        or callable(budgeted_file_reader)
                     ),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
