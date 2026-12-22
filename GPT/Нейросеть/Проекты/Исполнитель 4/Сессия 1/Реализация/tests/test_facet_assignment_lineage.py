@@ -476,6 +476,77 @@ def test_sidecar_head_is_bound_to_exact_event_ledger_root_and_count() -> None:
         )
 
 
+def test_local_reference_reads_reuse_the_captured_direct_readers() -> None:
+    delegate = MemoryPort()
+    index = make_index()
+    assignment_id = sha(b"one-shot-local-reference-assignment-id")
+    assignment_sha = sha(b"one-shot-local-reference-assignment-object")
+    assert index.append_assignment_event(
+        sequence=31,
+        event_sha256=sha(b"one-shot-local-reference-event"),
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+    )
+    root_bytes, _root_sha = persist(index, delegate)
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.budgeted_getter_reads = 0
+            self.streaming_paths: list[str] = []
+            self.exact_paths: list[str] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise RuntimeError("local streaming reader descriptor was resolved twice")
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.streaming_paths.append(exact_path)
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.exact_paths.append(exact_path)
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+    port = OneShotLocalPort()
+    reopened = FacetAssignmentLineageIndex.from_root_descriptor(
+        port,
+        COMMIT,
+        root_bytes,
+    )
+    reference = reopened.get_assignment_reference(assignment_id)
+
+    assert reference is not None
+    assert reference.assignment_sha256 == assignment_sha
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.exact_paths
+    assert port.streaming_paths == [
+        facet_assignment_lineage_reference_path(
+            content_digest(reference.to_bytes())
+        )
+    ]
+
+
 def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets() -> None:
     class BudgetedMemoryPort(MemoryPort):
         def __init__(self) -> None:
