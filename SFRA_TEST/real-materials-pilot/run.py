@@ -1260,8 +1260,29 @@ def verify_structured_search_filter_projection(
     check_markers=True,
 ):
     """Fail closed on excluded paths and source nodes without exact task-marker lines."""
-    excluded = frozenset(excluded_paths)
-    markers = tuple(literal_line_markers) if check_markers else ()
+    if type(check_markers) is not bool:
+        raise PilotFailure(case_label + ": task-marker validation flag must be a boolean")
+    if type(excluded_paths) not in (tuple, list):
+        raise PilotFailure(case_label + ": excluded paths must be a bounded path list")
+    normalized_exclusions = []
+    for path in excluded_paths:
+        if type(path) is not str or not path:
+            raise PilotFailure(case_label + ": excluded paths must contain canonical source paths")
+        try:
+            validate_canonical_source_path(path)
+        except PilotFailure:
+            raise PilotFailure(case_label + ": excluded paths must contain canonical source paths") from None
+        normalized_exclusions.append(path)
+    excluded = frozenset(normalized_exclusions)
+
+    if check_markers:
+        if type(literal_line_markers) not in (tuple, list):
+            raise PilotFailure(case_label + ": literal task markers must be a list of non-empty strings")
+        markers = tuple(literal_line_markers)
+        if any(type(marker) is not str or not marker for marker in markers):
+            raise PilotFailure(case_label + ": literal task markers must be a list of non-empty strings")
+    else:
+        markers = ()
     checked = 0
     for item in items:
         source_path = _projection_item_value(item, "source_path")
