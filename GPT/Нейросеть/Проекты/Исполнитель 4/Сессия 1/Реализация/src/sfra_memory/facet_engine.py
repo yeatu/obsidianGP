@@ -343,6 +343,87 @@ def facet_descendants(
     return frozenset(result)
 
 
+def validate_assignment_supersession_transition(
+    assignment: Mapping[str, Any],
+    existing_assignments: Iterable[Mapping[str, Any]],
+    *,
+    actor_type: str,
+    actor_id: str,
+    event_created_at: str,
+    taxonomy_continuity_validated: bool = False,
+) -> None:
+    """Require an authenticated owner marker that retires one exact assignment.
+
+    A superseded record is an immutable successor marker, not a mutable update
+    to its predecessor. It preserves the exact target, taxonomy, facet and
+    value; a later independent proposal may then occupy the released facet
+    slot. Only proposed, confirmed or disputed assignments can be retired.
+    """
+    if type(taxonomy_continuity_validated) is not bool:
+        raise FacetValidationError("taxonomy continuity proof marker must be boolean")
+
+    assignment = _mapping(assignment, "superseded assignment")
+    if assignment.get("state") != "superseded":
+        return
+
+    review = _mapping(assignment.get("review"), "assignment supersession review")
+    predecessor_id = assignment.get("supersedes")
+    reviewer = review.get("reviewer")
+    reviewed_at = review.get("reviewed_at")
+    if (
+        not isinstance(predecessor_id, str)
+        or not predecessor_id.startswith("sha256:")
+        or len(predecessor_id) != 71
+        or any(ch not in "0123456789abcdef" for ch in predecessor_id[7:])
+        or actor_type != "user"
+        or not isinstance(actor_id, str)
+        or not actor_id
+        or reviewer != actor_id
+        or reviewed_at != event_created_at
+        or assignment.get("created_at") != event_created_at
+        or assignment.get("origin") != "reviewer"
+        # The authoritative v1 schema has no "superseded" review outcome.
+        # The assignment lifecycle state carries retirement semantics; the
+        # review outcome records the owner's rejection of the prior assertion.
+        or review.get("outcome") != "rejected"
+    ):
+        raise FacetValidationError(
+            "facet supersession must be an authenticated owner decision with matching provenance"
+        )
+
+    prior = [
+        item for item in existing_assignments
+        if isinstance(item, Mapping)
+    ]
+    parent = next(
+        (item for item in prior if item.get("assignment_id") == predecessor_id),
+        None,
+    )
+    if parent is None:
+        raise FacetValidationError(
+            "facet supersession must reference an existing earlier assignment"
+        )
+    parent_target = parent.get("target")
+    current_target = assignment.get("target")
+    if (
+        parent.get("state") not in {"proposed", "confirmed", "disputed"}
+        or not isinstance(parent_target, Mapping)
+        or not isinstance(current_target, Mapping)
+        or dict(parent_target) != dict(current_target)
+        or (parent.get("taxonomy") != assignment.get("taxonomy") and not taxonomy_continuity_validated)
+        or parent.get("facet_id") != assignment.get("facet_id")
+        or parent.get("value") != assignment.get("value")
+    ):
+        raise FacetValidationError(
+            "facet supersession must preserve the exact active target, taxonomy, facet and value"
+        )
+
+    if any(item.get("supersedes") == predecessor_id for item in prior):
+        raise FacetValidationError(
+            "an assignment can have only one reviewed successor"
+        )
+
+
 def filter_candidates_by_facets(
     candidates: Iterable[Mapping[str, Any]],
     required: Sequence[Mapping[str, Any]],
