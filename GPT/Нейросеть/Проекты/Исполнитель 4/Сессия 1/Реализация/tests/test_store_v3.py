@@ -3561,3 +3561,32 @@ def test_reader_rejects_typed_registry_targets_on_generic_knowledge_records(
         "body": body,
     }
     assert MemoryReader._assignment_targets_record(assignment, generic_record) is False
+
+def test_v3_writer_rejects_non_builtin_record_kind_before_port_reads() -> None:
+    class HostileRecordKind(str):
+        def __hash__(self):
+            raise AssertionError("caller-controlled record_kind __hash__ must not run")
+
+        def __eq__(self, _other):
+            raise AssertionError("caller-controlled record_kind __eq__ must not run")
+
+    for index, invalid_kind in enumerate(([], HostileRecordKind("interaction_record"))):
+        port = _candidate_port()
+
+        def unexpected_branch_head(*_args, **_kwargs):
+            raise AssertionError("invalid record_kind must be rejected before adapter IO")
+
+        port.branch_head = unexpected_branch_head
+        with pytest.raises(
+            ValueError,
+            match="candidate v3 Store supports knowledge_record",
+        ):
+            MemoryStore(port).append_record_v3(
+                sample_interaction(content="invalid candidate V3 record-kind selector"),
+                record_kind=invalid_kind,
+                event_id=f"store-v3-invalid-record-kind-{index}",
+                actor_type="user",
+                actor_id="synthetic-test",
+                created_at="2026-12-09T12:00:00Z",
+                target_type="interaction",
+            )
