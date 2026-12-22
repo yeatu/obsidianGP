@@ -78,6 +78,7 @@ from .github_gitdata import (
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
+    capture_network_backed_gitdata_reader,
     is_network_backed_gitdata_port,
     _validate_tree_request_budget_chain,
 )
@@ -1126,13 +1127,15 @@ def _prepare_payload_chunk_refs(
     request_budget = getattr(pair, "_sidecar_read_request_budget", None)
     if request_budget is None:
         request_budget = getattr(pair.payload_chunks, "_read_api_request_budget", None)
-    budgeted_reader = (
-        getattr(read_port, "read_file_streaming_with_budget", None)
+    budgeted_reader, network_backed = (
+        capture_network_backed_gitdata_reader(
+            read_port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
         if read_port is not None
-        else None
+        else (None, False)
     )
     if tree_get_budget is not None:
-        network_backed = is_network_backed_gitdata_port(read_port)
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
             or not callable(budgeted_reader)
@@ -1159,6 +1162,10 @@ def _prepare_payload_chunk_refs(
                 kwargs["request_budget"] = request_budget
             return budgeted_reader(exact_commit_sha, exact_path, **kwargs)
     else:
+        if request_budget is not None or network_backed:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
+            )
         streaming_reader = (
             getattr(read_port, "read_file_streaming", None)
             if read_port is not None
@@ -1180,6 +1187,7 @@ def _prepare_payload_chunk_refs(
             chunk = read_exact(expected_head_sha, path)
         if (
             chunk is None
+            or type(chunk) is not bytes
             or len(chunk) != part["byte_size"]
             or len(chunk) > MAX_EVENT_PAYLOAD_CHUNK_BYTES
             or content_digest(chunk) != digest
@@ -1272,13 +1280,13 @@ def prepare_event_ledger_commit(
             sidecar_tree_budget = getattr(pair.ordered, "_read_tree_get_budget", None)
             sidecar_api_budget = getattr(pair.ordered, "_read_api_request_budget", None)
         if exact_port is not None:
-            budgeted_sidecar_reader = getattr(
-                exact_port,
-                "read_file_streaming_with_budget",
-                None,
+            budgeted_sidecar_reader, network_backed_sidecar = (
+                capture_network_backed_gitdata_reader(
+                    exact_port,
+                    require_budgeted_reader=sidecar_tree_budget is not None,
+                )
             )
             if sidecar_tree_budget is not None:
-                network_backed = is_network_backed_gitdata_port(exact_port)
                 if (
                     type(sidecar_tree_budget) is not GitTreeRequestBudget
                     or not callable(budgeted_sidecar_reader)
@@ -1304,8 +1312,7 @@ def prepare_event_ledger_commit(
                     **sidecar_kwargs,
                 )
             else:
-                network_backed = is_network_backed_gitdata_port(exact_port)
-                if sidecar_api_budget is not None or network_backed:
+                if sidecar_api_budget is not None or network_backed_sidecar:
                     raise EventLedgerIndexError(
                         "network-backed facet-assignment sidecar reads require linked Tree/API GET budgets"
                     )
@@ -5415,8 +5422,12 @@ def empty_event_ledger_pair_for_commit(
         ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
-    budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
-    network_backed = is_network_backed_gitdata_port(port)
+    budgeted_reader, network_backed = (
+        capture_network_backed_gitdata_reader(
+            port,
+            require_budgeted_reader=tree_get_budget is not None,
+        )
+    )
     if tree_get_budget is None:
         if request_budget is not None or network_backed:
             raise EventLedgerIndexError(
