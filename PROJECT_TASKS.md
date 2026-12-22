@@ -8,7 +8,32 @@
 
 # SFRA — оперативная панель проекта
 
-## Current state override — 2026-12-20 (live GitHub state, post-W1 dependency merge)
+## Current state override — 2026-12-22 (verified live GitHub state)
+
+**Main:** `bd68603d3d55cd3251801f52befb602355ea154a`. The 2026-12-20 snapshot below is historical; its main SHA, PR heads and run IDs are stale.
+
+### Canonical active work
+
+- **Inbox hardening:** [PR #1437](https://github.com/yeatu/obsidianGP/pull/1437) is Ready for review on main, HEAD `fdc8d886632ceb422060eccc94fa36d846beef9a`. Its child [PR #1994](https://github.com/yeatu/obsidianGP/pull/1994), HEAD `323228259a4b8123936f1ad26c99391b6cab9959`, is based on that exact parent HEAD and carries the directory-entry double-sweep follow-up plus seven deterministic race-injection cases. Foundation `51065735701` and Producer Integration `51065735733` are queued. The older [PR #1457](https://github.com/yeatu/obsidianGP/pull/1457) is based on a superseded parent; its unique delta is restacked in #1994. Keep #1457 open until the restacked child has valid checks, then close it as superseded.
+- **Facet taxonomy/assignment lineage:** [PR #1884](https://github.com/yeatu/obsidianGP/pull/1884) is Ready for review on main, HEAD `4561992dea70549ccedb49b215a0a464306ac6ad`. [PR #1987](https://github.com/yeatu/obsidianGP/pull/1987) is its Draft child at HEAD `1ca13a3f119731c02570b1cd09db08754364cea8`, based on that exact parent HEAD. It makes continuity comparisons canonical-JSON exact and adds boolean-versus-integer regressions in facet/value metadata. Foundation `51064684937` and Producer Integration `51064684921` are queued.
+- **GitData/Store boundary hardening:** [PR #1784](https://github.com/yeatu/obsidianGP/pull/1784) is Draft at HEAD `69cbf6a52fefa7bb8cb065179c9bbe392512b6e1`. Its current Store source already contains the explicit 4,300-digit persisted-JSON integer token limit and bounded chunk parser. [PR #1998](https://github.com/yeatu/obsidianGP/pull/1998) is the test-only child at HEAD `a8a82f61bc0d435d19208d90d4b8b8ede74adf70`, based on that exact parent HEAD; it disables CPython's global integer-string limit in a regression test, checks the exact boundary, then restores the process setting. Foundation `51066265463` and Producer Integration `51066264523` are queued. Parent Producer Integration `51065360615` is pending; Foundation `51065360496` is queued.
+- **Candidate V3 Knowledge/facet-assignment writes:** [PR #1969](https://github.com/yeatu/obsidianGP/pull/1969) remains Draft on main, current HEAD `298f643a50e2f1394d891ead790a0e9378fd25fe`. Foundation `51066841318` and Producer Integration `51066840423` are queued. It changes the same `facet_engine.py` and `test_facets.py` paths as #1884 while remaining based on main. Treat #1884 as an integration dependency: restack/resolve the validity-window delta against #1884 before either overlapping change is merged. This dependency was called out in a PR comment on 22 December.
+- **Chunked Interaction schema validation:** [PR #1940](https://github.com/yeatu/obsidianGP/pull/1940) remains Draft on main, HEAD `c2b2433f735e12558bedd377c97e794341d9e692`. Foundation `51062010534` and Producer Integration `51062010570` are queued. Its current scope checks each verified chunk entry against the exact `items` schema from the same immutable snapshot.
+
+### Superseded candidates and integration boundaries
+
+- [PR #1972](https://github.com/yeatu/obsidianGP/pull/1972) is closed as superseded. The production parser change is now in the current #1784 HEAD; the still-missing regression was preserved in #1998.
+- [PR #1964](https://github.com/yeatu/obsidianGP/pull/1964) is closed because its #1884 parent SHA became stale; its fix was restacked in #1987.
+- [PR #1971](https://github.com/yeatu/obsidianGP/pull/1971) is closed as a stale Reader child. Do not treat its old queued runs as evidence for a current HEAD.
+- Gateway implementation is explicitly outside the active scope and is neither a dependency nor a blocker.
+
+### Acceptance state
+
+Every run listed above is tied to the exact HEAD shown. At the time of this snapshot the required Foundation/Producer checks for these active candidates were queued or pending; none may be described as passed. No child is Accepted merely because its branch or PR exists. Complete exact-head CI and applicable independent review before Ready/Accepted/merge. Memory v1 remains authoritative; V3 stays synthetic/candidate-only. No production activation, migration or source Vault writes are implied by these PRs.
+
+---
+
+## Historical snapshot — 2026-12-20 (superseded by the 2026-12-22 live override)
 
 **Main:** `ed94b9c95603aa927c16c2efbf20c5d82fd73628`.  
 **Working scope:** SFRA core, durable memory, search, Inbox, audit and trust implementation. GitHub Gateway is explicitly excluded and is not a dependency or blocker.
