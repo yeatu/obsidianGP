@@ -256,6 +256,35 @@ def _markdown_container_content(line):
     quote_line = quote_line[quote_position:]
     return line[position:], quote_line, quote_depth, list_indent
 
+def _markdown_fence_closing_candidates(line, quote_depth, list_indent):
+    """Strip the opening fence's list/blockquote containers in either nesting order."""
+    pending = [(line, quote_depth, list_indent == 0)]
+    visited = set()
+    candidates = []
+    while pending:
+        remaining, quotes_left, list_consumed = pending.pop()
+        state = (remaining, quotes_left, list_consumed)
+        if state in visited:
+            continue
+        visited.add(state)
+        if quotes_left == 0 and list_consumed:
+            candidates.append(remaining)
+            continue
+        if quotes_left:
+            quote = re.match(r"^ {0,3}> ?", remaining)
+            if quote is not None:
+                pending.append(
+                    (remaining[quote.end():], quotes_left - 1, list_consumed)
+                )
+        if not list_consumed:
+            list_prefix = " " * list_indent
+            if remaining.startswith(list_prefix):
+                pending.append(
+                    (remaining[list_indent:], quotes_left, True)
+                )
+    return candidates
+
+
 def _markdown_lines_outside_fenced_blocks(raw_text):
     """Return Markdown lines outside fenced blocks and inline HTML comments."""
     protected_text, code_span_less_than = _protect_inline_code_spans_from_block_markup(raw_text)
@@ -283,22 +312,23 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     for line in re.split(r"\r\n|\r|\n", protected_text):
         container_line, blockquote_line, blockquote_depth, list_indent = _markdown_container_content(line)
         if fence_char is not None:
-            closing_line = blockquote_line if blockquote_depth == fence_quote_depth else ""
-            if closing_line and fence_list_indent:
-                if closing_line.startswith(" " * fence_list_indent):
-                    closing_line = closing_line[fence_list_indent:]
-                else:
-                    closing_line = ""
-            closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", closing_line)
-            if (
-                closing is not None
-                and closing.group(1)[0] == fence_char
-                and len(closing.group(1)) >= fence_length
-            ):
-                fence_char = None
-                fence_length = 0
-                fence_quote_depth = None
-                fence_list_indent = None
+            if blockquote_depth == fence_quote_depth:
+                for closing_line in _markdown_fence_closing_candidates(
+                    line,
+                    fence_quote_depth,
+                    fence_list_indent or 0,
+                ):
+                    closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", closing_line)
+                    if (
+                        closing is not None
+                        and closing.group(1)[0] == fence_char
+                        and len(closing.group(1)) >= fence_length
+                    ):
+                        fence_char = None
+                        fence_length = 0
+                        fence_quote_depth = None
+                        fence_list_indent = None
+                        break
             continue
 
         if not in_raw_html_block:
