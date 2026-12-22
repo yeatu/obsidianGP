@@ -1597,6 +1597,31 @@ class MemoryStore:
         self._base_port = value
 
     @staticmethod
+    def _require_exact_branch_head(head: Any) -> str:
+        if type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None:
+            raise MemoryStoreError(
+                "GitData adapter branch-head read did not return an exact commit SHA"
+            )
+        return head
+
+    def _read_port_branch_head(self) -> str:
+        try:
+            reader = getattr(self.port, "branch_head", None)
+        except Exception:
+            raise MemoryStoreError(
+                "GitData adapter branch-head capability lookup failed"
+            ) from None
+        if not callable(reader):
+            raise MemoryStoreError(
+                "GitData adapter does not expose a callable branch-head reader"
+            )
+        try:
+            head = reader(MEMORY_BRANCH)
+        except Exception:
+            raise MemoryStoreError("GitData adapter branch-head read failed") from None
+        return self._require_exact_branch_head(head)
+
+    @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
         if type(raw) is not bytes:
             raise MemoryStoreError(f"{label} is not exact built-in bytes")
@@ -2419,7 +2444,7 @@ class MemoryStore:
             raise MemoryStoreError("taxonomy version must be a positive integer")
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = self._read_port_branch_head()
             try:
                 # Read-only exact replay is permitted after successor cutover.
                 # A missing event is rejected before schemas or other V1 state load.
@@ -2508,7 +2533,7 @@ class MemoryStore:
             raise ValueError("taxonomy review timestamp must equal the activation event timestamp")
         expected_metadata = {"reviewer": reviewer, "reviewed_at": reviewed_at}
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = self._read_port_branch_head()
             # Exact immutable activation replay remains read-only after cutover.
             replay = self._replay_taxonomy_event(
                 head,
@@ -3034,7 +3059,7 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         for _attempt in range(self.max_retries):
-            head = self.port.branch_head(MEMORY_BRANCH)
+            head = self._read_port_branch_head()
             # Look up only the requested event so an exact immutable replay can
             # complete without reopening the legacy V1 write path.
             prior_event = self.port.read_file(head, event_path)
@@ -3491,16 +3516,18 @@ class MemoryStore:
                         "budgeted candidate index reads require branch_head_with_budget()"
                     )
                 try:
-                    head = budgeted_branch_head(
-                        MEMORY_BRANCH,
-                        request_budget=index_api_get_budget,
+                    head = self._require_exact_branch_head(
+                        budgeted_branch_head(
+                            MEMORY_BRANCH,
+                            request_budget=index_api_get_budget,
+                        )
                     )
                 except Exception:
                     raise MemoryStoreError(
                         "candidate memory branch head could not be read within the shared GET budget"
                     ) from None
             else:
-                head = self.port.branch_head(MEMORY_BRANCH)
+                head = self._read_port_branch_head()
             self._schema_validate(
                 head,
                 schema_name,
