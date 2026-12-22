@@ -1300,7 +1300,7 @@ def test_auditor_rejects_noncanonical_v1_state_documents(
     # Pretty JSON is semantically equivalent, but not the persisted canonical
     # representation. The old Auditor accepted these bytes after json.loads().
     port.snapshots[port.head][path] = (
-        json.dumps(parsed, ensure_ascii=False, indent=2) + "\\n"
+        json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
     ).encode("utf-8")
 
     with pytest.raises(MemoryAuditError, match=expected_error):
