@@ -317,7 +317,7 @@ def _copy_bounded_additional_objects(
     )
     total_bytes = 0
     for path, chunk in copied.items():
-        if not isinstance(chunk, bytes):
+        if type(chunk) is not bytes:
             continue
         chunk_size = bytes.__len__(chunk)
         if chunk_size > MAX_BLOB_BYTES:
@@ -1389,6 +1389,14 @@ class MemoryStore:
     def _require_exact_adapter_bytes(raw: Any) -> bytes | None:
         if raw is not None and type(raw) is not bytes:
             raise MemoryStoreError("GitData adapter read did not return exact bytes")
+        return raw
+
+    @staticmethod
+    def _require_exact_branch_head(raw: Any) -> str:
+        if type(raw) is not str or re.fullmatch(r"[0-9a-f]{40}", raw) is None:
+            raise MemoryStoreError(
+                "candidate v2 branch-head read did not return an exact commit SHA"
+            )
         return raw
 
     def _read_port_capability(self, name: str) -> Any:
@@ -3247,7 +3255,7 @@ class MemoryStore:
                         if chunk is None:
                             chunk = read_exact(head, expected_path)
                         if (
-                            not isinstance(chunk, bytes)
+                            type(chunk) is not bytes
                             or len(chunk) != part["byte_size"]
                             or content_digest(chunk) != part["sha256"]
                         ):
@@ -3295,7 +3303,7 @@ class MemoryStore:
                     if chunk is None:
                         chunk = read_exact(head, expected_path)
                     if (
-                        not isinstance(chunk, bytes)
+                        type(chunk) is not bytes
                         or len(chunk) != part["byte_size"]
                         or content_digest(chunk) != part["sha256"]
                     ):
@@ -3423,16 +3431,20 @@ class MemoryStore:
                         "budgeted candidate index reads require branch_head_with_budget()"
                     )
                 try:
-                    head = budgeted_branch_head(
-                        MEMORY_BRANCH,
-                        request_budget=index_api_get_budget,
+                    head = self._require_exact_branch_head(
+                        budgeted_branch_head(
+                            MEMORY_BRANCH,
+                            request_budget=index_api_get_budget,
+                        )
                     )
                 except Exception:
                     raise MemoryStoreError(
                         "candidate memory branch head could not be read within the shared GET budget"
                     ) from None
             else:
-                head = self.port.branch_head(MEMORY_BRANCH)
+                head = self._require_exact_branch_head(
+                    self.port.branch_head(MEMORY_BRANCH)
+                )
             self._schema_validate(
                 head,
                 schema_name,
@@ -3775,7 +3787,7 @@ class MemoryStore:
                     else:
                         tail_event_bytes = read_exact(head, event_record_path(event_sha))
                         if (
-                            not isinstance(tail_event_bytes, bytes)
+                            type(tail_event_bytes) is not bytes
                             or content_digest(tail_event_bytes) != event_sha
                         ):
                             raise MemoryStoreError("current event ledger references a missing or corrupt tail event")
@@ -3890,7 +3902,7 @@ class MemoryStore:
             if prior_event_sha is not None:
                 prior_event_bytes = read_exact(head, event_record_path(prior_event_sha))
                 if (
-                    not isinstance(prior_event_bytes, bytes)
+                    type(prior_event_bytes) is not bytes
                     or content_digest(prior_event_bytes) != prior_event_sha
                 ):
                     raise MemoryStoreError("idempotent event record is missing or corrupt")
