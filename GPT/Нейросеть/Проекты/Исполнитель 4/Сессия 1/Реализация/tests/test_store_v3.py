@@ -4162,7 +4162,10 @@ def test_v3_writer_rejects_hostile_event_metadata_strings_before_adapter_io() ->
 
 
 def test_event_auditor_binds_typed_facet_targets_to_prior_exact_registry_revisions() -> None:
-    from sfra_memory.entity_registry_stream import EntityRegistryStreamAudit
+    from sfra_memory.entity_registry_stream import (
+        EntityRegistryStreamAudit,
+        EntityRegistryStreamAuditError,
+    )
     from sfra_memory.event_ledger import _validate_facet_assignment_registry_target
 
     entity_a_v1 = _candidate_entity_record(
