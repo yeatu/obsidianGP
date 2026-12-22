@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
     event_id_key,
@@ -22,7 +22,7 @@ from sfra_memory.payload_chunk_manifest import (
 )
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
-from sfra_memory.store import MemoryStore, MemoryStoreError
+from sfra_memory.store import MemoryStore, MemoryStoreError, MemorySchemaError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
@@ -36,6 +36,9 @@ from test_store import (
     FakeGitDataPort,
     make_v2_fake_port,
     sample_interaction,
+    _install_candidate_knowledge_schema,
+    _candidate_entity_record,
+    _candidate_relation_record,
 )
 
 
@@ -2411,3 +2414,216 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_validation() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-a",
+        "Synthetic V3 Person A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-b",
+        "Synthetic V3 Person B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    first = append_knowledge(entity_a, "store-v3-knowledge-entity-a", "entity")
+    assert first.sequence == 1
+    replay = append_knowledge(entity_a, "store-v3-knowledge-entity-a", "entity")
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert replay.object_sha256 == first.object_sha256
+    assert len(port.snapshots) == 2
+
+    second = append_knowledge(entity_b, "store-v3-knowledge-entity-b", "entity")
+    entity_a_revision = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-a",
+        "Synthetic V3 Person A revised",
+        supersedes=entity_a["record_id"],
+    )
+    entity_a_revision["created_at"] = "2026-12-09T12:01:00Z"
+    entity_a_revision["record_id"] = logical_record_id(
+        entity_a_revision,
+        "record_id",
+    )
+    revised = append_knowledge(
+        entity_a_revision,
+        "store-v3-knowledge-entity-a-revision",
+        "entity",
+    )
+    assert revised.sequence == 3
+    assert entity_a_revision["body"]["entity"]["entity_id"] == entity_a["body"]["entity"]["entity_id"]
+    assert entity_a_revision["record_id"] != entity_a["record_id"]
+    assert entity_a_revision["supersedes"] == entity_a["record_id"]
+
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-v3-fixture"},
+    )
+    relation["created_at"] = "2026-12-09T12:02:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    fourth = append_knowledge(relation, "store-v3-knowledge-relation", "relation")
+    assert (first.sequence, second.sequence, revised.sequence, fourth.sequence) == (1, 2, 3, 4)
+
+    snapshot = port.snapshots[fourth.commit_sha]
+    event = json.loads(snapshot[event_record_path(fourth.event_sha256)])
+    assert event["metadata"] == {"record_kind": "knowledge_record"}
+    assert event["target"] == {
+        "target_type": "relation",
+        "target_id": relation["record_id"],
+    }
+
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    knowledge_pointer = catalogue["catalogue_indexes"]["knowledge_records"]
+    assert knowledge_pointer["count"] == 4
+    page = MemoryReader(port).read_catalogue_page(
+        "knowledge_records",
+        limit=10,
+        commit_sha=fourth.commit_sha,
+    )
+    assert page["items"] == [
+        first.object_sha256,
+        second.object_sha256,
+        revised.object_sha256,
+        fourth.object_sha256,
+    ]
+    assert page["next_cursor"] is None
+
+    audited = audit_event_ledger_stream(
+        port,
+        fourth.commit_sha,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_orphan_facet_assignment_references=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 4
+    assert audited.catalogue_object_files_verified == 4
+    assert audited.orphan_event_record_count == 0
+    assert audited.orphan_facet_assignment_reference_count == 0
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 4,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+    before_head = port.head
+    before_commits = port.commits
+    invalid_relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        "ent:" + "f" * 64,
+        {"scope": "synthetic-missing-endpoint"},
+    )
+    with pytest.raises(MemorySchemaError, match="candidate entity identity or relation link"):
+        append_knowledge(
+            invalid_relation,
+            "store-v3-knowledge-relation-missing-endpoint",
+            "relation",
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
+    assert len(port.snapshots) == 5
+
+def test_v3_knowledge_idempotent_replay_rejects_corrupt_current_entity_registry() -> None:
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-idempotent-registry-a",
+        "Synthetic idempotency endpoint A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-idempotent-registry-b",
+        "Synthetic idempotency endpoint B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-idempotency-registry-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    first = append_knowledge(entity_a, "v3-idempotent-registry-entity-a", "entity")
+    second = append_knowledge(entity_b, "v3-idempotent-registry-entity-b", "entity")
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-idempotent-registry"},
+    )
+    relation["created_at"] = "2026-12-12T19:10:00Z"
+    relation["record_id"] = logical_record_id(relation, "record_id")
+    event_id = "v3-idempotent-registry-relation"
+    appended = append_knowledge(relation, event_id, "relation")
+
+    original_endpoint = port.read_file(appended.commit_sha, second.object_path)
+    assert original_endpoint == canonical_json_bytes(entity_b)
+    corrupted_endpoint = canonical_json_bytes({
+        "format": "sfra.knowledge-record.v1",
+        "record_kind": "entity",
+        "record_id": second.logical_id,
+        "body": {"entity": {"entity_id": entity_b["body"]["entity"]["entity_id"]}},
+    })
+    corrupted_commit = port.commit_files(
+        {second.object_path: corrupted_endpoint},
+        expected_head=appended.commit_sha,
+        message="synthetic descendant with corrupt Entity endpoint object",
+        branch=BRANCH,
+    )
+    assert corrupted_commit != appended.commit_sha
+    assert port.read_file(appended.commit_sha, second.object_path) == original_endpoint
+    assert port.read_file(corrupted_commit, second.object_path) == corrupted_endpoint
+
+    before_commits = port.commits
+    before_snapshots = len(port.snapshots)
+    with pytest.raises(
+        MemorySchemaError,
+        match="candidate knowledge catalogue references a missing or corrupt object",
+    ):
+        append_knowledge(relation, event_id, "relation")
+
+    assert port.head == corrupted_commit
+    assert port.commits == before_commits
+    assert len(port.snapshots) == before_snapshots
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert appended.sequence == 3
+
