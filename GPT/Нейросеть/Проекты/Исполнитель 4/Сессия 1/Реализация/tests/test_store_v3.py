@@ -2411,3 +2411,36 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+@pytest.mark.parametrize("failure_point", ["schema_check", "catalogue_validation"])
+def test_v3_catalogue_schema_validation_normalizes_recursion_failures(
+    monkeypatch,
+    failure_point: str,
+) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_store_module
+    from sfra_memory.store import MemorySchemaError
+
+    if failure_point == "schema_check":
+        def fail_schema_check(_schema):
+            raise RecursionError("synthetic packaged catalogue schema recursion")
+
+        monkeypatch.setattr(
+            v3_store_module.Draft202012Validator,
+            "check_schema",
+            fail_schema_check,
+        )
+    else:
+        def fail_catalogue_validation(self, _catalogue, *args, **kwargs):
+            raise RecursionError("synthetic candidate catalogue recursion")
+
+        monkeypatch.setattr(
+            v3_store_module.Draft202012Validator,
+            "validate",
+            fail_catalogue_validation,
+        )
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
