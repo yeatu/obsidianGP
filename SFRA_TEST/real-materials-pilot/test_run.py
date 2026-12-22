@@ -1773,6 +1773,53 @@ def test_require_expected_search_content_requires_semantic_terms_in_b1_and_w1() 
     "missing_layer",
     ["SearchVault result", "B1 Context Pack", "W1 search projection"],
 )
+@pytest.mark.parametrize(
+    "hidden_markdown",
+    [
+        "Visible source summary.\n\x60\x60\x60text\nhidden-evidence-token\n\x60\x60\x60\n",
+        "Visible source summary. <!-- hidden-evidence-token -->",
+        "Visible source summary.\n<!--\nhidden-evidence-token\n-->\n",
+    ],
+    ids=("fenced-code", "inline-html-comment", "multiline-html-comment"),
+)
+def test_require_expected_search_content_rejects_terms_hidden_from_visible_markdown(
+    hidden_markdown: str,
+) -> None:
+    require = _RUNNER_NAMESPACE["require_expected_search_content"]
+    digest = _RUNNER_NAMESPACE["sha256_text"](hidden_markdown)
+    candidate = SimpleNamespace(
+        node_id="selected-node",
+        content_hash=digest,
+        heading_path=("Expected heading",),
+        raw_text=hidden_markdown,
+    )
+    b1_item = {
+        "node_id": "selected-node",
+        "content_hash": digest,
+        "heading_path": ["Expected heading"],
+        "raw_text": hidden_markdown,
+    }
+    w1_item = {
+        "node_id": "selected-node",
+        "content_hash": digest,
+        "heading_path": ["Expected heading"],
+        "raw_text": hidden_markdown,
+    }
+
+    with pytest.raises(
+        PilotFailure,
+        match="SearchVault result omitted expected visible content term hidden-evidence-token",
+    ):
+        require(
+            "hidden-semantic-evidence",
+            candidate,
+            [b1_item],
+            [w1_item],
+            expected_heading="Expected heading",
+            expected_content_terms=("hidden-evidence-token",),
+        )
+
+
 def test_require_expected_search_content_rejects_missing_content_digests(missing_layer: str) -> None:
     require = _RUNNER_NAMESPACE["require_expected_search_content"]
     raw_text = "Expected verified content."
