@@ -1192,16 +1192,31 @@ def _prepare_payload_chunk_refs(
         except Exception:
             streaming_reader = None
         if callable(streaming_reader):
-            read_exact = streaming_reader
+            local_exact_reader = streaming_reader
         else:
             try:
-                read_exact = (
+                local_exact_reader = (
                     getattr(read_port, "read_file", None)
                     if read_port is not None
                     else None
                 )
             except Exception:
-                read_exact = None
+                local_exact_reader = None
+
+        if callable(local_exact_reader):
+            def read_exact(exact_commit_sha: str, exact_path: str) -> bytes | None:
+                if exact_commit_sha != expected_head_sha:
+                    raise EventLedgerIndexError(
+                        "payload chunk reuse attempted to leave the exact EventLedger commit"
+                    )
+                try:
+                    return local_exact_reader(exact_commit_sha, exact_path)
+                except Exception:
+                    raise EventLedgerIndexError(
+                        "payload chunk reuse exact-path read failed"
+                    ) from None
+        else:
+            read_exact = None
     running_hash = hashlib.sha256()
     transcript_bytes = bytearray() if namespace == "interactions" else None
     observed_total = 0
