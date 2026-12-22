@@ -32,8 +32,6 @@ PINNED_EVENT_ID = "public-auditor-resource-envelope"
 class StreamingPublicAuditPort:
     """Exact-commit synthetic port whose inventory working set is constant-sized.
 
-    network_backed = False
-
     The immutable snapshot and its sorted path tuple are built before tracing
     starts. The iterator then yields one metadata descriptor at a time and
     never materializes a per-prefix path list. Exact reads are in-memory, so
