@@ -1081,3 +1081,53 @@ def test_audit_cli_exposes_bounded_shared_api_get_limit():
     assert default_args.max_api_gets == 800
     assert explicit_args.max_api_gets == 37
 
+
+
+def test_network_backed_audit_bounds_path_inventory_during_streaming(monkeypatch):
+    from sfra_memory import auditor as auditor_module
+    from sfra_memory.github_gitdata import GitBlobEntry
+
+    monkeypatch.setattr(auditor_module, "MAX_TREE_ENTRIES", 2)
+    commit_sha = "b" * 40
+
+    class OversizedInventoryPort:
+        network_backed = True
+
+        def __init__(self):
+            self.yielded_entries = 0
+
+        def iter_file_entries(
+            self,
+            requested_commit,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert requested_commit == commit_sha
+            for index in range(10):
+                self.yielded_entries += 1
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=f"{prefix}objects/sha256/{index:064x}.json",
+                    blob_sha="a" * 40,
+                    size=1,
+                )
+
+        def read_blob_entry(self, entry, *, request_budget):
+            raise AssertionError("an oversized inventory must fail before blob reads")
+
+    port = OversizedInventoryPort()
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured path inventory limit",
+    ):
+        MemoryAuditor(port).audit(
+            commit_sha=commit_sha,
+            max_api_gets=20,
+        )
+
+    # The third item crosses the test's two-entry limit and is rejected before
+    # the iterator can be drained or any payload blob can be read.
+    assert port.yielded_entries == 3
