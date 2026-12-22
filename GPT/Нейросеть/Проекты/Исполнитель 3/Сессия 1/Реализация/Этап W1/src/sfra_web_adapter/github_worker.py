@@ -122,11 +122,16 @@ def handle_github_issue_opened_event(
     # rejected here; all other metadata/contract validation remains in V2.2.
     current_issue = GitHubIssueReader(client).read_issue(prepared.request.issue_number)
     try:
+        if (
+            type(getattr(current_issue, "number", None)) is not int
+            or current_issue.number != prepared.request.issue_number
+        ):
+            raise EventRejection("current_issue_number_mismatch")
         validate_production_issue_title(getattr(current_issue, "title", None))
     except EventRejection:
-        # The webhook title was valid when opened, but the live Issue may have
-        # been retitled before this queued worker began. Close the durable
-        # STARTED marker as REJECTED before building any E1/E3 snapshot.
+        # The webhook envelope was valid when opened, but the live REST Issue
+        # identity/title may no longer be admissible. Close the durable STARTED
+        # marker as REJECTED before building any E1/E3 snapshot.
         status = TransportStatusV2(
             status_schema_version=2,
             issue_number=prepared.request.issue_number,

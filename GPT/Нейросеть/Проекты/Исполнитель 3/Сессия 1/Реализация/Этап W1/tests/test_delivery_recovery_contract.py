@@ -54,6 +54,7 @@ class _Client:
         self.issue_reads = 0
         self.comment_writes = 0
         self.current_title = "[SFRA] synthetic delivery recovery"
+        self.current_issue_number = issue_number
         self.title_sequence: list[str] = []
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
@@ -65,7 +66,7 @@ class _Client:
             else self.current_title
         )
         return {
-            "number": issue_number,
+            "number": self.current_issue_number,
             "title": title,
             "user": {"login": "yeatu"},
             "body": BODY,
@@ -274,6 +275,28 @@ def test_different_issue_deliveries_can_build_independent_compositions_concurren
             (issue_number, "STARTED"),
             (issue_number, "COMPLETED"),
         ]
+
+
+def test_live_issue_number_mismatch_is_rejected_before_snapshot_build(monkeypatch):
+    client = _Client(39)
+    client.current_issue_number = 40
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("mismatched live Issue identity must not build E1/E3")
+
+    monkeypatch.setattr(
+        github_worker, "build_ephemeral_w1_composition", forbidden_build
+    )
+
+    result = _run(client, 39, workspace="/synthetic/runner-temp/39-wrong-number")
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 1
+    markers = authenticated_markers(39, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert client.comment_writes == 2
+    assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
 
 
 def test_live_issue_renamed_to_reserved_synthetic_title_is_rejected_before_snapshot_build(monkeypatch):
