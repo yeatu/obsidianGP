@@ -76,6 +76,34 @@ def test_rejection_json_duplicate_keys_are_rejected(tmp_path):
         build_inbox_plan(root)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_400 + b"0" + b"]" * 1_400 + b"}",
+            id="excessive-nesting-within-file-size-limit",
+        ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_rejection_parser_normalizes_parser_bounds_and_non_finite_numbers(
+    tmp_path,
+    raw: bytes,
+) -> None:
+    root = _make_root(tmp_path, ["bad", "good"])
+    rejection = _write_rejection(root, "bad", "good")
+    rejection.write_bytes(raw)
+
+    with pytest.raises(
+        InboxPlanError,
+        match="rejection record is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        build_inbox_plan(root)
+
+
 def test_rejection_contract_rejects_naive_time_and_unknown_fields(tmp_path):
     root = _make_root(tmp_path, ["bad", "good"])
     _write_rejection(root, "bad", "good", rejected_at="2026-12-09T16:00:00")
