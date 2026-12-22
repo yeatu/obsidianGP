@@ -1253,3 +1253,40 @@ def test_catalogue_object_audit_json_parser_rejects_hostile_bytes_before_bool_le
     with pytest.raises(CatalogueObjectAuditError, match="exact built-in bytes"):
         _strict_json_object(HostileBytes(b"{}"), "hostile catalogue object")
 
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_catalogue_object_audit_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    delegate = populated_fixture()
+
+    class InvalidMarkerPort(FixturePort):
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files)
+            self.path_scans = 0
+
+        def iter_paths(self, commit_sha: str, prefix: str) -> Iterator[str]:
+            self.path_scans += 1
+            yield from super().iter_paths(commit_sha, prefix)
+
+    port = InvalidMarkerPort(delegate.files)
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires iter_file_entries",
+    ):
+        audit_catalogue_object_files(port, PINNED_COMMIT)
+
+    assert port.reads == []
+    assert port.path_scans == []
+
