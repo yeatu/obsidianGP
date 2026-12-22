@@ -70,6 +70,42 @@ MAX_HISTORICAL_INDEX_AUDIT_API_GETS = 4_096
 DEFAULT_HISTORICAL_INDEX_AUDIT_API_GETS = 800
 # Bound every retained B+ root traversal independently of the inventory frontier.
 MAX_HISTORICAL_INDEX_TREE_HEIGHT = 64
+
+
+
+def _is_network_backed_port(port: object) -> bool:
+    """Fail closed for network-capable adapters unless a local port opts out.
+
+    A real GitHub adapter or an explicit true marker always wins. Explicit
+    false markers are reserved for trusted in-memory/local adapters. An
+    unmarked adapter that exposes budget-aware read or branch-head capabilities
+    is network-backed, because treating it as local would permit GET-budget
+    enforcement to be bypassed by omitting a marker.
+    """
+    if isinstance(port, GitHubGitDataPort):
+        return True
+
+    marker_values: list[object] = []
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            # An unreadable marker cannot prove that the adapter is local.
+            return True
+
+    if any(value is True for value in marker_values):
+        return True
+    if any(value is False for value in marker_values):
+        return False
+
+    for capability in ("read_file_streaming_with_budget", "branch_head_with_budget"):
+        try:
+            if callable(getattr(port, capability, None)):
+                return True
+        except Exception:
+            # An unreadable capability is ambiguous; retain the fail-closed rule.
+            return True
+    return False
 CATALOGUE_ROOT_PREFIXES = tuple(
     (
         f"{MEMORY_ROOT}catalogue/index-roots/{family}/sha256/",
@@ -1122,10 +1158,7 @@ def audit_historical_index_nodes(
             "historical GitHub GET limit is outside its configured bound"
         )
 
-    network_backed = isinstance(port, GitHubGitDataPort) or any(
-        getattr(port, marker, False) is True
-        for marker in ("network_backed", "is_network_backed")
-    )
+    network_backed = _is_network_backed_port(port)
     has_entry_iterator = callable(getattr(port, "iter_file_entries", None))
     has_blob_reader = callable(getattr(port, "read_blob_entry", None))
     has_budgeted_reader = callable(
