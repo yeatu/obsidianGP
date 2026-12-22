@@ -3101,7 +3101,9 @@ def test_budget_consume_handles_long_acyclic_parent_chains_without_recursion() -
 
 
 
-def test_gitdata_exact_path_reader_propagates_linked_api_budget_to_tree_get(monkeypatch):
+def test_gitdata_exact_path_reader_propagates_linked_api_budget_to_tree_get(
+    monkeypatch,
+):
     import sfra_memory.github_gitdata as module
 
     fake = FakeGitHubApi()
