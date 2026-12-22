@@ -2183,3 +2183,41 @@ def test_historical_audit_snapshots_adapter_capabilities_once_before_inventory_r
     }
     assert delegate.blob_reads
     assert delegate.anchor_reads
+
+
+def test_historical_audit_classification_does_not_read_untrusted_class_attribute() -> None:
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def iter_file_entries(self, *args, **kwargs):
+            return iter(())
+
+        def read_blob_entry(self, *args, **kwargs):
+            raise AssertionError("classification must not read blobs")
+
+        def read_file_streaming_with_budget(self, *args, **kwargs):
+            raise AssertionError("classification must not read files")
+
+        def iter_paths(self, *args, **kwargs):
+            raise AssertionError("classification must not scan paths")
+
+        def read_file_streaming(self, *args, **kwargs):
+            raise AssertionError("classification must not stream files")
+
+        def read_file(self, *args, **kwargs):
+            raise AssertionError("classification must not read files")
+
+    capabilities = (
+        historical_index_audit._snapshot_historical_index_audit_capabilities(
+            HostilePort()
+        )
+    )
+    assert capabilities.network_backed is True
+    assert callable(capabilities.iter_file_entries)
+    assert callable(capabilities.read_blob_entry)
+    assert callable(capabilities.read_file_streaming_with_budget)
+
