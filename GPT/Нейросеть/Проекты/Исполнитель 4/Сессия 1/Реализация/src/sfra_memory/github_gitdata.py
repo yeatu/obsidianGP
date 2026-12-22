@@ -42,6 +42,8 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # Keep the GraphQL mutation request (including base64 expansion) bounded. Very large
 # atomic writes fail closed rather than falling back to unsigned Git Data REST commits.
 MAX_TRUSTED_GRAPHQL_REQUEST_BYTES = 16 * 1024 * 1024
+# Bound path-resolution Tree GETs while verifying every trusted commit blob.
+MAX_TRUSTED_MEMORY_READBACK_TREE_GETS = 4_096
 MAX_BLOB_BYTES = 512 * 1024
 # Keep each API tree response and the traversal frontier bounded. The iterator has no
 # global path-count ceiling; MAX_TREE_ENTRIES applies to one directory response only.
@@ -401,10 +403,21 @@ class GitHubGitDataPort:
             raise ValueError("memory path contains an unsafe component")
         return path
 
-    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+    def branch_head(
+        self,
+        branch: str = MEMORY_BRANCH,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> str:
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
-        ref = self._request("GET", f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}")
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        ref = self._request(
+            "GET",
+            f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}",
+            request_budget=request_budget,
+        )
         sha = ref.get("object", {}).get("sha")
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise GitDataError("GitHub returned an invalid memory branch head")
@@ -1245,7 +1258,10 @@ class GitHubGitDataPort:
             raise ValueError("only the sfra-memory branch is supported")
         if not updates:
             raise ValueError("at least one memory file update is required")
-        if self.branch_head(branch) != expected_head:
+        if self.branch_head(
+            branch,
+            request_budget=request_budget if require_trusted_memory_commit else None,
+        ) != expected_head:
             raise BranchConflict("memory branch changed before commit construction")
         for path, content in updates.items():
             self._validate_memory_path(path)
@@ -1299,8 +1315,26 @@ class GitHubGitDataPort:
                 {"sha": commit_sha, "force": False},
             )
 
+        if require_trusted_memory_commit:
+            assert request_budget is not None
+            readback_tree_get_budget = GitTreeRequestBudget(
+                limit=MAX_TRUSTED_MEMORY_READBACK_TREE_GETS,
+                purpose="trusted memory commit read-back",
+                parent=request_budget,
+            )
+        else:
+            readback_tree_get_budget = None
+
         for path, expected in updates.items():
-            observed = self.read_file_streaming(commit_sha, path)
+            if readback_tree_get_budget is None:
+                observed = self.read_file_streaming(commit_sha, path)
+            else:
+                observed = self.read_file_streaming_with_budget(
+                    commit_sha,
+                    path,
+                    tree_get_budget=readback_tree_get_budget,
+                    request_budget=request_budget,
+                )
             if observed != expected:
                 raise GitDataError("memory commit read-back verification failed")
         return commit_sha
