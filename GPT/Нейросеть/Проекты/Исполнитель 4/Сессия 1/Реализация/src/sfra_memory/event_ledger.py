@@ -48,6 +48,7 @@ from .facet_engine import (
     FacetValidationError,
     assignment_validity_intervals_overlap,
     validate_assignment_review_transition,
+    validate_assignment_supersession_transition,
     validate_facet_assignment,
     validate_taxonomy,
 )
@@ -3234,7 +3235,7 @@ def audit_event_ledger_stream(
                             facet_assignment_cardinality_groups_verified += 1
 
                     assignment_state = payload_record.get("state")
-                    if assignment_state in {"confirmed", "rejected", "disputed"}:
+                    if assignment_state in {"confirmed", "rejected", "disputed", "superseded"}:
                         predecessor_id = payload_record.get("supersedes")
                         predecessor_reference = lineage.get_assignment_reference(predecessor_id)
                         if (
@@ -3254,7 +3255,12 @@ def audit_event_ledger_stream(
                                 "facet review event actor identity is invalid"
                             )
                         try:
-                            validate_assignment_review_transition(
+                            transition_validator = (
+                                validate_assignment_supersession_transition
+                                if assignment_state == "superseded"
+                                else validate_assignment_review_transition
+                            )
+                            transition_validator(
                                 payload_record,
                                 [predecessor],
                                 actor_type=actor.get("actor_type"),
@@ -3285,7 +3291,10 @@ def audit_event_ledger_stream(
                                 )
                             del active_group[predecessor_id]
 
-                    if group_key is not None:
+                    if (
+                        group_key is not None
+                        and assignment_state in {"proposed", "confirmed", "disputed"}
+                    ):
                         active_group = cardinality_active_assignments_by_group.setdefault(
                             group_key,
                             {},
