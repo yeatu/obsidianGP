@@ -1768,7 +1768,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
 
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    initial_head = port.branch_head()
+    initial_head = budgeted_branch_head(port)
 
     empty_pair, empty_root = build_event_ledger_indexes([])
     empty_root_sha = content_digest(empty_root)
@@ -1806,9 +1806,9 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         message="Synthetic event-ledger v2 bootstrap",
     )
 
-    observed_head = port.read_file(snapshot_head, EVENT_LEDGER_HEAD_PATH)
+    observed_head = budgeted_read_file(port, snapshot_head, EVENT_LEDGER_HEAD_PATH)
     assert observed_head == empty_head
-    root_doc = port.read_file(snapshot_head, event_ledger_root_path(empty_root_sha))
+    root_doc = budgeted_read_file(port, snapshot_head, event_ledger_root_path(empty_root_sha))
     assert root_doc == empty_root
     loaded = EventLedgerIndexPair.from_root_descriptor(port, snapshot_head, root_doc)
 
@@ -1873,8 +1873,8 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
         message=plan.message,
     )
     assert fake.branch_head == event_head
-    assert port.read_file(event_head, EVENT_LEDGER_HEAD_PATH) == plan.updates[EVENT_LEDGER_HEAD_PATH]
-    assert port.read_file(event_head, event_record_path(plan.event_sha256)) == event_bytes
+    assert budgeted_read_file(port, event_head, EVENT_LEDGER_HEAD_PATH) == plan.updates[EVENT_LEDGER_HEAD_PATH]
+    assert budgeted_read_file(port, event_head, event_record_path(plan.event_sha256)) == event_bytes
 
     # The production read_file() intentionally still uses the bounded full
     # path index. The streaming auditor must choose the direct exact-path reader
@@ -1921,7 +1921,7 @@ def test_event_ledger_end_to_end_uses_real_gitdata_adapter_and_streaming_orphan_
 def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    base_head = port.branch_head()
+    base_head = budgeted_branch_head(port)
 
     families = (
         "knowledge_records",
@@ -2055,10 +2055,10 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
     assert result.idempotent_replay is False
     assert result.commit_sha == fake.branch_head
     assert result.commit_sha != seeded_head
-    stored = port.read_file_streaming(result.commit_sha, result.object_path)
+    stored = budgeted_read_file(port, result.commit_sha, result.object_path, streaming=True)
     record_object = json.loads(stored)
     manifest = record_object["transcript_payload"]
-    event_head_raw = port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH)
+    event_head_raw = budgeted_read_file(port, result.commit_sha, EVENT_LEDGER_HEAD_PATH, streaming=True)
     event_head = json.loads(event_head_raw)
     assert event_head["event_count"] == event_head["sequence"] == 1
 
@@ -2073,7 +2073,7 @@ def test_memory_store_append_and_four_root_event_ledger_are_one_gitdata_commit(m
         "event_sha256": result.event_sha256,
     }
 
-    root_bytes = port.read_file_streaming(result.commit_sha, event_head["root_path"])
+    root_bytes = budgeted_read_file(port, result.commit_sha, event_head["root_path"], streaming=True)
     pair = EventLedgerIndexPair.from_root_descriptor(port, result.commit_sha, root_bytes)
     assert pair.event_count == 1
     assert pair.payload_chunk_count == len(manifest["parts"])
@@ -2245,7 +2245,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     })
     seeded_head = port.commit_files(
         seed_updates,
-        expected_head=port.branch_head(),
+        expected_head=budgeted_branch_head(port),
         message="Synthetic candidate catalogue with canonical taxonomy and empty v2 ledger",
         branch=MEMORY_BRANCH,
         require_trusted_memory_commit=True,
@@ -2302,7 +2302,7 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     assert result.commit_sha == fake.branch_head
     assert result.commit_sha != seeded_head
 
-    stored_object = port.read_file_streaming(result.commit_sha, result.object_path)
+    stored_object = budgeted_read_file(port, result.commit_sha, result.object_path, streaming=True)
     stored_assignment = json.loads(stored_object)
     assert stored_assignment["assignment_id"] == result.logical_id
     event_raw = port.read_file_streaming(
@@ -2313,9 +2313,9 @@ def test_facet_assignment_sidecar_round_trips_through_real_gitdata_adapter_witho
     assert event["metadata"]["record_kind"] == "facet_assignment"
     assert event["target"]["target_id"] == result.logical_id
 
-    event_head = json.loads(port.read_file_streaming(result.commit_sha, EVENT_LEDGER_HEAD_PATH))
+    event_head = json.loads(budgeted_read_file(port, result.commit_sha, EVENT_LEDGER_HEAD_PATH, streaming=True))
     lineage_head = json.loads(
-        port.read_file_streaming(result.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+        budgeted_read_file(port, result.commit_sha, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH, streaming=True)
     )
     assert lineage_head["event_count"] == 1
     assert lineage_head["event_ledger_root_sha256"] == event_head["root_sha256"]
@@ -2954,7 +2954,7 @@ def test_gitdata_public_string_inputs_are_snapshotted_before_string_methods(monk
         "_request",
         lambda method, route, *args, **kwargs: {"object": {"sha": "a" * 40}},
     )
-    assert port.branch_head(HostileString(MEMORY_BRANCH)) == "a" * 40
+    assert budgeted_branch_head(port, HostileString(MEMORY_BRANCH)) == "a" * 40
 
     normalized_path = port._validate_memory_path(
         HostileString("memory/v1/objects/example.json")
