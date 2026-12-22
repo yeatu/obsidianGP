@@ -339,6 +339,63 @@ def make_port(monkeypatch, fake):
     )
 
 
+def new_read_budget_pair(limit=4096):
+    api_budget = GitHubGetRequestBudget(limit=limit, purpose="test GitHub GET invocation")
+    tree_budget = GitTreeRequestBudget(
+        limit=limit,
+        purpose="test Git Tree traversal",
+        parent=api_budget,
+    )
+    return tree_budget, api_budget
+
+
+def budgeted_branch_head(port, branch=MEMORY_BRANCH, *, request_budget=None):
+    if request_budget is None:
+        request_budget = GitHubGetRequestBudget(
+            limit=4096,
+            purpose="test branch-head GET",
+        )
+    return port.branch_head(branch, request_budget=request_budget)
+
+
+def budgeted_read_file(
+    port,
+    commit_sha,
+    path,
+    *,
+    budgets=None,
+    streaming=False,
+):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    reader = port.read_file_streaming if streaming else port.read_file
+    return reader(
+        commit_sha,
+        path,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_list_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port.list_paths(
+        commit_sha,
+        prefix,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
+def budgeted_iter_paths(port, commit_sha, prefix=MEMORY_ROOT, *, budgets=None):
+    tree_budget, api_budget = budgets or new_read_budget_pair()
+    return port.iter_paths(
+        commit_sha,
+        prefix,
+        tree_get_budget=tree_budget,
+        request_budget=api_budget,
+    )
+
+
 def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
