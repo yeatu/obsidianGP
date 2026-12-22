@@ -194,8 +194,10 @@ def _snapshot_historical_index_audit_capabilities(
                 or resolved["read_blob_entry"] is not None
             )
 
-    # Only resolve local path-based inventory/reader fallbacks when this
-    # adapter is local and has no immutable Git blob-entry interface.
+    # A local path inventory is needed only when the immutable Git
+    # blob-entry interface is unavailable. Exact-file readers are also needed
+    # for retained root anchors whenever no budgeted exact reader exists,
+    # even if node/blob inventory uses GitBlobEntry.
     if (
         not network_backed
         and resolved["iter_file_entries"] is None
@@ -208,14 +210,14 @@ def _snapshot_historical_index_audit_capabilities(
             value = None
         resolved["iter_paths"] = value if callable(value) else None
 
-        if resolved["read_file_streaming_with_budget"] is None:
-            for name in ("read_file_streaming", "read_file"):
-                try:
-                    value = getattr(port, name, None)
-                except Exception:
-                    lookup_errors.add(name)
-                    value = None
-                resolved[name] = value if callable(value) else None
+    if not network_backed and resolved["read_file_streaming_with_budget"] is None:
+        for name in ("read_file_streaming", "read_file"):
+            try:
+                value = getattr(port, name, None)
+            except Exception:
+                lookup_errors.add(name)
+                value = None
+            resolved[name] = value if callable(value) else None
 
     return _HistoricalIndexAuditAdapterCapabilities(
         network_backed=network_backed,
