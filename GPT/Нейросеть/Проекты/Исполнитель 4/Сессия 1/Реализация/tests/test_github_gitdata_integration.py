@@ -4211,3 +4211,29 @@ def test_gitdata_exact_path_reader_requires_api_budget_for_commit_tree_and_blob_
     # GETs. Reject the incomplete budget pair before any request is made.
     assert tree_budget.used == 0
     assert fake.calls == []
+
+
+class _HostileBooleanFailureFlag:
+    def __bool__(self):
+        raise AssertionError("caller-controlled failure flag truthiness must not run")
+
+
+@pytest.mark.parametrize(
+    "flag_name",
+    ["marker_lookup_failed", "capability_lookup_failed"],
+)
+def test_event_ledger_network_classifier_rejects_non_builtin_failure_flags(
+    flag_name: str,
+) -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class ExplicitLocalPort:
+        network_backed = False
+
+    kwargs = {
+        "marker_values": (False, None),
+        "capability_values": (None, None, None, None),
+        flag_name: _HostileBooleanFailureFlag(),
+    }
+
+    assert is_network_backed_gitdata_port(ExplicitLocalPort(), **kwargs) is True
