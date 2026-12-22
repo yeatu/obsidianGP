@@ -3632,3 +3632,70 @@ def test_v3_empty_ledger_inventory_rejects_hostile_descriptor_before_field_acces
     assert delegate.read_paths == []
     assert delegate.budgeted_reads == []
     assert delegate.commits == 0
+
+
+
+@pytest.mark.parametrize("network_backed", [False, True])
+def test_v3_append_rejects_noncanonical_branch_head_before_any_file_read(
+    network_backed: bool,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_backed
+    read_calls: list[tuple[str, str]] = []
+    original_direct_read = port.read_file
+    original_streaming_read = port.read_file_streaming
+    original_budgeted_read = port.read_file_streaming_with_budget
+
+    def track_direct_read(commit_sha: str, exact_path: str):
+        read_calls.append((commit_sha, exact_path))
+        return original_direct_read(commit_sha, exact_path)
+
+    def track_streaming_read(commit_sha: str, exact_path: str):
+        read_calls.append((commit_sha, exact_path))
+        return original_streaming_read(commit_sha, exact_path)
+
+    def track_budgeted_read(
+        commit_sha: str,
+        exact_path: str,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        read_calls.append((commit_sha, exact_path))
+        return original_budgeted_read(
+            commit_sha,
+            exact_path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    port.read_file = track_direct_read
+    port.read_file_streaming = track_streaming_read
+    port.read_file_streaming_with_budget = track_budgeted_read
+    if network_backed:
+        port.branch_head_with_budget = (
+            lambda _branch, *, request_budget: "A" * 40
+        )
+    else:
+        port.branch_head = lambda _branch: "A" * 40
+
+    before_head = port.head
+    before_commits = port.commits
+    record, chunks = _chunked_interaction()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-invalid-branch-head-" + str(network_backed).lower(),
+                record,
+                chunks,
+            )
+        )
+
+    assert read_calls == []
+    assert port.head == before_head
+    assert port.commits == before_commits
+
