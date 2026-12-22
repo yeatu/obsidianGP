@@ -4238,3 +4238,52 @@ def test_v3_lineage_bootstrap_rejects_history_over_event_limit_before_page_or_fi
             port.head,
             OverLimitEventPair(),
         )
+
+
+def test_v3_legacy_lineage_bootstrap_detects_assignment_event_type_prefix() -> None:
+    raw = canonical_json_bytes({
+        "format": "sfra.memory.event.v1",
+        "schema_version": 1,
+        "event_id": "legacy-facet-marker",
+        "sequence": 1,
+        "event_type": "facet_assignment_legacy_variant",
+        "created_at": "2026-12-09T12:00:00Z",
+        "actor": {"actor_type": "system", "actor_id": "legacy-bootstrap-test"},
+        "target": {"target_type": "artifact", "target_id": "artifact-1"},
+        "payload_sha256": content_digest(b"{}"),
+        "previous_event_sha256": None,
+        # Older envelopes may carry neither assignment marker here nor on target.
+        "metadata": {"record_kind": "interaction_record"},
+    })
+    digest = content_digest(raw)
+
+    class CachedTree:
+        def __init__(self) -> None:
+            self.nodes = {}
+            self.refs = {}
+
+    class LegacyEventPair:
+        event_count = 1
+
+        def __init__(self) -> None:
+            self.ordered = CachedTree()
+            self.event_ids = CachedTree()
+            self.event_digests = CachedTree()
+            self.payload_chunks = CachedTree()
+
+        def page(self, start: int, _limit: int):
+            assert start == 0
+            return [(1, digest)]
+
+        def verify_event(self, event_id: str, event_sha256: str, sequence: int) -> None:
+            assert event_id == "legacy-facet-marker"
+            assert event_sha256 == digest
+            assert sequence == 1
+
+    store = MemoryStore(_candidate_port())
+    store._read_exact_candidate_file = lambda _head, _path: raw
+
+    assert store._candidate_event_history_has_facet_assignments(
+        "a" * 40,
+        LegacyEventPair(),
+    ) is True
