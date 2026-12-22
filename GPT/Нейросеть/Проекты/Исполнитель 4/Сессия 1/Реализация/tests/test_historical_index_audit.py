@@ -2248,6 +2248,63 @@ def test_historical_audit_explicit_local_port_falls_back_when_optional_network_c
     assert delegate.reads
     assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
 
+def test_historical_audit_falls_back_when_optional_local_streaming_reader_is_unreadable() -> None:
+    delegate = populated_fixture()
+
+    class ExplicitLocalPortWithUnreadableStreamingReader:
+        network_backed = False
+        is_network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.exact_reader_calls = 0
+
+        @property
+        def iter_file_entries(self):
+            return None
+
+        @property
+        def read_blob_entry(self):
+            return None
+
+        @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("local historical audit must skip budgeted reader")
+
+        @property
+        def iter_paths(self):
+            return delegate.iter_paths
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def exact_reader(commit_sha: str, exact_path: str):
+                self.exact_reader_calls += 1
+                return delegate.read_file(commit_sha, exact_path)
+            return exact_reader
+
+    port = ExplicitLocalPortWithUnreadableStreamingReader()
+    report = audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert report.commit_sha == PINNED_COMMIT
+    assert report.node_file_count == report.reachable_node_count
+    assert report.orphan_node_count == 0
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.exact_reader_calls > 0
+    assert delegate.reads
+    assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+
 def test_historical_audit_snapshots_only_required_local_path_fallback_capabilities() -> None:
     delegate = populated_fixture()
     capability_names = {
