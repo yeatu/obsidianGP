@@ -1724,6 +1724,11 @@ class GitHubGitDataPort:
                 _validate_tree_request_budget_chain(tree_get_budget, request_budget)
             except ValueError as exc:
                 raise GitDataError(str(exc)) from None
+        elif request_budget is not None:
+            try:
+                _validate_api_request_budget_chain(request_budget)
+            except ValueError as exc:
+                raise GitDataError(str(exc)) from None
         # Snapshot before cache lookup; budget binding is checked even on cache hits.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
