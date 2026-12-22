@@ -153,7 +153,7 @@ def _capture_registry_builtin_graph(
     pending = [(value, 0)]
     while pending:
         current, depth = pending.pop()
-        if not isinstance(current, (dict, list, tuple)):
+        if not issubclass(type(current), (dict, list, tuple)):
             # Caller-defined Mapping/Sequence objects remain opaque until their
             # bounded public accessors return a concrete builtin subtree.
             continue
@@ -166,7 +166,7 @@ def _capture_registry_builtin_graph(
             continue
         visited_ids.add(identity)
 
-        if isinstance(current, dict):
+        if issubclass(type(current), dict):
             size = dict.__len__(current)
             if size > _MAX_REGISTRY_INPUT_ITEMS - item_budget[0]:
                 raise EntityRegistryValidationError(
@@ -203,7 +203,7 @@ def _capture_registry_builtin_graph(
                 (child, depth + 1)
                 for _key, child in entries
             )
-        elif isinstance(current, list):
+        elif issubclass(type(current), list):
             size = list.__len__(current)
             if size > _MAX_REGISTRY_JSON_ITEMS - item_budget[0]:
                 raise EntityRegistryValidationError(
@@ -292,7 +292,7 @@ def _snapshot_registry_json_value(
             current, current_depth = pending.pop()
             if current_depth >= _MAX_REGISTRY_JSON_DEPTH:
                 continue
-            if not isinstance(current, (dict, list, tuple)):
+            if not issubclass(type(current), (dict, list, tuple)):
                 # Custom containers stay opaque until the bounded snapshot
                 # obtains their values through the public Mapping contract.
                 continue
@@ -301,7 +301,7 @@ def _snapshot_registry_json_value(
                 continue
             guarded_builtin_ids.add(identity)
 
-            if isinstance(current, dict):
+            if issubclass(type(current), dict):
                 size = dict.__len__(current)
                 if size > guarded_builtin_item_limit - guarded_builtin_items[0]:
                     raise EntityRegistryValidationError(
@@ -338,7 +338,7 @@ def _snapshot_registry_json_value(
                     (child, current_depth + 1)
                     for _key, child in entries
                 )
-            elif isinstance(current, list):
+            elif issubclass(type(current), list):
                 size = list.__len__(current)
                 if size > guarded_builtin_item_limit - guarded_builtin_items[0]:
                     raise EntityRegistryValidationError(
@@ -407,7 +407,7 @@ def _snapshot_registry_json_value(
         if type(item) is bool:
             charge(4 if item else 5)
             return item
-        if isinstance(item, str):
+        if issubclass(type(item), str):
             # Reject over-budget string subclasses before allocating a builtin copy.
             if str.__len__(item) + 2 > maximum_bytes - total_bytes:
                 raise EntityRegistryValidationError(
@@ -421,7 +421,7 @@ def _snapshot_registry_json_value(
             normalized = str.__str__(item)
             charge(string_size)
             return normalized
-        if isinstance(item, int):
+        if issubclass(type(item), int):
             # Estimate decimal digits from the original integer before int.__int__
             # can allocate a second large integer for a caller-owned subclass.
             bit_length = int.bit_length(item)
@@ -441,7 +441,7 @@ def _snapshot_registry_json_value(
                 ) from None
             charge(len(decimal_text))
             return normalized
-        if isinstance(item, float):
+        if issubclass(type(item), float):
             normalized = float.__float__(item)
             if not math.isfinite(normalized):
                 raise EntityRegistryValidationError(
@@ -450,7 +450,7 @@ def _snapshot_registry_json_value(
             charge(len(float.__repr__(normalized)))
             return normalized
 
-        if isinstance(item, Mapping):
+        if issubclass(type(item), Mapping):
             if depth >= _MAX_REGISTRY_JSON_DEPTH:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured JSON nesting limit"
@@ -463,7 +463,7 @@ def _snapshot_registry_json_value(
             original_signature: list[tuple[Any, Any]] = []
             charge(2)
             try:
-                if isinstance(item, dict):
+                if issubclass(type(item), dict):
                     iterator = iter(dict.items(item))
                     builtin_dict = True
                 else:
@@ -481,7 +481,7 @@ def _snapshot_registry_json_value(
                         key, child = entry
                     else:
                         key, child = entry, None
-                    if not isinstance(key, str):
+                    if not issubclass(type(key), str):
                         raise EntityRegistryValidationError(
                             f"{label} contains a non-string JSON object key"
                         )
@@ -523,7 +523,7 @@ def _snapshot_registry_json_value(
                 active_containers.remove(identity)
             return copied
 
-        if isinstance(item, list):
+        if issubclass(type(item), list):
             if depth >= _MAX_REGISTRY_JSON_DEPTH:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured JSON nesting limit"
@@ -561,7 +561,7 @@ def _snapshot_registry_json_value(
                 active_containers.remove(identity)
             return copied_list
 
-        if isinstance(item, tuple):
+        if issubclass(type(item), tuple):
             if depth >= _MAX_REGISTRY_JSON_DEPTH:
                 raise EntityRegistryValidationError(
                     f"{label} exceeds the configured JSON nesting limit"
@@ -613,7 +613,7 @@ def _snapshot_registry_record(
     _preflighted_builtin_item_budget: list[int] | None = None,
     _aggregate_snapshot_item_budget: list[int] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    if not isinstance(record, Mapping):
+    if not issubclass(type(record), Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
     normalized, byte_size = _snapshot_registry_json_value(
         record,
@@ -636,7 +636,7 @@ def _snapshot_registry_record_sequence(
     maximum_bytes: int = _MAX_REGISTRY_INPUT_BYTES,
 ) -> list[dict[str, Any]]:
     """Copy a caller-owned record sequence under aggregate count and byte limits."""
-    if not isinstance(records, Sequence) or isinstance(records, (str, bytes, bytearray)):
+    if not issubclass(type(records), Sequence) or issubclass(type(records), (str, bytes, bytearray)):
         raise EntityRegistryValidationError(f"{label} must be a bounded sequence")
     if type(maximum_bytes) is not int or not 0 <= maximum_bytes <= _MAX_REGISTRY_INPUT_BYTES:
         raise EntityRegistryValidationError(f"{label} aggregate byte limit is invalid")
@@ -647,7 +647,7 @@ def _snapshot_registry_record_sequence(
     preflight_item_budget = [0]
     aggregate_snapshot_item_budget = [0]
     try:
-        if isinstance(records, list):
+        if issubclass(type(records), list):
             size = list.__len__(records)
             if size > _MAX_REGISTRY_INPUT_RECORDS:
                 raise EntityRegistryValidationError(
@@ -655,7 +655,7 @@ def _snapshot_registry_record_sequence(
                 )
             original_items = [list.__getitem__(records, index) for index in range(size)]
             builtin_kind = "list"
-        elif isinstance(records, tuple):
+        elif issubclass(type(records), tuple):
             size = tuple.__len__(records)
             if size > _MAX_REGISTRY_INPUT_RECORDS:
                 raise EntityRegistryValidationError(
@@ -755,7 +755,7 @@ def _snapshot_registry_record_sequence(
 
 
 def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
-    if isinstance(value, str):
+    if issubclass(type(value), str):
         # Reject oversized subclasses before allocating a builtin copy.
         if str.__len__(value) > max_length:
             raise EntityRegistryValidationError(
@@ -765,7 +765,7 @@ def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
         # cannot change validation behavior.
         value = str.__str__(value)
     if (
-        not isinstance(value, str)
+        not issubclass(type(value), str)
         or not value.strip()
         or value != value.strip()
         or len(value) > max_length
@@ -777,7 +777,7 @@ def _required_text(value: Any, label: str, *, max_length: int = 512) -> str:
 
 def normalize_alias(value: str) -> str:
     """Normalize bounded display aliases for lookup only; never use this as entity identity."""
-    if not isinstance(value, str):
+    if not issubclass(type(value), str):
         raise EntityRegistryValidationError("alias value must be a string")
     if str.__len__(value) > 512:
         raise EntityRegistryValidationError("alias value must be a bounded string")
@@ -813,13 +813,13 @@ def entity_id_for(namespace: str, entity_type: str, identity_key: str) -> str:
 
 
 def _validate_aliases(value: Any, preferred_label: str) -> list[dict[str, str]]:
-    if not isinstance(value, list) or len(value) > _MAX_ALIASES:
+    if not issubclass(type(value), list) or len(value) > _MAX_ALIASES:
         raise EntityRegistryValidationError("entity aliases must be a bounded array")
     keys: set[tuple[str, str, str]] = set()
     result: list[dict[str, str]] = []
     preferred_key = normalize_alias(preferred_label)
     for alias in value:
-        if not isinstance(alias, Mapping):
+        if not issubclass(type(alias), Mapping):
             raise EntityRegistryValidationError("entity alias must be an object")
         if set(alias) - {"value", "language", "kind", "scope"}:
             raise EntityRegistryValidationError("entity alias contains unsupported fields")
@@ -855,15 +855,15 @@ def validate_entity_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     if record.get("format") != "sfra.knowledge-record.v1" or record.get("record_kind") != "entity":
         raise EntityRegistryValidationError("entity record format or kind is invalid")
     record_id = record.get("record_id")
-    if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
+    if not issubclass(type(record_id), str) or not _RECORD_ID_RE.fullmatch(record_id):
         raise EntityRegistryValidationError("entity record logical ID is invalid")
     if record_id != logical_record_id(record, "record_id"):
         raise EntityRegistryValidationError("entity record logical ID does not match its content")
     body = record.get("body")
-    if not isinstance(body, Mapping):
+    if not issubclass(type(body), Mapping):
         raise EntityRegistryValidationError("entity record body is invalid")
     entity = body.get("entity")
-    if not isinstance(entity, Mapping):
+    if not issubclass(type(entity), Mapping):
         raise EntityRegistryValidationError("entity identity descriptor is missing")
     if set(entity) != {
         "entity_id", "namespace", "entity_type", "identity_key", "preferred_label", "aliases"
@@ -877,17 +877,17 @@ def validate_entity_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     )
     entity_id = entity.get("entity_id")
     expected_id = entity_id_for(**identity)
-    if not isinstance(entity_id, str) or not _ENTITY_ID_RE.fullmatch(entity_id) or entity_id != expected_id:
+    if not issubclass(type(entity_id), str) or not _ENTITY_ID_RE.fullmatch(entity_id) or entity_id != expected_id:
         raise EntityRegistryValidationError("stable entity ID does not match its identity tuple")
     preferred_label = _required_text(entity.get("preferred_label"), "preferred label")
     if body.get("label") != preferred_label:
         raise EntityRegistryValidationError("knowledge label must match the entity preferred label")
-    if not isinstance(body.get("content"), str):
+    if not issubclass(type(body.get("content")), str):
         raise EntityRegistryValidationError("entity descriptive content must be a string")
     _validate_aliases(entity.get("aliases"), preferred_label)
     supersedes = record.get("supersedes")
     if supersedes is not None and (
-        not isinstance(supersedes, str) or not _RECORD_ID_RE.fullmatch(supersedes)
+        not issubclass(type(supersedes), str) or not _RECORD_ID_RE.fullmatch(supersedes)
     ):
         raise EntityRegistryValidationError("entity revision predecessor is invalid")
     return entity
@@ -895,11 +895,11 @@ def validate_entity_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
     """Copy bounded qualifier keys/values without trusting Mapping size or key methods."""
-    if not isinstance(value, Mapping):
+    if not issubclass(type(value), Mapping):
         raise EntityRegistryValidationError("relation qualifiers must be a bounded object")
     copied: dict[str, Any] = {}
     try:
-        if isinstance(value, dict):
+        if issubclass(type(value), dict):
             iterator = iter(dict.items(value))
             is_builtin_dict = True
         else:
@@ -914,7 +914,7 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                 key, item_value = entry
             else:
                 key, item_value = entry, None
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 raise EntityRegistryValidationError(
                     "relation qualifier keys must be bounded strings"
                 )
@@ -930,14 +930,14 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
             if not is_builtin_dict:
                 # The custom Mapping sees only the normalized builtin key.
                 item_value = value[canonical_key]
-            if isinstance(item_value, str):
+            if issubclass(type(item_value), str):
                 # Qualifier values are bounded to 512 characters; reject before copying.
                 if str.__len__(item_value) > 512:
                     raise EntityRegistryValidationError(
                         "relation qualifier text is outside the allowed bounds"
                     )
                 item_value = str.__str__(item_value)
-            elif isinstance(item_value, int) and type(item_value) is not bool:
+            elif issubclass(type(item_value), int) and type(item_value) is not bool:
                 # Reject huge integer scalars before int.__int__ can allocate a
                 # second integer for a caller-owned subclass.
                 bit_length = int.bit_length(item_value)
@@ -952,7 +952,7 @@ def _snapshot_relation_qualifiers(value: Mapping[str, Any]) -> dict[str, Any]:
                         "relation qualifier integer is outside the allowed bounds"
                     )
                 item_value = int.__int__(item_value)
-            elif isinstance(item_value, float):
+            elif issubclass(type(item_value), float):
                 item_value = float.__float__(item_value)
             copied[canonical_key] = item_value
     except EntityRegistryValidationError:
@@ -988,13 +988,13 @@ def _relation_descriptor(
             raise EntityRegistryValidationError("relation endpoint is not a stable entity ID")
     if source_entity_id == target_entity_id:
         raise EntityRegistryValidationError("self-relations are not supported")
-    if not isinstance(qualifiers, Mapping):
+    if not issubclass(type(qualifiers), Mapping):
         raise EntityRegistryValidationError("relation qualifiers must be a bounded object")
     normalized_qualifiers = _snapshot_relation_qualifiers(qualifiers)
     for key, value in normalized_qualifiers.items():
-        if not isinstance(value, (str, int, float, bool, type(None))) or isinstance(value, float) and not (value == value and abs(value) != float("inf")):
+        if not issubclass(type(value), (str, int, float, bool, type(None))) or issubclass(type(value), float) and not (value == value and abs(value) != float("inf")):
             raise EntityRegistryValidationError("relation qualifier values must be finite JSON scalars")
-        if isinstance(value, str) and (len(value) > 512 or any(ord(char) < 32 for char in value)):
+        if issubclass(type(value), str) and (len(value) > 512 or any(ord(char) < 32 for char in value)):
             raise EntityRegistryValidationError("relation qualifier text is outside the allowed bounds")
     return {
         "relation_type": relation_type,
@@ -1030,15 +1030,15 @@ def validate_relation_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     if record.get("format") != "sfra.knowledge-record.v1" or record.get("record_kind") != "relation":
         raise EntityRegistryValidationError("relation record format or kind is invalid")
     record_id = record.get("record_id")
-    if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
+    if not issubclass(type(record_id), str) or not _RECORD_ID_RE.fullmatch(record_id):
         raise EntityRegistryValidationError("relation record logical ID is invalid")
     if record_id != logical_record_id(record, "record_id"):
         raise EntityRegistryValidationError("relation record logical ID does not match its content")
     body = record.get("body")
-    if not isinstance(body, Mapping):
+    if not issubclass(type(body), Mapping):
         raise EntityRegistryValidationError("relation record body is invalid")
     relation = body.get("relation")
-    if not isinstance(relation, Mapping) or set(relation) != {
+    if not issubclass(type(relation), Mapping) or set(relation) != {
         "relation_id", "relation_type", "source_entity_id", "target_entity_id", "qualifiers"
     }:
         raise EntityRegistryValidationError("relation descriptor fields are incomplete or unsupported")
@@ -1050,13 +1050,13 @@ def validate_relation_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
     )
     relation_id = relation.get("relation_id")
     expected_id = relation_id_for(**descriptor)
-    if not isinstance(relation_id, str) or not _RELATION_ID_RE.fullmatch(relation_id) or relation_id != expected_id:
+    if not issubclass(type(relation_id), str) or not _RELATION_ID_RE.fullmatch(relation_id) or relation_id != expected_id:
         raise EntityRegistryValidationError("stable relation ID does not match its relation tuple")
-    if not isinstance(body.get("label"), str) or not isinstance(body.get("content"), str):
+    if not issubclass(type(body.get("label")), str) or not issubclass(type(body.get("content")), str):
         raise EntityRegistryValidationError("relation label and content must be strings")
     supersedes = record.get("supersedes")
     if supersedes is not None and (
-        not isinstance(supersedes, str) or not _RECORD_ID_RE.fullmatch(supersedes)
+        not issubclass(type(supersedes), str) or not _RECORD_ID_RE.fullmatch(supersedes)
     ):
         raise EntityRegistryValidationError("relation revision predecessor is invalid")
     return relation
@@ -1220,13 +1220,13 @@ def _snapshot_registry_entity_mapping(
     label: str,
 ) -> dict[str, dict[str, Any]]:
     """Snapshot an entity-ID map and its records under one aggregate bound."""
-    if not isinstance(entities, Mapping):
+    if not issubclass(type(entities), Mapping):
         raise EntityRegistryValidationError(f"{label} must be a mapping")
 
     canonical_keys: list[str] = []
     seen_keys: set[str] = set()
     raw_records: list[Any] = []
-    builtin_dict = isinstance(entities, dict)
+    builtin_dict = issubclass(type(entities), dict)
     expected_entries: list[tuple[Any, Any]] = []
 
     try:
@@ -1258,7 +1258,7 @@ def _snapshot_registry_entity_mapping(
                 key, record = entry
             else:
                 key, record = entry, None
-            if not isinstance(key, str):
+            if not issubclass(type(key), str):
                 raise EntityRegistryValidationError(
                     f"{label} contains a non-string entity ID key"
                 )
@@ -1361,7 +1361,7 @@ def alias_candidates(
     ) -> str | None:
         if value is None:
             return None
-        if not isinstance(value, str):
+        if not issubclass(type(value), str):
             raise EntityRegistryValidationError(f"{label} must be a string")
         if str.__len__(value) > maximum_length:
             raise EntityRegistryValidationError(f"{label} is outside the allowed bounds")
