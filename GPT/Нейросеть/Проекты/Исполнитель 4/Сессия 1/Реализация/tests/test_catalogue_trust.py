@@ -4244,8 +4244,14 @@ def make_event_ledger_v3_chunked_append_fixture(
     }
 
 
-def make_event_ledger_v3_reused_chunk_append_fixture(port: FakeGitDataPort):
-    first = make_event_ledger_v3_chunked_append_fixture(port)
+def make_event_ledger_v3_reused_chunk_append_fixture(
+    port: FakeGitDataPort,
+    *,
+    namespace: str = "interactions",
+):
+    if namespace not in {"interactions", "artifacts"}:
+        raise ValueError("synthetic v3 reuse fixture namespace is unsupported")
+    first = make_event_ledger_v3_chunked_append_fixture(port, namespace=namespace)
     parent_sha = first["child_sha"]
     child_sha = "9" * 40
     parent_files = port.snapshots[parent_sha]
@@ -4255,23 +4261,25 @@ def make_event_ledger_v3_reused_chunk_append_fixture(port: FakeGitDataPort):
         event_payload_object_path(first["child_event"]["payload_sha256"])
     ]
     payload_record = json.loads(payload_object_raw.decode("utf-8"))
-    manifest = payload_record["transcript_payload"]
+    manifest_key = "transcript_payload" if namespace == "interactions" else "payload"
+    record_kind = "interaction_record" if namespace == "interactions" else "computation_artifact"
+    manifest = payload_record[manifest_key]
     chunk_locations = []
     for part in manifest["parts"]:
         location = build_payload_chunk_location_object(
-            "interactions",
+            namespace,
             part["sha256"],
             SHA256_PREFIX_2_V1,
         )
         assert parent_files[location.path] == location.raw
         assert type(parent_files.get(location.location.path)) is bytes
         chunk_locations.append(
-            ("interactions", part["sha256"], location.sha256)
+            (namespace, part["sha256"], location.sha256)
         )
 
     child_event_raw, child_event_head = make_synthetic_event(
         "synthetic-v3-reused-chunk-event",
-        record_kind="interaction_record",
+        record_kind=record_kind,
         sequence=parent_head["event_count"] + 1,
         previous_event_sha256=parent_head["event_sha256"],
         payload_bytes=payload_object_raw,
@@ -4402,6 +4410,12 @@ def test_event_ledger_payload_delta_proves_v3_artifact_multichunk_append() -> No
         port,
         namespace="artifacts",
     )
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    payload_root_ref = child_root["payload_chunk_root"]
+    payload_root_raw = port.snapshots[fixture["child_sha"]][
+        event_ledger_node_path(payload_root_ref["sha256"])
+    ]
+    assert json.loads(payload_root_raw.decode("utf-8"))["leaf"] is False
 
     proof = trust_module._verify_event_ledger_index_append_delta(
         port,
@@ -4420,6 +4434,57 @@ def test_event_ledger_payload_delta_proves_v3_artifact_multichunk_append() -> No
     assert proof["payload_chunk_delta"]["inserted_reference_count"] == 3
     assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 3
     assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 3
+
+
+
+
+def test_event_ledger_payload_delta_proves_v3_artifact_reuses_immutable_chunks() -> None:
+    port = FakeGitDataPort()
+    fixture = make_event_ledger_v3_reused_chunk_append_fixture(
+        port,
+        namespace="artifacts",
+    )
+    parent_root = json.loads(fixture["parent_root_bytes"].decode("utf-8"))
+    child_root = json.loads(fixture["child_root_bytes"].decode("utf-8"))
+    assert parent_root["payload_chunk_root"] == child_root["payload_chunk_root"]
+
+    parent_files = port.snapshots[fixture["parent_sha"]]
+    child_files = port.snapshots[fixture["child_sha"]]
+    parent_payload = json.loads(
+        parent_files[
+            event_payload_object_path(fixture["child_event"]["payload_sha256"])
+        ].decode("utf-8")
+    )
+    manifest = parent_payload["payload"]
+    for part in manifest["parts"]:
+        descriptor = build_payload_chunk_location_object(
+            "artifacts",
+            part["sha256"],
+            SHA256_PREFIX_2_V1,
+        )
+        assert parent_files[descriptor.path] == child_files[descriptor.path] == descriptor.raw
+        assert parent_files[descriptor.location.path] == child_files[descriptor.location.path]
+
+    proof = trust_module._verify_event_ledger_index_append_delta(
+        port,
+        fixture["parent_sha"],
+        fixture["child_sha"],
+        fixture["parent_root_bytes"],
+        fixture["child_root_bytes"],
+        fixture["child_event"],
+        fixture["child_event_sha256"],
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert proof["sha256"].startswith("sha256:")
+    assert proof["payload_chunk_delta"]["schema_version"] == 3
+    assert proof["payload_chunk_delta"]["inserted_reference_count"] == 0
+    assert proof["payload_chunk_delta"]["new_location_descriptor_count"] == 0
+    assert proof["payload_chunk_delta"]["new_chunk_file_count"] == 0
+    assert port.tree_delta_prefixes.count("memory/v1/artifacts/chunks/") == 1
+    assert port.tree_delta_prefixes.count("memory/v1/interactions/chunks/") == 1
+    assert port.tree_delta_prefixes.count(PAYLOAD_CHUNK_LOCATION_OBJECT_PATH_PREFIX) == 1
 
 
 def test_event_ledger_payload_delta_rejects_a_mismatched_v3_manifest_aggregate_digest() -> None:
