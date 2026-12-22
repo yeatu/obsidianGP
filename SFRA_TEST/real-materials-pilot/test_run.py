@@ -878,6 +878,9 @@ def test_structured_task_marker_filters_ignore_hidden_and_fenced_markers():
         '<div style="visibility:collapse">hidden-evidence-token</div>',
         '<span style="opacity: 0">hidden-evidence-token</span>',
         '<span style="display:none" style="display:block">hidden-evidence-token</span>',
+        '<svg display="none"><text>hidden-evidence-token</text></svg>',
+        '<svg><text visibility="hidden">hidden-evidence-token</text></svg>',
+        '<svg><text opacity="0">hidden-evidence-token</text></svg>',
         "<dialog>hidden-evidence-token</dialog>",
     ],
     ids=(
@@ -886,6 +889,9 @@ def test_structured_task_marker_filters_ignore_hidden_and_fenced_markers():
         "visibility-collapse",
         "opacity-zero",
         "duplicate-style-attributes",
+        "svg-display-none",
+        "svg-visibility-hidden",
+        "svg-opacity-zero",
         "closed-dialog",
     ),
 )
