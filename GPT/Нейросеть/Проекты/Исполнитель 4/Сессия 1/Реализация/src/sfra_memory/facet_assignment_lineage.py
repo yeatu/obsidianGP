@@ -125,6 +125,7 @@ class FacetAssignmentLineageReference:
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     if type(raw) is not bytes:
         raise FacetAssignmentLineageError(f"{label} is not valid unambiguous UTF-8 JSON")
+
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
