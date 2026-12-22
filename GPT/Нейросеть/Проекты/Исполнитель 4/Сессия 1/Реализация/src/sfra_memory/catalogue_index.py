@@ -904,6 +904,8 @@ class PersistentBPlusTree:
         # Capture the exact reader before classifying the adapter. The generic
         # classifier would resolve this dynamic descriptor a second time.
         budgeted_reader = read_port_capability("read_file_streaming_with_budget")
+        entry_iterator_capability = read_port_capability("iter_file_entries")
+        blob_reader_capability = read_port_capability("read_blob_entry")
         marker_values: list[object] = []
         marker_lookup_failed = False
         for marker in ("network_backed", "is_network_backed"):
@@ -921,12 +923,15 @@ class PersistentBPlusTree:
             network_backed = False
         else:
             try:
-                branch_head_reader = getattr(port, "branch_head_with_budget", None)
-            except Exception:
+                branch_head_reader = read_port_capability("branch_head_with_budget")
+            except CatalogueIndexError:
                 network_backed = True
             else:
                 network_backed = (
-                    callable(budgeted_reader) or callable(branch_head_reader)
+                    callable(budgeted_reader)
+                    or callable(branch_head_reader)
+                    or callable(entry_iterator_capability)
+                    or callable(blob_reader_capability)
                 )
 
         streaming_reader = None
