@@ -1102,6 +1102,8 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._hide_code = hide_code
         self._hidden_tags: list[str] = []
+        self._block_tags: list[str] = []
+        self._structural_line_blocked = False
         self._visible_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
@@ -1146,25 +1148,62 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             or (tag == "code" and self._hide_code)
             or (hidden_element and not void_element)
         ):
-            if not self._hidden_tags:
+            if not self._hide_code and not self._hidden_tags:
                 self._visible_parts.append("\n")
             self._hidden_tags.append(tag)
-        elif not self._hidden_tags and tag in self._BLOCK_TAGS:
+            return
+        if not self._hidden_tags and tag in self._BLOCK_TAGS:
+            if self._hide_code:
+                if tag in {"br", "hr"}:
+                    self._structural_line_blocked = True
+                else:
+                    self._block_tags.append(tag)
             self._visible_parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         for index in range(len(self._hidden_tags) - 1, -1, -1):
             if self._hidden_tags[index] == tag:
                 del self._hidden_tags[index:]
-                if not self._hidden_tags:
+                if self._hide_code:
+                    # A same-line suffix after hidden HTML is not a new
+                    # Markdown block, so keep it outside structural inventory.
+                    self._structural_line_blocked = True
+                else:
                     self._visible_parts.append("\n")
                 return
         if not self._hidden_tags and tag in self._BLOCK_TAGS:
-            self._visible_parts.append("\n")
+            if self._hide_code:
+                for index in range(len(self._block_tags) - 1, -1, -1):
+                    if self._block_tags[index] == tag:
+                        del self._block_tags[index:]
+                        break
+                self._structural_line_blocked = True
+            else:
+                self._visible_parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self._hidden_tags:
+        if self._hidden_tags:
+            if self._hide_code:
+                # Preserve physical line endings while omitting hidden bytes.
+                for part in re.findall(r"\r\n|\r|\n", data):
+                    self._visible_parts.append(part)
+                    self._structural_line_blocked = False
+            return
+        if not self._hide_code:
             self._visible_parts.append(data)
+            return
+        for part in re.split(r"(\r\n|\r|\n)", data):
+            if part in {"\r\n", "\r", "\n"}:
+                self._visible_parts.append(part)
+                self._structural_line_blocked = False
+                continue
+            if not part:
+                continue
+            if self._structural_line_blocked or self._block_tags:
+                if not self._structural_line_blocked:
+                    self._visible_parts.append("\x00")
+                self._structural_line_blocked = True
+            self._visible_parts.append(part)
 
     def visible_text(self) -> str:
         return "".join(self._visible_parts)
@@ -1311,7 +1350,7 @@ def _visible_markdown_lines_for_structural_checks(raw_text):
         protected = _protect_markdown_code_spans_from_html_parsing(line)
         projected_lines.append(_strip_markdown_link_destinations(protected))
     parser = _VisibleSemanticHTMLParser(hide_code=True)
-    parser.feed("\\n".join(projected_lines))
+    parser.feed("\n".join(projected_lines))
     parser.close()
     return _markdown_lines_outside_fenced_blocks(parser.visible_text())
 

@@ -1430,11 +1430,11 @@ def test_markdown_structural_inventories_ignore_hidden_raw_html(hidden_tag: str)
     heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
     bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
     raw_text = (
-        "## Visible heading\\n"
-        + "<" + hidden_tag + ">\\n"
-        + "## Hidden subheading\\n"
-        + "- [ ] hidden task\\n"
-        + "</" + hidden_tag + ">\\n"
+        "## Visible heading\n"
+        + "<" + hidden_tag + ">\n"
+        + "## Hidden subheading\n"
+        + "- [ ] hidden task\n"
+        + "</" + hidden_tag + ">\n"
         + "- [ ] visible task"
     )
 
@@ -1449,11 +1449,11 @@ def test_markdown_structural_inventories_ignore_hidden_raw_html(hidden_tag: str)
 def test_require_expected_search_content_rejects_hidden_subheadings_and_task_bullets() -> None:
     require = _RUNNER_NAMESPACE["require_expected_search_content"]
     raw_text = (
-        "Visible summary.\\n"
-        "<script>\\n"
-        "## Hidden subheading\\n"
-        "- [ ] hidden task\\n"
-        "</script>\\n"
+        "Visible summary.\n"
+        "<script>\n"
+        "## Hidden subheading\n"
+        "- [ ] hidden task\n"
+        "</script>\n"
         "- [ ] visible task"
     )
     digest = _RUNNER_NAMESPACE["sha256_text"](raw_text)
@@ -1509,9 +1509,9 @@ def test_html_code_text_is_visible_semantically_but_not_as_structural_markdown()
     heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
     bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
     raw_text = (
-        "Visible summary.\\n"
-        "<code>hidden-as-heading: ## not a heading</code>\\n"
-        "<code>- [ ] not a Markdown task item</code>\\n"
+        "Visible summary.\n"
+        "<code>hidden-as-heading: ## not a heading</code>\n"
+        "<code>- [ ] not a Markdown task item</code>\n"
         "- [ ] visible task"
     )
 
@@ -1522,6 +1522,33 @@ def test_html_code_text_is_visible_semantically_but_not_as_structural_markdown()
     assert "not a heading" in visible
     assert "not a heading" not in heading_inventory(raw_text)
     assert bullet_inventory(raw_text) == ("- [ ] visible task",)
+
+
+def test_raw_html_block_prose_is_visible_but_not_markdown_structure() -> None:
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    raw_text = (
+        "Before block.\n"
+        "<div>\n"
+        "## Not a Markdown heading\n"
+        "- [ ] Not a Markdown task\n"
+        "Visible prose inside the block.\n"
+        "</div>## Not a suffix heading\n"
+        "## Visible heading\n"
+        "- [ ] Visible task outside"
+    )
+
+    visible = project(raw_text).casefold()
+    headings = heading_inventory(raw_text)
+    bullets = bullet_inventory(raw_text)
+
+    assert "visible prose inside the block" in visible
+    assert "not a markdown heading" not in headings
+    assert "not a suffix heading" not in headings
+    assert "- [ ] not a markdown task" not in bullets
+    assert headings == {"Visible heading"}
+    assert bullets == ("- [ ] Visible task outside",)
 
 
 def test_find_candidate_keeps_inline_code_as_visible_text_without_parsing_its_html() -> None:
