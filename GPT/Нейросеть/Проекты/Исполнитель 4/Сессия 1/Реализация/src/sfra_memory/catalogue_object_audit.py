@@ -159,6 +159,11 @@ def _read_exact(
 
 
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
+    if type(raw) is not bytes:
+        raise CatalogueObjectAuditError(
+            f"{label} is not exact built-in bytes"
+        )
+
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
