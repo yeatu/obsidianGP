@@ -2599,6 +2599,8 @@ def test_event_ledger_local_audit_skips_unused_branch_head_budget_descriptor() -
 
 
 def test_public_v3_local_audit_lazily_captures_budgeted_reader_after_bootstrap():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
     delegate, _record, _chunks, result = _append_public_v3_chunked_interaction()
     original_budgeted_reader = delegate.read_file_streaming_with_budget
 
