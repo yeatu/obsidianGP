@@ -1817,6 +1817,54 @@ def test_historical_audit_bounds_exact_current_anchor_reads_before_json_parse() 
 
     assert port.anchor_reads == [CATALOGUE_V2_PATH]
 
+@pytest.mark.parametrize("inventory_kind", ["node", "root"])
+def test_historical_audit_rejects_noncanonical_digest_path_before_blob_read(
+    inventory_kind: str,
+) -> None:
+    fixture = populated_fixture()
+    port = BudgetedBlobEntryPort(fixture)
+    if inventory_kind == "node":
+        target_prefix = historical_index_audit.CATALOGUE_NODE_PREFIXES[0]
+    else:
+        target_prefix = historical_index_audit.CATALOGUE_ROOT_PREFIXES[0][0]
+    invalid_path = target_prefix + "not-a-content-digest.json"
+
+    class InvalidDigestPathPort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha,
+            prefix,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            if prefix == target_prefix:
+                tree_get_budget.consume()
+                self.tree_gets += 1
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=invalid_path,
+                    blob_sha="a" * 40,
+                    size=1,
+                )
+                return
+            yield from super().iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+    port = InvalidDigestPathPort(fixture)
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="canonical content-addressed file path",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert invalid_path not in port.blob_reads
+
+
 @pytest.mark.parametrize(
     "path_kind",
     [
