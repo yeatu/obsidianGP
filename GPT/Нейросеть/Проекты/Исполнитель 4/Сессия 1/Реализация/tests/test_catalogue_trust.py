@@ -4520,6 +4520,84 @@ def test_exact_commit_reader_rejects_budget_pair_without_budgeted_adapter_before
     assert tree_budget.used == 0
 
 
+def test_catalogue_trust_local_readers_skip_unused_budgeted_capability_getter() -> None:
+    class ExplicitLocalPortWithUnavailableNetworkReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+            self.streaming_reader_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_reader_getter_reads += 1
+            raise AssertionError("local streaming reader may be absent")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes:
+            self.read_calls.append((commit_sha, exact_path))
+            return b"{}"
+
+    port = ExplicitLocalPortWithUnavailableNetworkReaders()
+    reader = trust_module._CountingReadPort(
+        port,
+        tree_get_budget=None,
+        request_budget=None,
+    )
+    assert reader.read_file("6" * 40, "memory/v1/events/local.json") == b"{}"
+
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.streaming_reader_getter_reads == 1
+    assert port.read_calls == [
+        ("6" * 40, "memory/v1/events/local.json")
+    ]
+
+
+def test_exact_commit_reader_skips_unused_budgeted_capability_for_explicit_local_port() -> None:
+    class ExplicitLocalPortWithUnavailableNetworkReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_reader_getter_reads = 0
+            self.streaming_reader_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_getter_reads += 1
+            raise AssertionError("unused local budgeted reader must not be resolved")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_reader_getter_reads += 1
+            raise AssertionError("local streaming reader may be absent")
+
+        def read_file(self, commit_sha: str, exact_path: str) -> bytes:
+            self.read_calls.append((commit_sha, exact_path))
+            return b"{}"
+
+    port = ExplicitLocalPortWithUnavailableNetworkReaders()
+    raw = trust_module._read_exact_commit_file(
+        port,
+        "7" * 40,
+        "memory/v1/events/local.json",
+        tree_get_budget=None,
+        request_budget=None,
+    )
+
+    assert raw == b"{}"
+    assert port.budgeted_reader_getter_reads == 0
+    assert port.streaming_reader_getter_reads == 1
+    assert port.read_calls == [
+        ("7" * 40, "memory/v1/events/local.json")
+    ]
+
+
 def test_catalogue_path_copy_treats_budget_capable_adapter_as_network_backed() -> None:
     class BudgetCapableFixturePort(FakeGitDataPort):
         def read_file_streaming_with_budget(
