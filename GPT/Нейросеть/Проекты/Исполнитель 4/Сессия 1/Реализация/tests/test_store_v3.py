@@ -22,7 +22,7 @@ from sfra_memory.payload_chunk_manifest import (
 )
 from sfra_memory.payload_chunks import FLAT_SHA256_V1, SHA256_PREFIX_2_V1, payload_chunk_path
 from sfra_memory.payload_chunk_location_objects import payload_chunk_location_object_path
-from sfra_memory.store import MemoryStore, MemoryStoreError
+from sfra_memory.store import MemorySchemaError, MemoryStore, MemoryStoreError
 from sfra_memory.github_gitdata import MAX_BLOB_BYTES, BranchConflict, GitHubGitDataPort
 from sfra_memory.catalogue_index import CatalogueIndexError, CatalogueIndexPair
 from sfra_memory.event_ledger_v3_writer_index import EventLedgerV3IndexWriter, EventLedgerV3WriterError
@@ -241,6 +241,41 @@ def _append_args(event_id, record, additional_objects=None):
 
 
 
+
+
+def test_v3_writer_normalizes_recursive_packaged_catalogue_schema_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"value":' + ("[" * 1_500) + "0" + ("]" * 1_500) + "}"
+
+    monkeypatch.setattr(
+        v3_module,
+        "resource_files",
+        lambda _package: DeepSchemaResource(),
+    )
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-recursive-packaged-catalogue-schema",
+                sample_interaction(),
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
 
 
 def test_v3_store_appends_third_event_using_the_exact_penultimate_digest():
