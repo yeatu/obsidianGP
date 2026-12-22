@@ -22,9 +22,10 @@ class OpenedIssueRequest:
     body: bytes
     body_sha256: str
 
-def parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
-                              action: str, allowed_author: str = EXPECTED_AUTHOR,
-                              expected_repository: str = EXPECTED_REPOSITORY) -> OpenedIssueRequest:
+def _parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
+                               action: str, allow_synthetic_probe: bool,
+                               allowed_author: str = EXPECTED_AUTHOR,
+                               expected_repository: str = EXPECTED_REPOSITORY) -> OpenedIssueRequest:
     """Validate event metadata and bind exact UTF-8 body bytes."""
     if type(event_name) is not str or type(action) is not str or (
         event_name != "issues" or action != "opened"
@@ -51,7 +52,7 @@ def parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
     title = issue.get("title")
     if type(title) is not str or not title.startswith(TITLE_PREFIX):
         raise EventRejection("wrong_title_prefix")
-    if title.startswith(SYNTHETIC_TEST_TITLE_PREFIX):
+    if title.startswith(SYNTHETIC_TEST_TITLE_PREFIX) and not allow_synthetic_probe:
         raise EventRejection("synthetic_issue_not_allowed")
     user = issue.get("user")
     if (
@@ -80,3 +81,39 @@ def parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
         raise EventRejection("body_too_large")
     return OpenedIssueRequest(number, full_name, allowed_author, title, body,
                               hashlib.sha256(body).hexdigest())
+
+
+def parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
+                              action: str, allowed_author: str = EXPECTED_AUTHOR,
+                              expected_repository: str = EXPECTED_REPOSITORY) -> OpenedIssueRequest:
+    """Validate a production W1 Issue event; synthetic probe titles are forbidden."""
+    return _parse_opened_issue_event(
+        payload,
+        event_name=event_name,
+        action=action,
+        allow_synthetic_probe=False,
+        allowed_author=allowed_author,
+        expected_repository=expected_repository,
+    )
+
+
+def parse_synthetic_probe_issue_event(
+    payload: Mapping[str, object],
+    *,
+    event_name: str,
+    action: str,
+    allowed_author: str = EXPECTED_AUTHOR,
+    expected_repository: str = EXPECTED_REPOSITORY,
+) -> OpenedIssueRequest:
+    """Validate the reserved synthetic-test envelope for the isolated probe only."""
+    request = _parse_opened_issue_event(
+        payload,
+        event_name=event_name,
+        action=action,
+        allow_synthetic_probe=True,
+        allowed_author=allowed_author,
+        expected_repository=expected_repository,
+    )
+    if not request.title.startswith(SYNTHETIC_TEST_TITLE_PREFIX):
+        raise EventRejection("synthetic_probe_title_required")
+    return request
