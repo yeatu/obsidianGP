@@ -1668,15 +1668,21 @@ def test_strict_json_object_normalizes_excessive_json_nesting() -> None:
 
 @pytest.mark.parametrize(
     "capability",
-    ("read_file_streaming_with_budget", "branch_head_with_budget"),
+    (
+        "read_file_streaming_with_budget",
+        "branch_head_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    ),
 )
 def test_historical_audit_treats_unmarked_budget_aware_adapter_as_network(
     capability: str,
 ) -> None:
     port = populated_fixture()
-    # This local-looking adapter has no network marker, but a budget-aware
-    # capability is sufficient to classify it as network-backed. It must not
-    # fall through to the unbudgeted iter_paths/read_file interface.
+    # This local-looking adapter has no network marker, but any capability
+    # that can perform a budgeted REST GET (exact read, branch, Tree listing or
+    # blob hydration) is sufficient to classify it as network-backed. It must
+    # not fall through to the unbudgeted iter_paths/read_file interface.
     setattr(port, capability, lambda *_args, **_kwargs: None)
 
     path_scans: list[tuple[str, str]] = []
