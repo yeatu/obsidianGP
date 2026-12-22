@@ -3561,3 +3561,85 @@ def test_reader_rejects_typed_registry_targets_on_generic_knowledge_records(
         "body": body,
     }
     assert MemoryReader._assignment_targets_record(assignment, generic_record) is False
+
+
+
+# Legacy EventRecord marker detection and malformed-history fail-closed checks.
+
+@pytest.mark.parametrize(
+    ("metadata", "event_type", "target_type"),
+    [
+        ({"record_kind": "facet_assignment"}, "ordinary_event", "artifact"),
+        ({}, "facet_assignment_proposed", "artifact"),
+        ({}, "ordinary_event", "facet_assignment"),
+    ],
+)
+def test_v3_legacy_history_detector_recognizes_each_assignment_marker(
+    metadata, event_type, target_type
+) -> None:
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
+    store = MemoryStore(_candidate_port())
+    event = {
+        "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+        "created_at": "2026-12-12T12:00:00Z",
+        "event_id": "legacy-marker-detection",
+        "event_type": event_type,
+        "format": "sfra.memory.event.v1",
+        "metadata": metadata,
+        "payload_sha256": "sha256:" + ("a" * 64),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+        "target": {"target_type": target_type, "target_id": "synthetic-target"},
+    }
+    raw = canonical_json_bytes(event)
+    digest = content_digest(raw)
+    store._read_exact_candidate_file = lambda _head, _path: raw
+    event_pair, _root = build_event_ledger_indexes(
+        [(event["event_id"], digest)],
+        leaf_capacity=8,
+        fanout=4,
+    )
+
+    assert store._candidate_event_history_has_facet_assignments(
+        "a" * 40,
+        event_pair,
+    ) is True
+
+
+@pytest.mark.parametrize("metadata", [None, [], "not-an-object"])
+def test_v3_legacy_history_detector_rejects_malformed_event_metadata(metadata) -> None:
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
+    store = MemoryStore(_candidate_port())
+    event = {
+        "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+        "created_at": "2026-12-12T12:00:00Z",
+        "event_id": "legacy-malformed-metadata",
+        "event_type": "interaction_record_added",
+        "format": "sfra.memory.event.v1",
+        "metadata": metadata,
+        "payload_sha256": "sha256:" + ("a" * 64),
+        "previous_event_sha256": None,
+        "schema_version": 1,
+        "sequence": 1,
+        "target": {"target_type": "artifact", "target_id": "synthetic-target"},
+    }
+    raw = canonical_json_bytes(event)
+    digest = content_digest(raw)
+    store._read_exact_candidate_file = lambda _head, _path: raw
+    event_pair, _root = build_event_ledger_indexes(
+        [(event["event_id"], digest)],
+        leaf_capacity=8,
+        fanout=4,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate historical event record 1 is invalid",
+    ):
+        store._candidate_event_history_has_facet_assignments(
+            "a" * 40,
+            event_pair,
+        )
