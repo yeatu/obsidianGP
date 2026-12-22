@@ -899,6 +899,7 @@ class GitHubGitDataPort:
         tree_sha: str,
         *,
         tree_get_budget: _TreeGetBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
         if not _safe_isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
@@ -1911,6 +1912,7 @@ class GitHubGitDataPort:
                 "GET",
                 tree_route,
                 tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
             )
         if tree.get("truncated") is True:
             raise GitDataError("memory subtree response was truncated")
