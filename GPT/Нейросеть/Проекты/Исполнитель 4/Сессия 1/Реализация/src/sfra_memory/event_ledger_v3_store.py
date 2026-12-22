@@ -789,7 +789,7 @@ def append_record_v3(
 
     for _attempt in range(store.max_retries):
         head = store.port.branch_head(MEMORY_BRANCH)
-        store._schema_validate(head, schema_name, supplied)
+        record_schema_validator = store._schema_validate(head, schema_name, supplied)
         catalogue_raw = _read_exact(store, head, _CATALOGUE_PATH)
         if not isinstance(catalogue_raw, bytes):
             raise MemoryStoreError("candidate v2 catalogue is missing")
@@ -823,6 +823,11 @@ def append_record_v3(
                 record_kind,
                 supplied,
                 additional_objects,
+                record_schema_validator=(
+                    record_schema_validator
+                    if record_kind == "interaction_record"
+                    else None
+                ),
             )
         except MemoryStoreError:
             raise
