@@ -2446,3 +2446,30 @@ def test_historical_audit_runtime_type_check_ignores_hostile_instance_class() ->
     assert report.orphan_node_count == 0
     assert delegate.reads
     assert {commit_sha for commit_sha, _path in delegate.reads} == {PINNED_COMMIT}
+
+
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_historical_audit_malformed_network_markers_fail_closed_before_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = populated_fixture()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="network-backed historical index audit requires iter_file_entries",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.reads == []
