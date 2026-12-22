@@ -1,11 +1,11 @@
 """Candidate-only atomic Store append integration for EventLedger v3.
 
-This module supports generic Knowledge notes, Interactions and Computation
-Artifacts. Entity/Relation writes remain disabled until exact-commit Registry
-revision validation is integrated; FacetAssignments remain disabled until
-their lineage sidecar is updated atomically. The existing v1 Store and
-candidate v2 writer are unchanged. A populated v2 EventLedger is read-only to
-this writer: no implicit migration or reinterpretation is attempted.
+This module supports generic Knowledge notes, Entity/Relation Knowledge,
+Interactions and Computation Artifacts. Entity/Relation writes validate the
+complete exact-commit Registry through bounded catalogue pages. FacetAssignments
+remain disabled until their lineage sidecar is updated atomically. The existing
+v1 Store and candidate v2 writer are unchanged. A populated v2 EventLedger is
+read-only to this writer: no implicit migration or reinterpretation is attempted.
 """
 from __future__ import annotations
 
@@ -699,14 +699,14 @@ def append_record_v3(
     target_type: str,
     additional_objects: Mapping[str, bytes] | None = None,
 ):
-    """Append a generic Knowledge, Interaction or Artifact record atomically.
+    """Append one generic Knowledge, Entity/Relation, Interaction or Artifact record.
 
-    Entity/Relation Knowledge records remain disabled until the V3 writer uses
-    the exact-commit Registry revision validator; FacetAssignments remain
-    disabled until their lineage sidecar is updated in the same commit.
-    A single expected-head commit contains the object, event, applicable
-    payload chunks, immutable location descriptors, V3 four-root index,
-    EventLedger HEAD and updated catalogue.
+    Entity/Relation Knowledge records validate exact-commit revision,
+    predecessor and endpoint integrity through the shared bounded Registry
+    validator. FacetAssignments remain disabled until their lineage sidecar is
+    updated in the same commit. A single expected-head commit contains the
+    object, event, applicable payload chunks, immutable location descriptors,
+    V3 four-root index, EventLedger HEAD and updated catalogue.
     """
     from .store import (
         AppendResult,
