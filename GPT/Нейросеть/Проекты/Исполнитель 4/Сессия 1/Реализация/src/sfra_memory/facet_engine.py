@@ -807,6 +807,63 @@ def validate_facet_assignment(
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
+def _snapshot_transition_assignment(
+    assignment: Mapping[str, Any],
+    label: str,
+) -> dict[str, Any]:
+    """Detach one transition assignment before provenance or lineage reads."""
+    try:
+        return _snapshot_effective_facet_assignments((assignment,))[0]
+    except ValueError as exc:
+        if issubclass(type(exc), FacetValidationError):
+            raise
+        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
+    except Exception:
+        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
+
+
+def _snapshot_transition_prior_assignments(
+    existing_assignments: Iterable[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Take one bounded snapshot of prior assignments, including one-item lookahead."""
+    try:
+        if issubclass(type(existing_assignments), Sequence):
+            return _snapshot_effective_facet_assignments(existing_assignments)
+
+        try:
+            iterator = iter(existing_assignments)
+        except Exception:
+            raise ValueError("existing facet assignments could not be enumerated safely") from None
+
+        observed: list[Mapping[str, Any]] = []
+        for index in range(_MAX_EFFECTIVE_FACET_ASSIGNMENTS + 1):
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise ValueError(
+                    "existing facet assignments could not be enumerated safely"
+                ) from None
+            if index >= _MAX_EFFECTIVE_FACET_ASSIGNMENTS:
+                raise ValueError(
+                    "existing facet assignments exceed the configured item-count limit"
+                )
+            if not issubclass(type(item), Mapping):
+                raise ValueError("existing facet assignments must contain mapping objects")
+            observed.append(item)
+
+        return _snapshot_effective_facet_assignments(tuple(observed))
+    except ValueError as exc:
+        if issubclass(type(exc), FacetValidationError):
+            raise
+        raise FacetValidationError(str(exc)) from None
+    except Exception:
+        raise FacetValidationError(
+            "existing facet assignments could not be snapshotted safely"
+        ) from None
+
+
 def validate_assignment_review_transition(
     assignment: Mapping[str, Any],
     existing_assignments: Iterable[Mapping[str, Any]],
@@ -825,7 +882,7 @@ def validate_assignment_review_transition(
     if type(taxonomy_continuity_validated) is not bool:
         raise FacetValidationError("taxonomy continuity proof marker must be boolean")
 
-    assignment = _mapping(assignment, "reviewed assignment")
+    assignment = _snapshot_transition_assignment(assignment, "reviewed assignment")
     state = assignment.get("state")
     if state not in {"confirmed", "rejected", "disputed"}:
         return
@@ -850,10 +907,7 @@ def validate_assignment_review_transition(
     ):
         raise FacetValidationError("facet review must be an authenticated owner decision with matching provenance")
 
-    prior = [
-        item for item in existing_assignments
-        if issubclass(type(item), Mapping)
-    ]
+    prior = _snapshot_transition_prior_assignments(existing_assignments)
     parent = next(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
         None,
@@ -901,7 +955,7 @@ def validate_assignment_supersession_transition(
     if type(taxonomy_continuity_validated) is not bool:
         raise FacetValidationError("taxonomy continuity proof marker must be boolean")
 
-    assignment = _mapping(assignment, "superseded assignment")
+    assignment = _snapshot_transition_assignment(assignment, "superseded assignment")
     if assignment.get("state") != "superseded":
         return
 
@@ -930,10 +984,7 @@ def validate_assignment_supersession_transition(
             "facet supersession must be an authenticated owner decision with matching provenance"
         )
 
-    prior = [
-        item for item in existing_assignments
-        if issubclass(type(item), Mapping)
-    ]
+    prior = _snapshot_transition_prior_assignments(existing_assignments)
     parent = next(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
         None,
@@ -983,7 +1034,7 @@ def validate_assignment_reopen_transition(
     if type(taxonomy_continuity_validated) is not bool:
         raise FacetValidationError("taxonomy continuity proof marker must be boolean")
 
-    assignment = _mapping(assignment, "successor proposal")
+    assignment = _snapshot_transition_assignment(assignment, "successor proposal")
     if assignment.get("state") != "proposed" or assignment.get("supersedes") is None:
         return
 
@@ -1004,10 +1055,7 @@ def validate_assignment_reopen_transition(
             "successor facet proposal has invalid predecessor or proposal provenance"
         )
 
-    prior = [
-        item for item in existing_assignments
-        if issubclass(type(item), Mapping)
-    ]
+    prior = _snapshot_transition_prior_assignments(existing_assignments)
     parent = next(
         (item for item in prior if item.get("assignment_id") == predecessor_id),
         None,
