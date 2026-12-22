@@ -356,7 +356,7 @@ def _verify_empty_ledger_namespace_inventory(
             )
     else:
         network_backed = (
-            isinstance(store.port, GitHubGitDataPort)
+            issubclass(type(store.port), GitHubGitDataPort)
             or any(
                 getattr(store.port, marker, False) is True
                 for marker in ("network_backed", "is_network_backed")
@@ -1221,7 +1221,7 @@ def append_record_v3(
     )
 
     if (
-        isinstance(store.port, GitHubGitDataPort)
+        issubclass(type(store.port), GitHubGitDataPort)
         or getattr(store.port, "candidate_v3_write_enabled", False) is not True
     ):
         raise MemoryStoreError(
@@ -1269,7 +1269,7 @@ def append_record_v3(
 
     budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
     network_backed = (
-        isinstance(store.port, GitHubGitDataPort)
+        issubclass(type(store.port), GitHubGitDataPort)
         or any(
             getattr(store.port, marker, False) is True
             for marker in ("network_backed", "is_network_backed")

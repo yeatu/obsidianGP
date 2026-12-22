@@ -3494,3 +3494,28 @@ def test_v3_exact_path_reader_skips_unused_budgeted_getter_for_explicit_local_po
     assert raw == b"{}"
     assert port.budgeted_reader_getter_reads == 0
     assert port.read_calls == [(HEAD_1, v3_store_module._CATALOGUE_PATH)]
+
+
+def test_v3_writer_all_production_adapter_guards_avoid_instance_class_hooks() -> None:
+    delegate = _candidate_port()
+
+    class HostileLocalPort:
+        network_backed = False
+        candidate_v3_write_enabled = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(HostileLocalPort()).append_record_v3(
+        **_append_args("store-v3-all-hostile-instance-class-guards", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.head != HEAD_1
+    assert len(delegate.snapshots[result.commit_sha]) > 0
