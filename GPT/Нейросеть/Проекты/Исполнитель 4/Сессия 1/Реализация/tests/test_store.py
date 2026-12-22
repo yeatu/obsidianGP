@@ -3550,6 +3550,13 @@ def test_store_builtin_graph_preflight_bounds_sequence_snapshot_before_copy(
             tracemalloc.stop()
 
 
+@pytest.mark.parametrize(
+    ("container_kind", "deepest"),
+    [
+        ("list", [1, 2]),
+        ("dict", {"left": 1, "right": 2}),
+    ],
+)
 def test_bounded_json_graph_capture_rejects_max_depth_container_before_scanning_children(
     monkeypatch: pytest.MonkeyPatch,
     container_kind: str,
