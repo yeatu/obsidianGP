@@ -2221,3 +2221,23 @@ def test_historical_audit_classification_does_not_read_untrusted_class_attribute
     assert callable(capabilities.read_blob_entry)
     assert callable(capabilities.read_file_streaming_with_budget)
 
+def test_historical_strict_json_parser_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile historical bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile historical bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile historical bytes decode executed")
+
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="exact built-in bytes",
+    ):
+        historical_index_audit._strict_json_object(
+            HostileBytes(b"{}"),
+            "hostile historical document",
+        )
+
