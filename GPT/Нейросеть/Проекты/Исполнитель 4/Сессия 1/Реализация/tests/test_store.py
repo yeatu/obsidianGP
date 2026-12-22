@@ -5212,6 +5212,40 @@ def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None
     assert store.port is port
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v1_writer_rejects_malformed_network_markers_before_local_reads(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = FakeGitDataPort()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed V1 writes require budget-aware branch-head and exact-path readers",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="v1-malformed-network-marker",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.read_paths == []
+    assert port.commits == 0
+
+
 def test_v1_writer_explicit_network_marker_wins_over_local_marker() -> None:
     class ContradictoryNetworkPort(_BudgetedNetworkFakeGitDataPort):
         def __init__(self) -> None:
