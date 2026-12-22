@@ -422,9 +422,15 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             for name, value in attrs
             if type(name) is str
         }
-        style_value = attribute_values.get("style")
+        style_values = [
+            value
+            for name, value in attrs
+            if type(name) is str and name.casefold() == "style"
+        ]
         hidden_style = False
-        if type(style_value) is str:
+        for style_value in style_values:
+            if type(style_value) is not str:
+                continue
             for declaration in style_value.split(";"):
                 property_name, separator, property_value = declaration.partition(":")
                 if not separator:
@@ -449,6 +455,8 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                 ):
                     hidden_style = True
                     break
+            if hidden_style:
+                break
 
         if tag == "details":
             inherited_hidden = self._is_content_hidden()
