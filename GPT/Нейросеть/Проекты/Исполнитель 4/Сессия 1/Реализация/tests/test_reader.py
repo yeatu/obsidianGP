@@ -1024,14 +1024,14 @@ def test_budgeted_reader_port_rejects_hostile_bytes_from_nested_index_reads() ->
         tree_get_budget,
         request_budget,
     ):
-        assert commit_sha == HEAD_1
+        assert commit_sha == HEAD
         assert path == "memory/v1/ledger/v3/nodes/hostile.json"
         return HostileBytes(b"x")
 
     port = _BudgetedMemoryReaderPort(
         object(),
         8,
-        branch_head_reader=lambda *_args, **_kwargs: HEAD_1,
+        branch_head_reader=lambda *_args, **_kwargs: HEAD,
         exact_path_reader=hostile_exact_reader,
     )
 
@@ -1040,7 +1040,7 @@ def test_budgeted_reader_port_rejects_hostile_bytes_from_nested_index_reads() ->
         match="exact memory file read did not return exact bytes",
     ):
         port.read_file_streaming(
-            HEAD_1,
+            HEAD,
             "memory/v1/ledger/v3/nodes/hostile.json",
         )
 
