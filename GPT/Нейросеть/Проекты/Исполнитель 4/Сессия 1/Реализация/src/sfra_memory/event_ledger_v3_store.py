@@ -1229,18 +1229,18 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {"interaction_record", "computation_artifact"}:
+    if not issubclass(type(record_kind), str) or record_kind not in {"interaction_record", "computation_artifact"}:
         raise ValueError("candidate v3 Store supports interaction_record and computation_artifact only")
-    if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+    if not issubclass(type(event_id), str) or not _EVENT_ID_RE.fullmatch(event_id):
         raise ValueError("event_id must be a stable 1-128 character idempotency key")
     if (
-        not isinstance(actor_type, str)
+        not issubclass(type(actor_type), str)
         or actor_type not in {"user", "assistant", "system", "tool"}
-        or not isinstance(actor_id, str)
+        or not issubclass(type(actor_id), str)
         or not actor_id
     ):
         raise ValueError("actor identity is invalid")
-    if not isinstance(record, Mapping):
+    if not issubclass(type(record), Mapping):
         raise ValueError("record must be a mapping")
     try:
         record = _copy_bounded_json_value(
@@ -1253,9 +1253,9 @@ def append_record_v3(
             raise MemoryStoreError("record exceeds the single-object size limit") from None
         raise MemoryStoreError(str(exc)) from None
     expected_target = _KIND_METADATA[record_kind][4]
-    if target_type != expected_target:
+    if not issubclass(type(target_type), str) or target_type != expected_target:
         raise ValueError(f"{record_kind} events require target_type={expected_target!r}")
-    if not isinstance(created_at, str):
+    if not issubclass(type(created_at), str):
         raise ValueError("created_at must be an ISO-8601 string")
     store._parse_time(created_at)
 
