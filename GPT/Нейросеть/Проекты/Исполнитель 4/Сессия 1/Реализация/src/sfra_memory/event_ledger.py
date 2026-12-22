@@ -519,9 +519,14 @@ class EventLedgerIndexPair:
                 marker_lookup_failed = True
                 break
 
+        marker_values_invalid = any(
+            value is not None and type(value) is not bool
+            for value in marker_values
+        )
         known_network_backed = (
             issubclass(type(original_port), GitHubGitDataPort)
             or marker_lookup_failed
+            or marker_values_invalid
             or any(value is True for value in marker_values)
         )
         explicitly_local = (
