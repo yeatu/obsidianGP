@@ -1337,9 +1337,9 @@ class MemoryStore:
             )
 
         page_size = 128
+        found_any = False
         previous_event_sha256: str | None = None
         for start in range(0, event_count, page_size):
-            found = False
             try:
                 page_entries = event_pair.page(start, page_size)
             except (EventLedgerIndexError, CatalogueIndexError) as exc:
@@ -1385,11 +1385,9 @@ class MemoryStore:
                     or event_type.startswith("facet_assignment_")
                     or target_type == "facet_assignment"
                 ):
-                    found = True
+                    found_any = True
             self._clear_event_pair_caches(event_pair)
-            if found:
-                return True
-        return False
+        return found_any
 
     def _load_candidate_facet_assignment_lineage(
         self,

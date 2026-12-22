@@ -4482,3 +4482,154 @@ def test_v3_auditor_rejects_overlapping_cardinality_values_even_with_future_repr
             scan_orphan_facet_assignment_references=True,
             scan_catalogue_objects=True,
         )
+
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "malformed-envelope",
+        "wrong-ordered-sequence",
+        "broken-previous-link",
+        "event-id-root-mismatch",
+    ],
+)
+def test_v3_lineage_bootstrap_validates_later_pages_after_early_assignment_marker(
+    corruption: str,
+) -> None:
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
+    store = MemoryStore(_candidate_port())
+    indexed_events = []
+    event_files = {}
+    previous_event_sha256 = None
+
+    for sequence in range(1, 130):
+        event_id = f"legacy-page-event-{sequence:03d}"
+        event = {
+            "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+            "created_at": "2026-12-12T12:00:00Z",
+            "event_id": event_id,
+            "event_type": (
+                "facet_assignment_proposed"
+                if sequence == 1
+                else "interaction_record_added"
+            ),
+            "format": "sfra.memory.event.v1",
+            "metadata": (
+                {"record_kind": "facet_assignment"}
+                if sequence == 1
+                else {"record_kind": "interaction_record"}
+            ),
+            "payload_sha256": "sha256:" + ("a" * 64),
+            "previous_event_sha256": previous_event_sha256,
+            "schema_version": 1,
+            "sequence": sequence,
+            "target": (
+                {"target_id": "legacy-assignment", "target_type": "facet_assignment"}
+                if sequence == 1
+                else {
+                    "target_id": f"legacy-interaction-{sequence}",
+                    "target_type": "interaction",
+                }
+            ),
+        }
+        if sequence == 129:
+            if corruption == "malformed-envelope":
+                event["metadata"] = None
+            elif corruption == "wrong-ordered-sequence":
+                event["sequence"] = 130
+            elif corruption == "broken-previous-link":
+                event["previous_event_sha256"] = "sha256:" + ("f" * 64)
+
+        raw = canonical_json_bytes(event)
+        digest = content_digest(raw)
+        event_files[event_record_path(digest)] = raw
+        indexed_event_id = event_id
+        if sequence == 129 and corruption == "event-id-root-mismatch":
+            indexed_event_id = "legacy-page-event-index-mismatch"
+        indexed_events.append((indexed_event_id, digest))
+        previous_event_sha256 = digest
+
+    event_pair, _root = build_event_ledger_indexes(
+        indexed_events,
+        leaf_capacity=8,
+        fanout=4,
+    )
+    store._read_exact_candidate_file = lambda _head, path: event_files.get(path)
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate historical event record 129",
+    ):
+        store._candidate_event_history_has_facet_assignments(
+            "b" * 40,
+            event_pair,
+        )
+
+
+def test_v3_lineage_bootstrap_scans_all_pages_before_returning_assignment_history() -> None:
+    from sfra_memory.event_ledger import build_event_ledger_indexes
+
+    store = MemoryStore(_candidate_port())
+    indexed_events = []
+    event_files = {}
+    read_paths = []
+    previous_event_sha256 = None
+
+    for sequence in range(1, 130):
+        event_id = f"legacy-valid-page-event-{sequence:03d}"
+        event = {
+            "actor": {"actor_id": "legacy-user", "actor_type": "user"},
+            "created_at": "2026-12-12T12:00:00Z",
+            "event_id": event_id,
+            "event_type": (
+                "facet_assignment_proposed"
+                if sequence == 1
+                else "interaction_record_added"
+            ),
+            "format": "sfra.memory.event.v1",
+            "metadata": (
+                {"record_kind": "facet_assignment"}
+                if sequence == 1
+                else {"record_kind": "interaction_record"}
+            ),
+            "payload_sha256": "sha256:" + ("a" * 64),
+            "previous_event_sha256": previous_event_sha256,
+            "schema_version": 1,
+            "sequence": sequence,
+            "target": (
+                {"target_id": "legacy-assignment", "target_type": "facet_assignment"}
+                if sequence == 1
+                else {
+                    "target_id": f"legacy-interaction-{sequence}",
+                    "target_type": "interaction",
+                }
+            ),
+        }
+        raw = canonical_json_bytes(event)
+        digest = content_digest(raw)
+        path = event_record_path(digest)
+        event_files[path] = raw
+        indexed_events.append((event_id, digest))
+        previous_event_sha256 = digest
+
+    event_pair, _root = build_event_ledger_indexes(
+        indexed_events,
+        leaf_capacity=8,
+        fanout=4,
+    )
+
+    def read_event(_head, path):
+        read_paths.append(path)
+        return event_files.get(path)
+
+    store._read_exact_candidate_file = read_event
+
+    assert store._candidate_event_history_has_facet_assignments(
+        "c" * 40,
+        event_pair,
+    ) is True
+    assert len(read_paths) == 129
+    assert len(set(read_paths)) == 129
+
