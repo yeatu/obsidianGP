@@ -1199,8 +1199,8 @@ def test_local_memory_audit_bounds_aggregate_path_bytes_before_file_reads(monkey
     "invalid_path",
     [
         "memory/v1/events/../catalogue/current.json",
-        "memory/v1/events\\\\entry.json",
-        "memory/v1/events/\\x00entry.json",
+        "memory/v1/events" + chr(92) + "entry.json",
+        "memory/v1/events/" + chr(0) + "entry.json",
         "memory/v1/events//entry.json",
     ],
 )
