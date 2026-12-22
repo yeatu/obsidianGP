@@ -499,7 +499,7 @@ def test_local_lineage_reference_reads_reuse_direct_reader_when_optional_streami
             raise AssertionError("unavailable local streaming reader must fall back")
 
         def read_file(self, commit_sha: str, path: str) -> bytes | None:
-            if path.startswith(FACET_ASSIGNMENT_LINEAGE_REF_PATH_PREFIX):
+            if "/assignment-refs/" in path:
                 self.reference_reads.append(path)
             return super().read_file(commit_sha, path)
 
