@@ -8106,3 +8106,57 @@ def test_event_ledger_strict_json_parser_normalizes_non_finite_numbers() -> None
             match="is not a canonical JSON object",
         ):
             _strict_json_object(raw, "synthetic EventLedger object")
+
+
+def test_prepare_payload_chunk_refs_normalizes_deep_transcript_recursion() -> None:
+    commit_sha = "a" * 40
+
+    class LocalPort:
+        network_backed = False
+
+        def read_file(self, _commit_sha: str, _path: str) -> bytes | None:
+            return None
+
+    raw = (
+        b'[{"value":'
+        + b"[" * 2_000
+        + b"0"
+        + b"]" * 2_000
+        + b"}]"
+    )
+    digest = content_digest(raw)
+    path = (
+        f"{MEMORY_ROOT}interactions/chunks/"
+        f"{digest.split(':', 1)[1]}.bin"
+    )
+    pair = event_ledger_module.empty_event_ledger_pair_for_commit(
+        LocalPort(),
+        commit_sha,
+        leaf_capacity=4,
+        fanout=4,
+    )
+    record = {
+        "entries": [],
+        "transcript_payload": {
+            "media_type": "application/vnd.sfra.interaction-entries+json",
+            "sha256": digest,
+            "byte_size": len(raw),
+            "parts": [{
+                "path": path,
+                "sha256": digest,
+                "byte_size": len(raw),
+            }],
+        },
+    }
+
+    with pytest.raises(
+        event_ledger_module.EventLedgerIndexError,
+        match="chunked interaction transcript is not valid UTF-8 JSON",
+    ):
+        event_ledger_module._prepare_payload_chunk_refs(
+            record,
+            record_kind="interaction_record",
+            pair=pair,
+            expected_head_sha=commit_sha,
+            additional_blobs={path: raw},
+        )
