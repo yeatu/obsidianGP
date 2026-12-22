@@ -251,40 +251,47 @@ def _iter_object_file_readers(
             label="catalogue object inventory",
         )
     if iter_paths is _UNSNAPSHOTTED_CAPABILITY:
-        iter_paths = _callable_capability(
-            port,
-            "iter_paths",
-            label="catalogue object inventory",
+        iter_paths = (
+            _callable_capability(
+                port,
+                "iter_paths",
+                label="catalogue object inventory",
+            )
+            if entry_iterator is None
+            else None
         )
     if exact_read is _UNSNAPSHOTTED_CAPABILITY:
-        legacy_budgeted = _callable_capability(
-            port,
-            "read_file_streaming_with_budget",
-            label="catalogue object inventory",
-        )
-        legacy_streaming = _callable_capability(
-            port,
-            "read_file_streaming",
-            label="catalogue object inventory",
-        )
-        legacy_exact = _callable_capability(
-            port,
-            "read_file",
-            label="catalogue object inventory",
-        )
-
-        def exact_read(commit: str, exact_path: str) -> bytes | None:
-            return _read_exact(
+        if entry_iterator is None:
+            legacy_budgeted = _callable_capability(
                 port,
-                commit,
-                exact_path,
-                network_backed=network_backed,
-                tree_get_budget=tree_get_budget,
-                request_budget=request_budget,
-                budgeted_reader=legacy_budgeted,
-                streaming_reader=legacy_streaming,
-                exact_reader=legacy_exact,
+                "read_file_streaming_with_budget",
+                label="catalogue object inventory",
             )
+            legacy_streaming = _callable_capability(
+                port,
+                "read_file_streaming",
+                label="catalogue object inventory",
+            )
+            legacy_exact = _callable_capability(
+                port,
+                "read_file",
+                label="catalogue object inventory",
+            )
+
+            def exact_read(commit: str, exact_path: str) -> bytes | None:
+                return _read_exact(
+                    port,
+                    commit,
+                    exact_path,
+                    network_backed=network_backed,
+                    tree_get_budget=tree_get_budget,
+                    request_budget=request_budget,
+                    budgeted_reader=legacy_budgeted,
+                    streaming_reader=legacy_streaming,
+                    exact_reader=legacy_exact,
+                )
+        else:
+            exact_read = None
     has_iterator = entry_iterator is not None
     has_reader = blob_reader is not None
     if has_iterator != has_reader:
@@ -536,7 +543,7 @@ def audit_catalogue_object_files(
             "network-backed catalogue object audit requires a linked API/Tree GET budget pair and read_file_streaming_with_budget()"
         )
 
-    if network_backed:
+    if network_backed or entry_iterator is not None:
         iter_paths = None
     else:
         try:
