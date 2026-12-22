@@ -3699,3 +3699,121 @@ def test_v3_append_rejects_noncanonical_branch_head_before_any_file_read(
     assert port.head == before_head
     assert port.commits == before_commits
 
+
+def test_v3_populated_append_skips_empty_inventory_capability_getters() -> None:
+    delegate = _candidate_port()
+    first_record, first_chunks = _chunked_interaction()
+    first = MemoryStore(delegate).append_record_v3(
+        **_append_args(
+            "store-v3-populate-before-skipping-inventory-getters",
+            first_record,
+            first_chunks,
+        )
+    )
+    assert first.sequence == 1
+
+    class PopulatedLocalPortWithoutInventoryCapabilities:
+        network_backed = False
+        candidate_v3_write_enabled = True
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.budgeted_branch_reader_lookups = 0
+            self.iterator_lookups = 0
+            self.blob_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            raise AssertionError("populated local append must not resolve the budgeted reader")
+
+        @property
+        def branch_head_with_budget(self):
+            self.budgeted_branch_reader_lookups += 1
+            raise AssertionError("populated local append must not resolve the budgeted branch reader")
+
+        @property
+        def iter_file_entries(self):
+            self.iterator_lookups += 1
+            raise AssertionError("populated ledger append does not need empty namespace inventory")
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_lookups += 1
+            raise AssertionError("populated ledger append does not hydrate inventory blobs")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = PopulatedLocalPortWithoutInventoryCapabilities()
+    second_record, second_chunks = _chunked_interaction()
+    second = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-populated-does-not-probe-inventory",
+            second_record,
+            second_chunks,
+        )
+    )
+
+    assert second.sequence == 2
+    assert delegate.commits == 2
+    assert port.budgeted_reader_lookups == 0
+    assert port.budgeted_branch_reader_lookups == 0
+    assert port.iterator_lookups == 0
+    assert port.blob_reader_lookups == 0
+
+
+def test_v3_empty_bootstrap_resolves_local_inventory_iterator_once_on_demand() -> None:
+    delegate = _candidate_port()
+
+    class OneShotLocalBootstrapPort:
+        network_backed = False
+        candidate_v3_write_enabled = True
+
+        def __init__(self) -> None:
+            self.budgeted_reader_lookups = 0
+            self.budgeted_branch_reader_lookups = 0
+            self.iterator_lookups = 0
+            self.blob_reader_lookups = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_reader_lookups += 1
+            raise AssertionError("explicit local bootstrap must not resolve REST exact reads")
+
+        @property
+        def branch_head_with_budget(self):
+            self.budgeted_branch_reader_lookups += 1
+            raise AssertionError("explicit local bootstrap must not resolve REST branch-head reads")
+
+        @property
+        def iter_file_entries(self):
+            self.iterator_lookups += 1
+            if self.iterator_lookups > 1:
+                raise RuntimeError("local inventory iterator was resolved more than once")
+            return delegate.iter_file_entries
+
+        @property
+        def read_blob_entry(self):
+            self.blob_reader_lookups += 1
+            raise AssertionError("empty namespace path proof does not hydrate Git blobs")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalBootstrapPort()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-lazy-local-inventory-bootstrap",
+            record,
+            chunks,
+        )
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert port.iterator_lookups == 1
+    assert port.budgeted_reader_lookups == 0
+    assert port.budgeted_branch_reader_lookups == 0
+    assert port.blob_reader_lookups == 0
