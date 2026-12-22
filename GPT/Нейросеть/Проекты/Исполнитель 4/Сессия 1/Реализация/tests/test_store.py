@@ -33,6 +33,85 @@ from sfra_memory.store import IdempotencyConflict, MemorySchemaError, MemoryStor
 from sfra_memory.write_request import process_write_request
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_memory_store_json_object_normalizes_persisted_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="deep persisted object is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "deep persisted object")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-object-key"),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_memory_store_json_object_rejects_ambiguous_and_non_finite_values(
+    raw: bytes,
+) -> None:
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted object is not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        MemoryStore._json_object(raw, "persisted object")
+
+
+def test_v2_writer_normalizes_recursive_packaged_catalogue_schema_before_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sfra_memory.store as store_module
+
+    class DeepSchemaResource:
+        def joinpath(self, *_parts: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"value":' + ("[" * 1_500) + "0" + ("]" * 1_500) + "}"
+
+    monkeypatch.setattr(
+        store_module,
+        "files",
+        lambda _package: DeepSchemaResource(),
+    )
+    port = make_v2_fake_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        MemoryStore(port).append_record_v2(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v2-recursive-catalogue-schema",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-22T13:40:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
 BRANCH = "sfra-memory"
 CATALOGUE = "memory/v1/catalogue/current.json"
 LEDGER = "memory/v1/ledger/HEAD.json"
