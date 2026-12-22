@@ -478,6 +478,39 @@ class PersistentBPlusTree:
             self._store_internal(updated_children[middle:]),
         ]
 
+    def _replace(self, ref: NodeRef, key: int | str, value: str) -> NodeRef:
+        """Path-copy one existing mapping value without changing its key or tree bounds."""
+        node = self._load(ref)
+        if node["leaf"]:
+            entries = node["entries"]
+            at = bisect.bisect_left(entries, [key])
+            if at >= len(entries) or entries[at][0] != key:
+                raise CatalogueIndexError("mapping index replacement key is missing")
+            if entries[at][1] == value:
+                return ref
+            updated = [list(item) for item in entries]
+            updated[at] = [key, value]
+            return self._store_leaf(updated)
+
+        children = [
+            NodeRef(item["sha256"], item["min"], item["max"], item["count"])
+            for item in node["children"]
+        ]
+        maxima = [child.maximum for child in children]
+        at = bisect.bisect_left(maxima, key)
+        if at == len(children):
+            at -= 1
+        replacement = self._replace(children[at], key, value)
+        if replacement.sha256 == children[at].sha256:
+            return ref
+        updated_children = list(children)
+        updated_children[at] = replacement
+        return self._store_internal(updated_children)
+
+    def _planned_replace_root(self, key: str, value: str) -> NodeRef:
+        """Plan a mapping-value replacement without publishing the new root."""
+        return self._replace(self.root, key, value)
+
     def append(self, value: str) -> bool:
         """Append a new digest at the next sequence; exact earlier replay is idempotent."""
         if self.kind != "ordered":
@@ -511,6 +544,18 @@ class PersistentBPlusTree:
             _validate_ref(value)
         before = self.root.sha256
         self.root = self._planned_root(key, value)
+        return self.root.sha256 != before
+
+    def replace(self, key: str, value: str) -> bool:
+        """Replace an existing mapping value while preserving all earlier roots."""
+        if self.kind != "mapping":
+            raise CatalogueIndexError("replace is supported only by mapping indexes")
+        if not isinstance(key, str):
+            raise CatalogueIndexError("mapping index keys must be SHA-256 references")
+        _validate_ref(key)
+        _validate_ref(value)
+        before = self.root.sha256
+        self.root = self._planned_replace_root(key, value)
         return self.root.sha256 != before
 
     def get(self, key: int | str) -> str | None:
