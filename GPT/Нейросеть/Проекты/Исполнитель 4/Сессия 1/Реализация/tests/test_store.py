@@ -5060,6 +5060,41 @@ class _BudgetedNetworkFakeGitDataPort(FakeGitDataPort):
         return commit_sha
 
 
+    class ContradictoryPort:
+        network_backed = False
+        is_network_backed = True
+
+        def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class InvalidMarkerPort:
+        network_backed = False
+        is_network_backed = "false"
+
+    class UnmarkedTreeIteratorPort:
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBlobReaderPort:
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class HostileClassLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-defined __class__ must not run")
+
+    assert is_network_backed_gitdata_port(ExplicitLocalBudgetPort()) is False
+    assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
+    assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
+    assert is_network_backed_gitdata_port(ContradictoryPort()) is True
+    assert is_network_backed_gitdata_port(InvalidMarkerPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedTreeIteratorPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedBlobReaderPort()) is True
+    assert is_network_backed_gitdata_port(HostileClassLocalPort()) is False
+
 def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retry_scope():
     port = _BudgetedNetworkFakeGitDataPort()
     store = MemoryStore(port, max_api_gets=64)
