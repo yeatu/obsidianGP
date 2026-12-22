@@ -579,3 +579,43 @@ def test_github_gitdata_port_is_detected_before_any_lineage_root_read(monkeypatc
         )
 
     assert requests == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_lineage_reference_parser_normalizes_json_parser_bounds(raw: bytes) -> None:
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        FacetAssignmentLineageReference.from_bytes(raw)
+
+
+def test_lineage_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    import sfra_memory.facet_assignment_lineage as lineage_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic lineage canonical serialization overflow")
+
+    monkeypatch.setattr(lineage_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="synthetic lineage exceeds canonical JSON serialization bounds",
+    ):
+        lineage_module._strict_json_object(
+            b'{"value":1}',
+            "synthetic lineage",
+        )
