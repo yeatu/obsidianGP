@@ -2244,11 +2244,15 @@ def audit_event_ledger_stream(
                 port, "branch_head_with_budget", None
             )
             capability_snapshot["iter_file_entries"] = getattr(
-                port, "iter_file_entries", None
+                original_port, "iter_file_entries", None
             )
-            capability_snapshot["read_blob_entry"] = getattr(
-                port, "read_blob_entry", None
-            )
+            if (
+                not explicitly_local
+                or callable(capability_snapshot["iter_file_entries"])
+            ):
+                capability_snapshot["read_blob_entry"] = getattr(
+                    original_port, "read_blob_entry", None
+                )
     except Exception:
         raise EventLedgerStreamAuditError(
             "EventLedger audit adapter capability lookup failed"
