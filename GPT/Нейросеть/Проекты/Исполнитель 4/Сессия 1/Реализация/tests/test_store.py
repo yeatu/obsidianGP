@@ -4859,6 +4859,13 @@ def test_network_writer_normalizes_budgeted_capability_getter_failures_before_re
             return None
 
         @property
+        def commit_files(self):
+            self.commit_getter_reads += 1
+            if self.commit_getter_reads > 1:
+                raise RuntimeError("V1 commit capability was resolved twice")
+            return super().commit_files
+
+        @property
         def branch_head_with_budget(self):
             if capability == "branch_head_with_budget":
                 raise RuntimeError("untrusted branch capability getter")
@@ -5057,6 +5064,7 @@ def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None
             self.network_backed = True
             self.branch_getter_reads = 0
             self.file_getter_reads = 0
+            self.commit_getter_reads = 0
             self.shared_budgets: list[object] = []
 
         @property
@@ -5105,6 +5113,7 @@ def test_v1_store_snapshots_budgeted_branch_and_file_capabilities_once() -> None
     assert result.sequence == 1
     assert port.branch_getter_reads == 1
     assert port.file_getter_reads == 1
+    assert port.commit_getter_reads == 1
     assert port.shared_budgets
     shared_budget = port.shared_budgets[0]
     assert all(budget is shared_budget for budget in port.shared_budgets)
