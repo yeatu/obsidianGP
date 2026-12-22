@@ -52,6 +52,7 @@ from .github_gitdata import (
     MAX_PENDING_TREE_NODES,
     MEMORY_BRANCH,
     MEMORY_ROOT,
+    GitBlobEntry,
     GitHubGetRequestBudget,
     GitHubGitDataPort,
     GitTreeRequestBudget,
@@ -181,7 +182,7 @@ def _digest_from_path(
     allow_two_level_sharded: bool = False,
     label: str,
 ) -> str:
-    if not isinstance(path, str) or not path.startswith(prefix):
+    if type(path) is not str or not path.startswith(prefix):
         raise HistoricalIndexAuditError(f"{label} path is outside its fixed namespace")
     relative = path[len(prefix):]
     flat = re.fullmatch(r"([0-9a-f]{64})\.json", relative)
@@ -237,15 +238,25 @@ def _iter_exact_files(
                     tree_get_budget=tree_get_budget,
                 )
             for entry in entries:
-                path = getattr(entry, "path", None)
-                entry_commit = getattr(entry, "commit_sha", None)
-                blob_sha = getattr(entry, "blob_sha", None)
-                size = getattr(entry, "size", None)
+                # The GitData capability is intentionally exact: its adapter
+                # emits immutable GitBlobEntry values and verifies the sealed
+                # descriptor again at read_blob_entry(). Reject subclasses
+                # before attribute access so a hostile __getattribute__ cannot
+                # run inside the Auditor boundary.
+                if type(entry) is not GitBlobEntry:
+                    raise HistoricalIndexAuditError(
+                        f"{label} iterator returned a non-canonical GitBlobEntry descriptor"
+                    )
+                path = entry.path
+                entry_commit = entry.commit_sha
+                blob_sha = entry.blob_sha
+                size = entry.size
                 if (
-                    entry_commit != commit_sha
-                    or not isinstance(path, str)
+                    type(entry_commit) is not str
+                    or entry_commit != commit_sha
+                    or type(path) is not str
                     or not path.startswith(prefix)
-                    or not isinstance(blob_sha, str)
+                    or type(blob_sha) is not str
                     or not GIT_SHA_RE.fullmatch(blob_sha)
                     or (
                         size is not None
@@ -266,7 +277,7 @@ def _iter_exact_files(
                     if network_backed else blob_reader(entry)
                 )
                 if (
-                    not isinstance(raw, bytes)
+                    type(raw) is not bytes
                     or not raw
                     or len(raw) > MAX_BLOB_BYTES
                     or (size is not None and len(raw) != size)
@@ -322,7 +333,7 @@ def _iter_exact_files(
                 before_read(path, None)
             raw = reader(commit_sha, path)
             if (
-                not isinstance(raw, bytes)
+                type(raw) is not bytes
                 or not raw
                 or len(raw) > MAX_BLOB_BYTES
             ):
@@ -1146,7 +1157,7 @@ def audit_historical_index_nodes(
     and root prefix plus the current-root anchor reads, so individually bounded
     directory walks cannot accumulate into an unbounded invocation.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
+    if type(commit_sha) is not str or not GIT_SHA_RE.fullmatch(commit_sha):
         raise HistoricalIndexAuditError("audit commit must be an exact 40-character Git SHA")
     if (
         type(max_tree_gets) is not int
