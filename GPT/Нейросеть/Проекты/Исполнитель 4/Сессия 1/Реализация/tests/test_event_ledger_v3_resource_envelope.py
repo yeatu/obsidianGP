@@ -34,6 +34,8 @@ class StreamingInventoryPort:
     a time and does not build a per-call list of paths or entries.
     """
 
+    network_backed = False
+
     __slots__ = (
         "_files",
         "_paths",
