@@ -54,6 +54,74 @@ from test_store import (
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
 
+    # The shared legacy FakeGitDataPort schema only declares entries as an
+    # array. Candidate V3 transcript validation needs the exact item contract
+    # from the same immutable snapshot, so enrich this V3-only fixture schema.
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    schema_raw = candidate.read_file(candidate.head, schema_path)
+    assert schema_raw is not None
+    interaction_schema = json.loads(schema_raw)
+    interaction_schema["properties"]["entries"] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "entry_id",
+                "entry_type",
+                "created_at",
+                "content",
+            ],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "entry_type": {
+                    "enum": [
+                        "message",
+                        "summary",
+                        "decision",
+                        "open_question",
+                        "intent",
+                        "constraint",
+                        "correction",
+                        "tool_event",
+                        "attachment_ref",
+                    ]
+                },
+                "created_at": {"type": "string", "format": "date-time"},
+                "speaker_id": {"type": ["string", "null"]},
+                "content": {"type": "string"},
+                "content_format": {
+                    "enum": ["plain_text", "markdown", "json", "reference"]
+                },
+                "reply_to": {"type": ["string", "null"]},
+                "attachments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["media_type", "reference"],
+                        "properties": {
+                            "media_type": {"type": "string"},
+                            "reference": {"type": "string"},
+                            "sha256": {
+                                "type": ["string", "null"],
+                                "pattern": "^sha256:[0-9a-f]{64}$",
+                            },
+                            "byte_size": {
+                                "type": ["integer", "null"],
+                                "minimum": 0,
+                            },
+                        },
+                    },
+                },
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    }
+    candidate.snapshots[candidate.head][schema_path] = canonical_json_bytes(
+        interaction_schema
+    )
+
     def git_blob_sha(raw: bytes) -> str:
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
@@ -277,6 +345,137 @@ def _chunked_interaction(*, decision=False, path_scheme=SHA256_PREFIX_2_V1, cont
         expected_media_type="application/vnd.sfra.interaction-entries+json",
     )
     return record, additional
+
+
+def _chunked_interaction_from_entries(entries):
+    record = sample_interaction()
+    record["entries"] = [dict(entry) for entry in entries]
+    entries_bytes = canonical_json_bytes(record["entries"])
+    split = max(1, len(entries_bytes) // 2)
+    chunks = (entries_bytes[:split], entries_bytes[split:])
+    parts = []
+    additional = {}
+    for chunk in chunks:
+        if not chunk:
+            continue
+        digest = content_digest(chunk)
+        path = payload_chunk_path("interactions", digest, SHA256_PREFIX_2_V1)
+        parts.append(
+            PayloadChunkManifestPart(
+                path=path,
+                sha256=digest,
+                byte_size=len(chunk),
+                path_scheme=SHA256_PREFIX_2_V1,
+            )
+        )
+        additional[path] = chunk
+    record["entries"] = []
+    record["transcript_payload"] = build_payload_chunk_manifest_v2(
+        namespace="interactions",
+        media_type="application/vnd.sfra.interaction-entries+json",
+        sha256=content_digest(entries_bytes),
+        byte_size=len(entries_bytes),
+        parts=parts,
+        expected_media_type="application/vnd.sfra.interaction-entries+json",
+    )
+    return record, additional
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(
+            {
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "required entry_id is absent",
+                "content_format": "plain_text",
+            },
+            id="missing-required-entry-id",
+        ),
+        pytest.param(
+            {
+                "entry_id": "invalid-enum",
+                "entry_type": "not-an-entry-type",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "invalid entry type",
+                "content_format": "plain_text",
+            },
+            id="unsupported-entry-type",
+        ),
+        pytest.param(
+            {
+                "entry_id": "extra-property",
+                "entry_type": "message",
+                "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
+                "content": "extra property is forbidden",
+                "content_format": "plain_text",
+                "unrecognized_field": True,
+            },
+            id="additional-property",
+        ),
+    ],
+)
+def test_v3_store_rejects_chunked_interaction_entries_that_violate_exact_schema_before_commit(entry):
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-schema-reject-" + content_digest(canonical_json_bytes(entry)).split(":", 1)[1][:12],
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
+
+
+def test_v3_store_does_not_schema_project_chunk_before_manifest_sha_verification(monkeypatch) -> None:
+    original_projector = v3_store_module._CanonicalInteractionEntriesProjector
+    observed_chunks = []
+
+    class ObservedProjector(original_projector):
+        def feed(self, chunk: bytes) -> None:
+            observed_chunks.append(chunk)
+            super().feed(chunk)
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "_CanonicalInteractionEntriesProjector",
+        ObservedProjector,
+    )
+    record, additional = _chunked_interaction_from_entries(
+        sample_interaction()["entries"]
+    )
+    port = _candidate_port()
+    original_head = port.head
+    first_path = next(iter(additional))
+    additional[first_path] = additional[first_path] + b"tampered"
+
+    with pytest.raises(MemoryStoreError):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-unverified-part-not-projected",
+                record,
+                additional,
+            )
+        )
+
+    assert observed_chunks == []
+    assert port.head == original_head
+    assert port.commits == 0
+    assert len(port.snapshots) == 1
 
 
 def test_v3_writer_rejects_event_ledger_pair_subclasses_at_construction():
@@ -3176,6 +3375,112 @@ def test_v3_store_rejects_network_candidate_without_budgeted_reader_before_branc
     assert port.budgeted_reads == []
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_store_malformed_network_markers_fail_closed_before_unbudgeted_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 writes require read_file_streaming_with_budget",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args("store-v3-malformed-network-marker", sample_interaction(), {})
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+    assert port.budgeted_branch_head_reads == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_exact_path_read_rejects_malformed_markers_before_local_fallback(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    port.read_file_streaming_with_budget = None
+    port.branch_head_with_budget = None
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            "memory/v1/synthetic/exact-read.bin",
+        )
+
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_v3_empty_ledger_inventory_rejects_malformed_markers_before_scan(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    port = _candidate_port()
+    port.network_backed = network_marker
+    port.is_network_backed = is_network_marker
+    inventory_calls = []
+    original_iter_entries = port.iter_file_entries
+
+    def tracked_iter_entries(*args, **kwargs):
+        inventory_calls.append((args, kwargs))
+        return original_iter_entries(*args, **kwargs)
+
+    port.iter_file_entries = tracked_iter_entries
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="network-backed empty EventLedger namespace inventory requires the shared Tree/API GET budget pair",
+    ):
+        v3_store_module._verify_empty_ledger_namespace_inventory(
+            MemoryStore(port),
+            HEAD_1,
+            None,
+            None,
+        )
+
+    assert inventory_calls == []
+    assert port.read_paths == []
+    assert port.budgeted_reads == []
+
+
 def test_v3_store_rejects_budgeted_reader_without_budgeted_branch_head_before_io() -> None:
     port = _candidate_port()
     port.branch_head_with_budget = None
@@ -3347,6 +3652,235 @@ def test_v3_store_normalizes_unreadable_candidate_write_capability_before_io():
     assert "untrusted " not in str(exc.value)
     assert calls == []
     assert delegate.commits == 0
+
+def test_v3_local_append_skips_all_unused_network_getters_and_keeps_inventory_readers() -> None:
+    delegate = _candidate_port()
+
+    class ExplicitLocalPortWithUnavailableNetworkGetters:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.branch_budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("explicit local V3 append must skip budgeted reader")
+
+        @property
+        def branch_head_with_budget(self):
+            self.branch_budgeted_getter_reads += 1
+            raise AssertionError("explicit local V3 append must skip budgeted branch head")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise AssertionError("optional local streaming reader must fall back")
+
+        def branch_head(self, branch=BRANCH):
+            return delegate.branch_head(branch)
+
+        def read_file(self, commit_sha, exact_path):
+            return delegate.read_file(commit_sha, exact_path)
+
+        def iter_file_entries(self, *args, **kwargs):
+            return delegate.iter_file_entries(*args, **kwargs)
+
+        def read_blob_entry(self, *args, **kwargs):
+            return delegate.read_blob_entry(*args, **kwargs)
+
+        def commit_files(self, *args, **kwargs):
+            return delegate.commit_files(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableNetworkGetters()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-local-skip-unused-network-getters", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.read_paths
+    assert delegate.budgeted_getter_reads == 0
+    assert delegate.branch_budgeted_getter_reads == 0
+    assert delegate.streaming_getter_reads == 1
+
+
+def test_v3_local_append_skips_unused_budgeted_getter_and_falls_back_from_streaming() -> None:
+    delegate = _candidate_port()
+
+    class ExplicitLocalPortWithUnavailableOptionalReaders:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("explicit local V3 append must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise AssertionError("optional local streaming reader must fall back")
+
+        def branch_head(self, branch=BRANCH):
+            return delegate.branch_head(branch)
+
+        def read_file(self, commit_sha, exact_path):
+            return delegate.read_file(commit_sha, exact_path)
+
+        def commit_files(self, *args, **kwargs):
+            return delegate.commit_files(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = ExplicitLocalPortWithUnavailableOptionalReaders()
+    record, chunks = _chunked_interaction()
+    result = MemoryStore(port).append_record_v3(
+        **_append_args("store-v3-local-skip-unused-budget-reader", record, chunks)
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.read_paths
+    assert port.budgeted_getter_reads == 0
+    assert port.streaming_getter_reads == 1
+
+
+@pytest.mark.parametrize("read_mode", ["direct", "streaming", "budgeted"])
+def test_v3_exact_path_reader_rejects_hostile_bytes_before_any_bytes_method(
+    read_mode: str,
+) -> None:
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+        def __eq__(self, other):
+            raise AssertionError("caller-defined __eq__ must not run")
+
+    port = _candidate_port()
+    hostile = HostileBytes(b"x")
+    kwargs = {}
+
+    if read_mode == "direct":
+        port.read_file_streaming = None
+        port.read_file = lambda _commit_sha, _path: hostile
+    elif read_mode == "streaming":
+        port.read_file_streaming = lambda _commit_sha, _path: hostile
+    else:
+        def hostile_budgeted_read(
+            _commit_sha,
+            _path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            return hostile
+
+        port.read_file_streaming_with_budget = hostile_budgeted_read
+        api_budget = GitHubGetRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+        )
+        tree_budget = GitTreeRequestBudget(
+            limit=8,
+            purpose="hostile exact-byte V3 budgeted read regression",
+            parent=api_budget,
+        )
+        kwargs = {
+            "tree_get_budget": tree_budget,
+            "request_budget": api_budget,
+        }
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read did not return exact bytes",
+    ):
+        v3_store_module._read_exact(
+            MemoryStore(port),
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("network_backed", [False, True])
+def test_v3_append_rejects_noncanonical_branch_head_before_any_file_read(
+    network_backed: bool,
+) -> None:
+    delegate = _candidate_port()
+    if network_backed:
+        delegate.network_backed = True
+
+        def invalid_budgeted_head(_branch, *, request_budget):
+            request_budget.consume()
+            return "A" * 40
+
+        delegate.branch_head_with_budget = invalid_budgeted_head
+        port = delegate
+    else:
+        class ExplicitLocalPort:
+            network_backed = False
+            read_file_streaming_with_budget = None
+            branch_head_with_budget = None
+            iter_file_entries = None
+            read_blob_entry = None
+
+            def branch_head(self, _branch=BRANCH):
+                return "A" * 40
+
+            def read_file(self, commit_sha, exact_path):
+                return delegate.read_file(commit_sha, exact_path)
+
+            def read_file_streaming(self, commit_sha, exact_path):
+                return delegate.read_file(commit_sha, exact_path)
+
+            def commit_files(self, *args, **kwargs):
+                return delegate.commit_files(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(delegate, name)
+
+        port = ExplicitLocalPort()
+
+    before_head = delegate.head
+    before_commits = delegate.commits
+    record, chunks = _chunked_interaction()
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 branch-head read did not return an exact commit SHA",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-invalid-branch-head-" + str(network_backed).lower(),
+                record,
+                chunks,
+            )
+        )
+
+    assert delegate.read_paths == []
+    assert delegate.head == before_head
+    assert delegate.commits == before_commits
+    assert delegate.budgeted_reads == []
+    assert delegate.budgeted_branch_head_reads == []
+
 
 def test_v3_exact_path_reader_classifies_from_the_captured_budgeted_reader() -> None:
     delegate = _candidate_port()
@@ -3632,3 +4166,195 @@ def test_v3_empty_ledger_inventory_rejects_hostile_descriptor_before_field_acces
     assert delegate.read_paths == []
     assert delegate.budgeted_reads == []
     assert delegate.commits == 0
+
+
+
+
+@pytest.mark.parametrize("failure_point", ["schema_check", "catalogue_validation"])
+def test_v3_catalogue_schema_validation_normalizes_recursion_failures(
+    monkeypatch,
+    failure_point: str,
+) -> None:
+    if failure_point == "schema_check":
+        def fail_schema_check(_schema):
+            raise RecursionError("synthetic packaged catalogue schema recursion")
+
+        monkeypatch.setattr(
+            v3_store_module.Draft202012Validator,
+            "check_schema",
+            fail_schema_check,
+        )
+    else:
+        def fail_catalogue_validation(self, _catalogue, *args, **kwargs):
+            raise RecursionError("synthetic candidate catalogue recursion")
+
+        monkeypatch.setattr(
+            v3_store_module.Draft202012Validator,
+            "validate",
+            fail_catalogue_validation,
+        )
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
+
+
+
+
+
+
+def test_v3_catalogue_schema_loader_rejects_duplicate_json_keys(monkeypatch) -> None:
+    from sfra_memory.store import MemorySchemaError
+
+    class SchemaResource:
+        def read_text(self, *, encoding):
+            assert encoding == "utf-8"
+            return '{"type":"object","type":"array"}'
+
+    class PackageResources:
+        def joinpath(self, *_parts):
+            return SchemaResource()
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "resource_files",
+        lambda _package: PackageResources(),
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: ValueError",
+    ):
+        v3_store_module._validate_catalogue({})
+
+
+
+
+@pytest.mark.parametrize(
+    "entry_type",
+    [
+        "message",
+        "summary",
+        "decision",
+        "open_question",
+        "intent",
+        "constraint",
+        "correction",
+        "tool_event",
+        "attachment_ref",
+    ],
+)
+def test_v3_store_accepts_chunked_interaction_entry_kinds_from_persisted_v1_schema(
+    entry_type: str,
+) -> None:
+    entry = {
+        "entry_id": f"entry-{entry_type}",
+        "entry_type": entry_type,
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": f"valid persisted V1 {entry_type} entry",
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            f"store-v3-schema-accept-{entry_type}",
+            record,
+            additional,
+        )
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_v3_store_accepts_optional_interaction_entry_fields_and_nested_attachments() -> None:
+    entry = {
+        "entry_id": "entry-attachment-ref",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": "reference to an attached file",
+        "speaker_id": None,
+        "content_format": "reference",
+        "reply_to": "entry-parent",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "sha256": "sha256:" + "a" * 64,
+                "byte_size": 0,
+            }
+        ],
+        "tags": ["source", "document"],
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-schema-accept-optional-entry-fields",
+            record,
+            additional,
+        )
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_v3_store_rejects_unknown_nested_attachment_property_before_commit() -> None:
+    entry = {
+        "entry_id": "entry-invalid-attachment",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": "attachment with an unknown field",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "unrecognized_field": "must be rejected",
+            }
+        ],
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-schema-reject-nested-attachment-property",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
+
+
+
+
+def test_v3_persisted_canonical_json_normalizes_serializer_recursion(monkeypatch) -> None:
+    import sfra_memory.event_ledger_v3_store as v3_store_module
+    from sfra_memory.store import MemoryStoreError
+
+    def fail_serialization(_value):
+        raise RecursionError("synthetic persisted object serialization recursion")
+
+    monkeypatch.setattr(v3_store_module, "canonical_json_bytes", fail_serialization)
+    with pytest.raises(
+        MemoryStoreError,
+        match="persisted EventLedger object exceeds canonical serialization bounds",
+    ):
+        v3_store_module._matches_persisted_canonical_json(
+            {"format": "sfra.memory.event.v1"},
+            b'{"format":"sfra.memory.event.v1"}',
+            error_message="persisted EventLedger object exceeds canonical serialization bounds",
+        )

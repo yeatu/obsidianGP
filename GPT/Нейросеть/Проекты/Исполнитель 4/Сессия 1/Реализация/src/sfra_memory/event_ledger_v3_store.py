@@ -146,13 +146,26 @@ def _read_exact(
 ) -> bytes | None:
     from .store import MemoryStoreError
 
-    try:
-        budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
-    except Exception:
-        raise MemoryStoreError(
-            "candidate v3 adapter capability lookup failed"
-        ) from None
-    if tree_get_budget is not None or request_budget is not None:
+    def require_exact_bytes(raw: Any) -> bytes | None:
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError(
+                "candidate v3 exact-path read did not return exact bytes"
+            )
+        return raw
+
+    budgets_supplied = tree_get_budget is not None or request_budget is not None
+    budgeted_reader = None
+    if budgets_supplied:
+        try:
+            budgeted_reader = getattr(
+                store.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate v3 adapter capability lookup failed"
+            ) from None
         if (
             type(tree_get_budget) is not GitTreeRequestBudget
             or type(request_budget) is not GitHubGetRequestBudget
@@ -163,7 +176,7 @@ def _read_exact(
                 "candidate v3 exact-path read requires an exact linked Tree/API budget pair and budget-aware reader"
             )
         try:
-            return budgeted_reader(
+            raw = budgeted_reader(
                 commit_sha,
                 path,
                 tree_get_budget=tree_get_budget,
@@ -173,7 +186,10 @@ def _read_exact(
             raise MemoryStoreError(
                 "candidate v3 exact-path read exceeded the shared GET budget or could not be read"
             ) from None
+        return require_exact_bytes(raw)
+
     marker_lookup_failed = False
+    marker_values: tuple[object, ...]
     try:
         marker_values = (
             getattr(store.port, "network_backed", None),
@@ -182,55 +198,124 @@ def _read_exact(
     except Exception:
         marker_values = (None, None)
         marker_lookup_failed = True
-    capability_lookup_failed = False
-    try:
-        capability_values = (
-            budgeted_reader,
-            getattr(store.port, "branch_head_with_budget", None),
-            getattr(store.port, "iter_file_entries", None),
-            getattr(store.port, "read_blob_entry", None),
-        )
-    except Exception:
-        capability_values = (None, None, None, None)
-        capability_lookup_failed = True
-    network_backed = is_network_backed_gitdata_port(
-        store.port,
-        marker_values=marker_values,
-        capability_values=capability_values,
-        marker_lookup_failed=marker_lookup_failed,
-        capability_lookup_failed=capability_lookup_failed,
+
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
     )
+    explicitly_local = (
+        not marker_lookup_failed
+        and not marker_values_invalid
+        and not issubclass(type(store.port), GitHubGitDataPort)
+        and not any(value is True for value in marker_values)
+        and any(value is False for value in marker_values)
+    )
+    capability_lookup_failed = False
+    capability_values: tuple[object, ...] = (None, None, None, None)
+    if explicitly_local:
+        network_backed = False
+    else:
+        def capture(name: str) -> Any:
+            nonlocal capability_lookup_failed
+            try:
+                return getattr(store.port, name, None)
+            except Exception:
+                capability_lookup_failed = True
+                return None
+
+        capability_values = (
+            capture("read_file_streaming_with_budget"),
+            capture("branch_head_with_budget"),
+            capture("iter_file_entries"),
+            capture("read_blob_entry"),
+        )
+        network_backed = is_network_backed_gitdata_port(
+            store.port,
+            marker_values=marker_values,
+            capability_values=capability_values,
+            marker_lookup_failed=marker_lookup_failed,
+            capability_lookup_failed=capability_lookup_failed,
+        )
     if network_backed:
         raise MemoryStoreError(
             "network-backed candidate v3 exact-path reads require the shared Tree/API GET budget pair"
         )
+
     try:
         streaming_reader = getattr(store.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
+    except Exception:
+        streaming_reader = None
+    if not callable(streaming_reader):
+        streaming_reader = None
+    try:
         exact_reader = getattr(store.port, "read_file", None)
-        if not callable(exact_reader):
-            raise MemoryStoreError(
-                "candidate v3 exact-path adapter does not expose a callable reader"
-            )
-        return exact_reader(commit_sha, path)
-    except MemoryStoreError:
-        raise
+    except Exception:
+        exact_reader = None
+    if not callable(exact_reader):
+        exact_reader = None
+    selected_reader = streaming_reader if callable(streaming_reader) else exact_reader
+    if not callable(selected_reader):
+        raise MemoryStoreError(
+            "candidate v3 exact-path adapter does not expose a callable reader"
+        )
+    try:
+        raw = selected_reader(commit_sha, path)
     except Exception:
         raise MemoryStoreError("candidate v3 exact-path read failed") from None
+    return require_exact_bytes(raw)
+
+
+def _require_exact_branch_head(raw: Any) -> str:
+    from .store import MemoryStoreError
+
+    if type(raw) is not str or re.fullmatch(r"[0-9a-f]{40}", raw) is None:
+        raise MemoryStoreError(
+            "candidate v3 branch-head read did not return an exact commit SHA"
+        )
+    return raw
 
 
 def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
     return store._json_object(raw, label)
 
 
+def _matches_persisted_canonical_json(
+    value: Any,
+    raw: bytes,
+    *,
+    error_message: str,
+) -> bool:
+    """Compare persisted JSON to canonical bytes without leaking serializer bounds."""
+    from .store import MemoryStoreError
+
+    try:
+        canonical = canonical_json_bytes(value)
+    except (RecursionError, TypeError, ValueError):
+        raise MemoryStoreError(error_message) from None
+    return canonical == raw
+
+
+def _reject_duplicate_catalogue_schema_pairs(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("catalogue-v2 schema contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
 def _validate_catalogue(catalogue: dict[str, Any]) -> None:
     schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
     try:
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema = json.loads(
+            schema_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_catalogue_schema_pairs,
+        )
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
-    except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+    except (OSError, json.JSONDecodeError, SchemaError, ValidationError, RecursionError, TypeError, ValueError) as exc:
         from .store import MemorySchemaError
         raise MemorySchemaError(
             f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
@@ -687,7 +772,11 @@ def _load_v3_writer(
     tail = _parse_object(store, tail_bytes, "candidate v3 EventLedger tail event")
     tail_id = tail.get("event_id")
     if (
-        canonical_json_bytes(tail) != tail_bytes
+        not _matches_persisted_canonical_json(
+            tail,
+            tail_bytes,
+            error_message="candidate v3 EventLedger tail event does not match HEAD",
+        )
         or tail.get("format") != "sfra.memory.event.v1"
         or type(tail.get("schema_version")) is not int
         or tail.get("schema_version") != 1
@@ -796,8 +885,9 @@ class _CanonicalInteractionEntriesProjector:
     are never materialized.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, validate_entry: Any | None = None) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._validate_entry = validate_entry
         self._decoder = json.JSONDecoder()
         self._entry_parts: list[str] = []
         self._object_depth = 0
@@ -947,7 +1037,7 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry contains trailing JSON data"
                     )
-                if not isinstance(item, dict):
+                if type(item) is not dict:
                     raise _CanonicalInteractionEntriesError(
                         "transcript array entries must be JSON objects"
                     )
@@ -962,6 +1052,8 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     )
+                if self._validate_entry is not None:
+                    self._validate_entry(item)
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
                 self._entry_parts.clear()
@@ -983,6 +1075,7 @@ def _prepare_payload(
     *,
     tree_get_budget: GitTreeRequestBudget | None = None,
     request_budget: GitHubGetRequestBudget | None = None,
+    record_schema_validator: Any | None = None,
 ) -> _PreparedPayload:
     from .store import MemoryStoreError, _copy_bounded_additional_objects
 
@@ -1118,8 +1211,53 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
+    interaction_entry_validator = None
+    if record_kind == "interaction_record":
+        record_definition = getattr(record_schema_validator, "schema", None)
+        properties = (
+            record_definition.get("properties")
+            if type(record_definition) is dict
+            else None
+        )
+        entries_schema = (
+            properties.get("entries")
+            if type(properties) is dict
+            else None
+        )
+        entry_schema = (
+            entries_schema.get("items")
+            if type(entries_schema) is dict
+            else None
+        )
+        evolve = getattr(record_schema_validator, "evolve", None)
+        if type(entry_schema) is not dict or not callable(evolve):
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items schema"
+            )
+        # The top-level record has already passed this exact-head validator.
+        # Evolve it to entries.items so each stream-decoded item receives the
+        # exact same schema/format checks without materializing the transcript.
+        try:
+            interaction_entry_validator = evolve(schema=entry_schema)
+        except Exception:
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items schema"
+            ) from None
+
+    def validate_interaction_entry(item: dict[str, Any]) -> None:
+        if interaction_entry_validator is None:
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items validator"
+            )
+        try:
+            interaction_entry_validator.validate(item)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            raise MemoryStoreError(
+                "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+
     transcript_projector = (
-        _CanonicalInteractionEntriesProjector()
+        _CanonicalInteractionEntriesProjector(validate_interaction_entry)
         if record_kind == "interaction_record"
         else None
     )
@@ -1139,14 +1277,24 @@ def _prepare_payload(
                 raise MemoryStoreError(
                     "additional payload bytes conflict with the immutable indexed chunk"
                 )
-        if transcript_projector is not None and isinstance(chunk, bytes):
-            transcript_projector.feed(chunk)
         return chunk
+
+    def project_verified_manifest_part(part: Any, chunk: bytes) -> None:
+        # Project only after the manifest verifier confirms this exact part's
+        # declared size and SHA-256. The projection stays private until the
+        # aggregate payload digest has also been verified successfully.
+        if transcript_projector is not None:
+            transcript_projector.feed(chunk)
 
     try:
         verify_payload_chunk_manifest(
             parsed,
             read_part=read_manifest_part,
+            on_verified_part=(
+                project_verified_manifest_part
+                if transcript_projector is not None
+                else None
+            ),
         )
         if transcript_projector is not None:
             transcript_projector.finish()
@@ -1263,59 +1411,124 @@ def append_record_v3(
     object_sha = content_digest(object_bytes)
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
-    try:
-        marker_values = (
-            getattr(store.port, "network_backed", None),
-            getattr(store.port, "is_network_backed", None),
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(store.port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
+    known_network_backed = (
+        issubclass(type(store.port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    capability_lookup_failed = False
+
+    def capture_capability(name: str) -> Any:
+        nonlocal capability_lookup_failed
+        try:
+            return getattr(store.port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+
+    captured_capabilities = {
+        "read_file_streaming_with_budget": None,
+        "branch_head_with_budget": None,
+        "iter_file_entries": None,
+        "read_blob_entry": None,
+        "read_file_streaming": None,
+        "read_file": None,
+        "branch_head": None,
+    }
+    if explicitly_local:
+        # Local inventory readers remain necessary for empty-namespace proof,
+        # but their presence must not trigger REST/Tree classification.
+        captured_capabilities["iter_file_entries"] = capture_capability(
+            "iter_file_entries"
         )
-        captured_capabilities = {
-            "read_file_streaming_with_budget": getattr(
-                store.port, "read_file_streaming_with_budget", None
-            ),
-            "branch_head_with_budget": getattr(
-                store.port, "branch_head_with_budget", None
-            ),
-            "iter_file_entries": getattr(store.port, "iter_file_entries", None),
-            "read_blob_entry": getattr(store.port, "read_blob_entry", None),
-            "read_file_streaming": None,
-            "read_file": None,
-            "branch_head": None,
-        }
-    except Exception:
-        raise MemoryStoreError(
-            "candidate v3 adapter capability lookup failed"
-        ) from None
+        captured_capabilities["read_blob_entry"] = capture_capability(
+            "read_blob_entry"
+        )
+        network_backed = False
+    else:
+        # Capture network classification capabilities once. An ambiguous
+        # descriptor is fail-closed rather than a reason to use local fallback.
+        captured_capabilities["read_file_streaming_with_budget"] = (
+            capture_capability("read_file_streaming_with_budget")
+        )
+        captured_capabilities["branch_head_with_budget"] = capture_capability(
+            "branch_head_with_budget"
+        )
+        captured_capabilities["iter_file_entries"] = capture_capability(
+            "iter_file_entries"
+        )
+        captured_capabilities["read_blob_entry"] = capture_capability(
+            "read_blob_entry"
+        )
+        network_backed = (
+            known_network_backed
+            or capability_lookup_failed
+            or any(
+                callable(captured_capabilities[name])
+                for name in (
+                    "read_file_streaming_with_budget",
+                    "branch_head_with_budget",
+                    "iter_file_entries",
+                    "read_blob_entry",
+                )
+            )
+        )
+
     budgeted_reader = captured_capabilities["read_file_streaming_with_budget"]
     branch_head_reader = captured_capabilities["branch_head_with_budget"]
-    capability_values = (
-        budgeted_reader,
-        branch_head_reader,
-        captured_capabilities["iter_file_entries"],
-        captured_capabilities["read_blob_entry"],
-    )
-    network_backed = is_network_backed_gitdata_port(
-        store.port,
-        marker_values=marker_values,
-        capability_values=capability_values,
-    )
-    # Local exact-read and moving-head capabilities are only relevant when
-    # this adapter has no budgeted exact reader. Do not query optional fallback
-    # properties on a path that will never use them.
-    if not callable(budgeted_reader) and not network_backed:
+    if network_backed and capability_lookup_failed:
+        raise MemoryStoreError(
+            "candidate v3 adapter capability lookup failed"
+        )
+    if not network_backed:
+        # Optional local streaming support may be absent or unreadable. The
+        # direct exact-file reader remains the required fallback.
         try:
-            captured_capabilities["read_file_streaming"] = getattr(
-                store.port, "read_file_streaming", None
-            )
-            captured_capabilities["read_file"] = getattr(
-                store.port, "read_file", None
-            )
-            captured_capabilities["branch_head"] = getattr(
-                store.port, "branch_head", None
-            )
+            streaming_reader = getattr(store.port, "read_file_streaming", None)
         except Exception:
+            streaming_reader = None
+        captured_capabilities["read_file_streaming"] = (
+            streaming_reader if callable(streaming_reader) else None
+        )
+        try:
+            exact_reader = getattr(store.port, "read_file", None)
+        except Exception:
+            exact_reader = None
+        captured_capabilities["read_file"] = (
+            exact_reader if callable(exact_reader) else None
+        )
+        try:
+            local_branch_head = getattr(store.port, "branch_head", None)
+        except Exception:
+            local_branch_head = None
+        captured_capabilities["branch_head"] = (
+            local_branch_head if callable(local_branch_head) else None
+        )
+        if (
+            not callable(captured_capabilities["read_file_streaming"])
+            and not callable(captured_capabilities["read_file"])
+        ):
             raise MemoryStoreError(
-                "candidate v3 adapter capability lookup failed"
-            ) from None
+                "candidate v3 local adapter does not expose an exact-path reader"
+            )
     # Every nested exact-path reader and empty-namespace preflight receives
     # this proxy. A stateful property cannot return a callable for preflight
     # and then change or disappear during a later blob/path read.
@@ -1365,7 +1578,7 @@ def append_record_v3(
     for _attempt in range(store.max_retries):
         if api_get_budget is not None:
             try:
-                head = branch_head_reader(
+                observed_head = branch_head_reader(
                     MEMORY_BRANCH,
                     request_budget=api_get_budget,
                 )
@@ -1380,10 +1593,11 @@ def append_record_v3(
                     "candidate v3 local adapter does not expose a callable branch_head()"
                 )
             try:
-                head = local_branch_head(MEMORY_BRANCH)
+                observed_head = local_branch_head(MEMORY_BRANCH)
             except Exception:
                 raise MemoryStoreError("candidate v3 branch head read failed") from None
-        store._schema_validate(
+        head = _require_exact_branch_head(observed_head)
+        record_schema_validator = store._schema_validate(
             head,
             schema_name,
             supplied,
@@ -1395,7 +1609,11 @@ def append_record_v3(
             raise MemoryStoreError("candidate v2 catalogue is missing")
         catalogue = _parse_object(store, catalogue_raw, "candidate v2 catalogue")
         if (
-            canonical_json_bytes(catalogue) != catalogue_raw
+            not _matches_persisted_canonical_json(
+                catalogue,
+                catalogue_raw,
+                error_message="candidate v3 writer requires an exact canonical v2 catalogue",
+            )
             or catalogue.get("format") != "sfra.memory.catalogue.v2"
             or type(catalogue.get("schema_version")) is not int
             or catalogue.get("schema_version") != 2
@@ -1431,6 +1649,11 @@ def append_record_v3(
                 additional_objects,
                 tree_get_budget=tree_get_budget,
                 request_budget=api_get_budget,
+                record_schema_validator=(
+                    record_schema_validator
+                    if record_kind == "interaction_record"
+                    else None
+                ),
             )
         except MemoryStoreError:
             raise
@@ -1462,7 +1685,11 @@ def append_record_v3(
                 raise MemoryStoreError("idempotent v3 event record is missing or corrupt")
             prior_event = _parse_object(store, prior_event_bytes, "existing v3 event")
             if (
-                canonical_json_bytes(prior_event) != prior_event_bytes
+                not _matches_persisted_canonical_json(
+                    prior_event,
+                    prior_event_bytes,
+                    error_message="idempotent v3 event identity or canonical form is invalid",
+                )
                 or prior_event.get("format") != "sfra.memory.event.v1"
                 or type(prior_event.get("schema_version")) is not int
                 or prior_event.get("schema_version") != 1

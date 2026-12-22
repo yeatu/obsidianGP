@@ -1318,7 +1318,8 @@ class MemoryStore:
         validate_facet_semantics: bool = True,
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
-    ) -> None:
+    ) -> Draft202012Validator:
+        """Validate one record and return its validator bound to this exact-head schema."""
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
         raw_schema = self._read_exact_candidate_file(
             head,
@@ -1331,8 +1332,9 @@ class MemoryStore:
         schema = self._json_object(raw_schema, schema_name)
         try:
             Draft202012Validator.check_schema(schema)
-            Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
-        except (SchemaError, ValidationError, TypeError, ValueError) as exc:
+            validator = Draft202012Validator(schema, format_checker=FormatChecker())
+            validator.validate(record)
+        except (SchemaError, ValidationError, TypeError, ValueError, RecursionError) as exc:
             # Do not echo record values or potentially sensitive content.
             raise MemorySchemaError(f"record failed validation against {schema_name}: {type(exc).__name__}") from None
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
@@ -1342,6 +1344,7 @@ class MemoryStore:
                 tree_get_budget=tree_get_budget,
                 request_budget=request_budget,
             )
+        return validator
 
     def _read_exact_candidate_file(
         self,
