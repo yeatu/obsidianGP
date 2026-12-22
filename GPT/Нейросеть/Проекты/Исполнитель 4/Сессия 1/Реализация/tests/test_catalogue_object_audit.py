@@ -700,6 +700,31 @@ def test_audit_catalogue_objects_rejects_missing_api_budget_for_nested_tree_scop
     assert tree_budget.used == 0
 
 
+def test_audit_catalogue_objects_rejects_missing_api_budget_for_network_reader_before_reads() -> None:
+    port = BudgetedBlobEntryFixturePort(populated_fixture().files)
+    tree_budget = GitTreeRequestBudget(
+        128,
+        purpose="network catalogue Tree budget without API parent",
+    )
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="network-backed catalogue object audit requires a linked API/Tree GET budget pair",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+            request_budget=None,
+        )
+
+    assert port.reads == []
+    assert port.walk_budgets == []
+    assert port.read_budgets == []
+    assert port.api_blob_budgets == []
+    assert tree_budget.used == 0
+
+
 def test_audit_catalogue_objects_rejects_network_path_only_adapter_before_reads() -> None:
     port = NetworkPathOnlyFixturePort(populated_fixture().files)
     budget = GitTreeRequestBudget(128, purpose="synthetic network-only guard")
@@ -938,3 +963,75 @@ def test_catalogue_audit_rejects_blob_entry_subclass_before_attribute_access() -
         match="non-canonical blob entry descriptor",
     ):
         next(_iter_object_file_readers(EntryPort(), PINNED_COMMIT))
+
+@pytest.mark.parametrize(
+    "capability",
+    ("iter_file_entries", "read_blob_entry", "read_file_streaming_with_budget"),
+)
+def test_audit_catalogue_objects_normalizes_unreadable_capabilities_before_reads(
+    capability: str,
+) -> None:
+    class UnreadableCapabilityPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.reads: list[str] = []
+            self.path_scans: list[str] = []
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted object iterator getter")
+            return self._unexpected_inventory
+
+        @property
+        def read_blob_entry(self):
+            if capability == "read_blob_entry":
+                raise RuntimeError("untrusted blob reader getter")
+            return self._unexpected_blob_reader
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted budget reader getter")
+            return self._unexpected_budget_reader
+
+        def _unexpected_inventory(self, *_args, **_kwargs):
+            raise AssertionError("inventory must not start during capability preflight")
+
+        def _unexpected_blob_reader(self, *_args, **_kwargs):
+            raise AssertionError("blob hydration must not start during capability preflight")
+
+        def _unexpected_budget_reader(self, *_args, **_kwargs):
+            raise AssertionError("exact-path reads must not start during capability preflight")
+
+        def iter_paths(self, commit_sha: str, prefix: str):
+            self.path_scans.append(prefix)
+            return iter(())
+
+        def read_file(self, commit_sha: str, path: str):
+            self.reads.append(path)
+            return None
+
+    port = UnreadableCapabilityPort()
+    api_budget = GitHubGetRequestBudget(64)
+    tree_budget = GitTreeRequestBudget(64, parent=api_budget)
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="catalogue object audit adapter capability lookup failed",
+    ) as exc:
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            network_backed=True,
+            tree_get_budget=tree_budget,
+            request_budget=api_budget,
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert port.path_scans == []
+    assert port.reads == []
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+

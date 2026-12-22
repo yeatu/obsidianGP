@@ -57,6 +57,22 @@ class CatalogueObjectAuditError(RuntimeError):
     """The candidate catalogue and its exact-commit object directory disagree."""
 
 
+def _callable_capability(
+    port: object,
+    name: str,
+    *,
+    label: str,
+) -> Any | None:
+    """Resolve an optional adapter method without leaking descriptor failures."""
+    try:
+        value = getattr(port, name, None)
+    except Exception:
+        raise CatalogueObjectAuditError(
+            f"{label} adapter capability lookup failed"
+        ) from None
+    return value if callable(value) else None
+
+
 class CatalogueObjectAuditPort(Protocol):
     def read_file(self, commit_sha: str, path: str) -> bytes | None: ...
 
@@ -89,8 +105,12 @@ def _read_exact(
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require the invocation Tree GET budget"
             )
-        reader = getattr(port, "read_file_streaming_with_budget", None)
-        if not callable(reader):
+        reader = _callable_capability(
+            port,
+            "read_file_streaming_with_budget",
+            label="network-backed catalogue object read",
+        )
+        if reader is None:
             raise CatalogueObjectAuditError(
                 "network-backed catalogue object reads require read_file_streaming_with_budget()"
             )
@@ -111,9 +131,21 @@ def _read_exact(
                 "bounded exact-commit catalogue object read failed"
             ) from exc
     else:
-        reader = getattr(port, "read_file_streaming", None)
-        if not callable(reader):
-            reader = port.read_file
+        reader = _callable_capability(
+            port,
+            "read_file_streaming",
+            label="local catalogue object read",
+        )
+        if reader is None:
+            reader = _callable_capability(
+                port,
+                "read_file",
+                label="local catalogue object read",
+            )
+        if reader is None:
+            raise CatalogueObjectAuditError(
+                "local catalogue object adapter does not expose a callable exact-file reader"
+            )
         raw = reader(commit_sha, path)
     if raw is not None and type(raw) is not bytes:
         raise CatalogueObjectAuditError(
@@ -190,10 +222,18 @@ def _iter_object_file_readers(
     budget before invoking each reader, and can inspect one next path without
     hydrating its blob when deciding whether a batch cursor is necessary.
     """
-    entry_iterator = getattr(port, "iter_file_entries", None)
-    blob_reader = getattr(port, "read_blob_entry", None)
-    has_iterator = callable(entry_iterator)
-    has_reader = callable(blob_reader)
+    entry_iterator = _callable_capability(
+        port,
+        "iter_file_entries",
+        label="catalogue object inventory",
+    )
+    blob_reader = _callable_capability(
+        port,
+        "read_blob_entry",
+        label="catalogue object inventory",
+    )
+    has_iterator = entry_iterator is not None
+    has_reader = blob_reader is not None
     if has_iterator != has_reader:
         raise CatalogueObjectAuditError(
             "object audit adapter exposes an incomplete blob-entry streaming interface"
@@ -268,8 +308,12 @@ def _iter_object_file_readers(
             yield object_path, read_blob
         return
 
-    iter_paths = getattr(port, "iter_paths", None)
-    if not callable(iter_paths):
+    iter_paths = _callable_capability(
+        port,
+        "iter_paths",
+        label="catalogue object inventory",
+    )
+    if iter_paths is None:
         raise CatalogueObjectAuditError(
             "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
         )
@@ -365,24 +409,41 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError(
             "budgeted catalogue object audit requires a full-inventory capacity preflight"
         )
-    entry_iterator = getattr(port, "iter_file_entries", None)
-    blob_reader = getattr(port, "read_blob_entry", None)
-    if callable(entry_iterator) != callable(blob_reader):
+    entry_iterator = _callable_capability(
+        port,
+        "iter_file_entries",
+        label="catalogue object audit",
+    )
+    blob_reader = _callable_capability(
+        port,
+        "read_blob_entry",
+        label="catalogue object audit",
+    )
+    if (entry_iterator is not None) != (blob_reader is not None):
         raise CatalogueObjectAuditError(
             "object audit adapter exposes an incomplete blob-entry streaming interface"
         )
-    if network_backed and not callable(entry_iterator):
+    if network_backed and entry_iterator is None:
         raise CatalogueObjectAuditError(
             "network-backed catalogue object audit requires iter_file_entries() and read_blob_entry()"
         )
     if network_backed and (
         tree_get_budget is None
-        or not callable(getattr(port, "read_file_streaming_with_budget", None))
+        or request_budget is None
+        or _callable_capability(
+            port,
+            "read_file_streaming_with_budget",
+            label="network-backed catalogue object audit",
+        ) is None
     ):
         raise CatalogueObjectAuditError(
-            "network-backed catalogue object audit requires a shared Tree GET budget and read_file_streaming_with_budget()"
+            "network-backed catalogue object audit requires a linked API/Tree GET budget pair and read_file_streaming_with_budget()"
         )
-    if not callable(entry_iterator) and not callable(getattr(port, "iter_paths", None)):
+    if entry_iterator is None and _callable_capability(
+        port,
+        "iter_paths",
+        label="catalogue object audit",
+    ) is None:
         raise CatalogueObjectAuditError(
             "catalogue object audit requires exact-commit iter_paths() or file-entry streaming"
         )
@@ -412,8 +473,16 @@ def audit_catalogue_object_files(
     pairs: dict[str, CatalogueIndexPair] = {}
     family_counts: dict[str, int] = {}
     streaming_reads = (
-        callable(getattr(port, "read_file_streaming", None))
-        or callable(getattr(port, "read_file_streaming_with_budget", None))
+        _callable_capability(
+            port,
+            "read_file_streaming",
+            label="catalogue object audit",
+        ) is not None
+        or _callable_capability(
+            port,
+            "read_file_streaming_with_budget",
+            label="catalogue object audit",
+        ) is not None
     )
     for family in CATALOGUE_FAMILIES:
         pointer = indexes.get(family)
