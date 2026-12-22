@@ -315,8 +315,9 @@ class _CanonicalInteractionEntriesProjector:
     are never materialized.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, validate_entry: Any | None = None) -> None:
         self._utf8 = codecs.getincrementaldecoder("utf-8")("strict")
+        self._validate_entry = validate_entry
         self._decoder = json.JSONDecoder()
         self._entry_parts: list[str] = []
         self._object_depth = 0
@@ -481,6 +482,8 @@ class _CanonicalInteractionEntriesProjector:
                     raise _CanonicalInteractionEntriesError(
                         "transcript entry is not canonical JSON"
                     )
+                if self._validate_entry is not None:
+                    self._validate_entry(item)
                 if item.get("entry_type") == "decision":
                     self.has_decisions = True
                 self._entry_parts.clear()
@@ -499,6 +502,8 @@ def _prepare_payload(
     record_kind: str,
     supplied: Mapping[str, Any],
     additional_objects: Mapping[str, bytes] | None,
+    *,
+    record_schema_validator: Any | None = None,
 ) -> _PreparedPayload:
     from .store import MemoryStoreError, _copy_bounded_additional_objects
 
@@ -616,8 +621,43 @@ def _prepare_payload(
             "additional payload chunks must exactly match new or byte-identical reused manifest locations"
         )
 
+    interaction_entry_validator = None
+    if record_kind == "interaction_record":
+        record_definition = getattr(record_schema_validator, "schema", None)
+        entry_schema = (
+            record_definition.get("properties", {})
+            .get("entries", {})
+            .get("items")
+            if isinstance(record_definition, Mapping)
+            else None
+        )
+        if (
+            not isinstance(entry_schema, Mapping)
+            or not callable(getattr(record_schema_validator, "evolve", None))
+        ):
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items schema"
+            )
+        # The outer record already passed this exact-head validator. Reuse its
+        # item subschema without materializing the full transcript.
+        interaction_entry_validator = record_schema_validator.evolve(
+            schema=entry_schema
+        )
+
+    def validate_interaction_entry(item: Mapping[str, Any]) -> None:
+        if interaction_entry_validator is None:
+            raise MemoryStoreError(
+                "chunked interaction transcript has no exact-commit entries.items validator"
+            )
+        try:
+            interaction_entry_validator.validate(item)
+        except (ValidationError, RecursionError, TypeError, ValueError):
+            raise MemoryStoreError(
+                "chunked interaction transcript entry does not satisfy the exact-commit interaction schema"
+            ) from None
+
     transcript_projector = (
-        _CanonicalInteractionEntriesProjector()
+        _CanonicalInteractionEntriesProjector(validate_interaction_entry)
         if record_kind == "interaction_record"
         else None
     )
@@ -631,14 +671,23 @@ def _prepare_payload(
                 raise MemoryStoreError(
                     "additional payload bytes conflict with the immutable indexed chunk"
                 )
-        if transcript_projector is not None and isinstance(chunk, bytes):
-            transcript_projector.feed(chunk)
         return chunk
+
+    def project_verified_manifest_part(part: Any, chunk: bytes) -> None:
+        # Project only after the manifest verifier confirms exact part size
+        # and SHA-256, never while bytes remain untrusted.
+        if transcript_projector is not None:
+            transcript_projector.feed(chunk)
 
     try:
         verify_payload_chunk_manifest(
             parsed,
             read_part=read_manifest_part,
+            on_verified_part=(
+                project_verified_manifest_part
+                if transcript_projector is not None
+                else None
+            ),
         )
         if transcript_projector is not None:
             transcript_projector.finish()
