@@ -428,8 +428,8 @@ def test_gitdata_commit_is_atomic_fast_forwarded_and_read_back(monkeypatch):
 
     assert fake.branch_head == commit_sha
     assert commit_sha != original_head
-    assert port.read_file_streaming(commit_sha, "memory/v1/objects/sha256/" + "a" * 64 + ".json") == first
-    assert port.read_file_streaming(commit_sha, "memory/v1/ledger/HEAD.json") == second
+    assert budgeted_read_file(port, commit_sha, "memory/v1/objects/sha256/" + "a" * 64 + ".json", streaming=True) == first
+    assert budgeted_read_file(port, commit_sha, "memory/v1/ledger/HEAD.json", streaming=True) == second
     assert all(call[3] is None for call in fake.calls if call[0] == "GET")
     ref_updates = [call for call in fake.calls if call[0] == "PATCH"]
     assert len(ref_updates) == 1
@@ -679,9 +679,9 @@ def test_gitdata_adapter_rejects_branch_and_path_escape(monkeypatch):
     port = make_port(monkeypatch, fake)
 
     with pytest.raises(ValueError):
-        port.branch_head("main")
+        budgeted_branch_head(port, "main")
     with pytest.raises(ValueError):
-        port.read_file(fake.branch_head, "../main/secret.md")
+        budgeted_read_file(port, fake.branch_head, "../main/secret.md")
     with pytest.raises(ValueError):
         port.commit_files(
             {"main/README.md": b"not allowed"},
@@ -717,7 +717,7 @@ def test_gitdata_adapter_rejects_symlink_mode_in_memory_tree(monkeypatch):
     fake.modes[path] = "120000"
     port = make_port(monkeypatch, fake)
     with pytest.raises(Exception, match="regular file blob"):
-        port.read_file(fake.branch_head, path)
+        budgeted_read_file(port, fake.branch_head, path)
 
 
 def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
@@ -728,7 +728,7 @@ def test_gitdata_tree_cache_is_bounded_to_four_exact_commits(monkeypatch):
         tree_sha = f"{index + 30:040x}"
         fake.commits[commit_sha] = {"tree": tree_sha, "parent": None}
         fake.trees[tree_sha] = {}
-        assert port.read_file(commit_sha, "memory/v1/absent.json") is None
+        assert budgeted_read_file(port, commit_sha, "memory/v1/absent.json") is None
     assert len(port._tree_cache) == 4
     assert f"{20:040x}" not in port._tree_cache
     assert len(port._commit_tree_cache) == 4
@@ -748,14 +748,14 @@ def test_gitdata_list_paths_is_exact_prefix_scoped_and_sorted(monkeypatch):
     fake.blobs["6" * 40] = b"a"
     fake.blobs["7" * 40] = b"readme"
 
-    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/a.json",
         "memory/v1/z.json",
     )
     with pytest.raises(ValueError):
-        port.list_paths(fake.branch_head, "main/")
+        budgeted_list_paths(port, fake.branch_head, "main/")
     with pytest.raises(ValueError):
-        port.list_paths(fake.branch_head, "memory/v1/../")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/../")
 
 
 
@@ -770,7 +770,7 @@ def test_gitdata_list_paths_skips_directory_entries(monkeypatch):
     }
     monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
 
-    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/events/event-1.json",
     )
 
@@ -785,7 +785,7 @@ def test_gitdata_list_paths_still_rejects_symlink_entries(monkeypatch):
     monkeypatch.setattr(port, "_tree_index", lambda _sha: index)
 
     with pytest.raises(GitDataError, match="non-regular file entry"):
-        port.list_paths(fake.branch_head, "memory/v1/")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
 
 
 def test_gitdata_retries_transient_504_for_read_requests(monkeypatch):
@@ -1391,7 +1391,7 @@ def test_gitdata_tree_index_falls_back_to_bounded_non_recursive_walk_when_trunca
 
     monkeypatch.setattr(port, "_request", request)
 
-    assert port.list_paths(fake.branch_head, "memory/v1/") == (
+    assert budgeted_list_paths(port, fake.branch_head, "memory/v1/") == (
         "memory/v1/events/event-1.json",
     )
     assert calls[0].endswith(f"/git/trees/{root_sha}?recursive=1")
@@ -1431,7 +1431,7 @@ def test_gitdata_tree_fallback_fails_closed_when_a_child_tree_is_truncated(monke
     monkeypatch.setattr(port, "_request", request)
 
     with pytest.raises(GitDataError, match="memory subtree response was truncated"):
-        port.list_paths(fake.branch_head, "memory/v1/")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1453,7 +1453,7 @@ def test_gitdata_tree_fallback_rejects_unsafe_child_names(monkeypatch):
     monkeypatch.setattr(port, "_request", request)
 
     with pytest.raises(GitDataError, match="unsafe memory tree entry path"):
-        port.list_paths(fake.branch_head, "memory/v1/")
+        budgeted_list_paths(port, fake.branch_head, "memory/v1/")
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1500,7 +1500,7 @@ def test_gitdata_iter_paths_walks_only_requested_prefix_without_full_index(monke
 
     monkeypatch.setattr(port, "_request", request)
 
-    paths = list(port.iter_paths(commit_sha, "memory/v1/"))
+    paths = list(budgeted_iter_paths(port, commit_sha, "memory/v1/"))
     assert set(paths) == {
         "memory/v1/catalogue",
         "memory/v1/events/event-1.json",
@@ -1543,7 +1543,7 @@ def test_gitdata_iter_paths_has_no_global_250k_path_ceiling(monkeypatch):
 
     monkeypatch.setattr(port, "_request", request)
 
-    paths = list(port.iter_paths(commit_sha, "memory/v1/"))
+    paths = list(budgeted_iter_paths(port, commit_sha, "memory/v1/"))
     assert len(paths) == 9
     assert len(paths) > module.MAX_TREE_ENTRIES
     assert commit_sha not in port._tree_cache
@@ -1568,7 +1568,7 @@ def test_gitdata_iter_paths_rejects_truncated_single_subtrees(monkeypatch):
 
     monkeypatch.setattr(port, "_request", request)
     with pytest.raises(GitDataError, match="memory subtree response was truncated"):
-        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+        list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
     assert fake.branch_head not in port._tree_cache
 
 
@@ -1595,7 +1595,7 @@ def test_gitdata_iter_paths_rejects_symlink_or_unusual_modes(monkeypatch):
 
     monkeypatch.setattr(port, "_request", request)
     with pytest.raises(GitDataError, match="non-regular file entry"):
-        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+        list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
 
 
 def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
@@ -1623,7 +1623,7 @@ def test_gitdata_iter_paths_bounds_pending_subtree_frontier(monkeypatch):
 
     monkeypatch.setattr(port, "_request", request)
     with pytest.raises(GitDataError, match="pending-subtree bound"):
-        list(port.iter_paths(fake.branch_head, "memory/v1/"))
+        list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/"))
 
 
 
@@ -1649,7 +1649,7 @@ def test_gitdata_iter_paths_returns_empty_for_missing_prefix_without_full_index(
     monkeypatch.setattr(port, "_request", request)
     monkeypatch.setattr(port, "_tree_index", lambda _sha: pytest.fail("full path index must not be constructed"))
 
-    assert list(port.iter_paths(fake.branch_head, "memory/v1/missing/")) == []
+    assert list(budgeted_iter_paths(port, fake.branch_head, "memory/v1/missing/")) == []
     assert calls == [root_sha, memory_sha]
     assert fake.branch_head not in port._tree_cache
 
@@ -1659,7 +1659,7 @@ def test_gitdata_iter_paths_rejects_repeated_or_unsafe_prefix_separators(monkeyp
     port = make_port(monkeypatch, fake)
     for prefix in ("memory/v1//", "memory/v1//events/", "memory/v1/../"):
         with pytest.raises(ValueError):
-            list(port.iter_paths(fake.branch_head, prefix))
+            list(budgeted_iter_paths(port, fake.branch_head, prefix))
 
 
 
@@ -1701,7 +1701,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
         return original_request(*args, **kwargs)
 
     monkeypatch.setattr(port, "_request", record_request)
-    observed = list(port.iter_paths(commit_sha, INDEX_NODE_PATH_PREFIX))
+    observed = list(budgeted_iter_paths(port, commit_sha, INDEX_NODE_PATH_PREFIX))
     assert len(observed) == len(updates)
     assert set(observed) == set(updates)
 
@@ -1712,7 +1712,7 @@ def test_catalogue_index_nodes_use_256_way_shards_with_bounded_git_tree_walk(mon
     assert tree_gets <= 270
 
     sample_path = next(iter(updates))
-    assert port.read_file_streaming(commit_sha, sample_path) == updates[sample_path]
+    assert budgeted_read_file(port, commit_sha, sample_path, streaming=True) == updates[sample_path]
     assert port._tree_cache == {}
     assert all(
         len(entries) <= 256
@@ -1746,7 +1746,7 @@ def test_gitdata_read_file_streaming_avoids_full_path_index(monkeypatch):
         lambda _sha: pytest.fail("streaming exact-path read must not build a full path index"),
     )
 
-    assert port.read_file_streaming(commit_sha, path) == content
+    assert budgeted_read_file(port, commit_sha, path, streaming=True) == content
     calls_after_first_read = len(fake.calls)
     assert port.read_file_streaming(
         commit_sha,
