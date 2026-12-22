@@ -140,6 +140,32 @@ def test_event_ledger_root_open_rejects_malformed_network_marker_before_reads() 
     assert port.read_paths == []
 
 
+def test_event_ledger_audit_rejects_malformed_network_marker_before_reads() -> None:
+    class InvalidMarkerPort:
+        network_backed = False
+        is_network_backed = 1
+
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            self.read_paths.append(path)
+            return None
+
+    port = InvalidMarkerPort()
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="network-backed EventLedger auditing requires read_file_streaming_with_budget",
+    ):
+        audit_event_ledger_stream(
+            port,
+            "a" * 40,
+            page_size=1,
+        )
+
+    assert port.read_paths == []
+
+
 def test_event_ledger_empty_and_single_event_root_contract() -> None:
     pair, descriptor = build_event_ledger_indexes([])
     value = json.loads(descriptor)
