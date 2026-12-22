@@ -3086,6 +3086,7 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
     })
     port.snapshots[port.head][LEDGER] = canonical_json_bytes(legacy)
     before = port.head
+    initial_v2_head = port.snapshots[before][EVENT_LEDGER_HEAD_PATH]
 
     with pytest.raises(MemoryStoreError, match="only a verified empty candidate catalogue"):
         MemoryStore(port).append_record_v2(
@@ -3099,7 +3100,7 @@ def test_v2_writer_refuses_to_bootstrap_over_a_nonempty_legacy_event_head():
         )
     assert port.head == before
     assert len(port.snapshots) == 1
-    assert EVENT_LEDGER_HEAD_PATH not in port.snapshots[before]
+    assert port.snapshots[before][EVENT_LEDGER_HEAD_PATH] == initial_v2_head
 
 
 def test_v2_writer_rejects_duplicate_keys_in_empty_legacy_event_head_before_write():
