@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from typing import Any
 
 from .capture_pipeline import (
     build_capture_from_producers,
@@ -36,7 +37,12 @@ from .historical_index_audit import (
     HistoricalIndexAuditError,
     audit_historical_index_nodes,
 )
-from .reader import MemoryReadError, MemoryReader
+from .reader import (
+    DEFAULT_MEMORY_READER_API_GETS,
+    MAX_MEMORY_READER_API_GETS,
+    MemoryReadError,
+    MemoryReader,
+)
 from .capture import (
     CaptureError,
     preview_computation_artifact,
@@ -667,6 +673,27 @@ def _parser() -> argparse.ArgumentParser:
         help="one hypothetical outcome to validate; this command never writes it",
     )
 
+    for read_command in (
+        query,
+        knowledge_query,
+        list_entities,
+        resolve_entity,
+        query_relations,
+        memory_query,
+        review_queue,
+        review_preview,
+    ):
+        read_command.add_argument(
+            "--max-api-gets",
+            type=int,
+            default=DEFAULT_MEMORY_READER_API_GETS,
+            help=(
+                "maximum GitHub commit/tree/blob GET attempts for this Reader "
+                f"(default: {DEFAULT_MEMORY_READER_API_GETS}, "
+                f"maximum: {MAX_MEMORY_READER_API_GETS})"
+            ),
+        )
+
     return parser
 
 
@@ -871,7 +898,7 @@ def _artifact_query_metadata(item: dict) -> dict:
     }
 
 
-def _resolve_memory_commit(port: GitHubGitDataPort, requested_sha: str | None) -> str:
+def _resolve_memory_commit(port: Any, requested_sha: str | None) -> str:
     """Validate a caller-pinned commit or resolve one branch head exactly once."""
     memory_commit_sha = requested_sha if requested_sha is not None else port.branch_head("sfra-memory")
     if (
@@ -909,8 +936,11 @@ def _query_artifacts(args: argparse.Namespace) -> int:
 
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = _resolve_memory_commit(port, args.commit_sha)
-        reader = MemoryReader(port)
+        reader = MemoryReader(
+            port,
+            max_api_gets=getattr(args, "max_api_gets", DEFAULT_MEMORY_READER_API_GETS),
+        )
+        memory_commit_sha = _resolve_memory_commit(reader.port, args.commit_sha)
         matches = reader.query_artifacts(
             artifact_kind=args.artifact_kind,
             source_commit_sha=args.source_commit_sha,
@@ -1256,8 +1286,15 @@ def _pinned_memory_reader(args: argparse.Namespace):
         return None, None, 2
     try:
         port = GitHubGitDataPort(args.repository, token)
-        memory_commit_sha = _resolve_memory_commit(port, getattr(args, "commit_sha", None))
-        return MemoryReader(port), memory_commit_sha, None
+        reader = MemoryReader(
+            port,
+            max_api_gets=getattr(args, "max_api_gets", DEFAULT_MEMORY_READER_API_GETS),
+        )
+        memory_commit_sha = _resolve_memory_commit(
+            reader.port,
+            getattr(args, "commit_sha", None),
+        )
+        return reader, memory_commit_sha, None
     except Exception:
         print("SFRA_MEMORY_READ_FAILED", file=sys.stderr)
         return None, None, 1

@@ -695,6 +695,404 @@ def test_reader_normalizes_streaming_reader_capability_getter_failure() -> None:
 
     with pytest.raises(
         MemoryReadError,
-        match="exact-commit memory streaming-reader capability lookup failed",
+        match="exact-commit memory reader capability lookup failed",
     ):
         MemoryReader(UnreadableStreamingReaderPort(sample_record())).list_interactions()
+
+
+
+def _budgeted_network_reader_port():
+    catalogue = canonical_json_bytes({
+        "format": "sfra.memory.catalogue.v1",
+        "schema_version": 1,
+        "generation": 0,
+        "branch": BRANCH,
+        "root": "memory/v1",
+        "knowledge_records": [],
+        "interaction_records": [],
+        "facet_assignments": [],
+        "computation_artifacts": [],
+    })
+
+    class BudgetedNetworkReaderPort:
+        network_backed = True
+
+        def __init__(self):
+            self.files = {CATALOGUE: catalogue}
+            self.api_budget = None
+            self.tree_budget = None
+            self.file_reads = []
+
+        def branch_head_with_budget(self, branch, *, request_budget):
+            assert branch == BRANCH
+            self.api_budget = request_budget
+            request_budget.consume()
+            return HEAD
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            tree_get_budget.consume()
+            request_budget.consume()
+            # Record only a request that passed both budget admissions.
+            self.file_reads.append(path)
+            return self.files.get(path)
+
+    return BudgetedNetworkReaderPort()
+
+
+def test_network_backed_reader_shares_api_and_tree_get_budget_across_snapshot_reads():
+    port = _budgeted_network_reader_port()
+    reader = MemoryReader(port, max_api_gets=8)
+
+    result = reader.read_catalogue_page("knowledge_records")
+
+    assert result["items"] == []
+    assert port.file_reads == [CATALOGUE]
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.api_budget.used == 3
+    assert port.tree_budget.used == 1
+
+
+def test_network_backed_reader_fails_closed_when_branch_and_tree_exhaust_shared_budget():
+    port = _budgeted_network_reader_port()
+    reader = MemoryReader(port, max_api_gets=1)
+
+    with pytest.raises(MemoryReadError, match="shared GitHub GET budget"):
+        reader.read_catalogue_page("knowledge_records")
+
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.api_budget.used == 1
+    assert port.tree_budget.used == 0
+    assert port.file_reads == []
+
+
+@pytest.mark.parametrize("invalid_limit", [True, 0, -1, 4097, 1.5, "10"])
+def test_memory_reader_rejects_invalid_shared_get_budget(invalid_limit):
+    port = _budgeted_network_reader_port()
+    with pytest.raises(MemoryReadError, match="maximum MemoryReader API GETs"):
+        MemoryReader(port, max_api_gets=invalid_limit)
+
+    assert port.api_budget is None
+    assert port.tree_budget is None
+    assert port.file_reads == []
+
+
+def test_memory_read_cli_commands_expose_shared_get_budget():
+    from sfra_memory.cli import _parser
+
+    parser = _parser()
+    commands = [
+        ("query-artifacts", []),
+        ("query-knowledge", []),
+        ("list-entities", []),
+        ("resolve-entity", ["--identifier", "entity:test"]),
+        ("query-relations", []),
+        ("query-memory", []),
+        ("facet-review-queue", []),
+        ("facet-review-preview", ["--assignment-id", "sha256:" + "a" * 64, "--outcome", "confirmed"]),
+    ]
+    for command, extra in commands:
+        defaults = parser.parse_args([command, *extra])
+        explicit = parser.parse_args([command, *extra, "--max-api-gets", "37"])
+        assert defaults.max_api_gets == 800
+        assert explicit.max_api_gets == 37
+
+
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("branch_head_with_budget", "read_file_streaming_with_budget"),
+)
+def test_network_reader_normalizes_budgeted_capability_getter_failures(
+    capability: str,
+) -> None:
+    class UnreadableBudgetedReaderPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def _branch(self, branch: str, *, request_budget):
+            self.calls.append("branch")
+            return HEAD
+
+        def _read(
+            self,
+            commit_sha: str,
+            path: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.calls.append("read")
+            return None
+
+        @property
+        def branch_head_with_budget(self):
+            if capability == "branch_head_with_budget":
+                raise RuntimeError("untrusted branch capability getter")
+            return self._branch
+
+        @property
+        def read_file_streaming_with_budget(self):
+            if capability == "read_file_streaming_with_budget":
+                raise RuntimeError("untrusted exact-path capability getter")
+            return self._read
+
+    port = UnreadableBudgetedReaderPort()
+    reader = MemoryReader(port)
+    with pytest.raises(MemoryReadError, match="MemoryReader capability lookup failed") as exc:
+        if capability == "branch_head_with_budget":
+            reader.port.branch_head(BRANCH)
+        else:
+            reader.port.read_file_streaming(HEAD, CATALOGUE)
+
+    assert "untrusted " not in str(exc.value)
+    assert port.calls == []
+
+
+def test_network_reader_snapshots_branch_and_file_capabilities_once() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class OneShotNetworkReaderPort:
+        def __init__(self) -> None:
+            self.lookups: dict[str, int] = {}
+            self.budgets: list[object] = []
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name in {"branch_head_with_budget", "read_file_streaming_with_budget"}:
+                count = self.lookups.get(name, 0) + 1
+                self.lookups[name] = count
+                if count > 1:
+                    raise RuntimeError(f"{name} descriptor was resolved twice")
+                if name == "branch_head_with_budget":
+                    return self._branch_head_with_budget
+                return self._read_file_streaming_with_budget
+            return getattr(delegate, name)
+
+        def _branch_head_with_budget(self, branch=BRANCH, *, request_budget):
+            assert branch == BRANCH
+            self.budgets.append(request_budget)
+            request_budget.consume()
+            return HEAD
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD
+            self.budgets.append(request_budget)
+            tree_get_budget.consume()
+            return delegate.read_file(commit_sha, path)
+
+    port = OneShotNetworkReaderPort()
+    reader = MemoryReader(port)
+    assert reader.port.branch_head(BRANCH) == HEAD
+    assert reader.port.read_file_streaming(HEAD, CATALOGUE) == delegate.files[CATALOGUE]
+    assert reader.port.read_file_streaming(HEAD, CATALOGUE) == delegate.files[CATALOGUE]
+
+    assert port.lookups == {
+        "branch_head_with_budget": 1,
+        "read_file_streaming_with_budget": 1,
+    }
+    assert len(port.budgets) == 3
+    shared_budget = port.budgets[0]
+    assert all(budget is shared_budget for budget in port.budgets)
+    assert shared_budget.used == 3
+
+
+def test_unmarked_network_reader_with_incomplete_capabilities_fails_closed_before_local_fallback() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class UnmarkedBudgetOnlyPort:
+        def __init__(self) -> None:
+            self.local_reads = 0
+
+        def __getattr__(self, name):
+            if name in {"network_backed", "is_network_backed"}:
+                raise AttributeError(name)
+            if name == "branch_head_with_budget":
+                return None
+            if name == "read_file_streaming_with_budget":
+                return self._read_file_streaming_with_budget
+            if name == "read_file_streaming":
+                return self._local_read
+            if name == "read_file":
+                return self._local_read
+            raise AttributeError(name)
+
+        def _read_file_streaming_with_budget(self, *args, **kwargs):
+            raise AssertionError("an incomplete network adapter must fail at branch preflight")
+
+        def _local_read(self, *args, **kwargs):
+            self.local_reads += 1
+            return delegate.read_file(*args)
+
+    port = UnmarkedBudgetOnlyPort()
+    reader = MemoryReader(port)
+    with pytest.raises(MemoryReadError, match="budget-aware branch-head reader"):
+        reader.port.branch_head(BRANCH)
+    assert port.local_reads == 0
+
+
+def test_memory_reader_network_classification_does_not_read_untrusted_class_attribute() -> None:
+    from sfra_memory.reader import _memory_reader_network_capabilities
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def branch_head_with_budget(self, *args, **kwargs):
+            raise AssertionError("classification must not execute branch-head reads")
+
+        def read_file_streaming_with_budget(self, *args, **kwargs):
+            raise AssertionError("classification must not execute exact-path reads")
+
+    network_backed, branch_reader, file_reader = _memory_reader_network_capabilities(
+        HostilePort()
+    )
+    assert network_backed is True
+    assert callable(branch_reader)
+    assert callable(file_reader)
+
+
+
+
+def test_memory_reader_preserves_explicit_local_port_without_reading_instance_class() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = HostileLocalPort()
+    reader = MemoryReader(port)
+    assert reader.port is port
+
+    restored = reader.restore_session("session-restored")
+    assert restored["records"][0]["entries"][0]["content"].startswith(
+        "We decided"
+    )
+
+
+
+def test_budgeted_reader_port_rejects_hostile_bytes_from_nested_index_reads() -> None:
+    from sfra_memory.reader import _BudgetedMemoryReaderPort
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    def hostile_exact_reader(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        assert commit_sha == HEAD
+        assert path == "memory/v1/ledger/v3/nodes/hostile.json"
+        return HostileBytes(b"x")
+
+    port = _BudgetedMemoryReaderPort(
+        object(),
+        8,
+        branch_head_reader=lambda *_args, **_kwargs: HEAD,
+        exact_path_reader=hostile_exact_reader,
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact memory file read did not return exact bytes",
+    ):
+        port.read_file_streaming(
+            HEAD,
+            "memory/v1/ledger/v3/nodes/hostile.json",
+        )
+
+
+
+def test_reader_json_object_rejects_hostile_bytes_before_bool_len_or_decode() -> None:
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile Reader bytes __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile Reader bytes __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile Reader bytes decode executed")
+
+    with pytest.raises(MemoryReadError, match="exact built-in bytes"):
+        MemoryReader._json_object(HostileBytes(b"{}"), "hostile Reader object")
+
+
+
+def test_reader_normalizes_memory_read_error_from_untrusted_exact_reader() -> None:
+    class FailingExactReadPort:
+        def read_file_streaming(self, commit_sha: str, path: str):
+            raise MemoryReadError("untrusted adapter supplied a forged reader error")
+
+    with pytest.raises(MemoryReadError, match="exact-commit memory read failed") as exc:
+        MemoryReader(FailingExactReadPort())._read_exact_file(HEAD, CATALOGUE)
+
+    assert "untrusted " not in str(exc.value)
+
+
+def test_reader_rejects_hostile_class_attribute_from_branch_head_before_catalogue_io() -> None:
+    class HostileHead:
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    class Port:
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def branch_head(self, branch: str = BRANCH):
+            return HostileHead()
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_paths.append(path)
+            return b"{}"
+
+    port = Port()
+    with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+        MemoryReader(port)._snapshot()
+
+    assert port.read_paths == []
+

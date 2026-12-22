@@ -36,8 +36,8 @@ def test_list_entities_cli_pins_commit_filters_and_omits_aliases(monkeypatch, ca
             return "b" * 40
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def list_entity_registry(self, *, commit_sha):
             observed["commit_sha"] = commit_sha
@@ -89,8 +89,8 @@ def test_resolve_entity_cli_preserves_ambiguity_and_exact_commit(monkeypatch, ca
             return "c" * 40
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def resolve_entity(self, identifier, **kwargs):
             observed["identifier"] = identifier
@@ -164,8 +164,8 @@ def test_query_relations_cli_pins_commit_and_omits_qualifiers(monkeypatch, capsy
             return "d" * 40
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def list_entity_relations(self, entity_id, **kwargs):
             observed["entity_id"] = entity_id

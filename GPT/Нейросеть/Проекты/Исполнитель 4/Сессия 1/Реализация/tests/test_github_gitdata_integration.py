@@ -2404,11 +2404,17 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     first_api_budget = next(iter(first_api_budgets.values()))
     assert first_tree_budget.parent is first_api_budget
     assert first_tree_budget.limit == reader_module.MAX_CATALOGUE_PAGE_TREE_GETS
-    assert first_api_budget.limit == reader_module.MAX_CATALOGUE_PAGE_API_GETS
+    assert first_api_budget.limit == min(
+        reader_module.DEFAULT_MEMORY_READER_API_GETS,
+        reader_module.MAX_CATALOGUE_PAGE_API_GETS,
+    )
     assert first_api_budget.used >= first_tree_budget.used
 
     second_start = len(budgeted_reads)
-    second = reader.read_catalogue_page(
+    # A Reader instance is one invocation: a new page request gets a fresh
+    # pair of budgets while remaining pinned to the same immutable commit.
+    second_reader = MemoryReader(port)
+    second = second_reader.read_catalogue_page(
         "knowledge_records",
         limit=7,
         cursor=first["next_cursor"],
@@ -2431,7 +2437,8 @@ def test_memory_reader_v2_catalogue_pages_use_streaming_exact_path_reads(monkeyp
     # A normal moving-branch page read must charge ref lookup, current.json,
     # family root descriptor and B+ node reads to one shared API budget.
     branch_page_start = len(budgeted_reads)
-    branch_page = reader.read_catalogue_page(
+    branch_page_reader = MemoryReader(port)
+    branch_page = branch_page_reader.read_catalogue_page(
         "knowledge_records",
         limit=7,
     )

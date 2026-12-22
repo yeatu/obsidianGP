@@ -63,7 +63,8 @@ def test_query_artifacts_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
             return "b" * 40
 
     class FakeReader:
-        def __init__(self, port):
+        def __init__(self, port, *, max_api_gets=800):
+            self.port = port
             observed["reader_port"] = port
 
         def query_artifacts(self, **kwargs):

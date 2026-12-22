@@ -304,3 +304,72 @@ def test_reader_resolves_v2_digest_only_map_to_the_legacy_flat_path() -> None:
 
     assert restored == payload
     assert (COMMIT, flat_path) in port.calls
+
+
+
+def test_network_backed_reader_shares_get_budget_through_eventledger_payload_index():
+    delegate, manifest, expected, parts = _v3_fixture()
+    root_path = json.loads(delegate.files[EVENT_LEDGER_HEAD_PATH])["root_path"]
+
+    class BudgetedNetworkPayloadPort:
+        network_backed = True
+
+        def __init__(self, snapshot_port):
+            self.snapshot_port = snapshot_port
+            self.api_budget = None
+            self.tree_budget = None
+            self.reads = []
+            self.branch_head_calls = 0
+
+        def branch_head_with_budget(self, branch, *, request_budget):
+            self.branch_head_calls += 1
+            raise AssertionError("an exact-commit payload read must not resolve the moving branch")
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == COMMIT
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            self.reads.append((path, tree_get_budget, request_budget))
+            tree_get_budget.consume()
+            return self.snapshot_port.read_file_streaming(commit_sha, path)
+
+    port = BudgetedNetworkPayloadPort(delegate)
+    reader = MemoryReader(port, max_api_gets=64)
+    reader._snapshot_meta[COMMIT] = ("sfra.memory.catalogue.v2", 1)
+
+    restored = reader._read_payload_manifest_bytes(
+        COMMIT,
+        manifest,
+        namespace="interactions",
+        expected_media_type=INTERACTION_MEDIA,
+    )
+
+    read_paths = [path for path, _tree, _api in port.reads]
+    assert restored == expected
+    assert port.branch_head_calls == 0
+    assert EVENT_LEDGER_HEAD_PATH in read_paths
+    assert root_path in read_paths
+    assert any(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in read_paths)
+    assert all(part.path in read_paths for part in parts)
+    assert any(
+        path not in {EVENT_LEDGER_HEAD_PATH, root_path}
+        and not path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
+        and path not in {part.path for part in parts}
+        for path in read_paths
+    ), "V3 location descriptors must use the same bounded Reader port"
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.tree_budget.used == len(port.reads)
+    assert port.api_budget.used == port.tree_budget.used
+    assert all(
+        tree is port.tree_budget and api is port.api_budget
+        for _path, tree, api in port.reads
+    )

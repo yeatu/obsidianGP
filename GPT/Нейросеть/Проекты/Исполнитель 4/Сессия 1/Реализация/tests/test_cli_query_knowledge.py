@@ -80,7 +80,8 @@ def test_query_knowledge_cli_pins_commit_and_emits_metadata_only(monkeypatch, ca
             return "b" * 40
 
     class FakeReader:
-        def __init__(self, port):
+        def __init__(self, port, *, max_api_gets=800):
+            self.port = port
             observed["reader_port"] = port
 
         def query_knowledge_records(self, **kwargs):
@@ -197,8 +198,8 @@ def test_query_knowledge_cli_rejects_result_from_different_memory_commit(monkeyp
             return "b" * 40
 
     class FakeReader:
-        def __init__(self, _port):
-            pass
+        def __init__(self, _port, *, max_api_gets=800):
+            self.port = _port
 
         def query_knowledge_records(self, **_kwargs):
             return _query_result(memory_sha="c" * 40)

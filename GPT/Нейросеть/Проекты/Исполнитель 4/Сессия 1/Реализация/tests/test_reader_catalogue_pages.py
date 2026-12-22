@@ -418,3 +418,60 @@ def test_v2_page_rejects_ordered_child_count_range_mismatch_before_skipping() ->
             commit_sha=HEAD_A,
         )
 
+
+
+
+def test_network_backed_v2_catalogue_reader_shares_api_budget_with_bplus_node_reads():
+    delegate, expected, _catalogue = build_v2_port(count=41)
+
+    class BudgetedNetworkPagePort:
+        network_backed = True
+
+        def __init__(self, snapshot_port):
+            self.snapshot_port = snapshot_port
+            self.api_budget = None
+            self.tree_budget = None
+            self.reads = []
+
+        def branch_head_with_budget(self, branch, *, request_budget):
+            assert branch == BRANCH
+            self.api_budget = request_budget
+            request_budget.consume()
+            return self.snapshot_port.head
+
+        def read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            assert commit_sha == HEAD_A
+            self.api_budget = request_budget
+            self.tree_budget = tree_get_budget
+            self.reads.append((path, tree_get_budget, request_budget))
+            tree_get_budget.consume()
+            return self.snapshot_port.read_file(commit_sha, path)
+
+    port = BudgetedNetworkPagePort(delegate)
+    reader = MemoryReader(port, max_api_gets=64)
+
+    result = reader.read_catalogue_page("knowledge_records", limit=5)
+
+    assert result["catalogue_format"] == "sfra.memory.catalogue.v2"
+    assert result["items"] == expected["knowledge_records"][:5]
+    assert port.api_budget is not None
+    assert port.tree_budget is not None
+    assert port.tree_budget.parent is port.api_budget
+    assert port.tree_budget.used == len(port.reads)
+    assert port.api_budget.used == 1 + port.tree_budget.used
+    assert any(path == CATALOGUE_PATH for path, _tree, _api in port.reads)
+    assert any(
+        path.startswith(INDEX_NODE_PATH_PREFIX)
+        for path, _tree, _api in port.reads
+    )
+    assert all(
+        tree is port.tree_budget and api is port.api_budget
+        for _path, tree, api in port.reads
+    )

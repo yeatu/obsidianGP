@@ -19,8 +19,8 @@ class PinnedOnlyPort:
 
 
 class PinnedOnlyReader:
-    def __init__(self, _port):
-        pass
+    def __init__(self, _port, *, max_api_gets=800):
+        self.port = _port
 
     def query_artifacts(self, **kwargs):
         assert kwargs["commit_sha"] == PINNED_SHA
