@@ -4393,7 +4393,9 @@ def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retr
         actor_id="owner",
         created_at="2026-12-09T12:00:00Z",
     )
-    first_budget = port.api_budgets[0]
+    first_budget = port.commit_budgets[-1]
+    first_api_budgets = tuple(port.api_budgets)
+    first_tree_budgets = tuple(port.tree_budgets)
 
     second = store.append_interaction_record(
         sample_interaction("A second synthetic interaction."),
@@ -4402,21 +4404,22 @@ def test_authoritative_v1_writer_shares_one_get_budget_per_nested_write_and_retr
         actor_id="owner",
         created_at="2026-12-09T12:01:00Z",
     )
-    second_budget = port.api_budgets[len(port.api_budgets) - len(port.budgeted_reads) + 0] if False else port.commit_budgets[-1]
+    second_budget = port.commit_budgets[-1]
+    second_api_budgets = tuple(port.api_budgets[len(first_api_budgets):])
+    second_tree_budgets = tuple(port.tree_budgets[len(first_tree_budgets):])
 
     assert first.sequence == 1
     assert second.sequence == 2
     assert port.commits == 2
     assert port.commit_budgets == [first_budget, second_budget]
     assert first_budget is not second_budget
-    assert all(budget is first_budget for budget in port.api_budgets if budget is first_budget)
-    assert all(
-        tree_budget.parent is api_budget
-        for tree_budget, api_budget in zip(port.tree_budgets, [
-            first_budget if budget is first_budget else second_budget
-            for budget in port.api_budgets
-            if budget is not first_budget or budget is second_budget
-        ])
+    assert first_api_budgets and all(budget is first_budget for budget in first_api_budgets)
+    assert second_api_budgets and all(budget is second_budget for budget in second_api_budgets)
+    assert first_tree_budgets and all(
+        tree_budget.parent is first_budget for tree_budget in first_tree_budgets
+    )
+    assert second_tree_budgets and all(
+        tree_budget.parent is second_budget for tree_budget in second_tree_budgets
     )
     assert first_budget.used > 1
     assert second_budget.used > 1
