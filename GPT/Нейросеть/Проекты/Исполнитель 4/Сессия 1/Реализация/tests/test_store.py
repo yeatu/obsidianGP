@@ -3751,3 +3751,129 @@ def test_v2_reader_keeps_hashless_legacy_typed_assignment_on_latest_registry_rev
     audited = audit_event_ledger_stream(port, appended.commit_sha, page_size=1)
     assert audited.complete is True
     assert audited.facet_assignment_events_verified == 1
+
+
+
+def test_v2_writer_and_reader_bind_assignment_to_a_prior_immutable_relation_revision():
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+
+    port = make_v2_fake_port()
+    taxonomy_sha = seed_candidate_typed_assignment_environment(port, "relation")
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/relation-prior/a",
+        "Synthetic relation endpoint A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/typed-assignment/relation-prior/b",
+        "Synthetic relation endpoint B",
+    )
+    _append_candidate_entity_record(
+        store,
+        entity_a,
+        "typed-assignment-relation-entity-a",
+        "entity",
+    )
+    _append_candidate_entity_record(
+        store,
+        entity_b,
+        "typed-assignment-relation-entity-b",
+        "entity",
+    )
+
+    source_id = entity_a["body"]["entity"]["entity_id"]
+    target_id = entity_b["body"]["entity"]["entity_id"]
+    relation_v1 = _candidate_relation_record(
+        "member_of",
+        source_id,
+        target_id,
+        {"fixture": "typed-assignment-relation-prior"},
+    )
+    first = _append_candidate_entity_record(
+        store,
+        relation_v1,
+        "typed-assignment-relation-v1",
+        "relation",
+    )
+    relation_v2 = _candidate_relation_record(
+        "member_of",
+        source_id,
+        target_id,
+        {"fixture": "typed-assignment-relation-prior"},
+        supersedes=relation_v1["record_id"],
+    )
+    relation_v2["body"]["label"] = "Synthetic revised relation label"
+    relation_v2["record_id"] = logical_record_id(relation_v2, "record_id")
+    second = _append_candidate_entity_record(
+        store,
+        relation_v2,
+        "typed-assignment-relation-v2",
+        "relation",
+    )
+    assert relation_v1["body"]["relation"]["relation_id"] == relation_v2["body"]["relation"]["relation_id"]
+    assert first.object_sha256 != second.object_sha256
+
+    assignment = _typed_candidate_assignment(
+        "relation",
+        relation_v1["body"]["relation"]["relation_id"],
+        first.object_sha256,
+        taxonomy_sha,
+    )
+    appended = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="typed-assignment-prior-immutable-relation-revision",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+
+    replay = store.append_record_v2(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="typed-assignment-prior-immutable-relation-revision",
+        actor_type="assistant",
+        actor_id="model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == appended.commit_sha
+
+    reader = MemoryReader(port)
+    query = reader.query_knowledge_records(
+        [{"facet_id": "artifact.kind", "value": "artifact.kind.one"}],
+        states=("proposed",),
+        limit=10,
+        commit_sha=appended.commit_sha,
+    )
+    assert query["memory_commit_sha"] == appended.commit_sha
+    assert query["total_matches"] == 1
+    assert query["results"][0]["record"]["record_id"] == relation_v1["record_id"]
+    assert query["results"][0]["facet_assignments"] == [assignment]
+
+    snapshot = reader._entity_registry_snapshot(appended.commit_sha)
+    old_item = snapshot["item_by_record_id"][relation_v1["record_id"]]
+    latest_item = snapshot["item_by_record_id"][relation_v2["record_id"]]
+    assert old_item["object_sha256"] == first.object_sha256
+    assert old_item["facet_assignments"] == [assignment]
+    assert latest_item["facet_assignments"] == []
+
+    audited = audit_event_ledger_stream(
+        port,
+        appended.commit_sha,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == 5
+    assert audited.facet_assignment_events_verified == 1
