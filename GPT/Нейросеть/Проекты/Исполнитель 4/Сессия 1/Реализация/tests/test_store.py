@@ -4775,3 +4775,36 @@ def test_v1_taxonomy_activation_rejects_duplicate_keys_in_legacy_event_head() ->
     assert port.head == before_head
     assert len(port.snapshots) == before_snapshot_count
     assert port.commits == before_commit_count
+
+
+
+def test_v1_store_rejects_duplicate_keys_in_record_schema_before_commit() -> None:
+    port = FakeGitDataPort()
+    original_head = port.head
+    raw = port.snapshots[original_head][SCHEMA]
+    assert b'"type": "object"' in raw
+    port.snapshots[original_head][SCHEMA] = raw.replace(
+        b'"type": "object"',
+        b'"type": "array","type": "object"',
+        1,
+    )
+    before_snapshot_count = len(port.snapshots)
+    before_commit_count = port.commits
+
+    with pytest.raises(
+        MemorySchemaError,
+        match="record schema is not canonical JSON: interaction-record.schema.json",
+    ):
+        MemoryStore(port).append_record(
+            sample_interaction(),
+            record_kind="interaction_record",
+            event_id="session-v1-duplicate-record-schema-key",
+            actor_type="user",
+            actor_id="owner",
+            created_at="2026-12-09T12:00:00Z",
+            target_type="interaction",
+        )
+
+    assert port.head == original_head
+    assert len(port.snapshots) == before_snapshot_count
+    assert port.commits == before_commit_count
