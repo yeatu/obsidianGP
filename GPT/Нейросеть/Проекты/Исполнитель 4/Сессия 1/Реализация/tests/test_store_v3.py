@@ -4167,3 +4167,29 @@ def test_v3_catalogue_schema_validation_normalizes_recursion_failures(
         v3_store_module._validate_catalogue({})
 
 
+
+
+
+
+def test_v3_catalogue_schema_loader_rejects_duplicate_json_keys(monkeypatch) -> None:
+    from sfra_memory.store import MemorySchemaError
+
+    class SchemaResource:
+        def read_text(self, *, encoding):
+            assert encoding == "utf-8"
+            return '{"type":"object","type":"array"}'
+
+    class PackageResources:
+        def joinpath(self, *_parts):
+            return SchemaResource()
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "resource_files",
+        lambda _package: PackageResources(),
+    )
+    with pytest.raises(
+        MemorySchemaError,
+        match="catalogue failed validation against catalogue-v2.schema.json: ValueError",
+    ):
+        v3_store_module._validate_catalogue({})
