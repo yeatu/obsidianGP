@@ -2245,6 +2245,11 @@ def is_network_backed_gitdata_port(
     surface and classify the port as local even though the captured callable
     will still be used by the operation.
     """
+    if (
+        type(marker_lookup_failed) is not bool
+        or type(capability_lookup_failed) is not bool
+    ):
+        return True
     if issubclass(type(port), GitHubGitDataPort):
         return True
     if marker_lookup_failed:
@@ -2307,6 +2312,10 @@ def capture_network_backed_gitdata_reader(
     those descriptors again. An explicit local adapter does not have its
     unused budgeted-reader property touched unless a Tree budget requires it.
     """
+    if type(require_budgeted_reader) is not bool:
+        # Never invoke caller-controlled truthiness for a capability requirement.
+        return None, True
+
     github_port = issubclass(type(port), GitHubGitDataPort)
 
     marker_lookup_failed = False
@@ -2372,17 +2381,3 @@ def capture_network_backed_gitdata_reader(
         capability_lookup_failed=capability_lookup_failed,
     )
     return budgeted_reader, network_backed
-
-    for capability in (
-        "read_file_streaming_with_budget",
-        "branch_head_with_budget",
-        "iter_file_entries",
-        "read_blob_entry",
-    ):
-        try:
-            if callable(getattr(port, capability, None)):
-                return True
-        except Exception:
-            # An unreadable capability is ambiguous; retain the fail-closed rule.
-            return True
-    return False
