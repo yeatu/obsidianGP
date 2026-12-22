@@ -1708,6 +1708,8 @@ class MemoryStore:
         if catalogue_raw is None:
             raise MemorySchemaError("facet assignment cannot resolve the memory catalogue")
         catalogue = self._json_object(catalogue_raw, "catalogue")
+        if canonical_json_bytes(catalogue) != catalogue_raw:
+            raise MemorySchemaError("facet assignment catalogue is not canonical JSON")
         taxonomy_ref = catalogue.get("taxonomy")
         if not isinstance(taxonomy_ref, dict):
             raise MemorySchemaError("facet assignment cannot resolve the current taxonomy")
@@ -1731,6 +1733,8 @@ class MemoryStore:
         if expected_hash is not None and content_digest(taxonomy_raw) != expected_hash:
             raise MemorySchemaError("current taxonomy digest does not match the catalogue")
         taxonomy = self._json_object(taxonomy_raw, "taxonomy")
+        if canonical_json_bytes(taxonomy) != taxonomy_raw:
+            raise MemorySchemaError("facet assignment taxonomy is not canonical JSON")
         assignment_digests = catalogue.get("facet_assignments", [])
         if (
             not isinstance(assignment_digests, list)
@@ -1757,6 +1761,8 @@ class MemoryStore:
             if raw_assignment is None:
                 raise MemorySchemaError("catalogue facet assignment object is missing")
             existing = self._json_object(raw_assignment, "existing facet assignment")
+            if canonical_json_bytes(existing) != raw_assignment:
+                raise MemorySchemaError("existing facet assignment is not canonical JSON")
             if (
                 existing.get("format") != "sfra.facet-assignment.v1"
                 or existing.get("assignment_id") != logical_record_id(existing, "assignment_id")
