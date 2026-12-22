@@ -127,34 +127,31 @@ def _bind_status_to_event(
     digest_matches_event = (
         status["request_body_sha256"] == "sha256:" + request.body_sha256
     )
+    preflight_rejection = (
+        status["transport_status"] == "REJECTED"
+        and status["error_code"] in {
+            "request_body_changed",
+            "invalid_issue_record",
+            "wrong_title_prefix",
+        }
+    )
+    if preflight_rejection and any(
+        status[field] is not None
+        for field in ("request_id", "operation", "result")
+    ):
+        raise ValueError("preflight rejection must not carry request metadata or a result")
     body_changed_rejection = (
-        status["transport_status"] == "REJECTED"
-        and status["error_code"] == "request_body_changed"
-    )
-    invalid_issue_rejection = (
-        status["transport_status"] == "REJECTED"
-        and status["error_code"] == "invalid_issue_record"
-    )
-    live_title_rejection = (
-        status["transport_status"] == "REJECTED"
-        and status["error_code"] == "wrong_title_prefix"
-        and status["request_id"] is None
-        and status["operation"] is None
-        and status["result"] is None
+        preflight_rejection and status["error_code"] == "request_body_changed"
     )
     if not digest_matches_event and not body_changed_rejection:
         raise ValueError("worker status body digest differs from the opened event")
     if status["worker_commit_sha"] != worker_commit_sha:
         raise ValueError("worker status commit differs from the executing GitHub Actions commit")
 
-    # Adapter preflight rejections are emitted before request parsing or source
-    # indexing. Issue number, event digest (when unchanged), and worker SHA are
-    # still bound above; no result projection is permitted for either rejection.
-    if body_changed_rejection or invalid_issue_rejection or live_title_rejection:
-        # The guarded IssueReader turns a title/identity race into the core's
-        # normal wrong_title_prefix rejection. Accept only the no-request,
-        # no-operation, no-result terminal status, still bound to the exact
-        # body bytes from the opened webhook event.
+    # These terminal states are emitted before request projection or carry no
+    # business result. Their exact body/worker identity is still enforced;
+    # only request_body_changed may legitimately bind a different current digest.
+    if preflight_rejection:
         return
 
     envelope = _event_body_envelope(request)
