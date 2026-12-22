@@ -202,6 +202,15 @@ def _validate_api_request_budget_chain(
             raise ValueError(
                 "GitHub GET budget chain must contain exact built-in API budgets"
             )
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("GitHub GET request budget state is invalid")
         identity = id(current)
         if identity in seen:
             raise ValueError("GitHub GET budget chain contains a cycle")
@@ -222,6 +231,15 @@ def _validate_tree_request_budget_chain(
             raise ValueError(
                 "Git tree budget chain must contain exact built-in Tree budgets"
             )
+        if (
+            type(current.limit) is not int
+            or current.limit < 1
+            or type(current.used) is not int
+            or not 0 <= current.used <= current.limit
+            or type(current.purpose) is not str
+            or not current.purpose.strip()
+        ):
+            raise ValueError("Git tree request budget state is invalid")
         identity = id(current)
         if identity in seen:
             raise ValueError("Git tree budget chain contains a cycle")

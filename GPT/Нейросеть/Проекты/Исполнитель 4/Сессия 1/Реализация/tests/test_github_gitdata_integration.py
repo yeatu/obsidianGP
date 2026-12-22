@@ -986,6 +986,40 @@ def test_gitdata_public_readers_reject_budget_subclasses_before_http(monkeypatch
             request_budget=HostileApiBudget(limit=5),
         )
 
+    # Revalidate mutable budget state before any network request.
+    invalid_api_budget = module.GitHubGetRequestBudget(limit=5)
+    invalid_api_budget.used = -1
+    with pytest.raises(ValueError, match="GitHub GET request budget state is invalid"):
+        port.verify_trusted_memory_commit(
+            fake.branch_head,
+            request_budget=invalid_api_budget,
+        )
+
+    invalid_api_limit = module.GitHubGetRequestBudget(limit=5)
+    invalid_api_limit.limit = True
+    with pytest.raises(ValueError, match="GitHub GET request budget state is invalid"):
+        port.branch_head(request_budget=invalid_api_limit)
+
+    invalid_tree_budget = module.GitTreeRequestBudget(limit=5)
+    invalid_tree_budget.used = -1
+    with pytest.raises(ValueError, match="Git tree request budget state is invalid"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=invalid_tree_budget,
+        )
+
+    invalid_api_parent = module.GitHubGetRequestBudget(limit=5)
+    invalid_api_parent.used = 6
+    linked_invalid_tree = module.GitTreeRequestBudget(limit=5, parent=invalid_api_parent)
+    with pytest.raises(ValueError, match="GitHub GET request budget state is invalid"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=linked_invalid_tree,
+            request_budget=invalid_api_parent,
+        )
+
     cyclic_tree_budget = module.GitTreeRequestBudget(limit=5)
     cyclic_tree_budget.parent = cyclic_tree_budget
     with pytest.raises(ValueError, match="Git tree budget chain contains a cycle"):
