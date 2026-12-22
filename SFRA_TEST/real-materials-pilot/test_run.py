@@ -17,6 +17,7 @@ PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
 format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 format_w1_offline_summary_row = _RUNNER_NAMESPACE["format_w1_offline_summary_row"]
+count_completed_search_read_pairs = _RUNNER_NAMESPACE["count_completed_search_read_pairs"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
@@ -2747,3 +2748,15 @@ def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
     }
 
     assert "tasks/a\\\\|b.md" in format_query_summary_row(item)
+
+
+
+def test_completed_search_read_pair_count_excludes_filter_only_cases() -> None:
+    results = [
+        {"search_outcome": "COMPLETED", "read_outcome": "COMPLETED"},
+        {"search_outcome": "COMPLETED", "read_outcome": "NOT_RUN_FILTER_ONLY"},
+        {"search_outcome": "FAILED", "read_outcome": "COMPLETED"},
+        {"search_outcome": "COMPLETED", "read_outcome": "COMPLETED"},
+    ]
+
+    assert count_completed_search_read_pairs(results) == 2
