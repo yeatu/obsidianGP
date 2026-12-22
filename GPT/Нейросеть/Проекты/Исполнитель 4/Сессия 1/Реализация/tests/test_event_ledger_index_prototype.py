@@ -7755,6 +7755,55 @@ def test_event_ledger_network_reader_requires_budgets_even_when_all_trees_agree(
         )
 
 
+def test_event_ledger_root_bytes_are_rejected_before_any_adapter_capability_lookup() -> None:
+    class HostileRootBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile root __bool__ must not run")
+
+        def __len__(self):
+            raise AssertionError("hostile root __len__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile root decode must not run")
+
+    class CapabilityProbePort:
+        def __init__(self) -> None:
+            self.lookups: list[str] = []
+
+        @property
+        def network_backed(self):
+            self.lookups.append("network_backed")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+        @property
+        def is_network_backed(self):
+            self.lookups.append("is_network_backed")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.lookups.append("read_file_streaming_with_budget")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+        @property
+        def read_file(self):
+            self.lookups.append("read_file")
+            raise AssertionError("root envelope must be checked before adapter classification")
+
+    port = CapabilityProbePort()
+    with pytest.raises(
+        EventLedgerIndexError,
+        match="event-ledger root is empty or exceeds the Git blob size limit",
+    ):
+        EventLedgerIndexPair.from_root_descriptor(
+            port,
+            COMMIT,
+            HostileRootBytes(b"{}"),
+        )
+
+    assert port.lookups == []
+
+
 def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> None:
     source_pair, descriptor = build_event_ledger_indexes([])
     port = LedgerPort(persist_all_nodes(source_pair))
