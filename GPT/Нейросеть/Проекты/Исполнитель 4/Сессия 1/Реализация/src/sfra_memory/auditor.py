@@ -610,17 +610,17 @@ class MemoryAuditor:
                 raise
             except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 raise MemoryAuditError("chunked interaction transcript is not valid UTF-8 JSON") from None
+            if not isinstance(entries, list) or any(
+                not isinstance(item, dict) for item in entries
+            ):
+                raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
             try:
                 canonical_entries = canonical_json_bytes(entries)
             except (TypeError, ValueError, RecursionError):
                 raise MemoryAuditError(
                     "chunked interaction transcript is not a canonical array of entry objects"
                 ) from None
-            if (
-                not isinstance(entries, list)
-                or any(not isinstance(item, dict) for item in entries)
-                or canonical_entries != combined
-            ):
+            if canonical_entries != combined:
                 raise MemoryAuditError("chunked interaction transcript is not a canonical array of entry objects")
         return paths
 
