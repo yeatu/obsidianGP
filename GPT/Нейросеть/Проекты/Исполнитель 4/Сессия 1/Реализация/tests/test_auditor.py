@@ -1276,3 +1276,45 @@ def test_network_memory_auditor_normalizes_capability_getter_failures_before_rea
 
     assert "untrusted " not in str(exc.value)
     assert port.calls == []
+
+@pytest.mark.parametrize(
+    ("path", "expected_error"),
+    [
+        (CATALOGUE_PATH, "memory catalogue is not stored in canonical JSON form"),
+        (LEDGER_PATH, "event ledger head is not stored in canonical JSON form"),
+        (
+            TAXONOMY_SCHEMA_PATH,
+            "facet-taxonomy.schema.json schema is not stored in canonical JSON form",
+        ),
+        (TAXONOMY_PATH, "taxonomy snapshot is not stored in canonical JSON form"),
+    ],
+    ids=("catalogue", "ledger-head", "taxonomy-schema", "taxonomy-snapshot"),
+)
+def test_auditor_rejects_noncanonical_v1_state_documents(
+    path: str,
+    expected_error: str,
+) -> None:
+    port = AuditPort()
+    raw = port.snapshots[port.head][path]
+    parsed = json.loads(raw.decode("utf-8"))
+    # Pretty JSON is semantically equivalent, but not the persisted canonical
+    # representation. The old Auditor accepted these bytes after json.loads().
+    port.snapshots[port.head][path] = (
+        json.dumps(parsed, ensure_ascii=False, indent=2) + "\\n"
+    ).encode("utf-8")
+
+    with pytest.raises(MemoryAuditError, match=expected_error):
+        MemoryAuditor(port).audit()
+
+
+def test_auditor_rejects_noncanonical_schema_bytes_before_schema_validation() -> None:
+    port = AuditPort()
+    raw = port.snapshots[port.head][EVENT_SCHEMA_PATH]
+    port.snapshots[port.head][EVENT_SCHEMA_PATH] = raw + b" "
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="event.schema.json schema is not stored in canonical JSON form",
+    ):
+        MemoryAuditor(port).audit()
+
