@@ -1572,11 +1572,14 @@ def test_catalogue_path_copy_rejects_overridable_budget_subclasses_before_reads(
     digest = digest_number(3)
 
     api_subclass = UnlimitedApiBudget(limit=64, purpose="hostile API budget")
+    # Constructors reject subclass parents. Mutate the exact budget after
+    # construction to exercise the reader's defense against hostile state.
     exact_tree_child = GitTreeRequestBudget(
         limit=128,
         purpose="exact child with hostile API parent",
-        parent=api_subclass,
+        parent=GitHubGetRequestBudget(limit=64, purpose="temporary exact parent"),
     )
+    exact_tree_child.parent = api_subclass
     with pytest.raises(
         CatalogueTrustError,
         match="API budget must be an exact GitHubGetRequestBudget",
