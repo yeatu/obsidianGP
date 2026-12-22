@@ -1121,6 +1121,10 @@ def _prepare_payload_chunk_refs(
                 kwargs["request_budget"] = request_budget
             return budgeted_reader(exact_commit_sha, exact_path, **kwargs)
     else:
+        if request_budget is not None or network_backed:
+            raise EventLedgerIndexError(
+                "payload chunk reuse requires the exact linked Tree/API GET budget pair"
+            )
         streaming_reader = (
             getattr(read_port, "read_file_streaming", None)
             if read_port is not None
