@@ -1299,12 +1299,23 @@ def append_record_v3(
     object_path = f"{MEMORY_ROOT}objects/sha256/{object_sha.split(':', 1)[1]}.json"
 
     budgeted_reader = getattr(store.port, "read_file_streaming_with_budget", None)
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(store.port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+    marker_values_invalid = any(
+        value is not None and type(value) is not bool
+        for value in marker_values
+    )
     network_backed = (
         issubclass(type(store.port), GitHubGitDataPort)
-        or any(
-            getattr(store.port, marker, False) is True
-            for marker in ("network_backed", "is_network_backed")
-        )
+        or marker_lookup_failed
+        or marker_values_invalid
+        or any(value is True for value in marker_values)
         or callable(getattr(store.port, "branch_head_with_budget", None))
     )
     if network_backed and not callable(budgeted_reader):
