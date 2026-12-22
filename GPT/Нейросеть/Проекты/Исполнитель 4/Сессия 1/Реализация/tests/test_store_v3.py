@@ -36,6 +36,9 @@ from test_store import (
     FakeGitDataPort,
     make_v2_fake_port,
     sample_interaction,
+    _install_candidate_knowledge_schema,
+    _candidate_entity_record,
+    _candidate_relation_record,
 )
 
 
@@ -2411,3 +2414,111 @@ def test_v3_direct_record_append_rejects_deep_mutation_of_revisited_json_contain
     assert port.head == original_head
     assert port.commits == 0
     assert len(port.snapshots) == 1
+
+
+def test_v3_store_appends_knowledge_entities_and_relations_with_exact_registry_validation() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+    from sfra_memory.reader import MemoryReader
+    from sfra_memory.store import MemorySchemaError
+
+    port = _candidate_port()
+    _install_candidate_knowledge_schema(port)
+    store = MemoryStore(port)
+
+    entity_a = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-a",
+        "Synthetic V3 Person A",
+    )
+    entity_b = _candidate_entity_record(
+        "sfra",
+        "person",
+        "fixture/person/v3-knowledge-b",
+        "Synthetic V3 Person B",
+    )
+
+    def append_knowledge(record, event_id, target_type):
+        return store.append_record_v3(
+            record,
+            record_kind="knowledge_record",
+            event_id=event_id,
+            actor_type="system",
+            actor_id="synthetic-v3-test",
+            created_at=record["created_at"],
+            target_type=target_type,
+        )
+
+    first = append_knowledge(entity_a, "store-v3-knowledge-entity-a", "entity")
+    assert first.sequence == 1
+    replay = append_knowledge(entity_a, "store-v3-knowledge-entity-a", "entity")
+    assert replay.idempotent_replay is True
+    assert replay.commit_sha == first.commit_sha
+    assert replay.object_sha256 == first.object_sha256
+
+    second = append_knowledge(entity_b, "store-v3-knowledge-entity-b", "entity")
+    relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        entity_b["body"]["entity"]["entity_id"],
+        {"scope": "synthetic-v3-fixture"},
+    )
+    third = append_knowledge(relation, "store-v3-knowledge-relation", "relation")
+    assert (first.sequence, second.sequence, third.sequence) == (1, 2, 3)
+
+    snapshot = port.snapshots[third.commit_sha]
+    event = json.loads(snapshot[event_record_path(third.event_sha256)])
+    assert event["metadata"] == {"record_kind": "knowledge_record"}
+    assert event["target"] == {
+        "target_type": "relation",
+        "target_id": relation["record_id"],
+    }
+
+    catalogue = json.loads(snapshot["memory/v1/catalogue/current.json"])
+    assert catalogue["catalogue_indexes"]["knowledge_records"]["count"] == 3
+    page = MemoryReader(port).read_catalogue_page(
+        "knowledge_records",
+        limit=10,
+        commit_sha=third.commit_sha,
+    )
+    assert page["items"] == [
+        first.object_sha256,
+        second.object_sha256,
+        third.object_sha256,
+    ]
+    assert page["next_cursor"] is None
+
+    audited = audit_event_ledger_stream(
+        port,
+        third.commit_sha,
+        page_size=2,
+        scan_orphan_event_records=True,
+        scan_catalogue_objects=True,
+    )
+    assert audited.complete is True
+    assert audited.event_count == audited.verified_event_count == 3
+    assert audited.catalogue_object_files_verified == 3
+    assert audited.orphan_event_record_count == 0
+    assert dict(audited.catalogue_object_family_counts or ()) == {
+        "knowledge_records": 3,
+        "interaction_records": 0,
+        "facet_assignments": 0,
+        "computation_artifacts": 0,
+    }
+
+    before_head = port.head
+    before_commits = port.commits
+    invalid_relation = _candidate_relation_record(
+        "supports",
+        entity_a["body"]["entity"]["entity_id"],
+        "ent:" + "f" * 64,
+        {"scope": "synthetic-missing-endpoint"},
+    )
+    with pytest.raises(MemorySchemaError, match="candidate entity identity or relation link"):
+        append_knowledge(
+            invalid_relation,
+            "store-v3-knowledge-relation-missing-endpoint",
+            "relation",
+        )
+    assert port.head == before_head
+    assert port.commits == before_commits
