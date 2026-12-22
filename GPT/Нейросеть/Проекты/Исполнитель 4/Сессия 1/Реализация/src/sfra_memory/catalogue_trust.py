@@ -2019,6 +2019,13 @@ def _verify_event_ledger_index_append_delta(
         expected_value: str,
         max_node_reads: int = MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS,
     ) -> dict[str, Any]:
+        """Replay the one event-index insertion from the exact immutable parent root.
+
+        Reconstructing the path-copy result is stricter and less shape-dependent
+        than recognizing one particular split layout: the resulting root
+        reference must equal the child commit's root exactly, while every
+        untouched sibling remains part of the lazily read parent snapshot.
+        """
         if (
             getattr(old_tree, "_read_commit_sha", None) != parent_sha
             or getattr(new_tree, "_read_commit_sha", None) != child_sha
@@ -2029,198 +2036,60 @@ def _verify_event_ledger_index_append_delta(
             or old_tree.fanout != new_tree.fanout
             or type(max_node_reads) is not int
             or not 1 <= max_node_reads <= MAX_CATALOGUE_PAIR_TRANSITION_NODE_READS
+            or type(old_tree.root.count) is not int
+            or type(new_tree.root.count) is not int
+            or new_tree.root.count != old_tree.root.count + 1
         ):
             raise CatalogueTrustError(
                 "EventLedger append tree is not bound to the exact shared commit snapshot"
             )
 
-        visited: set[tuple[str, str, str]] = set()
-        child_paths: set[str] = set()
-        sibling_refs = 0
-
-        def read_node(tree: Any, ref: NodeRef, *, is_root: bool) -> dict[str, Any]:
-            commit_sha = getattr(tree, "_read_commit_sha", None)
-            node = tree._load(ref, is_root=is_root)
-            identity = (commit_sha, tree.kind, ref.sha256)
-            visited.add(identity)
-            if commit_sha == child_sha:
-                child_paths.add(event_ledger_node_path(ref.sha256))
-            if len(visited) > max_node_reads:
-                raise CatalogueTrustError(
-                    "EventLedger append proof exceeded its B+ node-read ceiling"
-                )
-            return node
-
-        def tree_height(tree: Any) -> int:
-            ref = tree.root
-            depth = 0
-            is_root = True
-            while True:
-                node = read_node(tree, ref, is_root=is_root)
-                if node["leaf"] is True:
-                    return depth
-                children = node.get("children")
-                if type(children) is not list or not children:
-                    raise CatalogueTrustError(
-                        "EventLedger append tree has an empty internal node"
-                    )
-                ref = parse_child_ref(children[0])
-                depth += 1
-                is_root = False
-                if depth > MAX_INDEX_TREE_HEIGHT:
-                    raise CatalogueTrustError(
-                        "EventLedger append tree exceeds the configured height limit"
-                    )
-
-        def prove_node(
-            old_ref: NodeRef,
-            new_refs: list[NodeRef],
-            *,
-            old_is_root: bool,
-            new_refs_are_root: bool,
-            depth: int,
-        ) -> None:
-            nonlocal sibling_refs
-            if depth > MAX_INDEX_TREE_HEIGHT or not 1 <= len(new_refs) <= 2:
-                raise CatalogueTrustError(
-                    "EventLedger append path-copy replacement is outside its structural bound"
-                )
-            old_node = read_node(old_tree, old_ref, is_root=old_is_root)
-            new_nodes = [
-                read_node(
-                    new_tree,
-                    ref,
-                    is_root=new_refs_are_root and len(new_refs) == 1,
-                )
-                for ref in new_refs
-            ]
-            if type(old_node.get("leaf")) is not bool or any(
-                type(node.get("leaf")) is not bool for node in new_nodes
-            ):
-                raise CatalogueTrustError("EventLedger append node leaf marker is malformed")
-
-            if old_node["leaf"] is True:
-                if any(node["leaf"] is not True for node in new_nodes):
-                    raise CatalogueTrustError(
-                        "EventLedger append leaf was replaced by an internal node"
-                    )
-                old_entries = old_node.get("entries")
-                if type(old_entries) is not list:
-                    raise CatalogueTrustError(
-                        "parent EventLedger append leaf entries are malformed"
-                    )
-                new_entries = [
-                    entry
-                    for node in new_nodes
-                    for entry in node.get("entries", [])
-                ]
-                if old_tree.kind == "ordered":
-                    expected_entries = list(old_entries) + [
-                        [expected_key, expected_value]
-                    ]
-                elif old_tree.kind == "mapping":
-                    expected_entries = sorted(
-                        list(old_entries) + [[expected_key, expected_value]],
-                        key=lambda entry: entry[0],
-                    )
-                else:
-                    raise CatalogueTrustError(
-                        "EventLedger append tree kind is unsupported"
-                    )
-                if new_entries != expected_entries:
-                    raise CatalogueTrustError(
-                        "EventLedger append leaf is not exactly one expected insertion"
-                    )
-                return
-
-            if any(node["leaf"] is not False for node in new_nodes):
-                raise CatalogueTrustError(
-                    "EventLedger append internal node was replaced by a leaf"
-                )
-            old_children = old_node.get("children")
-            if type(old_children) is not list or not old_children:
-                raise CatalogueTrustError(
-                    "parent EventLedger append child list is malformed"
-                )
-            new_children: list[dict[str, Any]] = []
-            for node in new_nodes:
-                children = node.get("children")
-                if type(children) is not list or not children:
-                    raise CatalogueTrustError(
-                        "child EventLedger append child list is malformed"
-                    )
-                new_children.extend(children)
-
-            replacements: list[tuple[int, int]] = []
-            for index in range(len(old_children)):
-                for replacement_length in (1, 2):
-                    if len(new_children) != len(old_children) - 1 + replacement_length:
-                        continue
-                    if (
-                        new_children[:index] == old_children[:index]
-                        and new_children[index + replacement_length:]
-                        == old_children[index + 1:]
-                    ):
-                        replacements.append((index, replacement_length))
-            if len(replacements) != 1:
-                raise CatalogueTrustError(
-                    "EventLedger append changed an untouched sibling reference or has an ambiguous path"
-                )
-            index, replacement_length = replacements[0]
-            sibling_refs += len(old_children) - 1
-            old_changed = parse_child_ref(old_children[index])
-            new_changed = [
-                parse_child_ref(value)
-                for value in new_children[index:index + replacement_length]
-            ]
-            prove_node(
-                old_changed,
-                new_changed,
-                old_is_root=False,
-                new_refs_are_root=False,
-                depth=depth + 1,
-            )
-
-        old_height = tree_height(old_tree)
-        new_height = tree_height(new_tree)
-        if new_height == old_height:
-            prove_node(
-                old_tree.root,
-                [new_tree.root],
-                old_is_root=True,
-                new_refs_are_root=True,
-                depth=0,
-            )
-        elif new_height == old_height + 1:
-            root_node = read_node(new_tree, new_tree.root, is_root=True)
-            root_children = root_node.get("children")
-            if (
-                root_node.get("leaf") is not False
-                or type(root_children) is not list
-                or len(root_children) != 2
-            ):
-                raise CatalogueTrustError(
-                    "EventLedger append root split must contain exactly two children"
-                )
-            prove_node(
-                old_tree.root,
-                [parse_child_ref(value) for value in root_children],
-                old_is_root=True,
-                new_refs_are_root=False,
-                depth=0,
-            )
-        else:
+        old_root_sha256 = old_tree.root.sha256
+        old_count = old_tree.root.count
+        try:
+            inserted = old_tree.insert(expected_key, expected_value)
+        except (CatalogueIndexError, EventLedgerIndexError, ValueError, TypeError, KeyError):
             raise CatalogueTrustError(
-                "EventLedger append changed B+ height by more than one"
+                "EventLedger append path-copy replay failed strict node validation"
+            ) from None
+        if inserted is not True or old_tree.root != new_tree.root:
+            raise CatalogueTrustError(
+                "EventLedger append child root is not the deterministic one-insert path-copy result"
             )
 
+        node_reads = len(old_tree.nodes) + len(new_tree.nodes)
+        if node_reads > max_node_reads:
+            raise CatalogueTrustError(
+                "EventLedger append proof exceeded its B+ node-read ceiling"
+            )
+
+        unchanged_sibling_refs = 0
+        for raw in old_tree.nodes.values():
+            try:
+                node = _strict_json_object(raw, "parent EventLedger append path node")
+            except CatalogueTrustError:
+                raise CatalogueTrustError(
+                    "parent EventLedger append path node is not canonical"
+                ) from None
+            if node.get("leaf") is False:
+                children = node.get("children")
+                if type(children) is not list or not children:
+                    raise CatalogueTrustError(
+                        "parent EventLedger append path node has malformed children"
+                    )
+                unchanged_sibling_refs += len(children) - 1
+
+        added_node_candidates = sorted(
+            event_ledger_node_path(digest)
+            for digest in old_tree.created_nodes
+        )
         return {
-            "added_node_candidates": sorted(child_paths),
-            "node_reads": len(visited),
-            "unchanged_sibling_refs": sibling_refs,
-            "old_root_sha256": old_tree.root.sha256,
+            "added_node_candidates": added_node_candidates,
+            "node_reads": node_reads,
+            "unchanged_sibling_refs": unchanged_sibling_refs,
+            "old_root_sha256": old_root_sha256,
             "new_root_sha256": new_tree.root.sha256,
-            "old_count": old_tree.root.count,
+            "old_count": old_count,
             "new_count": new_tree.root.count,
         }
 
