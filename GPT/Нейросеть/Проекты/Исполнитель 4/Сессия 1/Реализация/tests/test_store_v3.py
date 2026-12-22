@@ -3283,3 +3283,32 @@ def test_v3_writer_uses_canonical_classifier_for_unmarked_tree_blob_ports_before
     assert port.read_paths == []
     assert port.budgeted_reads == []
     assert port.budgeted_branch_head_reads == []
+
+
+def test_v3_exact_path_reader_normalizes_local_fallback_capability_getter_failure() -> None:
+    delegate = _candidate_port()
+
+    class UnreadableFallbackReadPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            if name == "read_file_streaming_with_budget":
+                return None
+            if name == "read_file_streaming":
+                raise RuntimeError("untrusted local streaming-reader capability getter")
+            return getattr(delegate, name)
+
+    store = MemoryStore(UnreadableFallbackReadPort())
+    with pytest.raises(
+        MemoryStoreError,
+        match="candidate v3 exact-path read failed",
+    ) as exc:
+        v3_store_module._read_exact(
+            store,
+            HEAD_1,
+            v3_store_module._CATALOGUE_PATH,
+        )
+
+    assert "untrusted " not in str(exc.value)
+    assert delegate.read_paths == []
+    assert delegate.budgeted_reads == []
