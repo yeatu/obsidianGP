@@ -905,6 +905,58 @@ def test_gitdata_exact_path_reader_rejects_unlinked_api_budget_before_http(monke
     assert fake.calls == []
 
 
+def test_gitdata_public_readers_reject_budget_subclasses_before_http(monkeypatch):
+    import sfra_memory.github_gitdata as module
+
+    class HostileApiBudget(module.GitHubGetRequestBudget):
+        def consume(self):
+            raise AssertionError("budget subclasses must not run caller-controlled consume()")
+
+    class HostileTreeBudget(module.GitTreeRequestBudget):
+        def consume(self):
+            raise AssertionError("budget subclasses must not run caller-controlled consume()")
+
+    fake = FakeGitHubApi()
+    monkeypatch.setattr(module, "urlopen", fake.urlopen)
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        api_url="https://api.github.com",
+        timeout=1.0,
+    )
+
+    api_budget = module.GitHubGetRequestBudget(limit=5)
+    hostile_tree_budget = HostileTreeBudget(limit=5, parent=api_budget)
+    with pytest.raises(ValueError, match="tree_get_budget must be a GitTreeRequestBudget"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=hostile_tree_budget,
+            request_budget=api_budget,
+        )
+
+    hostile_api_budget = HostileApiBudget(limit=5)
+    linked_tree_budget = module.GitTreeRequestBudget(
+        limit=5,
+        parent=hostile_api_budget,
+    )
+    with pytest.raises(ValueError, match="request_budget must be a GitHubGetRequestBudget"):
+        port.read_file_streaming_with_budget(
+            fake.branch_head,
+            "memory/v1/catalogue/current.json",
+            tree_get_budget=linked_tree_budget,
+            request_budget=hostile_api_budget,
+        )
+
+    with pytest.raises(ValueError, match="exact GitHubGetRequestBudget"):
+        port.verify_trusted_memory_commit(
+            fake.branch_head,
+            request_budget=HostileApiBudget(limit=5),
+        )
+
+    assert fake.calls == []
+
+
 def test_gitdata_requires_tree_and_api_budgets_to_share_parent_chain(monkeypatch):
     import sfra_memory.github_gitdata as module
 
