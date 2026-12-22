@@ -670,6 +670,7 @@ def test_semantic_acceptance_requires_same_exact_node_in_b1_and_w1() -> None:
         "included",
         expected_heading=heading,
         expected_bullet_count=2,
+        expected_bullets=("- first task", "- second task"),
         expected_subheadings=("7.1. Магическая система и факультеты", "7.2. Кубок"),
     )
 
@@ -725,5 +726,38 @@ def test_semantic_acceptance_rejects_missing_or_truncated_projection(
             content_status,
             expected_heading=heading,
             expected_bullet_count=2,
+            expected_subheadings=("7.1. One",),
+        )
+
+
+def test_semantic_acceptance_rejects_a_same_count_but_substituted_task_list() -> None:
+    verify = _RUNNER_NAMESPACE["require_expected_search_content"]
+    heading = "7. Открытые вопросы и направления дальнейшей работы"
+    actual = "#### 7.1. One\n- first task\n- duplicated task\n"
+    candidate = SimpleNamespace(
+        node_id="node-1",
+        source_path="Хоггвартс/Устройство Хогвартса.md",
+        heading_path=(heading,),
+        raw_text=actual,
+        content_hash="sha256:" + "a" * 64,
+    )
+    item = {
+        "node_id": candidate.node_id,
+        "source_path": candidate.source_path,
+        "heading_path": [heading],
+        "raw_text": actual,
+        "content_hash": candidate.content_hash,
+    }
+
+    with pytest.raises(PilotFailure, match="task list differs from the pinned expected list"):
+        verify(
+            "synthetic-register",
+            candidate,
+            [item],
+            [dict(item)],
+            "included",
+            expected_heading=heading,
+            expected_bullet_count=2,
+            expected_bullets=("- first task", "- second task"),
             expected_subheadings=("7.1. One",),
         )
