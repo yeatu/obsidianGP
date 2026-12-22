@@ -2987,6 +2987,118 @@ def test_v3_store_rejects_cardinality_conflict_and_second_review_successor() -> 
     assert len(port.snapshots) == 3
 
 
+def test_v3_cardinality_one_releases_rejected_proposal_for_new_value() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    proposal = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+    )
+    first = store.append_record_v3(
+        **_v3_assignment_args(proposal, "store-v3-cardinality-rejected-proposal")
+    )
+
+    review_time = "2026-12-09T10:15:00Z"
+    rejected = dict(proposal)
+    rejected.update({
+        "state": "rejected",
+        "origin": "reviewer",
+        "created_at": review_time,
+        "supersedes": proposal["assignment_id"],
+        "review": {
+            "reviewer": "owner",
+            "reviewed_at": review_time,
+            "outcome": "rejected",
+        },
+    })
+    rejected["assignment_id"] = logical_record_id(rejected, "assignment_id")
+    reviewed = store.append_record_v3(
+        **_v3_assignment_args(
+            rejected,
+            "store-v3-cardinality-rejected-successor",
+            actor_type="user",
+            actor_id="owner",
+        )
+    )
+    assert reviewed.sequence == 2
+
+    replacement = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-09T10:20:00Z",
+    )
+    appended = store.append_record_v3(
+        **_v3_assignment_args(
+            replacement,
+            "store-v3-cardinality-after-rejected-proposal",
+        )
+    )
+
+    assert appended.sequence == 3
+    assert appended.commit_sha == port.head
+    assert port.commits == 3
+
+
+def test_v3_cardinality_one_allows_non_overlapping_windows_and_still_rejects_overlap() -> None:
+    port = _candidate_port()
+    taxonomy_sha = _seed_v3_assignment_environment(port)
+    store = MemoryStore(port)
+
+    first = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-09T10:00:00Z",
+    )
+    first["valid_from"] = "2026-12-01T00:00:00Z"
+    first["valid_until"] = "2026-12-10T00:00:00Z"
+    first["assignment_id"] = logical_record_id(first, "assignment_id")
+    first_result = store.append_record_v3(
+        **_v3_assignment_args(first, "store-v3-cardinality-window-first")
+    )
+
+    adjacent = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.two",
+        created_at="2026-12-09T10:05:00Z",
+    )
+    adjacent["valid_from"] = "2026-12-10T00:00:00Z"
+    adjacent["valid_until"] = "2026-12-20T00:00:00Z"
+    adjacent["assignment_id"] = logical_record_id(adjacent, "assignment_id")
+    adjacent_result = store.append_record_v3(
+        **_v3_assignment_args(
+            adjacent,
+            "store-v3-cardinality-window-adjacent",
+        )
+    )
+
+    assert first_result.sequence == 1
+    assert adjacent_result.sequence == 2
+
+    overlapping = _v3_assignment_with_taxonomy(
+        taxonomy_sha,
+        value="artifact.kind.one",
+        created_at="2026-12-09T10:10:00Z",
+    )
+    overlapping["valid_from"] = "2026-12-09T23:59:59Z"
+    overlapping["valid_until"] = "2026-12-15T00:00:00Z"
+    overlapping["assignment_id"] = logical_record_id(overlapping, "assignment_id")
+    before_head = port.head
+    before_commits = port.commits
+
+    with pytest.raises(MemorySchemaError, match="candidate facet assignment failed"):
+        store.append_record_v3(
+            **_v3_assignment_args(
+                overlapping,
+                "store-v3-cardinality-window-overlap",
+            )
+        )
+
+    assert port.head == before_head
+    assert port.commits == before_commits
+
+
 def test_v3_assignment_retry_reloads_lineage_after_competing_interaction_append() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
