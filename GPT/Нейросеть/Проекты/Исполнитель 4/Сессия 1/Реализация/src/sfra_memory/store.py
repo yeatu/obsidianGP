@@ -62,6 +62,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     MAX_BLOB_BYTES,
+    is_network_backed_gitdata_port,
 )
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
@@ -2965,12 +2966,10 @@ class MemoryStore:
             if extra_path != expected_chunk_path:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
+        budgeted_file_reader = None
+
         def read_exact(head: str, path: str) -> bytes | None:
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
-            )
+            budgeted_reader = budgeted_file_reader
             if index_tree_get_budget is not None or index_api_get_budget is not None:
                 if (
                     type(index_tree_get_budget) is not GitTreeRequestBudget
@@ -3116,19 +3115,17 @@ class MemoryStore:
         # GitHubGitDataPort supports explicit budgets for exact-commit tree/blob
         # reads. Reuse one pair across all exact-path reads and fast-forward
         # retries so one append cannot reset its read ceiling by retrying.
-        budgeted_file_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
-        network_backed = (
-            isinstance(self.port, GitHubGitDataPort)
-            or any(
-                getattr(self.port, marker, False) is True
-                for marker in ("network_backed", "is_network_backed")
+        try:
+            budgeted_file_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
             )
-            or callable(getattr(self.port, "branch_head_with_budget", None))
-        )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate index adapter capability lookup failed"
+            ) from None
+        network_backed = is_network_backed_gitdata_port(self.port)
         if network_backed and not callable(budgeted_file_reader):
             raise MemoryStoreError(
                 "network-backed candidate index reads require read_file_streaming_with_budget()"
@@ -3149,11 +3146,16 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             if index_api_get_budget is not None:
-                budgeted_branch_head = getattr(
-                    self.port,
-                    "branch_head_with_budget",
-                    None,
-                )
+                try:
+                    budgeted_branch_head = getattr(
+                        self.port,
+                        "branch_head_with_budget",
+                        None,
+                    )
+                except Exception:
+                    raise MemoryStoreError(
+                        "candidate index adapter capability lookup failed"
+                    ) from None
                 if not callable(budgeted_branch_head):
                     raise MemoryStoreError(
                         "budgeted candidate index reads require branch_head_with_budget()"
