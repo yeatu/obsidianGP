@@ -256,3 +256,8 @@ Exact-head fixture #50995687044, synthetic round-trip #50995686852 and pilot har
 - Complete independent review and the runbook's dry-run, backup/restore or rebuild rehearsal, canary/monitoring and rollback checks before any production operation. Do not bypass a disabled workflow gate.
 - No source Vault write, arbitrary Issue/comment operation, production Memory migration, taxonomy activation, deployment or Gateway work is included.
 
+## Final W1 core-reader admission boundary — 22 December 2026
+
+[PR #1640](https://github.com/yeatu/obsidianGP/pull/1640) is at exact HEAD `488349ea28a4067801d2faf2c0d584a017570b92`. The last synthetic-title TOCTOU gap was between the outer execution-edge REST check and the independent final REST read performed by `IssueWorkerCore`. The production composition now supplies `_GuardedProductionIssueReader` as the actual core reader. It checks exact live Issue number and applies the reserved-title deny rule to the precise `IssueRecord` consumed by the core. If invalid, it retains the live body but returns an inadmissible title so the core performs first-seen digest binding and records a normal terminal `REJECTED` status before either application service can run.
+
+The exact-head regression uses the real `IssueWorkerCore`, arranges for the first two REST reads to pass and the third/core read to see a synthetic retitle, then verifies `STARTED → REJECTED`, `wrong_title_prefix`, and no SearchVault/ReadSource call. Exact-head fixture #51004280824 and synthetic round-trip #51004281118 remain **PENDING**. Pilot #51004280815 is **QUEUED** with its PR-event `real-materials-pilot` job **SKIPPED**. Treat all these statuses as non-passes. This change neither enables the worker nor performs a live source read.
