@@ -1616,10 +1616,15 @@ class GitHubGitDataPort:
         *,
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> str:
-        if request_budget is not None and not isinstance(request_budget, GitHubGetRequestBudget):
-            raise ValueError("request_budget must be a GitHubGetRequestBudget")
-        if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        try:
+            commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        except ValueError:
+            raise ValueError("commit_sha must be a full Git SHA") from None
+        if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
+        # Normalize before cache lookup: str subclasses may override __hash__.
         cached = self._commit_tree_cache.get(commit_sha)
         if cached is not None:
             self._commit_tree_cache.move_to_end(commit_sha)
@@ -1634,7 +1639,11 @@ class GitHubGitDataPort:
             )
         )
         tree_sha = value.get("tree", {}).get("sha")
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+        try:
+            tree_sha = _builtin_text(tree_sha, "GitHub commit tree SHA", maximum_length=40)
+        except ValueError:
+            raise GitDataError("GitHub commit has no valid tree identity") from None
+        if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
         self._commit_tree_cache[commit_sha] = tree_sha
         while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
@@ -1643,6 +1652,12 @@ class GitHubGitDataPort:
 
     def _tree_index_from_subtrees(self, root_tree_sha: str) -> dict[str, dict[str, Any]]:
         """Build the exact path index using bounded non-recursive tree reads."""
+        try:
+            root_tree_sha = _builtin_text(root_tree_sha, "root tree SHA", maximum_length=40)
+        except ValueError:
+            raise GitDataError("GitHub returned an invalid memory subtree identity") from None
+        if not _SHA_RE.fullmatch(root_tree_sha):
+            raise GitDataError("GitHub returned an invalid memory subtree identity")
         pending: list[tuple[str, str]] = [("", root_tree_sha)]
         index: dict[str, dict[str, Any]] = {}
 
@@ -1681,13 +1696,28 @@ class GitHubGitDataPort:
 
                 if item.get("type") == "tree" and item.get("mode") == "040000":
                     child_sha = item.get("sha")
-                    if not isinstance(child_sha, str) or not _SHA_RE.fullmatch(child_sha):
+                    try:
+                        child_sha = _builtin_text(
+                            child_sha,
+                            "GitHub child subtree SHA",
+                            maximum_length=40,
+                        )
+                    except ValueError:
+                        raise GitDataError("GitHub returned an invalid memory subtree identity") from None
+                    if not _SHA_RE.fullmatch(child_sha):
                         raise GitDataError("GitHub returned an invalid memory subtree identity")
                     pending.append((full_path, child_sha))
 
         return index
 
     def _tree_index(self, commit_sha: str) -> dict[str, dict[str, Any]]:
+        try:
+            commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        except ValueError:
+            raise ValueError("commit_sha must be a full Git SHA") from None
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        # Snapshot before cache lookup: a hostile str subclass must not control hashing.
         cached = self._tree_cache.get(commit_sha)
         if cached is not None:
             self._tree_cache.move_to_end(commit_sha)
@@ -1730,8 +1760,13 @@ class GitHubGitDataPort:
         tree_get_budget: _TreeGetBudget | None = None,
     ) -> list[dict[str, Any]]:
         """Read and validate one complete non-recursive tree response."""
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+        try:
+            tree_sha = _builtin_text(tree_sha, "tree SHA", maximum_length=40)
+        except ValueError:
+            raise GitDataError("Git tree identity is invalid") from None
+        if not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("Git tree identity is invalid")
+        # Snapshot before cache lookup and route formatting.
         cached = self._tree_entry_cache.get(tree_sha)
         if cached is not None:
             self._tree_entry_cache.move_to_end(tree_sha)
