@@ -6,11 +6,16 @@ already-pinned checkout, exact source SHA and a GitHub REST-compatible port.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import Any, Mapping
 
-from sfra_issue_core import IssueRequestError, IssueRequestParser, TransportStatusV2
+from sfra_issue_core import (
+    IssueRecord,
+    IssueRequestError,
+    IssueRequestParser,
+    TransportStatusV2,
+)
 
 from .composition import build_ephemeral_w1_composition
 from .event import (
@@ -68,6 +73,29 @@ class _LiveIssueTitleGuardWorker:
             snapshot=snapshot,
             worker_commit_sha=worker_commit_sha,
         )
+
+
+class _GuardedProductionIssueReader:
+    """Revalidate the live production Issue at the exact read consumed by W2.2."""
+
+    def __init__(self, client: Any):
+        self._reader = GitHubIssueReader(client)
+
+    def read_issue(self, issue_number: int) -> IssueRecord:
+        issue = self._reader.read_issue(issue_number)
+        if type(issue) is not IssueRecord:
+            raise TypeError("GitHubIssueReader returned a non-canonical IssueRecord")
+        try:
+            if type(issue.number) is not int or issue.number != issue_number:
+                raise EventRejection("current_issue_number_mismatch")
+            validate_production_issue_title(issue.title)
+        except EventRejection:
+            # IssueWorkerCore owns the final body-digest binding and terminal
+            # REJECTED marker. Return the same live body under a deliberately
+            # inadmissible title so its normal metadata path closes that marker
+            # instead of raising before the handler can persist a terminal state.
+            return replace(issue, number=issue_number, title="")
+        return issue
 
 
 def handle_github_issue_opened_event(
@@ -213,7 +241,9 @@ def handle_github_issue_opened_event(
         source_commit_sha=source_commit_sha,
         workflow_run_id=workflow_run_id,
         worker_commit_sha=worker_commit_sha,
-        issue_reader=GitHubIssueReader(client),
+        # Guard the actual IssueReaderPort consumed inside IssueWorkerCore.
+        # The outer worker guard alone leaves a final GET-to-GET title race.
+        issue_reader=_GuardedProductionIssueReader(client),
         status_store=GitHubCommentStatusStore(client),
         search_limit=search_limit,
         token_encoding=token_encoding,
