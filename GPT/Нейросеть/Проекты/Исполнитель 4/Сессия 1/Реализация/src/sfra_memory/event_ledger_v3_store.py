@@ -728,12 +728,9 @@ def append_record_v3(
             "the explicit synthetic candidate capability; the configured real GitHub adapter "
             "targets the authoritative sfra-memory branch"
         )
-    if record_kind not in {
-        "knowledge_record",
-        "interaction_record",
-        "computation_artifact",
-        "facet_assignment",
-    }:
+    # This selector is used as a mapping key below. Require an exact
+    # builtin string before hashing or comparing caller-controlled values.
+    if type(record_kind) is not str or record_kind not in _KIND_METADATA:
         raise ValueError(
             "candidate v3 Store supports knowledge_record, interaction_record, "
             "computation_artifact and facet_assignment"
