@@ -1416,11 +1416,16 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> bytes | None:
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
-        )
+        try:
+            budgeted_reader = getattr(
+                self.port,
+                "read_file_streaming_with_budget",
+                None,
+            )
+        except Exception:
+            raise MemoryStoreError(
+                "candidate exact-path budgeted-reader capability lookup failed"
+            ) from None
         if tree_get_budget is not None or request_budget is not None:
             if (
                 type(tree_get_budget) is not GitTreeRequestBudget
