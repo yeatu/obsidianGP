@@ -795,7 +795,7 @@ class GitHubGitDataPort:
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Internal iterator; also serves the legacy path-only compatibility API."""
-        
+
         if (
             not isinstance(prefix, str)
             or not prefix.startswith(MEMORY_ROOT)
