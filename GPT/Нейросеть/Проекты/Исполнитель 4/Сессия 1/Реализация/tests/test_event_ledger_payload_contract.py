@@ -202,3 +202,22 @@ def test_contract_rejects_excessive_json_nesting() -> None:
 def test_contract_rejects_oversized_root_descriptor() -> None:
     with pytest.raises(PayloadChunkRootContractError, match="size limit"):
         parse_payload_chunk_root_value_contract(b" " * (512 * 1024 + 1))
+
+
+def test_contract_rejects_hostile_bytes_before_bool_len_or_decode():
+    class HostileBytes(bytes):
+        def __bool__(self):
+            raise AssertionError("hostile payload root __bool__ executed")
+
+        def __len__(self):
+            raise AssertionError("hostile payload root __len__ executed")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("hostile payload root decode executed")
+
+    with pytest.raises(
+        PayloadChunkRootContractError,
+        match="exact built-in bytes",
+    ):
+        parse_payload_chunk_root_value_contract(HostileBytes(descriptor(3)))
+
