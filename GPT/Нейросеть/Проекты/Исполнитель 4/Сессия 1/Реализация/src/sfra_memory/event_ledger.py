@@ -22,7 +22,7 @@ import json
 import re
 from datetime import datetime
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
@@ -2164,10 +2164,43 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    # Resolve each adapter descriptor once. Dynamic properties can return a
-    # callable on the first access and a different value (or raise) later.
-    # Inventory phases and nested auditors must use this exact capability
-    # snapshot rather than re-reading the caller-controlled port.
+    # Resolve adapter capabilities exactly once. Dynamic descriptors are
+    # not a stable interface: a second lookup can return a different callable
+    # and cause nested index readers to classify the same port differently.
+    original_port = port
+    capability_lookup_failed = False
+
+    def read_port_capability(name: str):
+        nonlocal capability_lookup_failed
+        try:
+            value = getattr(original_port, name, None)
+        except Exception:
+            capability_lookup_failed = True
+            return None
+        return value if callable(value) else None
+
+    marker_lookup_failed = False
+    try:
+        marker_values = (
+            getattr(original_port, "network_backed", None),
+            getattr(original_port, "is_network_backed", None),
+        )
+    except Exception:
+        marker_values = (None, None)
+        marker_lookup_failed = True
+
+    known_network_backed = (
+        issubclass(type(original_port), GitHubGitDataPort)
+        or marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in marker_values)
+    )
+    explicit_network_marker = any(
+        value is True or value is False for value in marker_values
+    )
     inventory_requested = any((
         scan_orphan_event_records,
         scan_orphan_taxonomy_snapshots,
@@ -2176,6 +2209,7 @@ def audit_event_ledger_stream(
         scan_catalogue_objects,
         include_historical_index_reachability,
     ))
+
     capability_snapshot: dict[str, Any] = {
         "read_file_streaming": None,
         "read_file": None,
@@ -2185,71 +2219,116 @@ def audit_event_ledger_stream(
         "read_blob_entry": None,
         "iter_paths": None,
     }
+
+    def read_explicit_local_budgeted_reader() -> Any | None:
+        """Capture a plain local method without invoking an optional property."""
+        try:
+            instance_dict = object.__getattribute__(original_port, "__dict__")
+        except Exception:
+            instance_dict = None
+        if type(instance_dict) is dict and dict.__contains__(
+            instance_dict,
+            "read_file_streaming_with_budget",
+        ):
+            candidate = dict.__getitem__(
+                instance_dict,
+                "read_file_streaming_with_budget",
+            )
+            return candidate if callable(candidate) else None
+
+        for owner in type(original_port).__mro__:
+            namespace = type.__getattribute__(owner, "__dict__")
+            if "read_file_streaming_with_budget" not in namespace:
+                continue
+            descriptor = namespace["read_file_streaming_with_budget"]
+            if type(descriptor) is FunctionType:
+                candidate = descriptor.__get__(original_port, type(original_port))
+                return candidate if callable(candidate) else None
+            if type(descriptor) in (staticmethod, classmethod):
+                candidate = descriptor.__get__(original_port, type(original_port))
+                return candidate if callable(candidate) else None
+            # A property or custom descriptor is optional for local V2.
+            return None
+        # Dynamic __getattr__ capabilities are also optional on local V2.
+        return None
+
     try:
-        marker_values = (
-            getattr(port, "network_backed", None),
-            getattr(port, "is_network_backed", None),
-        )
-        capability_snapshot["read_file_streaming_with_budget"] = getattr(
-            port, "read_file_streaming_with_budget", None
-        )
-        explicit_network_marker = any(
-            value is True or value is False for value in marker_values
-        )
-        if not explicit_network_marker or inventory_requested:
+        if not explicitly_local or inventory_requested:
+            capability_snapshot["read_file_streaming_with_budget"] = getattr(
+                original_port, "read_file_streaming_with_budget", None
+            )
+        else:
+            capability_snapshot["read_file_streaming_with_budget"] = (
+                read_explicit_local_budgeted_reader()
+            )
+
+        # A local audit is pinned to commit_sha, so it never needs branch-head
+        # capability discovery. Unmarked adapters still expose capabilities
+        # needed for fail-closed network classification.
+        if not explicitly_local and not explicit_network_marker:
             capability_snapshot["branch_head_with_budget"] = getattr(
-                port, "branch_head_with_budget", None
+                original_port, "branch_head_with_budget", None
             )
+
+        capture_inventory_capabilities = (
+            not explicit_network_marker or inventory_requested
+        )
+        if capture_inventory_capabilities:
             capability_snapshot["iter_file_entries"] = getattr(
-                port, "iter_file_entries", None
+                original_port, "iter_file_entries", None
             )
+        if capture_inventory_capabilities and (
+            not explicitly_local
+            or callable(capability_snapshot["iter_file_entries"])
+        ):
             capability_snapshot["read_blob_entry"] = getattr(
-                port, "read_blob_entry", None
+                original_port, "read_blob_entry", None
+            )
+        if (
+            explicitly_local
+            and inventory_requested
+            and not callable(capability_snapshot["iter_file_entries"])
+        ):
+            capability_snapshot["iter_paths"] = getattr(
+                original_port, "iter_paths", None
+            )
+
+        # Ordinary exact readers are only needed when the snapshot has no
+        # budget-aware reader. Capture them before the first HEAD/root read.
+        if not callable(
+            capability_snapshot["read_file_streaming_with_budget"]
+        ):
+            capability_snapshot["read_file_streaming"] = getattr(
+                original_port, "read_file_streaming", None
+            )
+            capability_snapshot["read_file"] = getattr(
+                original_port, "read_file", None
             )
     except Exception:
         raise EventLedgerStreamAuditError(
             "EventLedger audit adapter capability lookup failed"
         ) from None
 
-    budgeted_exact_read = capability_snapshot["read_file_streaming_with_budget"]
+    budgeted_exact_read = capability_snapshot[
+        "read_file_streaming_with_budget"
+    ]
     read_exact_file_legacy = (
         capability_snapshot["read_file_streaming"]
         if callable(capability_snapshot["read_file_streaming"])
         else capability_snapshot["read_file"]
     )
     network_backed = is_network_backed_gitdata_port(
-        port,
+        original_port,
         marker_values=marker_values,
+        marker_lookup_failed=marker_lookup_failed,
         capability_values=(
             budgeted_exact_read,
             capability_snapshot["branch_head_with_budget"],
             capability_snapshot["iter_file_entries"],
             capability_snapshot["read_blob_entry"],
         ),
+        capability_lookup_failed=capability_lookup_failed,
     )
-    # Local exact readers are only used when there is no budget-aware reader.
-    # Do not resolve optional fallback properties for budgeted or network paths.
-    if not callable(budgeted_exact_read) and not network_backed:
-        try:
-            capability_snapshot["read_file_streaming"] = getattr(
-                port, "read_file_streaming", None
-            )
-            capability_snapshot["read_file"] = getattr(port, "read_file", None)
-        except Exception:
-            raise EventLedgerStreamAuditError(
-                "EventLedger audit adapter capability lookup failed"
-            ) from None
-    if (
-        inventory_requested
-        and not network_backed
-        and not callable(capability_snapshot["iter_file_entries"])
-    ):
-        try:
-            capability_snapshot["iter_paths"] = getattr(port, "iter_paths", None)
-        except Exception:
-            raise EventLedgerStreamAuditError(
-                "EventLedger audit adapter capability lookup failed"
-            ) from None
 
     class _CapturedEventLedgerAuditPort:
         __slots__ = (
@@ -2271,7 +2350,7 @@ def audit_event_ledger_stream(
             return getattr(self._delegate, name)
 
     port = _CapturedEventLedgerAuditPort(
-        port,
+        original_port,
         capability_snapshot,
         network_backed,
     )
