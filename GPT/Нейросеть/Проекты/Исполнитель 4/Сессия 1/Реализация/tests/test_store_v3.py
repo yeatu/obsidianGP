@@ -3478,3 +3478,17 @@ def test_network_gitdata_classifier_short_circuits_after_first_capability() -> N
 
     assert is_network_backed_gitdata_port(ShortCircuitPort()) is True
 
+
+
+def test_network_gitdata_classifier_does_not_read_untrusted_class_attribute() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    class HostilePort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    assert is_network_backed_gitdata_port(HostilePort()) is True
+
