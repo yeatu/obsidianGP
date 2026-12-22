@@ -65,23 +65,57 @@ def _candidate_port(port=None):
         "type": "array",
         "items": {
             "type": "object",
+            "additionalProperties": False,
             "required": [
                 "entry_id",
                 "entry_type",
                 "created_at",
-                "speaker_id",
                 "content",
-                "content_format",
             ],
             "properties": {
-                "entry_id": {"type": "string", "minLength": 1},
-                "entry_type": {"enum": ["message", "decision"]},
+                "entry_id": {"type": "string"},
+                "entry_type": {
+                    "enum": [
+                        "message",
+                        "summary",
+                        "decision",
+                        "open_question",
+                        "intent",
+                        "constraint",
+                        "correction",
+                        "tool_event",
+                        "attachment_ref",
+                    ]
+                },
                 "created_at": {"type": "string", "format": "date-time"},
-                "speaker_id": {"type": "string", "minLength": 1},
+                "speaker_id": {"type": ["string", "null"]},
                 "content": {"type": "string"},
-                "content_format": {"const": "plain_text"},
+                "content_format": {
+                    "enum": ["plain_text", "markdown", "json", "reference"]
+                },
+                "reply_to": {"type": ["string", "null"]},
+                "attachments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["media_type", "reference"],
+                        "properties": {
+                            "media_type": {"type": "string"},
+                            "reference": {"type": "string"},
+                            "sha256": {
+                                "type": ["string", "null"],
+                                "pattern": "^sha256:[0-9a-f]{64}$",
+                            },
+                            "byte_size": {
+                                "type": ["integer", "null"],
+                                "minimum": 0,
+                            },
+                        },
+                    },
+                },
+                "tags": {"type": "array", "items": {"type": "string"}},
             },
-            "additionalProperties": False,
         },
     }
     candidate.snapshots[candidate.head][schema_path] = canonical_json_bytes(
@@ -4193,3 +4227,113 @@ def test_v3_catalogue_schema_loader_rejects_duplicate_json_keys(monkeypatch) -> 
         match="catalogue failed validation against catalogue-v2.schema.json: ValueError",
     ):
         v3_store_module._validate_catalogue({})
+
+
+
+
+@pytest.mark.parametrize(
+    "entry_type",
+    [
+        "message",
+        "summary",
+        "decision",
+        "open_question",
+        "intent",
+        "constraint",
+        "correction",
+        "tool_event",
+        "attachment_ref",
+    ],
+)
+def test_v3_store_accepts_chunked_interaction_entry_kinds_from_persisted_v1_schema(
+    entry_type: str,
+) -> None:
+    entry = {
+        "entry_id": f"entry-{entry_type}",
+        "entry_type": entry_type,
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": f"valid persisted V1 {entry_type} entry",
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            f"store-v3-schema-accept-{entry_type}",
+            record,
+            additional,
+        )
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_v3_store_accepts_optional_interaction_entry_fields_and_nested_attachments() -> None:
+    entry = {
+        "entry_id": "entry-attachment-ref",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": "reference to an attached file",
+        "speaker_id": None,
+        "content_format": "reference",
+        "reply_to": "entry-parent",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "sha256": "sha256:" + "a" * 64,
+                "byte_size": 0,
+            }
+        ],
+        "tags": ["source", "document"],
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+
+    result = MemoryStore(port).append_record_v3(
+        **_append_args(
+            "store-v3-schema-accept-optional-entry-fields",
+            record,
+            additional,
+        )
+    )
+
+    assert result.sequence == 1
+    assert port.commits == 1
+
+
+def test_v3_store_rejects_unknown_nested_attachment_property_before_commit() -> None:
+    entry = {
+        "entry_id": "entry-invalid-attachment",
+        "entry_type": "attachment_ref",
+        "created_at": "2026-12-10T00:00:00Z",
+        "content": "attachment with an unknown field",
+        "attachments": [
+            {
+                "media_type": "application/pdf",
+                "reference": "attachments/document.pdf",
+                "unrecognized_field": "must be rejected",
+            }
+        ],
+    }
+    record, additional = _chunked_interaction_from_entries([entry])
+    port = _candidate_port()
+    original_head = port.head
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="chunked interaction transcript entry does not satisfy the exact-commit interaction schema",
+    ):
+        MemoryStore(port).append_record_v3(
+            **_append_args(
+                "store-v3-schema-reject-nested-attachment-property",
+                record,
+                additional,
+            )
+        )
+
+    assert port.head == original_head
+    assert port.commits == 0
+
+
