@@ -3468,11 +3468,12 @@ class MemoryStore:
         target_type: str,
         additional_objects: Mapping[str, bytes] | None = None,
     ) -> AppendResult:
-        """Append an interaction or artifact to the candidate EventLedger v3 atomically.
+        """Append a supported candidate record to the EventLedger v3 atomically.
 
-        This explicit opt-in path is separate from the authoritative v1 Store
-        and candidate v2 writer. Populated v2 EventLedger roots are never
-        migrated or reinterpreted.
+        Knowledge records (including typed Entity/Relation entries), Interaction
+        records and Computation Artifacts are separate from the authoritative
+        v1 Store and candidate v2 writer. Populated v2 EventLedger roots are
+        never migrated or reinterpreted.
         """
         from .event_ledger_v3_store import append_record_v3
 
