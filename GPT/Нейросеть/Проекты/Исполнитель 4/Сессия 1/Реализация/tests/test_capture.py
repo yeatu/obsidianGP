@@ -1890,3 +1890,38 @@ def test_sqlite_snapshot_rejects_bytes_subclasses_before_caller_methods(monkeypa
             HostileBytes(b"SQLite format 3\x00"),
             set(),
         )
+
+
+
+
+@pytest.mark.parametrize(
+    "manifest_raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_e1_snapshot_rejects_non_finite_manifest_numbers_before_verifier(
+    tmp_path,
+    manifest_raw: bytes,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(manifest_raw)
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+    verifier_calls: list[Path] = []
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is not valid unique-key UTF-8 JSON",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-nonfinite-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(Path(root)) or {},
+        )
+
+    assert verifier_calls == []
