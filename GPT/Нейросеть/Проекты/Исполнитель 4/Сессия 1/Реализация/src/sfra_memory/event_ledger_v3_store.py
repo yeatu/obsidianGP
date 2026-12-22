@@ -104,13 +104,35 @@ def _parse_object(store: Any, raw: bytes, label: str) -> dict[str, Any]:
     return store._json_object(raw, label)
 
 
+def _reject_duplicate_catalogue_schema_pairs(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("catalogue-v2 schema contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
 def _validate_catalogue(catalogue: dict[str, Any]) -> None:
     schema_path = resource_files("sfra_memory").joinpath("schemas/catalogue-v2.schema.json")
     try:
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema = json.loads(
+            schema_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_catalogue_schema_pairs,
+        )
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(catalogue)
-    except (OSError, json.JSONDecodeError, SchemaError, ValidationError, TypeError, ValueError) as exc:
+    except (
+        OSError,
+        json.JSONDecodeError,
+        SchemaError,
+        ValidationError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         from .store import MemorySchemaError
         raise MemorySchemaError(
             f"catalogue failed validation against catalogue-v2.schema.json: {type(exc).__name__}"
