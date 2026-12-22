@@ -441,6 +441,11 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                         property_name == "content-visibility"
                         and property_value == "hidden"
                     )
+                    or (
+                        property_name == "opacity"
+                        and re.fullmatch(r"(?:0+(?:\\.0*)?|\\.0+)(?:%)?", property_value)
+                        is not None
+                    )
                 ):
                     hidden_style = True
                     break
