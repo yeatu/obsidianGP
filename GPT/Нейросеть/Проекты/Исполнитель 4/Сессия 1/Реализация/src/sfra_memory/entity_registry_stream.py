@@ -53,6 +53,10 @@ class EntityRegistryStreamAudit:
     def __init__(self) -> None:
         self._entities: list[_RevisionRef] = []
         self._relations: list[_RelationRef] = []
+        # Bounded exact-ID sets allow FacetAssignment targets to be checked
+        # against Knowledge records encountered earlier in EventLedger order.
+        self._entity_ids: set[str] = set()
+        self._relation_ids: set[str] = set()
         # One shared position preserves EventLedger order across entity and relation records.
         self._next_position = 0
         self._validated = False
@@ -64,6 +68,14 @@ class EntityRegistryStreamAudit:
     @property
     def relation_revision_count(self) -> int:
         return len(self._relations)
+
+    def contains_entity(self, entity_id: str) -> bool:
+        """Return whether this exact builtin Entity ID appeared earlier in Knowledge history."""
+        return type(entity_id) is str and entity_id in self._entity_ids
+
+    def contains_relation(self, relation_id: str) -> bool:
+        """Return whether this exact builtin Relation ID appeared earlier in Knowledge history."""
+        return type(relation_id) is str and relation_id in self._relation_ids
 
     def add_knowledge_record(self, record: Mapping[str, Any]) -> None:
         """Validate and retain only registry metadata from one Knowledge record."""
@@ -136,14 +148,16 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"entity identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["entity_id"])
             self._entities.append(
                 _RevisionRef(
-                    stable_id=str(descriptor["entity_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     position=self._next_position,
                 )
             )
+            self._entity_ids.add(stable_id)
             self._next_position += 1
         elif record_kind_hint == "relation":
             if len(self._relations) >= _MAX_RELATIONS:
@@ -156,9 +170,10 @@ class EntityRegistryStreamAudit:
                 raise EntityRegistryStreamAuditError(
                     f"relation identity record is invalid: {exc}"
                 ) from exc
+            stable_id = str(descriptor["relation_id"])
             self._relations.append(
                 _RelationRef(
-                    stable_id=str(descriptor["relation_id"]),
+                    stable_id=stable_id,
                     record_id=str(record["record_id"]),
                     supersedes=record.get("supersedes"),
                     source_entity_id=str(descriptor["source_entity_id"]),
@@ -166,6 +181,7 @@ class EntityRegistryStreamAudit:
                     position=self._next_position,
                 )
             )
+            self._relation_ids.add(stable_id)
             self._next_position += 1
 
     @staticmethod
