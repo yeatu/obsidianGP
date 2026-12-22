@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from dataclasses import dataclass
@@ -166,6 +167,59 @@ class DuplicateEventDigest(EventLedgerIndexError):
     """An immutable event digest is already assigned to another sequence."""
 
 
+_MAX_EVENT_LEDGER_JSON_DEPTH = 64
+_MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS = 4_300
+
+
+def _preflight_event_ledger_json_depth(text: str) -> None:
+    """Reject excessive nesting before the recursive stdlib decoder runs."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{" or character == "[":
+            depth += 1
+            if depth > _MAX_EVENT_LEDGER_JSON_DEPTH:
+                raise ValueError("event-ledger JSON exceeds the nesting limit")
+        elif character == "}" or character == "]":
+            if depth:
+                depth -= 1
+
+
+def _parse_event_ledger_integer(token: str) -> int:
+    """Parse a bounded integer independently of CPython's process-wide digit limit."""
+    negative = token.startswith("-")
+    digits = token[1:] if negative else token
+    if len(digits) > _MAX_EVENT_LEDGER_INTEGER_TOKEN_DIGITS:
+        raise ValueError("event-ledger JSON integer token exceeds the digit limit")
+    value = 0
+    for offset in range(0, len(digits), 9):
+        chunk = digits[offset:offset + 9]
+        value = value * (10 ** len(chunk)) + int(chunk)
+    return -value if negative else value
+
+
+def _parse_event_ledger_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("event-ledger JSON float is not finite")
+    return value
+
+
+def _reject_event_ledger_json_constant(token: str) -> None:
+    raise ValueError(f"{token} is not a JSON number")
+
+
 def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -175,11 +229,36 @@ def _strict_json_object(raw: bytes, label: str) -> dict[str, Any]:
             result[key] = value
         return result
 
+    if type(raw) is not bytes or not raw or len(raw) > MAX_BLOB_BYTES:
+        raise EventLedgerIndexError(
+            f"{label} is not exact, non-empty, bounded built-in bytes"
+        )
+
     try:
-        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise EventLedgerIndexError(f"{label} is not valid unambiguous UTF-8 JSON") from None
-    if not isinstance(value, dict) or canonical_json_bytes(value) != raw:
+        text = raw.decode("utf-8", errors="strict")
+        _preflight_event_ledger_json_depth(text)
+        value = json.loads(
+            text,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_int=_parse_event_ledger_integer,
+            parse_float=_parse_event_ledger_float,
+            parse_constant=_reject_event_ledger_json_constant,
+        )
+        if type(value) is not dict:
+            raise ValueError("root JSON value must be an object")
+        canonical = canonical_json_bytes(value)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        raise EventLedgerIndexError(
+            f"{label} is not valid unambiguous UTF-8 JSON or exceeds parser bounds"
+        ) from None
+    if canonical != raw:
         raise EventLedgerIndexError(f"{label} is not a canonical JSON object")
     return value
 
