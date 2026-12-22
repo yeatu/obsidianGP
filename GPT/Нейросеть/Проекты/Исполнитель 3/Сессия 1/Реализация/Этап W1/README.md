@@ -386,3 +386,13 @@ Integration gate: integrate and review the E2 and B1 runtime boundaries first; r
 ### Hidden-HTML structural acceptance follow-up — 22 December 2026
 
 The hidden-HTML false-acceptance finding on W1 pilot PR #1648 is implemented in stacked [PR #1675](https://github.com/yeatu/obsidianGP/pull/1675), based on #1648 exact HEAD `3c01098c0ac172d11db406f73f8faecc803ce147`. It applies the existing hidden-HTML visibility projection to both Markdown heading and task-bullet inventories and adds tests for all ten hidden tags plus hidden subheading/bullet/bullet-count evidence. Exact follow-up HEAD: `a60a4edb2d27abfda632f43b57be42bf5e7ca9b5`. PR #1675 is Draft and has no exact-head CI result; it must be restacked if parent #1648 advances. No acceptance or live-source run is claimed.
+
+## Live integration checkpoint — 22 December 2026
+
+**Canonical main:** `bd68603d3d55cd3251801f52befb602355ea154a`.
+
+- **Unified W1/E2/B1 pilot — [PR #1701](https://github.com/yeatu/obsidianGP/pull/1701), exact HEAD `dd0d210035f8a9a04154e4bbebcd3aa0143228b2`.** This candidate integrates the W1 semantic/full-corpus harness with the canonical E2 source-path and B1 required-context/filter runtime from the same main base. It changes 11 paths and is 119 commits ahead / 0 behind main. The W1 pilot files are carried from the updated #1648 line; #1648 and the duplicate hidden-HTML follow-up #1675 are closed unmerged as superseded. On this exact combined HEAD, the E2 lexical benchmark passed; the remaining W1 harness, fixture, application, B1, Producer and other applicable checks are queued. The PR-event `real-materials-pilot` and live synthetic-Issue jobs are skipped by design. No live-source acceptance is established.
+- **Production synthetic-Issue isolation — [PR #1640](https://github.com/yeatu/obsidianGP/pull/1640), exact HEAD `26be27b9f2ac4bc9e3693b21830984bf60f7f6ef`.** The reserved title is rejected by both production workflow guards and the default application parser; the synthetic probe uses a separate explicit parser/preparation path. The current worker also revalidates the live Issue number and title before snapshot construction and immediately before the W1 core. Its exact-head fixture, synthetic round-trip and harness jobs are queued; the real-materials job and live synthetic-Issue job are skipped on the PR event.
+- The read-only manual pilot has not been evidenced on a current-main/source-SHA pair. `SFRA_W1_PRODUCTION_ENABLED` and effective Actions retention remain unverified. No production worker activation, live Issue processing, Vault write or memory migration is claimed.
+
+Queued checks are not passes. Only results attached to the exact HEAD named above may update its status.
