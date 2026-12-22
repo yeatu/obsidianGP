@@ -2477,7 +2477,7 @@ class MemoryStore:
             raw = self.port.read_file(head, object_path)
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("facet review predecessor object is missing or inconsistent")
-            previous = self._json_object(raw, "existing facet assignment", require_canonical=False)
+            previous = self._json_object(raw, "existing facet assignment")
             if (
                 previous.get("format") != "sfra.facet-assignment.v1"
                 or previous.get("assignment_id") != logical_record_id(previous, "assignment_id")
@@ -2513,7 +2513,7 @@ class MemoryStore:
             raw = self.port.read_file(head, object_path)
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("knowledge catalogue references a missing or changed object")
-            record = self._json_object(raw, "existing knowledge record", require_canonical=False)
+            record = self._json_object(raw, "existing knowledge record")
             if (
                 record.get("format") != "sfra.knowledge-record.v1"
                 or record.get("record_id") != logical_record_id(record, "record_id")
