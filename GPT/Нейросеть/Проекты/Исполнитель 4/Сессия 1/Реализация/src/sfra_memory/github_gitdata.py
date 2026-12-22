@@ -2255,7 +2255,12 @@ def is_network_backed_gitdata_port(port: object) -> bool:
     if any(value is False for value in marker_values):
         return False
 
-    for capability in ("read_file_streaming_with_budget", "branch_head_with_budget"):
+    for capability in (
+        "read_file_streaming_with_budget",
+        "branch_head_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    ):
         try:
             if callable(getattr(port, capability, None)):
                 return True

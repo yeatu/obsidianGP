@@ -3876,17 +3876,40 @@ def test_gitdata_request_rejects_mutated_tree_budget_cycle_before_http(monkeypat
     assert api_budget.used == 0
 
 
-def test_network_backed_classification_requires_explicit_opt_out_for_local_budgeted_ports() -> None:
+def test_network_backed_classification_requires_explicit_opt_out_for_network_capable_ports() -> None:
     from sfra_memory.github_gitdata import is_network_backed_gitdata_port
 
-    class ExplicitLocalBudgetPort:
+    class ExplicitLocalPort:
+        # Trusted in-memory adapters may expose the same protocol without
+        # performing REST requests, but must opt out explicitly.
         network_backed = False
 
         def read_file_streaming_with_budget(self, *_args, **_kwargs):
             raise AssertionError("the classifier must not call adapter methods")
 
-    class UnmarkedBudgetPort:
+        def branch_head_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+        def read_blob_entry(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBudgetReadPort:
         def read_file_streaming_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBranchPort:
+        def branch_head_with_budget(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedTreeIteratorPort:
+        def iter_file_entries(self, *_args, **_kwargs):
+            raise AssertionError("the classifier must not call adapter methods")
+
+    class UnmarkedBlobReaderPort:
+        def read_blob_entry(self, *_args, **_kwargs):
             raise AssertionError("the classifier must not call adapter methods")
 
     class ExplicitNetworkPort:
@@ -3902,8 +3925,11 @@ def test_network_backed_classification_requires_explicit_opt_out_for_local_budge
         def read_file_streaming_with_budget(self, *_args, **_kwargs):
             raise AssertionError("the classifier must not call adapter methods")
 
-    assert is_network_backed_gitdata_port(ExplicitLocalBudgetPort()) is False
-    assert is_network_backed_gitdata_port(UnmarkedBudgetPort()) is True
+    assert is_network_backed_gitdata_port(ExplicitLocalPort()) is False
+    assert is_network_backed_gitdata_port(UnmarkedBudgetReadPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedBranchPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedTreeIteratorPort()) is True
+    assert is_network_backed_gitdata_port(UnmarkedBlobReaderPort()) is True
     assert is_network_backed_gitdata_port(ExplicitNetworkPort()) is True
     assert is_network_backed_gitdata_port(ContradictoryPort()) is True
 
