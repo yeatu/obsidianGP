@@ -7770,6 +7770,10 @@ def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> N
     assert loaded.event_ids._read_path_streaming is True
     assert loaded.event_digests._read_path_streaming is True
     assert loaded.payload_chunks._read_path_streaming is True
+    # Streaming compatibility is independent from REST budget wiring for this
+    # explicitly local in-memory adapter; root loading still reads exact nodes.
+    assert port.calls
+    assert all(commit_sha == "a" * 40 for commit_sha, _path in port.calls)
 
 
 def test_event_ledger_root_loader_does_not_let_local_streaming_flag_bypass_network_budgets() -> None:
