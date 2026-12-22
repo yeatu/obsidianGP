@@ -755,3 +755,61 @@ def test_catalogue_object_audit_preflights_full_indexed_count_before_directory_s
     assert port.entry_paths == []
     assert port.blob_reads == []
 
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+    ],
+)
+def test_catalogue_object_strict_json_normalizes_parser_bounds(raw: bytes) -> None:
+    import sfra_memory.catalogue_object_audit as audit_module
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="synthetic object is not a canonical UTF-8 JSON object",
+    ):
+        audit_module._strict_json_object(raw, "synthetic object")
+
+
+def test_catalogue_object_strict_json_normalizes_canonical_serialization_recursion(
+    monkeypatch,
+) -> None:
+    import sfra_memory.catalogue_object_audit as audit_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic catalogue object canonical serialization overflow")
+
+    monkeypatch.setattr(audit_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="synthetic object is not a canonical UTF-8 JSON object",
+    ):
+        audit_module._strict_json_object(b'{"value":1}', "synthetic object")
+
+
+def test_catalogue_v2_schema_loader_normalizes_recursive_schema_walker_failures(
+    monkeypatch,
+) -> None:
+    import sfra_memory.catalogue_object_audit as audit_module
+
+    def fail_check_schema(*_args, **_kwargs):
+        raise RecursionError("synthetic catalogue schema recursion overflow")
+
+    monkeypatch.setattr(
+        audit_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="packaged catalogue-v2 schema is unavailable or invalid",
+    ):
+        audit_module._load_catalogue_v2_validator()
