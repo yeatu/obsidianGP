@@ -283,6 +283,8 @@ class MemoryAuditor:
         *,
         require_canonical: bool = False,
     ) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryAuditError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
@@ -306,7 +308,9 @@ class MemoryAuditor:
         raw = self.port.read_file(head, path)
         if raw is None:
             raise MemoryAuditError(f"required {label} is missing")
-        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_BLOB_BYTES:
+        if type(raw) is not bytes:
+            raise MemoryAuditError(f"{label} is not exact built-in bytes")
+        if not raw or len(raw) > MAX_BLOB_BYTES:
             raise MemoryAuditError(f"{label} is empty or exceeds the configured size limit")
         return raw
 
@@ -426,7 +430,9 @@ class MemoryAuditor:
             if path != expected_path or type(byte_size) is not int or not 1 <= byte_size <= MAX_BLOB_BYTES:
                 raise MemoryAuditError("payload chunk path or size is invalid")
             chunk = port.read_file(head, expected_path)
-            if chunk is None or len(chunk) != byte_size or content_digest(chunk) != digest:
+            if chunk is None or type(chunk) is not bytes:
+                raise MemoryAuditError("payload chunk is not exact built-in bytes")
+            if len(chunk) != byte_size or content_digest(chunk) != digest:
                 raise MemoryAuditError("payload chunk integrity verification failed")
             chunks.append(chunk)
             paths.add(expected_path)
