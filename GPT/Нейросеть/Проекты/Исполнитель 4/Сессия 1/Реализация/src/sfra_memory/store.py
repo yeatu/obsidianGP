@@ -1301,6 +1301,8 @@ class MemoryStore:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryStoreError(f"{label} is not exact bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1308,6 +1310,15 @@ class MemoryStore:
         if not isinstance(value, dict):
             raise MemoryStoreError(f"{label} must contain a JSON object")
         return value
+
+    @staticmethod
+    def _require_exact_adapter_bytes(raw: Any) -> bytes | None:
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryStoreError("GitData adapter read did not return exact bytes")
+        return raw
+
+    def _read_port_file(self, head: str, path: str) -> bytes | None:
+        return self._require_exact_adapter_bytes(self.port.read_file(head, path))
 
     def _schema_validate(
         self,
@@ -1369,11 +1380,13 @@ class MemoryStore:
                     "budgeted candidate exact-path reads require an exact linked Tree/API budget pair and read_file_streaming_with_budget()"
                 )
             try:
-                return budgeted_reader(
-                    head,
-                    path,
-                    tree_get_budget=tree_get_budget,
-                    request_budget=request_budget,
+                return self._require_exact_adapter_bytes(
+                    budgeted_reader(
+                        head,
+                        path,
+                        tree_get_budget=tree_get_budget,
+                        request_budget=request_budget,
+                    )
                 )
             except Exception:
                 raise MemoryStoreError(
@@ -1381,8 +1394,8 @@ class MemoryStore:
                 ) from None
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
-            return streaming_reader(head, path)
-        return self.port.read_file(head, path)
+            return self._require_exact_adapter_bytes(streaming_reader(head, path))
+        return self._read_port_file(head, path)
 
     @staticmethod
     def _clear_event_pair_caches(event_pair: EventLedgerIndexPair) -> None:
@@ -1890,7 +1903,7 @@ class MemoryStore:
         expected_event_created_at: str | None = None,
     ) -> AppendResult | None:
         event_path = f"{MEMORY_ROOT}events/{event_id}.json"
-        raw_event = self.port.read_file(head, event_path)
+        raw_event = self._read_port_file(head, event_path)
         if raw_event is None:
             return None
         event = self._json_object(raw_event, "existing taxonomy event")
@@ -1931,7 +1944,7 @@ class MemoryStore:
         )
         if not isinstance(path, str) or path != expected_path:
             raise MemoryStoreError("existing taxonomy event has an unsafe or non-canonical snapshot path")
-        observed = self.port.read_file(head, path)
+        observed = self._read_port_file(head, path)
         if observed is None or content_digest(observed) != digest:
             raise MemoryStoreError("existing taxonomy event points to a missing or changed snapshot")
         taxonomy = self._json_object(observed, "existing taxonomy snapshot")
@@ -2065,7 +2078,7 @@ class MemoryStore:
             f"{MEMORY_ROOT}ledger/HEAD.json": canonical_json_bytes(head_data),
             f"{MEMORY_ROOT}catalogue/current.json": canonical_json_bytes(next_catalogue),
         }
-        existing = self.port.read_file(head, taxonomy_path)
+        existing = self._read_port_file(head, taxonomy_path)
         if existing is not None and existing != taxonomy_bytes:
             raise MemoryStoreError("immutable taxonomy snapshot path collision")
         commit_sha = self.port.commit_files(
@@ -2135,8 +2148,8 @@ class MemoryStore:
                 if replay is not None:
                     return replay
 
-                catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
-                ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
+                catalogue_raw = self._read_port_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+                ledger_raw = self._read_port_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
                 if catalogue_raw is None or ledger_raw is None:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -2148,7 +2161,7 @@ class MemoryStore:
                 current_ref = self._taxonomy_ref(catalogue)
                 current_taxonomy = self._read_current_taxonomy(head, current_ref)
                 parent_ref = candidate.get("parent_taxonomy")
-                current_taxonomy_bytes = self.port.read_file(head, current_ref["path"])
+                current_taxonomy_bytes = self._read_port_file(head, current_ref["path"])
                 if current_taxonomy_bytes is None:
                     raise MemoryStoreError("current taxonomy snapshot is missing")
                 current_taxonomy_digest = content_digest(current_taxonomy_bytes)
@@ -2220,8 +2233,8 @@ class MemoryStore:
             if replay is not None:
                 return replay
             try:
-                catalogue_raw = self.port.read_file(head, f"{MEMORY_ROOT}catalogue/current.json")
-                ledger_raw = self.port.read_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
+                catalogue_raw = self._read_port_file(head, f"{MEMORY_ROOT}catalogue/current.json")
+                ledger_raw = self._read_port_file(head, f"{MEMORY_ROOT}ledger/HEAD.json")
                 if catalogue_raw is None or ledger_raw is None:
                     raise MemoryStoreError("memory catalogue or ledger is missing")
                 catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -2435,7 +2448,7 @@ class MemoryStore:
             if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 raise MemorySchemaError("facet review catalogue contains an invalid assignment reference")
             object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
-            raw = self.port.read_file(head, object_path)
+            raw = self._read_port_file(head, object_path)
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("facet review predecessor object is missing or inconsistent")
             previous = self._json_object(raw, "existing facet assignment")
@@ -2473,7 +2486,7 @@ class MemoryStore:
             if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 raise MemorySchemaError("knowledge catalogue contains an invalid object identity")
             object_path = f"{MEMORY_ROOT}objects/sha256/{digest.split(':', 1)[1]}.json"
-            raw = self.port.read_file(head, object_path)
+            raw = self._read_port_file(head, object_path)
             if raw is None or content_digest(raw) != digest:
                 raise MemorySchemaError("knowledge catalogue references a missing or changed object")
             record = self._json_object(raw, "existing knowledge record")
@@ -2735,7 +2748,7 @@ class MemoryStore:
 
         for _attempt in range(self.max_retries):
             head = self.port.branch_head(MEMORY_BRANCH)
-            prior_event = self.port.read_file(head, event_path)
+            prior_event = self._read_port_file(head, event_path)
             if prior_event is not None:
                 event = self._json_object(prior_event, "existing event")
                 if (
@@ -2757,11 +2770,11 @@ class MemoryStore:
                     or event.get("metadata") != {"record_kind": record_kind}
                 ):
                     raise IdempotencyConflict("event_id already belongs to a different payload or event metadata")
-                observed_object = self.port.read_file(head, object_path)
+                observed_object = self._read_port_file(head, object_path)
                 if observed_object != object_bytes:
                     raise MemoryStoreError("idempotent event points to a missing or inconsistent object")
                 for extra_path, extra_payload in extra_objects.items():
-                    if self.port.read_file(head, extra_path) != extra_payload:
+                    if self._read_port_file(head, extra_path) != extra_payload:
                         raise MemoryStoreError("idempotent artifact event points to a missing or inconsistent chunk")
                 return AppendResult(
                     branch=MEMORY_BRANCH,
@@ -2785,14 +2798,14 @@ class MemoryStore:
                 validate_facet_semantics=(record_kind != "facet_assignment"),
             )
             for extra_path, extra_payload in extra_objects.items():
-                observed_extra = self.port.read_file(head, extra_path)
+                observed_extra = self._read_port_file(head, extra_path)
                 if observed_extra is not None and observed_extra != extra_payload:
                     raise MemoryStoreError("content-addressed artifact chunk collision")
 
             catalogue_path = f"{MEMORY_ROOT}catalogue/current.json"
             ledger_path = f"{MEMORY_ROOT}ledger/HEAD.json"
-            catalogue_raw = self.port.read_file(head, catalogue_path)
-            ledger_raw = self.port.read_file(head, ledger_path)
+            catalogue_raw = self._read_port_file(head, catalogue_path)
+            ledger_raw = self._read_port_file(head, ledger_path)
             if catalogue_raw is None or ledger_raw is None:
                 raise MemoryStoreError("memory catalogue or event head is missing")
             catalogue = self._json_object(catalogue_raw, "catalogue")
@@ -2819,7 +2832,7 @@ class MemoryStore:
             if record_kind == "knowledge_record" and supplied.get("record_kind") in {"entity", "relation"}:
                 self._validate_entity_registry_append(head, catalogue, supplied)
 
-            existing_object = self.port.read_file(head, object_path)
+            existing_object = self._read_port_file(head, object_path)
             if existing_object is not None and existing_object != object_bytes:
                 raise MemoryStoreError("content-addressed object path collision")
 
@@ -3014,11 +3027,13 @@ class MemoryStore:
                         "candidate exact-path reads require the exact linked Tree/API budget pair and budget-aware reader"
                     )
                 try:
-                    return budgeted_reader(
-                        head,
-                        path,
-                        tree_get_budget=index_tree_get_budget,
-                        request_budget=index_api_get_budget,
+                    return self._require_exact_adapter_bytes(
+                        budgeted_reader(
+                            head,
+                            path,
+                            tree_get_budget=index_tree_get_budget,
+                            request_budget=index_api_get_budget,
+                        )
                     )
                 except Exception:
                     raise MemoryStoreError(
@@ -3026,8 +3041,8 @@ class MemoryStore:
                     ) from None
             streaming_reader = getattr(self.port, "read_file_streaming", None)
             if callable(streaming_reader):
-                return streaming_reader(head, path)
-            return self.port.read_file(head, path)
+                return self._require_exact_adapter_bytes(streaming_reader(head, path))
+            return self._read_port_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
