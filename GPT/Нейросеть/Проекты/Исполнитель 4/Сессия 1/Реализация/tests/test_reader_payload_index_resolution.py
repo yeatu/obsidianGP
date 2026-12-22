@@ -336,8 +336,9 @@ def test_network_backed_reader_shares_get_budget_through_eventledger_payload_ind
             assert commit_sha == COMMIT
             self.api_budget = request_budget
             self.tree_budget = tree_get_budget
-            self.reads.append((path, tree_get_budget, request_budget))
             tree_get_budget.consume()
+            request_budget.consume()
+            self.reads.append((path, tree_get_budget, request_budget))
             return self.snapshot_port.read_file_streaming(commit_sha, path)
 
     port = BudgetedNetworkPayloadPort(delegate)
@@ -358,17 +359,13 @@ def test_network_backed_reader_shares_get_budget_through_eventledger_payload_ind
     assert root_path in read_paths
     assert any(path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX) for path in read_paths)
     assert all(part.path in read_paths for part in parts)
-    assert any(
-        path not in {EVENT_LEDGER_HEAD_PATH, root_path}
-        and not path.startswith(EVENT_LEDGER_NODE_PATH_PREFIX)
-        and path not in {part.path for part in parts}
-        for path in read_paths
-    ), "V3 location descriptors must use the same bounded Reader port"
+    descriptor_prefix = "memory/v1/ledger/v3/payload-chunk-locations/sha256/"
+    assert any(path.startswith(descriptor_prefix) for path in read_paths)
     assert port.api_budget is not None
     assert port.tree_budget is not None
     assert port.tree_budget.parent is port.api_budget
     assert port.tree_budget.used == len(port.reads)
-    assert port.api_budget.used == port.tree_budget.used
+    assert port.api_budget.used == 2 * len(port.reads)
     assert all(
         tree is port.tree_budget and api is port.api_budget
         for _path, tree, api in port.reads
