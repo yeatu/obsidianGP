@@ -1103,7 +1103,8 @@ class _VisibleSemanticHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._hide_code = hide_code
         self._hidden_tags: list[str] = []
-        self._details_stack: list[dict[str, bool]] = []
+        self._details_stack: list[dict[str, bool | int | None]] = []
+        self._element_stack: list[str] = []
         self._block_tags: list[str] = []
         self._structural_line_blocked = False
         self._structural_line_has_visible_text = False
@@ -1153,19 +1154,28 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                 "open": "open" in attribute_values,
                 "summary_seen": False,
                 "summary_open": False,
+                "summary_element_depth": None,
+                "element_depth": len(self._element_stack),
                 "inherited_hidden": inherited_hidden,
             })
             if not self._hide_code and not inherited_hidden:
                 self._visible_parts.append("\n")
         elif tag == "summary" and self._details_stack:
             state = self._details_stack[-1]
+            is_direct_child = (
+                bool(self._element_stack)
+                and self._element_stack[-1] == "details"
+                and len(self._element_stack) == state["element_depth"] + 1
+            )
             if (
-                not state["open"]
+                is_direct_child
+                and not state["open"]
                 and not state["summary_seen"]
                 and not state["inherited_hidden"]
             ):
                 state["summary_seen"] = True
                 state["summary_open"] = True
+                state["summary_element_depth"] = len(self._element_stack)
 
         hidden_element = (
             "hidden" in attribute_values
@@ -1176,6 +1186,8 @@ class _VisibleSemanticHTMLParser(HTMLParser):
             "area", "base", "br", "col", "embed", "hr", "img", "input",
             "link", "meta", "param", "source", "track", "wbr",
         }
+        if not void_element:
+            self._element_stack.append(tag)
         if (
             tag in self._HIDDEN_TAGS
             or (tag == "code" and self._hide_code)
@@ -1198,14 +1210,29 @@ class _VisibleSemanticHTMLParser(HTMLParser):
                 self._structural_line_has_visible_text = False
 
     def handle_endtag(self, tag: str) -> None:
-        # Update closed-details visibility before deciding whether the closing
-        # element's remaining text is visible.
-        if tag == "summary" and self._details_stack:
-            state = self._details_stack[-1]
-            if state["summary_open"]:
-                state["summary_open"] = False
-        elif tag == "details" and self._details_stack:
-            self._details_stack.pop()
+        # Track the actual HTML nesting so only a direct summary child can
+        # expose the first summary of a closed details element.
+        matched_depth = None
+        for index in range(len(self._element_stack) - 1, -1, -1):
+            if self._element_stack[index] == tag:
+                matched_depth = index
+                break
+
+        if tag == "summary" and matched_depth is not None:
+            for state in reversed(self._details_stack):
+                if state["summary_element_depth"] == matched_depth:
+                    state["summary_open"] = False
+                    state["summary_element_depth"] = None
+                    break
+        elif tag == "details" and matched_depth is not None:
+            self._details_stack = [
+                state
+                for state in self._details_stack
+                if state["element_depth"] < matched_depth
+            ]
+
+        if matched_depth is not None:
+            del self._element_stack[matched_depth:]
 
         for index in range(len(self._hidden_tags) - 1, -1, -1):
             if self._hidden_tags[index] == tag:

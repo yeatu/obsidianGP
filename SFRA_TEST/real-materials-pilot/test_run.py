@@ -1574,6 +1574,25 @@ def test_closed_details_keeps_summary_visible_and_hides_body_everywhere() -> Non
     assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
 
 
+def test_closed_details_only_exposes_a_direct_summary_child() -> None:
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    raw_text = (
+        "<details>\n"
+        "<div>\n"
+        "<summary>Nested summary must stay hidden</summary>\n"
+        "</div>\n"
+        "<summary>Direct summary remains visible</summary>\n"
+        "Hidden details body token\n"
+        "</details>"
+    )
+
+    visible = project(raw_text).casefold()
+
+    assert "direct summary remains visible" in visible
+    assert "nested summary must stay hidden" not in visible
+    assert "hidden details body token" not in visible
+
+
 def test_open_details_keeps_body_visible_semantically() -> None:
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (
