@@ -3764,3 +3764,47 @@ def test_catalogue_attestation_rejects_subject_before_consuming_budget(monkeypat
 
     assert budget.used == 0
     assert fake.calls == []
+
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [True, 0, -1, float("nan"), float("inf"), "1.0"],
+)
+def test_gitdata_constructor_rejects_nonfinite_or_nonbuiltin_timeout(timeout):
+    with pytest.raises(
+        ValueError,
+        match="GitHub request timeout must be a finite positive number",
+    ):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=timeout,
+        )
+
+
+def test_gitdata_constructor_rejects_hostile_float_subclass_before_conversion():
+    class HostileFloat(float):
+        def __float__(self):
+            raise AssertionError("caller-defined __float__ must not run")
+
+    with pytest.raises(
+        ValueError,
+        match="GitHub request timeout must be a finite positive number",
+    ):
+        GitHubGitDataPort(
+            "yeatu/obsidianGP",
+            "test-token",
+            timeout=HostileFloat(1.0),
+        )
+
+
+def test_gitdata_constructor_normalizes_builtin_integer_timeout():
+    port = GitHubGitDataPort(
+        "yeatu/obsidianGP",
+        "test-token",
+        timeout=1,
+    )
+
+    assert type(port.timeout) is float
+    assert port.timeout == 1.0
