@@ -1032,3 +1032,59 @@ def test_lineage_snapshot_accepts_local_streaming_reads_without_rest_budgets() -
     assert all(tree._read_api_request_budget is None for tree in trees)
     assert port.read_calls
     assert all(commit_sha == COMMIT for commit_sha, _path in port.read_calls)
+
+
+def test_lineage_reference_loader_rejects_hostile_adapter_bytes_before_size_or_hash():
+    index = make_index()
+    assignment_id = sha(b"hostile-reference-assignment-id")
+    event_sha = sha(b"hostile-reference-event")
+    assignment_sha = sha(b"hostile-reference-assignment")
+    group_key = facet_assignment_cardinality_group_key(
+        "entity",
+        "entity-hostile-reference",
+        "role",
+    )
+    index.append_assignment_event(
+        sequence=1,
+        event_sha256=event_sha,
+        assignment_sha256=assignment_sha,
+        assignment_id=assignment_id,
+        cardinality_group_key=group_key,
+    )
+
+    delegate = MemoryPort()
+    root_bytes, _root_sha = persist(index, delegate)
+    reference_path = facet_assignment_lineage_reference_path(assignment_id)
+
+    class HostileReferencePort:
+        def read_file(self, commit_sha: str, path: str) -> bytes | None:
+            raw = delegate.read_file(commit_sha, path)
+            if path == reference_path and raw is not None:
+                return HostileBytes(raw)
+            return raw
+
+        def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
+            return self.read_file(commit_sha, path)
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("hostile reference __len__ executed")
+
+        def __bool__(self):
+            raise AssertionError("hostile reference __bool__ executed")
+
+    opened = FacetAssignmentLineageIndex.from_root_descriptor(
+        HostileReferencePort(),
+        COMMIT,
+        root_bytes,
+    )
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="reference object is not exact built-in bytes",
+    ):
+        opened.verify_assignment_event(
+            sequence=1,
+            event_sha256=event_sha,
+            assignment_sha256=assignment_sha,
+            assignment_id=assignment_id,
+        )
