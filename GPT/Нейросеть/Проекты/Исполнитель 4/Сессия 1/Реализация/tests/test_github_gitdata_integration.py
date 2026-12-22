@@ -3719,3 +3719,48 @@ def test_effective_tree_index_normalizes_hostile_commit_before_cache_lookup(monk
     assert port._tree_index(HostileString(fake.branch_head)) == {}
     assert seen == [fake.branch_head]
     assert type(next(iter(port._tree_cache))) is str
+
+
+
+def test_catalogue_attestation_rejects_budget_subclass_before_consume(monkeypatch):
+    class UnlimitedApiBudget(GitHubGetRequestBudget):
+        def consume(self):
+            raise AssertionError("caller-defined budget consume must not run")
+
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    monkeypatch.setattr(port, "_catalogue_trust_policy", object())
+    monkeypatch.setattr(port, "_catalogue_attestation_verifier", object())
+    budget = UnlimitedApiBudget(limit=100)
+
+    with pytest.raises(
+        GitDataError,
+        match="Catalogue attestation request budget is invalid",
+    ):
+        port.verify_catalogue_root_attestation(
+            object(),
+            request_budget=budget,
+        )
+
+    assert budget.used == 0
+    assert fake.calls == []
+
+
+def test_catalogue_attestation_rejects_subject_before_consuming_budget(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    monkeypatch.setattr(port, "_catalogue_trust_policy", object())
+    monkeypatch.setattr(port, "_catalogue_attestation_verifier", object())
+    budget = GitHubGetRequestBudget(limit=100)
+
+    with pytest.raises(
+        GitDataError,
+        match="Catalogue trust subject is not an exact captured descriptor",
+    ):
+        port.verify_catalogue_root_attestation(
+            object(),
+            request_budget=budget,
+        )
+
+    assert budget.used == 0
+    assert fake.calls == []
