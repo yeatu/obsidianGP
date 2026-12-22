@@ -135,12 +135,17 @@ def test_memory_reader_integer_limit_is_independent_of_cpython_setting() -> None
     previous_limit = sys.get_int_max_str_digits()
     try:
         sys.set_int_max_str_digits(0)
-        raw = b'{"value":' + b"9" * 5000 + b"}"
-        with pytest.raises(
-            MemoryReadError,
-            match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
-        ):
-            MemoryReader._json_object(raw, "synthetic reader object")
+        accepted = b'{"value":' + b"9" * 4300 + b"}"
+        parsed = MemoryReader._json_object(accepted, "bounded reader object")
+        assert parsed["value"].bit_length() > 0
+
+        for digit_count in (4301, 5000):
+            rejected = b'{"value":' + b"9" * digit_count + b"}"
+            with pytest.raises(
+                MemoryReadError,
+                match="synthetic reader object is not valid UTF-8 JSON or exceeds parser bounds",
+            ):
+                MemoryReader._json_object(rejected, "synthetic reader object")
     finally:
         sys.set_int_max_str_digits(previous_limit)
 
