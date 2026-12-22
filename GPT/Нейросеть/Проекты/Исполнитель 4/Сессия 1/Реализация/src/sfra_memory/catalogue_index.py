@@ -921,13 +921,9 @@ class PersistentBPlusTree:
                     ancestor, GitHubGetRequestBudget
                 ):
                     ancestor = ancestor.parent
-                if ancestor is not None:
+                if ancestor is not None or network_backed:
                     raise CatalogueIndexError(
                         "request_budget must be an exact GitHubGetRequestBudget"
-                    )
-                if network_backed:
-                    raise CatalogueIndexError(
-                        "persisted B+ tree lost its exact linked API/Tree GET budget pair"
                     )
             elif type(request_budget) is not GitHubGetRequestBudget:
                 raise CatalogueIndexError(
