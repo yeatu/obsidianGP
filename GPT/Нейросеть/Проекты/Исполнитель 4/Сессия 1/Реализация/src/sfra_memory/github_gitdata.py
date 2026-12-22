@@ -1293,18 +1293,14 @@ class GitHubGitDataPort:
         """
         if type(tree_get_budget) is not GitTreeRequestBudget:
             raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
-        if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
-            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "network-backed exact-path reads require an exact API GET budget"
+            )
         try:
             _validate_tree_request_budget_chain(tree_get_budget, request_budget)
         except ValueError as exc:
             raise ValueError(str(exc)) from None
-        if request_budget is None:
-            return self._read_file_streaming(
-                commit_sha,
-                path,
-                tree_get_budget=tree_get_budget,
-            )
         return self._read_file_streaming(
             commit_sha,
             path,
