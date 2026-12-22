@@ -7918,3 +7918,9 @@ def test_event_ledger_bootstrap_sidecar_head_uses_linked_budgeted_reader() -> No
     # One direct commit lookup plus one Tree lookup are separate API GETs.
     assert api_budget.used == 2
     assert tree_budget.used >= 1
+
+
+def test_ledger_port_is_explicitly_classified_as_local() -> None:
+    from sfra_memory.github_gitdata import is_network_backed_gitdata_port
+
+    assert is_network_backed_gitdata_port(LedgerPort({})) is False
