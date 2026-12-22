@@ -1295,12 +1295,22 @@ class AppendResult:
     idempotent_replay: bool
 
 
+_V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED = object()
+
+
 class _BudgetedMemoryStorePort:
     """Route one legacy write operation's Git reads through a shared GET budget."""
 
     network_backed = False
 
-    def __init__(self, port: GitDataPort, max_api_gets: int) -> None:
+    def __init__(
+        self,
+        port: GitDataPort,
+        max_api_gets: int,
+        *,
+        branch_head_reader: Any,
+        exact_path_reader: Any,
+    ) -> None:
         self._port: Any = port
         self.request_budget = GitHubGetRequestBudget(
             max_api_gets,
@@ -1311,12 +1321,12 @@ class _BudgetedMemoryStorePort:
             purpose="authoritative V1 MemoryStore write Tree GET",
             parent=self.request_budget,
         )
-        try:
-            branch_head_reader = getattr(port, "branch_head_with_budget", None)
-            exact_path_reader = getattr(port, "read_file_streaming_with_budget", None)
-        except Exception:
+        if (
+            branch_head_reader is _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED
+            or exact_path_reader is _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED
+        ):
             raise MemoryStoreError(
-                "network-backed V1 MemoryStore capability lookup failed"
+                "V1 MemoryStore capability lookup failed"
             ) from None
         if not callable(branch_head_reader) or not callable(exact_path_reader):
             raise MemoryStoreError(
@@ -1403,16 +1413,88 @@ class _ValidatedLocalMemoryStorePort:
         return self._port.commit_files(updates, **kwargs)
 
 
+def _capture_v1_memory_store_capability(port: Any, name: str) -> Any:
+    """Read one optional adapter descriptor without leaking its exception."""
+    try:
+        return getattr(port, name, None)
+    except Exception:
+        return _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED
+
+
+def _v1_memory_store_network_capabilities(
+    port: Any,
+) -> tuple[bool, Any, Any]:
+    """Classify a V1 write port and capture its budgeted readers exactly once.
+
+    Explicit local markers opt out before network-only getters are resolved.
+    Unmarked adapters are fail-closed: any budgeted, Tree-enumeration or blob
+    capability makes the port network-backed, as does an unreadable capability.
+    """
+    if issubclass(type(port), GitHubGitDataPort):
+        return (
+            True,
+            _capture_v1_memory_store_capability(port, "branch_head_with_budget"),
+            _capture_v1_memory_store_capability(port, "read_file_streaming_with_budget"),
+        )
+
+    marker_values: list[object] = []
+    marker_lookup_failed = False
+    for marker in ("network_backed", "is_network_backed"):
+        try:
+            marker_values.append(getattr(port, marker, None))
+        except Exception:
+            marker_lookup_failed = True
+            break
+
+    if not marker_lookup_failed and any(value is False for value in marker_values):
+        # Trusted explicit local marker: do not touch REST/Tree/blob getters.
+        return False, None, None
+
+    known_network_backed = (
+        marker_lookup_failed
+        or any(value is True for value in marker_values)
+    )
+    capability_names = (
+        "branch_head_with_budget",
+        "read_file_streaming_with_budget",
+        "iter_file_entries",
+        "read_blob_entry",
+    )
+    capabilities: dict[str, Any] = {}
+    lookup_failed = False
+    for name in capability_names:
+        capabilities[name] = _capture_v1_memory_store_capability(port, name)
+        if capabilities[name] is _V1_MEMORY_STORE_CAPABILITY_LOOKUP_FAILED:
+            lookup_failed = True
+
+    network_backed = known_network_backed or lookup_failed or any(
+        callable(value) for value in capabilities.values()
+    )
+    if not network_backed:
+        return False, None, None
+
+    return (
+        True,
+        capabilities["branch_head_with_budget"],
+        capabilities["read_file_streaming_with_budget"],
+    )
+
+
 def _budget_v1_memory_store_operation(method: Any) -> Any:
     """Give each outer V1 write one budget; nested helpers/retries share it."""
     @wraps(method)
     def wrapped(self: MemoryStore, *args: Any, **kwargs: Any) -> Any:
         if self._operation_port.get() is not None:
             return method(self, *args, **kwargs)
-        if is_network_backed_gitdata_port(self._base_port):
+        network_backed, branch_head_reader, exact_path_reader = (
+            _v1_memory_store_network_capabilities(self._base_port)
+        )
+        if network_backed:
             bounded_port = _BudgetedMemoryStorePort(
                 self._base_port,
                 self.max_api_gets,
+                branch_head_reader=branch_head_reader,
+                exact_path_reader=exact_path_reader,
             )
         else:
             bounded_port = _ValidatedLocalMemoryStorePort(self._base_port)
