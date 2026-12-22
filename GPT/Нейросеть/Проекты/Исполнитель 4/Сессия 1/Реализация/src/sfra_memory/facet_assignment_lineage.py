@@ -501,7 +501,6 @@ class FacetAssignmentLineageIndex:
                 "lineage memory commit SHA is invalid"
             ) from None
         from .github_gitdata import (
-            GitHubGetRequestBudget,
             GitTreeRequestBudget,
             _validate_tree_request_budget_chain,
         )
