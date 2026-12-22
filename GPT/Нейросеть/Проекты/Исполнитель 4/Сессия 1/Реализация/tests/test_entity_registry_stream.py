@@ -112,6 +112,51 @@ def test_entity_and_relation_membership_probes_use_bounded_indexes() -> None:
     assert not audit.contains_relation("sha256:" + "e" * 64)
 
 
+def test_facet_assignment_target_guard_rejects_unsupported_and_hostile_values() -> None:
+    audit = EntityRegistryStreamAudit()
+
+    class HostileString(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled target string __class__ must not be read")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled target string __hash__ must not be read")
+
+    class HostileMapping(dict):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled target mapping __class__ must not be read")
+
+    for target in (
+        None,
+        [],
+        "entity",
+        {"target_type": "unknown", "target_id": "id"},
+        {"target_type": "entity"},
+        {"target_type": "entity", "target_id": HostileString("id")},
+        HostileMapping({"target_type": "entity", "target_id": "id"}),
+    ):
+        with pytest.raises(EventLedgerStreamAuditError):
+            _validate_facet_assignment_registry_target(target, audit)
+
+
+def test_entity_registry_membership_probes_reject_hostile_string_subclasses() -> None:
+    audit = EntityRegistryStreamAudit()
+
+    class HostileString(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled membership ID __class__ must not be read")
+
+        def __hash__(self):
+            raise AssertionError("caller-controlled membership ID __hash__ must not be read")
+
+    value = HostileString("sha256:" + "a" * 64)
+    assert audit.contains_entity(value) is False
+    assert audit.contains_relation(value) is False
+
+
 def test_typed_facet_assignment_targets_require_prior_registry_events() -> None:
     audit = EntityRegistryStreamAudit()
     alice = entity_record("assignment-target-alice", "Synthetic Alice")
