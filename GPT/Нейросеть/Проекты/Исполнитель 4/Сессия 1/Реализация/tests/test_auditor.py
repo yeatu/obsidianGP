@@ -22,6 +22,48 @@ KNOWLEDGE_SCHEMA_PATH = "memory/v1/schemas/knowledge-record.schema.json"
 ARTIFACT_SCHEMA_PATH = "memory/v1/schemas/computation-artifact.schema.json"
 
 
+@pytest.mark.parametrize(
+    ("network_marker", "is_network_marker"),
+    [
+        (False, 1),
+        (False, "false"),
+        (0, False),
+    ],
+)
+def test_memory_auditor_malformed_network_markers_fail_closed_before_unbudgeted_io(
+    network_marker: object,
+    is_network_marker: object,
+) -> None:
+    class InvalidMarkerPort:
+        network_backed = network_marker
+        is_network_backed = is_network_marker
+
+        def __init__(self) -> None:
+            self.unbudgeted_calls: list[str] = []
+
+        def branch_head(self, branch: str = BRANCH) -> str:
+            self.unbudgeted_calls.append("branch_head")
+            return INITIAL_HEAD
+
+        def list_paths(self, commit_sha: str, prefix: str = "memory/"):
+            self.unbudgeted_calls.append("list_paths")
+            return ()
+
+        def read_file(self, commit_sha: str, path: str):
+            self.unbudgeted_calls.append(path)
+            return None
+
+    port = InvalidMarkerPort()
+
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit requires budgeted branch-head resolution",
+    ):
+        MemoryAuditor(port).audit()
+
+    assert port.unbudgeted_calls == []
+
+
 def _schema_bundle():
     return {
         CATALOGUE_SCHEMA_PATH: {
