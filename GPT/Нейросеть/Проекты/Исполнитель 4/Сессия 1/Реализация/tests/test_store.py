@@ -3817,7 +3817,10 @@ def test_v2_writer_and_reader_bind_assignment_to_a_prior_immutable_relation_revi
         "typed-assignment-relation-v2",
         "relation",
     )
-    assert relation_v1["body"]["relation"]["relation_id"] == relation_v2["body"]["relation"]["relation_id"]
+    assert (
+        relation_v1["body"]["relation"]["relation_id"]
+        == relation_v2["body"]["relation"]["relation_id"]
+    )
     assert first.object_sha256 != second.object_sha256
 
     assignment = _typed_candidate_assignment(
