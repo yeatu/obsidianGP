@@ -8105,3 +8105,103 @@ def test_public_v2_local_audit_keeps_plain_budget_reader_for_tree_accounting() -
     assert all(type(budget) is GitTreeRequestBudget for budget in port.tree_budgets)
     assert all(budget.used > 0 for budget in set(port.tree_budgets))
 
+
+def test_public_v2_local_inventory_captures_only_requested_budgeted_capabilities() -> None:
+    delegate, _root = make_empty_atomic_ledger_port()
+    lookups = {
+        "read_file_streaming_with_budget": 0,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 0,
+        "read_blob_entry": 0,
+        "iter_paths": 0,
+    }
+    prefixes = []
+    tree_budgets = []
+
+    def iter_entries(
+        commit_sha,
+        prefix,
+        *,
+        tree_get_budget=None,
+        request_budget=None,
+    ):
+        assert commit_sha == delegate.head
+        prefixes.append(prefix)
+        if False:
+            yield None
+
+    def read_blob_entry(_entry, *, request_budget=None):
+        raise AssertionError("an empty local inventory must not hydrate blobs")
+
+    class ExplicitLocalInventoryPort:
+        network_backed = False
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+        @property
+        def read_file_streaming_with_budget(self):
+            lookups["read_file_streaming_with_budget"] += 1
+            return self._read_file_streaming_with_budget
+
+        def _read_file_streaming_with_budget(
+            self,
+            commit_sha,
+            path,
+            *,
+            tree_get_budget,
+            request_budget=None,
+        ):
+            assert request_budget is None
+            tree_budgets.append(tree_get_budget)
+            tree_get_budget.consume()
+            return delegate.read_file_streaming(commit_sha, path)
+
+        @property
+        def branch_head_with_budget(self):
+            lookups["branch_head_with_budget"] += 1
+            raise AssertionError("pinned local audit must not resolve branch-head reader")
+
+        @property
+        def iter_file_entries(self):
+            lookups["iter_file_entries"] += 1
+            return iter_entries
+
+        @property
+        def read_blob_entry(self):
+            lookups["read_blob_entry"] += 1
+            return read_blob_entry
+
+        @property
+        def iter_paths(self):
+            lookups["iter_paths"] += 1
+            raise AssertionError("iter_paths is unused when iter_file_entries exists")
+
+    port = ExplicitLocalInventoryPort()
+    report = audit_event_ledger_stream(
+        port,
+        delegate.head,
+        page_size=1,
+        scan_orphan_event_records=True,
+        scan_orphan_payload_chunks=True,
+    )
+
+    assert report.complete is True
+    assert report.event_count == 0
+    assert report.event_record_file_count == 0
+    assert report.payload_chunk_file_count == 0
+    assert prefixes == [
+        EVENT_RECORD_PATH_PREFIX,
+        "memory/v1/interactions/chunks/",
+        "memory/v1/artifacts/chunks/",
+    ]
+    assert lookups == {
+        "read_file_streaming_with_budget": 1,
+        "branch_head_with_budget": 0,
+        "iter_file_entries": 1,
+        "read_blob_entry": 1,
+        "iter_paths": 0,
+    }
+    assert tree_budgets
+    assert all(budget.used > 0 for budget in set(tree_budgets))
+
