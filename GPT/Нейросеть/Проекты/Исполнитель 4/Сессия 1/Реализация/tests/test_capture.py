@@ -130,6 +130,70 @@ def test_e1_snapshot_adapter_bundles_verified_manifest_and_database(tmp_path):
     assert bundled_manifest["vault_ref"].startswith("executor-1/")
 
 
+
+@pytest.mark.parametrize(
+    "manifest_raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(
+            b'{"format_version":1,"format_version":1}',
+            id="duplicate-json-key",
+        ),
+    ],
+)
+def test_e1_snapshot_adapter_normalizes_manifest_json_parser_bounds(
+    tmp_path,
+    manifest_raw: bytes,
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "manifest.json").write_bytes(manifest_raw)
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+    verifier_calls: list[Path] = []
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is not valid UTF-8 JSON or exceeds parser bounds",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-parser-bound",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(Path(root)) or {},
+        )
+
+    assert verifier_calls == []
+
+
+def test_e1_snapshot_adapter_bounds_manifest_bytes_before_verifier_callback(tmp_path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    manifest_path = state / "manifest.json"
+    manifest_path.write_bytes(b" " * (512 * 1024 + 1))
+    (state / "structure.sqlite3").write_bytes(b"synthetic sqlite snapshot")
+    verifier_calls: list[Path] = []
+
+    with pytest.raises(
+        CaptureError,
+        match="E1 manifest is unsafe or exceeds the configured size limit",
+    ):
+        build_e1_index_snapshot_request(
+            request_id="capture-e1-oversized-manifest",
+            state_dir=tmp_path,
+            source_binding=_source_binding(),
+            verify_state=lambda root: verifier_calls.append(Path(root)) or {},
+        )
+
+    assert verifier_calls == []
+
+
 def test_e1_snapshot_adapter_rejects_manifest_database_hash_mismatch(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
