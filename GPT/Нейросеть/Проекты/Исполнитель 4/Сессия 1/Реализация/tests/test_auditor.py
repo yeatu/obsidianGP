@@ -2179,3 +2179,46 @@ def test_auditor_streams_chunked_interaction_entries_with_the_writer_item_limit(
             validator,
         )
     assert validator.count == 1
+
+
+
+def test_auditor_applies_explicit_chunked_interaction_json_depth_limit():
+    from sfra_memory import auditor as auditor_module
+
+    class CountingValidator:
+        def __init__(self):
+            self.count = 0
+
+        def validate(self, _entry):
+            self.count += 1
+
+    def nested_array(levels):
+        value = 0
+        for _ in range(levels):
+            value = [value]
+        return value
+
+    validator = CountingValidator()
+    # The outer entries array + entry object + 62 nested arrays = depth 64.
+    accepted = canonical_json_bytes([{"value": nested_array(62)}])
+    MemoryAuditor._validate_chunked_interaction_entries(accepted, validator)
+    assert validator.count == 1
+
+    rejected = canonical_json_bytes([{"value": nested_array(63)}])
+    with pytest.raises(
+        MemoryAuditError,
+        match="configured JSON nesting limit",
+    ):
+        MemoryAuditor._validate_chunked_interaction_entries(rejected, validator)
+    assert validator.count == 1
+
+    # Brackets and braces, including escaped quotes, inside JSON strings
+    # must not contribute to the preflight container-depth count.
+    string_entry = {
+        "value": 'literal [{{[[ not structure; escaped quote: " ; closing ]}}]'
+    }
+    MemoryAuditor._validate_chunked_interaction_entries(
+        canonical_json_bytes([string_entry]),
+        validator,
+    )
+    assert validator.count == 2
