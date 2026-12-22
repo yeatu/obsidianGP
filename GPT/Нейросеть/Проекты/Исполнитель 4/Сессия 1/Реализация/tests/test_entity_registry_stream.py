@@ -208,6 +208,20 @@ def test_typed_facet_assignment_target_guard_rejects_malformed_or_missing_identi
         _validate_facet_assignment_registry_target(target, audit)
 
 
+@pytest.mark.parametrize(
+    "target_type",
+    ["artifact", "interaction", "node", "passage"],
+)
+def test_non_registry_facet_assignment_targets_do_not_require_entity_registry(
+    target_type: str,
+) -> None:
+    audit = EntityRegistryStreamAudit()
+    _validate_facet_assignment_registry_target(
+        {"target_type": target_type, "target_id": "synthetic-supported-target"},
+        audit,
+    )
+
+
 def test_invalid_registry_record_does_not_enter_membership_index(monkeypatch) -> None:
     def reject(_record):
         raise stream_audit.EntityRegistryValidationError("synthetic invalid record")
