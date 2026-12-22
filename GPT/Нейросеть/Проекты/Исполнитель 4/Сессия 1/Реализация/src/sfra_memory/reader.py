@@ -380,12 +380,30 @@ class MemoryReader:
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one exact-commit blob and require immutable builtin bytes from the adapter."""
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        """Read one exact-commit blob and normalize all adapter boundary failures."""
+        try:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+        except Exception:
+            raise MemoryReadError(
+                "exact-commit memory reader capability lookup failed"
+            ) from None
         if callable(streaming_reader):
-            raw = streaming_reader(commit_sha, path)
+            reader = streaming_reader
         else:
-            raw = self.port.read_file(commit_sha, path)
+            try:
+                reader = getattr(self.port, "read_file", None)
+            except Exception:
+                raise MemoryReadError(
+                    "exact-commit memory reader capability lookup failed"
+                ) from None
+            if not callable(reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose an exact-commit file reader"
+                )
+        try:
+            raw = reader(commit_sha, path)
+        except Exception:
+            raise MemoryReadError("exact-commit memory read failed") from None
         if raw is not None and type(raw) is not bytes:
             raise MemoryReadError("exact-commit memory read did not return exact bytes")
         return raw
@@ -605,11 +623,23 @@ class MemoryReader:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
-        head = (
-            self.port.branch_head(MEMORY_BRANCH)
-            if commit_sha is None
-            else commit_sha
-        )
+        if commit_sha is None:
+            try:
+                branch_head_reader = getattr(self.port, "branch_head", None)
+            except Exception:
+                raise MemoryReadError(
+                    "memory branch-head capability lookup failed"
+                ) from None
+            if not callable(branch_head_reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose a branch-head reader"
+                )
+            try:
+                head = branch_head_reader(MEMORY_BRANCH)
+            except Exception:
+                raise MemoryReadError("memory branch-head read failed") from None
+        else:
+            head = commit_sha
         if not isinstance(head, str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
