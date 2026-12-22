@@ -1544,6 +1544,10 @@ class MemoryStore:
                     root_bytes,
                     "facet-assignment lineage root",
                 )
+                if canonical_json_bytes(root_descriptor) != root_bytes:
+                    raise FacetAssignmentLineageError(
+                        "facet-assignment lineage root is not canonical JSON"
+                    )
                 expected_roots = expected_attestation_predicate.get(
                     "facet_assignment_lineage_root_sha256"
                 )
