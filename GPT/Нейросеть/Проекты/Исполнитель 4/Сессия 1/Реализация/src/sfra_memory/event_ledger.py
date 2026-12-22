@@ -2258,12 +2258,16 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "v3 EventLedger auditing requires read_file_streaming_with_budget()"
         )
-    # Every network-backed payload version reuses the invocation budget already
-    # charged for HEAD/root bootstrap. V3 additionally applies the descriptor
-    # namespace child; local synthetic v2 adapters retain their legacy path reads.
+    # Every budget-aware adapter reuses the invocation budget already charged
+    # for HEAD/root bootstrap. V3 additionally applies the descriptor namespace
+    # child; only local v2 adapters with legacy unbudgeted reads stay path-only.
     payload_tree_get_budget = (
         bootstrap_tree_get_budget
-        if payload_root_contract.schema_version == 3 or network_backed
+        if (
+            payload_root_contract.schema_version == 3
+            or network_backed
+            or callable(budgeted_exact_read)
+        )
         else None
     )
     # Exact-path descriptor resolution and manifest-part reads are separate
