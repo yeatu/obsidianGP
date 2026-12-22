@@ -172,6 +172,63 @@ def test_explicit_local_btree_marker_skips_unused_budgeted_reader_getter() -> No
     assert port.budgeted_reader_getter_reads == 0
 
 
+def test_persisted_btree_falls_back_when_optional_local_streaming_reader_raises() -> None:
+    source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
+    digest = source.root.sha256.split(":", 1)[1]
+    root_path = INDEX_NODE_PATH_PREFIX + digest[:2] + "/" + digest[2:] + ".json"
+    files = {root_path: source.nodes[source.root.sha256]}
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.budgeted_getter_reads = 0
+            self.read_paths: list[str] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local no-budget B+ open must skip budgeted reader")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+            if self.exact_getter_reads > 1:
+                raise RuntimeError("local exact reader descriptor was resolved twice")
+
+            def exact_reader(commit_sha: str, exact_path: str) -> bytes | None:
+                assert commit_sha == "a" * 40
+                self.read_paths.append(exact_path)
+                return files.get(exact_path)
+            return exact_reader
+
+    port = ExplicitLocalPortWithUnavailableStreamingReader()
+    persisted = PersistentBPlusTree.from_persisted_root(
+        "ordered",
+        source.root,
+        leaf_capacity=2,
+        fanout=3,
+        port=port,
+        commit_sha="a" * 40,
+        node_path_prefix=INDEX_NODE_PATH_PREFIX,
+        node_path_sharded=True,
+        read_path_streaming=True,
+    )
+
+    assert persisted.root == source.root
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.budgeted_getter_reads == 0
+    assert port.read_paths == [root_path]
+
+
 def test_explicit_local_btree_marker_does_not_probe_network_only_capabilities() -> None:
     source = PersistentBPlusTree("ordered", leaf_capacity=2, fanout=3)
 
