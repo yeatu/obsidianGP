@@ -5523,3 +5523,64 @@ def test_v2_local_writer_skips_unused_network_capability_getters() -> None:
         "read_blob_entry": 0,
     }
 
+
+def test_record_writers_avoid_caller_controlled_instance_class_hooks(
+    writer_version: str,
+) -> None:
+    from collections.abc import Mapping
+
+    class HostileText(str):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled string __class__ must not be read")
+
+    class HostileRecordMapping(Mapping):
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled record __class__ must not be read")
+
+        def __init__(self, source):
+            self._items = tuple(
+                (HostileText(key), value)
+                for key, value in source.items()
+            )
+            self.lookups: list[str] = []
+
+        def __iter__(self):
+            return (key for key, _value in self._items)
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __getitem__(self, key):
+            assert type(key) is str
+            self.lookups.append(key)
+            for original_key, value in self._items:
+                if str.__eq__(original_key, key):
+                    return value
+            raise KeyError(key)
+
+    record = sample_interaction()
+    hostile_record = HostileRecordMapping(record)
+    port = FakeGitDataPort() if writer_version == "v1" else make_v2_fake_port()
+    original_head = port.head
+    arguments = {
+        "record": hostile_record,
+        "record_kind": HostileText("interaction_record"),
+        "event_id": HostileText(f"{writer_version}-hostile-instance-class-input"),
+        "actor_type": HostileText("user"),
+        "actor_id": HostileText("synthetic-test-owner"),
+        "created_at": HostileText(record["created_at"]),
+        "target_type": HostileText("interaction"),
+    }
+
+    if writer_version == "v1":
+        result = MemoryStore(port).append_record(**arguments)
+    else:
+        result = MemoryStore(port).append_record_v2(**arguments)
+
+    assert result.sequence == 1
+    assert result.commit_sha != original_head
+    assert hostile_record.lookups
+    assert all(type(key) is str for key in hostile_record.lookups)
+    assert port.commits == 1
