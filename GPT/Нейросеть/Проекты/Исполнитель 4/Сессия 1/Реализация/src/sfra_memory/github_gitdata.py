@@ -678,15 +678,23 @@ class GitHubGitDataPort:
             raise ValueError("memory path contains an unsafe component")
         return path
 
-    def branch_head(self, branch: str = MEMORY_BRANCH) -> str:
+    def branch_head(
+        self,
+        branch: str = MEMORY_BRANCH,
+        *,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> str:
         branch = _builtin_text(branch, "branch", maximum_length=64)
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
-        ref = self._request("GET", f"{self._repo_api}/git/ref/heads/{quote(branch, safe='')}")
-        sha = ref.get("object", {}).get("sha")
-        if not _safe_isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
-            raise GitDataError("GitHub returned an invalid memory branch head")
-        return sha
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "network-backed branch-head reads require an exact API GET budget"
+            )
+        return self.branch_head_with_budget(
+            branch,
+            request_budget=request_budget,
+        )
 
     def branch_head_with_budget(
         self,
@@ -1136,9 +1144,21 @@ class GitHubGitDataPort:
 
             pending.extend(reversed(child_trees))
 
-    def iter_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> Iterator[str]:
-        """Yield regular-file paths below an exact commit without a global path index."""
-        for entry in self.iter_file_entries(commit_sha, prefix):
+    def iter_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> Iterator[str]:
+        """Yield exact-commit paths while charging the caller's linked GET budgets."""
+        for entry in self.iter_file_entries(
+            commit_sha,
+            prefix,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        ):
             yield entry.path
 
     def read_blob_entry(
@@ -1216,9 +1236,17 @@ class GitHubGitDataPort:
         return content
 
 
-    def list_paths(self, commit_sha: str, prefix: str = MEMORY_ROOT) -> tuple[str, ...]:
-        """List regular files below a fixed memory/v1 prefix at an exact commit."""
+    def list_paths(
+        self,
+        commit_sha: str,
+        prefix: str = MEMORY_ROOT,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> tuple[str, ...]:
+        """List paths below an exact commit with one linked API/Tree budget pair."""
         prefix = _builtin_text(prefix, "path prefix", maximum_length=4_096)
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         if (
             not prefix.startswith(MEMORY_ROOT)
             or prefix.startswith("/")
@@ -1227,54 +1255,68 @@ class GitHubGitDataPort:
             or any(part in {"", ".", ".."} for part in prefix.rstrip("/").split("/"))
         ):
             raise ValueError("path listing is restricted to a safe memory/v1 prefix")
-        normalized_prefix = prefix if prefix.endswith("/") else prefix + "/"
-        index = self._tree_index(commit_sha)
-        paths: list[str] = []
-        for path, entry in index.items():
-            if not path.startswith(normalized_prefix):
-                continue
-            # Recursive Git tree responses include directory entries as well as
-            # blobs. Directories are structural nodes, not memory files.
-            if entry.get("type") == "tree" and entry.get("mode") == "040000":
-                continue
-            if entry.get("type") != "blob" or entry.get("mode") != "100644":
-                raise GitDataError("memory tree contains a non-regular file entry")
-            paths.append(path)
-        return tuple(sorted(paths))
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError(
+                "network-backed path listing requires an exact Tree GET budget"
+            )
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "network-backed path listing requires an exact API GET budget"
+            )
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        return tuple(sorted(
+            entry.path
+            for entry in self.iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+        ))
 
-
-    def read_file(self, commit_sha: str, path: str) -> bytes | None:
+    def read_file(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        """Read one exact memory path under the caller's shared API/Tree budgets."""
         path = self._validate_memory_path(path)
         commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
-        entry = self._tree_index(commit_sha).get(path)
-        if entry is None:
-            return None
-        # Memory files are ordinary non-executable blobs; reject symlinks and
-        # unusual modes instead of following them as content.
-        if entry.get("type") != "blob" or entry.get("mode") != "100644":
-            raise GitDataError("requested memory path is not a regular file blob")
-        blob_sha = entry.get("sha")
-        if not _safe_isinstance(blob_sha, str) or not _SHA_RE.fullmatch(blob_sha):
-            raise GitDataError("GitHub returned an invalid blob identity")
-        blob = self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")
-        if blob.get("encoding") != "base64" or not _safe_isinstance(blob.get("content"), str):
-            raise GitDataError("GitHub blob is not base64 encoded")
-        try:
-            content = base64.b64decode(blob["content"], validate=False)
-        except (ValueError, TypeError):
-            raise GitDataError("GitHub returned an invalid blob payload") from None
-        if len(content) > MAX_BLOB_BYTES:
-            raise GitDataError("memory object exceeds the configured blob size limit")
-        return content
-
-    def read_file_streaming(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one regular memory blob at a pinned commit using ordinary tree reads."""
-        return self._read_file_streaming(
+        return self.read_file_streaming_with_budget(
             commit_sha,
             path,
-            tree_get_budget=None,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
+        )
+
+    def read_file_streaming(
+        self,
+        commit_sha: str,
+        path: str,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> bytes | None:
+        """Read an exact path without building a global index, under shared GET budgets."""
+        path = self._validate_memory_path(path)
+        commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
+        if not _SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a full Git SHA")
+        return self.read_file_streaming_with_budget(
+            commit_sha,
+            path,
+            tree_get_budget=tree_get_budget,
+            request_budget=request_budget,
         )
 
     def read_file_streaming_with_budget(
@@ -1320,10 +1362,17 @@ class GitHubGitDataPort:
         commit_sha = _builtin_text(commit_sha, "commit_sha", maximum_length=40)
         if not _SHA_RE.fullmatch(commit_sha):
             raise ValueError("commit_sha must be a full Git SHA")
-        tree_sha = (
-            self._commit_tree_sha(commit_sha)
-            if request_budget is None
-            else self._commit_tree_sha(commit_sha, request_budget=request_budget)
+        if type(tree_get_budget) is not GitTreeRequestBudget:
+            raise ValueError("tree_get_budget must be an exact GitTreeRequestBudget")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError("request_budget must be an exact GitHubGetRequestBudget")
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        tree_sha = self._commit_tree_sha(
+            commit_sha,
+            request_budget=request_budget,
         )
         parts = path.split("/")
         for index, name in enumerate(parts):
