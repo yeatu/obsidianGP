@@ -1332,8 +1332,36 @@ class MemoryStore:
             raise MemoryStoreError("GitData adapter read did not return exact bytes")
         return raw
 
+    def _resolve_exact_read_capability(self, name: str):
+        try:
+            reader = getattr(self.port, name, None)
+        except Exception:
+            raise MemoryStoreError(
+                "GitData adapter exact-path reader capability lookup failed"
+            ) from None
+        return reader if callable(reader) else None
+
+    def _supports_exact_path_streaming(self) -> bool:
+        return (
+            self._resolve_exact_read_capability("read_file_streaming") is not None
+            or self._resolve_exact_read_capability(
+                "read_file_streaming_with_budget"
+            ) is not None
+        )
+
     def _read_port_file(self, head: str, path: str) -> bytes | None:
-        return self._require_exact_adapter_bytes(self.port.read_file(head, path))
+        reader = self._resolve_exact_read_capability("read_file")
+        if reader is None:
+            raise MemoryStoreError(
+                "GitData adapter does not expose a callable exact-path reader"
+            )
+        try:
+            raw = reader(head, path)
+        except MemoryStoreError:
+            raise
+        except Exception:
+            raise MemoryStoreError("GitData adapter exact-path read failed") from None
+        return self._require_exact_adapter_bytes(raw)
 
     def _schema_validate(
         self,
@@ -1379,10 +1407,8 @@ class MemoryStore:
         tree_get_budget: Any | None = None,
         request_budget: Any | None = None,
     ) -> bytes | None:
-        budgeted_reader = getattr(
-            self.port,
-            "read_file_streaming_with_budget",
-            None,
+        budgeted_reader = self._resolve_exact_read_capability(
+            "read_file_streaming_with_budget"
         )
         if tree_get_budget is not None or request_budget is not None:
             if (
@@ -1407,9 +1433,19 @@ class MemoryStore:
                 raise MemoryStoreError(
                     "candidate exact-path read exceeded the shared index GET budget or could not be read"
                 ) from None
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return self._require_exact_adapter_bytes(streaming_reader(head, path))
+        streaming_reader = self._resolve_exact_read_capability(
+            "read_file_streaming"
+        )
+        if streaming_reader is not None:
+            try:
+                raw = streaming_reader(head, path)
+            except MemoryStoreError:
+                raise
+            except Exception:
+                raise MemoryStoreError(
+                    "candidate exact-path read failed"
+                ) from None
+            return self._require_exact_adapter_bytes(raw)
         return self._read_port_file(head, path)
 
     @staticmethod
@@ -3030,38 +3066,12 @@ class MemoryStore:
                 raise ValueError("artifact chunk path does not match its SHA-256 content identity")
 
         def read_exact(head: str, path: str) -> bytes | None:
-            budgeted_reader = getattr(
-                self.port,
-                "read_file_streaming_with_budget",
-                None,
+            return self._read_exact_candidate_file(
+                head,
+                path,
+                tree_get_budget=index_tree_get_budget,
+                request_budget=index_api_get_budget,
             )
-            if index_tree_get_budget is not None or index_api_get_budget is not None:
-                if (
-                    type(index_tree_get_budget) is not GitTreeRequestBudget
-                    or type(index_api_get_budget) is not GitHubGetRequestBudget
-                    or index_tree_get_budget.parent is not index_api_get_budget
-                    or not callable(budgeted_reader)
-                ):
-                    raise MemoryStoreError(
-                        "candidate exact-path reads require the exact linked Tree/API budget pair and budget-aware reader"
-                    )
-                try:
-                    return self._require_exact_adapter_bytes(
-                        budgeted_reader(
-                            head,
-                            path,
-                            tree_get_budget=index_tree_get_budget,
-                            request_budget=index_api_get_budget,
-                        )
-                    )
-                except Exception:
-                    raise MemoryStoreError(
-                        "candidate exact-path read exceeded the shared index GET budget or could not be read"
-                    ) from None
-            streaming_reader = getattr(self.port, "read_file_streaming", None)
-            if callable(streaming_reader):
-                return self._require_exact_adapter_bytes(streaming_reader(head, path))
-            return self._read_port_file(head, path)
 
         def validate_payload_chunks(head: str) -> None:
             expected_paths: set[str] = set()
@@ -3633,10 +3643,7 @@ class MemoryStore:
                     self.port,
                     head,
                     root_bytes,
-                    read_path_streaming=(
-                        callable(getattr(self.port, "read_file_streaming", None))
-                        or callable(getattr(self.port, "read_file_streaming_with_budget", None))
-                    ),
+                    read_path_streaming=self._supports_exact_path_streaming(),
                     tree_get_budget=index_tree_get_budget,
                     request_budget=index_api_get_budget,
                 )
