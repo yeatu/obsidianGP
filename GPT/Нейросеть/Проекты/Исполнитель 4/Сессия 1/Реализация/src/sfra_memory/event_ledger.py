@@ -87,6 +87,7 @@ from .catalogue_index import (
     CatalogueIndexError,
     CatalogueIndexReadPort,
     GIT_SHA_RE,
+    _normalize_commit_sha,
     MAX_BLOB_BYTES,
     MAX_PAGE_ENTRIES,
     NodeRef,
@@ -375,10 +376,13 @@ class EventLedgerIndexPair:
         counts = {tree.root.count for tree in (ordered, event_ids, event_digests)}
         if len(counts) != 1:
             raise EventLedgerIndexError("event-ledger index counts disagree")
-        if commit_sha is not None and (
-            not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha)
-        ):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        if commit_sha is not None:
+            try:
+                commit_sha = _normalize_commit_sha(commit_sha)
+            except CatalogueIndexError:
+                raise EventLedgerIndexError(
+                    "event-ledger memory commit SHA is invalid"
+                ) from None
         if root_sha is not None and (
             not isinstance(root_sha, str) or not SHA256_REF_RE.fullmatch(root_sha)
         ):
@@ -401,8 +405,12 @@ class EventLedgerIndexPair:
         request_budget: Any | None = None,
     ) -> "EventLedgerIndexPair":
         """Open all four roots at one immutable commit without scanning the trees."""
-        if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-            raise EventLedgerIndexError("event-ledger memory commit SHA is invalid")
+        try:
+            commit_sha = _normalize_commit_sha(commit_sha)
+        except CatalogueIndexError:
+            raise EventLedgerIndexError(
+                "event-ledger memory commit SHA is invalid"
+            ) from None
         if not isinstance(root_bytes, bytes) or not root_bytes or len(root_bytes) > MAX_BLOB_BYTES:
             raise EventLedgerIndexError("event-ledger root is empty or exceeds the Git blob size limit")
         root = _strict_json_object(root_bytes, "event-ledger root descriptor")
@@ -973,10 +981,24 @@ def prepare_event_ledger_commit(
     Returns None for an exact event-ID plus event-byte replay. No network call,
     Git ref update or repository write is performed here.
     """
-    if not isinstance(expected_head_sha, str) or not GIT_SHA_RE.fullmatch(expected_head_sha):
-        raise EventLedgerIndexError("expected event-ledger commit SHA is invalid")
-    if pair.commit_sha != expected_head_sha:
+    try:
+        expected_head_sha = _normalize_commit_sha(expected_head_sha)
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "expected event-ledger commit SHA is invalid"
+        ) from None
+    try:
+        pair_commit_sha = _normalize_commit_sha(pair.commit_sha)
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "event-ledger pair is not pinned to the exact expected commit"
+        ) from None
+    if pair_commit_sha != expected_head_sha:
         raise EventLedgerIndexError("event-ledger pair is not pinned to the exact expected commit")
+    # These public draft objects are mutable. A caller may replace a field
+    # after construction, so detach the pinned identity again at the prepare
+    # boundary before any callback, lookup or equality operation can touch it.
+    pair.commit_sha = pair_commit_sha
     if facet_assignment_lineage is None:
         exact_port = getattr(pair.ordered, "_read_port", None)
         if exact_port is not None:
@@ -993,13 +1015,20 @@ def prepare_event_ledger_commit(
                         "an existing facet-assignment sidecar must be supplied and refreshed on every EventLedger append"
                     )
     if facet_assignment_lineage is not None:
-        if (
-            facet_assignment_lineage.commit_sha is not None
-            and facet_assignment_lineage.commit_sha != expected_head_sha
-        ):
-            raise EventLedgerIndexError(
-                "facet-assignment lineage index is not pinned to the exact expected commit"
-            )
+        if facet_assignment_lineage.commit_sha is not None:
+            try:
+                lineage_commit_sha = _normalize_commit_sha(
+                    facet_assignment_lineage.commit_sha
+                )
+            except CatalogueIndexError:
+                raise EventLedgerIndexError(
+                    "facet-assignment lineage index is not pinned to the exact expected commit"
+                ) from None
+            if lineage_commit_sha != expected_head_sha:
+                raise EventLedgerIndexError(
+                    "facet-assignment lineage index is not pinned to the exact expected commit"
+                )
+            facet_assignment_lineage.commit_sha = lineage_commit_sha
         if (
             facet_assignment_lineage.root_sha is not None
             and content_digest(facet_assignment_lineage.root_descriptor())
@@ -1777,8 +1806,12 @@ def audit_event_ledger_stream(
         raise EventLedgerStreamAuditError(
             "catalogue object scan flag must be a boolean"
         )
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-        raise EventLedgerStreamAuditError("event-ledger audit commit SHA is invalid")
+    try:
+        commit_sha = _normalize_commit_sha(commit_sha)
+    except CatalogueIndexError:
+        raise EventLedgerStreamAuditError(
+            "event-ledger audit commit SHA is invalid"
+        ) from None
     if (
         type(page_size) is not int
         or page_size < 1
@@ -4784,8 +4817,12 @@ def empty_event_ledger_pair_for_commit(
     includes those nodes, the resulting four roots, the root descriptor, event
     record, payload object, chunks and v2 HEAD in one atomic update map.
     """
-    if not isinstance(commit_sha, str) or not GIT_SHA_RE.fullmatch(commit_sha):
-        raise EventLedgerIndexError("event-ledger bootstrap commit SHA is invalid")
+    try:
+        commit_sha = _normalize_commit_sha(commit_sha)
+    except CatalogueIndexError:
+        raise EventLedgerIndexError(
+            "event-ledger bootstrap commit SHA is invalid"
+        ) from None
     if not callable(getattr(port, "read_file", None)):
         raise EventLedgerIndexError("event-ledger bootstrap requires an exact-path read port")
     pair, _root_bytes = build_event_ledger_indexes(
