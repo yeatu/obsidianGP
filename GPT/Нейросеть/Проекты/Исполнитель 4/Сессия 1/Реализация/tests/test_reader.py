@@ -722,3 +722,23 @@ def test_unmarked_network_reader_with_incomplete_capabilities_fails_closed_befor
     with pytest.raises(MemoryReadError, match="budget-aware branch-head reader"):
         reader.port.branch_head(BRANCH)
     assert port.local_reads == 0
+
+
+def test_reader_network_classification_does_not_read_caller_controlled_instance_class() -> None:
+    delegate = ReaderPort(sample_record())
+
+    class HostileLocalPort:
+        network_backed = False
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = HostileLocalPort()
+    reader = MemoryReader(port)
+    assert reader.port is port
+    result = reader.list_interactions(commit_sha=HEAD)
+    assert result[0]["session_id"] == "session-restored"
