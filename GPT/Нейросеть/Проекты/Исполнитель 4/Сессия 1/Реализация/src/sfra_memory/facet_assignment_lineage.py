@@ -654,6 +654,10 @@ class FacetAssignmentLineageIndex:
                     if callable(streaming_reader)
                     else port.read_file(self.commit_sha, path)
                 )
+        if raw is not None and type(raw) is not bytes:
+            raise FacetAssignmentLineageError(
+                "lineage reference object is not exact built-in bytes"
+            )
         if raw is None or len(raw) > MAX_BLOB_BYTES or content_digest(raw) != digest:
             raise FacetAssignmentLineageError("lineage reference object is missing or corrupt")
         return FacetAssignmentLineageReference.from_bytes(raw)
