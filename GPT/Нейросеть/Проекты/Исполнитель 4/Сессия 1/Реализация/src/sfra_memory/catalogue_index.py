@@ -1821,7 +1821,15 @@ class PersistentCatalogueIndexReader:
     materialize the complete index.
     """
 
-    def __init__(self, port: CatalogueIndexReadPort, commit_sha: str, root_bytes: bytes) -> None:
+    def __init__(
+        self,
+        port: CatalogueIndexReadPort,
+        commit_sha: str,
+        root_bytes: bytes,
+        *,
+        tree_get_budget: GitTreeRequestBudget | None = None,
+        request_budget: GitHubGetRequestBudget | None = None,
+    ) -> None:
         commit_sha = _normalize_commit_sha(commit_sha)
         if not _safe_isinstance(root_bytes, bytes):
             raise CatalogueIndexError("catalogue index root is empty or exceeds the Git blob size limit")
@@ -1861,9 +1869,39 @@ class PersistentCatalogueIndexReader:
             or root.get("ordering") != "append-sequence-ascending-v1"
         ):
             raise CatalogueIndexError("catalogue index root descriptor is malformed")
+        network_backed = is_network_backed_gitdata_port(port)
+        has_tree_budget = tree_get_budget is not None
+        has_request_budget = request_budget is not None
+        if has_tree_budget != has_request_budget:
+            raise CatalogueIndexError(
+                "catalogue index reads require a linked Tree/API GET budget pair"
+            )
+        if network_backed and not has_tree_budget:
+            raise CatalogueIndexError(
+                "network-backed catalogue index reads require a linked Tree/API GET budget pair"
+            )
+        if has_tree_budget:
+            if (
+                type(tree_get_budget) is not GitTreeRequestBudget
+                or type(request_budget) is not GitHubGetRequestBudget
+            ):
+                raise CatalogueIndexError(
+                    "catalogue index reads require exact Tree/API GET budget objects"
+                )
+            _validate_catalogue_tree_budget_chain(
+                tree_get_budget,
+                request_budget,
+                "catalogue index read budget chain is invalid",
+            )
+            if not callable(getattr(port, "read_file_streaming_with_budget", None)):
+                raise CatalogueIndexError(
+                    "catalogue index port lacks budgeted exact-path reads"
+                )
         self.port = port
         self.commit_sha = commit_sha
         self.root_bytes = root_bytes
+        self._tree_get_budget = tree_get_budget
+        self._request_budget = request_budget
         self.root_sha = _digest(root_bytes)
         self.fanout = root["fanout"]
         self.leaf_capacity = root["leaf_capacity"]
@@ -1961,8 +1999,21 @@ class PersistentCatalogueIndexReader:
         if not path.startswith(INDEX_NODE_PATH_PREFIX) or ".." in path.split("/"):
             raise CatalogueIndexError("index node path escaped the fixed index prefix")
         streaming_reader = getattr(self.port, "read_file_streaming", None)
+        budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
 
         def read_exact(node_path: str) -> bytes | None:
+            if self._tree_get_budget is not None:
+                try:
+                    return budgeted_reader(
+                        self.commit_sha,
+                        node_path,
+                        tree_get_budget=self._tree_get_budget,
+                        request_budget=self._request_budget,
+                    )
+                except (GitDataError, ValueError):
+                    raise CatalogueIndexError(
+                        "bounded GET budget checks failed while reading catalogue index nodes"
+                    ) from None
             if callable(streaming_reader):
                 return streaming_reader(self.commit_sha, node_path)
             return self.port.read_file(self.commit_sha, node_path)
