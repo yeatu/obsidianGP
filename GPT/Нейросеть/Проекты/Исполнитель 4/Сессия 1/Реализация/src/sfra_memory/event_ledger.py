@@ -2182,6 +2182,7 @@ def audit_event_ledger_stream(
         payload_index,
         scan_orphan_payload_chunks=scan_orphan_payload_chunks,
     )
+    candidate_v3 = payload_index.schema_version == 3
 
     # Keep both the event-index trees and the version-aware fourth-root cache
     # bounded. For v2 they share the same tree; for v3 the payload map is a
@@ -3231,6 +3232,23 @@ def audit_event_ledger_stream(
                                     "cardinality representative does not match its indexed event"
                                 )
                             facet_assignment_cardinality_groups_verified += 1
+                        if not candidate_v3:
+                            if representative.sequence > sequence:
+                                raise EventLedgerStreamAuditError(
+                                    "V2 cardinality representative is not prior to its assignment event"
+                                )
+                            if representative.sequence != sequence:
+                                try:
+                                    validate_cardinality_one_assignment(
+                                        lineage,
+                                        payload_record,
+                                        cardinality_one=True,
+                                        load_assignment=lambda digest: read_assignment_object(digest),
+                                    )
+                                except FacetAssignmentLineageError as exc:
+                                    raise EventLedgerStreamAuditError(
+                                        f"facet-assignment event {sequence} V2 cardinality lineage failed: {exc}"
+                                    ) from exc
 
                     assignment_state = payload_record.get("state")
                     if assignment_state in {"confirmed", "rejected", "disputed"}:
@@ -3274,7 +3292,7 @@ def audit_event_ledger_stream(
                             predecessor,
                             cardinality_one=cardinality_one,
                         )
-                        if predecessor_group_key is not None:
+                        if candidate_v3 and predecessor_group_key is not None:
                             active_group = cardinality_active_assignments_by_group.get(
                                 predecessor_group_key
                             )
@@ -3284,7 +3302,7 @@ def audit_event_ledger_stream(
                                 )
                             del active_group[predecessor_id]
 
-                    if group_key is not None:
+                    if candidate_v3 and group_key is not None:
                         active_group = cardinality_active_assignments_by_group.setdefault(
                             group_key,
                             {},
