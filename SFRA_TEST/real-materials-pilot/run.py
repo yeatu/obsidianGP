@@ -228,12 +228,25 @@ def _same_line_code_span_end(line, position, delimiter_length):
     return None
 
 
+def _markdown_blockquote_content(line):
+    """Return a Markdown line after its blockquote markers and the quote depth."""
+    position = 0
+    depth = 0
+    while True:
+        marker = re.match(r"^ {0,3}> ?", line[position:])
+        if marker is None:
+            break
+        position += marker.end()
+        depth += 1
+    return line[position:], depth
+
 def _markdown_lines_outside_fenced_blocks(raw_text):
     """Return Markdown lines outside fenced blocks and inline HTML comments."""
     protected_text, code_span_less_than = _protect_inline_code_spans_from_block_markup(raw_text)
     visible_lines = []
     fence_char = None
     fence_length = 0
+    fence_quote_depth = None
     in_html_comment = False
     in_indented_code = False
     in_raw_html_block = False
@@ -251,8 +264,10 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     )
     backtick = chr(96)
     for line in re.split(r"\r\n|\r|\n", protected_text):
+        blockquote_line, blockquote_depth = _markdown_blockquote_content(line)
         if fence_char is not None:
-            closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", line)
+            closing_line = blockquote_line if blockquote_depth == fence_quote_depth else ""
+            closing = re.match(r"^ {0,3}(\x60+|~+)[ \t]*$", closing_line)
             if (
                 closing is not None
                 and closing.group(1)[0] == fence_char
@@ -260,20 +275,22 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
             ):
                 fence_char = None
                 fence_length = 0
+                fence_quote_depth = None
             continue
 
         if not in_raw_html_block:
-            opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
+            opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", blockquote_line)
             if not in_html_comment and opening is not None:
                 marker = opening.group(1)
                 info = opening.group(2)
                 if marker[0] != backtick or backtick not in info:
                     fence_char = marker[0]
                     fence_length = len(marker)
+                    fence_quote_depth = blockquote_depth
                     in_indented_code = False
                     continue
 
-            if not in_html_comment and raw_html_block_start.match(line):
+            if not in_html_comment and raw_html_block_start.match(blockquote_line):
                 in_raw_html_block = True
                 in_indented_code = False
 
@@ -281,7 +298,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         # until its terminating blank line. Its indented text is still HTML
         # content, not an indented Markdown code block.
         inside_raw_html_block = in_raw_html_block
-        if inside_raw_html_block and not line.strip():
+        if inside_raw_html_block and not blockquote_line.strip():
             in_raw_html_block = False
             inside_raw_html_block = True
 
@@ -290,14 +307,14 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         # to semantic, heading, task-marker, or HTML-comment extraction.
         if not in_html_comment and not inside_raw_html_block:
             if in_indented_code:
-                if not line.strip():
+                if not blockquote_line.strip():
                     visible_lines.append("")
                     continue
-                if line.startswith("    ") or line.startswith("\t"):
+                if blockquote_line.startswith("    ") or blockquote_line.startswith("\t"):
                     visible_lines.append("")
                     continue
                 in_indented_code = False
-            if line.startswith("    ") or line.startswith("\t"):
+            if blockquote_line.startswith("    ") or blockquote_line.startswith("\t"):
                 in_indented_code = True
                 visible_lines.append("")
                 continue

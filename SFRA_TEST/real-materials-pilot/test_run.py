@@ -1126,3 +1126,36 @@ def test_multiline_code_span_html_comment_content_is_not_structural_evidence():
 
     assert headings(raw_text) == {"Visible heading"}
     assert bullets(raw_text) == ("- [ ] visible task",)
+
+
+@pytest.mark.parametrize(
+    ("quote_prefix", "fence"),
+    [
+        ("> ", "```"),
+        (" > ", "~~~"),
+        ("> > ", "```"),
+        ("   > ", "~~~"),
+    ],
+)
+def test_blockquoted_fenced_code_cannot_supply_semantic_or_structural_evidence(
+    quote_prefix,
+    fence,
+):
+    project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
+    heading_inventory = _RUNNER_NAMESPACE["_markdown_heading_texts"]
+    bullet_inventory = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
+    quoted_code = (
+        fence + "text",
+        "hidden-evidence-token",
+        "## Hidden subheading",
+        "- [ ] hidden task",
+        fence,
+    )
+    raw_text = "\n".join(
+        quote_prefix + line for line in quoted_code
+    ) + "\nVisible semantic evidence.\n## Visible heading\n- [ ] Visible task"
+
+    visible = project(raw_text).casefold()
+    assert "hidden-evidence-token" not in visible
+    assert heading_inventory(raw_text) == {"Visible heading"}
+    assert bullet_inventory(raw_text) == ("- [ ] Visible task",)
