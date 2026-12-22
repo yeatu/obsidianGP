@@ -1255,6 +1255,8 @@ class GitHubGitDataPort:
             raise ValueError("tree_get_budget must be a GitTreeRequestBudget")
         if require_trusted_memory_commit and not isinstance(request_budget, GitHubGetRequestBudget):
             raise ValueError("trusted memory commits require an invocation GET budget")
+        if tree_get_budget is not None and request_budget is None:
+            raise ValueError("Tree GET budgets require their shared GitHub GET parent")
         if branch != MEMORY_BRANCH:
             raise ValueError("only the sfra-memory branch is supported")
         if not updates:
@@ -1266,28 +1268,29 @@ class GitHubGitDataPort:
             if len(content) > MAX_BLOB_BYTES:
                 raise ValueError("memory blob exceeds the configured size limit")
 
-        if require_trusted_memory_commit:
-            assert request_budget is not None
+        if request_budget is not None:
             path_depths = [len(path.split("/")) for path in updates]
             maximum_tree_attempts = sum(path_depths) * _MAX_GET_ATTEMPTS
             if tree_get_budget is None:
                 tree_get_budget = GitTreeRequestBudget(
                     limit=max(1, maximum_tree_attempts),
-                    purpose="trusted memory commit read-back",
+                    purpose="memory commit verified read-back",
                     parent=request_budget,
                 )
             # Reserve worst-case retry attempts before moving the authoritative
-            # branch: branch precondition, temporary-ref verification, signed
-            # commit verification, ambiguous fast-forward resolution, exact
-            # commit-tree lookup, per-path Tree traversal and blob read-back.
+            # branch. Legacy REST commits need a branch precondition, base-tree
+            # lookup and exact-commit read-back; trusted GraphQL commits also
+            # verify the temporary ref/signature and may resolve an ambiguous
+            # fast-forward response through one more ref lookup.
+            fixed_gets = 5 if require_trusted_memory_commit else 3
             required_api_attempts = (
-                5 + sum(path_depths) + len(updates)
+                fixed_gets + sum(path_depths) + len(updates)
             ) * _MAX_GET_ATTEMPTS
             budget_cursor: GitHubGetRequestBudget | None = request_budget
             while budget_cursor is not None:
                 if budget_cursor.limit - budget_cursor.used < required_api_attempts:
                     raise GitDataError(
-                        "trusted memory commit cannot reserve the shared GET budget for verified read-back"
+                        "memory commit cannot reserve the shared GET budget for verified read-back"
                     )
                 budget_cursor = budget_cursor.parent
 
@@ -1296,14 +1299,13 @@ class GitHubGitDataPort:
                 if isinstance(tree_cursor, GitTreeRequestBudget):
                     if tree_cursor.limit - tree_cursor.used < maximum_tree_attempts:
                         raise GitDataError(
-                            "trusted memory commit cannot reserve the shared Tree GET budget for verified read-back"
+                            "memory commit cannot reserve the shared Tree GET budget for verified read-back"
                         )
                 tree_cursor = tree_cursor.parent
             if tree_cursor is not request_budget:
                 raise ValueError(
                     "tree and GitHub GET budgets must share the same parent chain"
                 )
-
         if self.branch_head(branch, request_budget=request_budget) != expected_head:
             raise BranchConflict("memory branch changed before commit construction")
 
@@ -1316,7 +1318,10 @@ class GitHubGitDataPort:
                 request_budget=request_budget,
             )
         else:
-            base_tree = self._commit_tree_sha(expected_head)
+            base_tree = self._commit_tree_sha(
+                expected_head,
+                request_budget=request_budget,
+            )
             tree_items = []
             for path, content in sorted(updates.items()):
                 blob = self._request(
@@ -1353,8 +1358,7 @@ class GitHubGitDataPort:
             )
 
         for path, expected in updates.items():
-            if require_trusted_memory_commit:
-                assert request_budget is not None
+            if request_budget is not None:
                 assert tree_get_budget is not None
                 observed = self._read_file_streaming(
                     commit_sha,
