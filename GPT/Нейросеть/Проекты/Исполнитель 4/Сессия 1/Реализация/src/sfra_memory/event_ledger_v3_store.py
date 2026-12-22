@@ -830,7 +830,7 @@ def append_record_v3(
             )
 
     for _attempt in range(store.max_retries):
-        head = store.port.branch_head(MEMORY_BRANCH)
+        head = store._candidate_v3_branch_head()
         store._schema_validate(
             head,
             schema_name,
