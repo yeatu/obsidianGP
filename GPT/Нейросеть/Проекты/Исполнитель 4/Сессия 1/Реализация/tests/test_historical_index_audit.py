@@ -2086,3 +2086,44 @@ def test_historical_audit_normalizes_unreadable_capability_properties_before_rea
     assert port.path_scans == []
     assert port.reads == []
 
+def test_historical_audit_rejects_zero_sized_node_descriptor_before_blob_read() -> None:
+    class ZeroSizedNodePort(BudgetedBlobEntryPort):
+        def iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            tree_get_budget.consume()
+            self.tree_gets += 1
+            if prefix.startswith(historical_index_audit.CATALOGUE_NODE_PREFIXES[0]):
+                path = next(
+                    path
+                    for path in self.files
+                    if path.startswith(prefix)
+                )
+                yield GitBlobEntry(
+                    commit_sha=commit_sha,
+                    path=path,
+                    blob_sha="a" * 40,
+                    size=0,
+                )
+                return
+            yield from super().iter_file_entries(
+                commit_sha,
+                prefix,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+            )
+
+    port = ZeroSizedNodePort(populated_fixture())
+    with pytest.raises(
+        HistoricalIndexAuditError,
+        match="invalid or differently pinned entry",
+    ):
+        audit_historical_index_nodes(port, PINNED_COMMIT)
+
+    assert port.blob_reads == []
+
