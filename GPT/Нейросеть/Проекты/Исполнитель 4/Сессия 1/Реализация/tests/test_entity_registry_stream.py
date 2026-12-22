@@ -677,6 +677,14 @@ def test_entity_registry_stream_tracks_only_prior_typed_target_ids():
     audit = EntityRegistryStreamAudit()
     assert not audit.contains_entity(entity_a_id)
     assert not audit.contains_relation(relation_id)
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="entity target is missing from prior Entity Registry events",
+    ):
+        _validate_facet_assignment_registry_target(
+            {"target_type": "entity", "target_id": entity_a_id},
+            audit,
+        )
 
     audit.add_knowledge_record(entity_a)
     assert audit.contains_entity(entity_a_id)
@@ -732,3 +740,33 @@ def test_facet_assignment_registry_target_rejects_hostile_scalar_subclasses():
             {"target_type": "entity", "target_id": HostileString("ent:" + "f" * 64)},
             audit,
         )
+
+
+def test_facet_assignment_target_guard_rejects_malformed_or_missing_identity():
+    audit = EntityRegistryStreamAudit()
+    targets = [
+        None,
+        [],
+        "entity",
+        {"target_type": "entity"},
+        {"target_type": "relation"},
+    ]
+    for target in targets:
+        with pytest.raises(EventLedgerStreamAuditError):
+            _validate_facet_assignment_registry_target(target, audit)
+
+
+def test_invalid_registry_record_does_not_enter_membership_index(monkeypatch):
+    def reject(_record):
+        raise stream_audit.EntityRegistryValidationError("synthetic invalid record")
+
+    monkeypatch.setattr(stream_audit, "validate_entity_record", reject)
+    audit = EntityRegistryStreamAudit()
+    invalid = entity_record("membership-invalid", "Invalid")
+    expected_id = invalid["body"]["entity"]["entity_id"]
+
+    with pytest.raises(EntityRegistryStreamAuditError, match="identity record is invalid"):
+        audit.add_knowledge_record(invalid)
+
+    assert audit.entity_revision_count == 0
+    assert not audit.contains_entity(expected_id)
