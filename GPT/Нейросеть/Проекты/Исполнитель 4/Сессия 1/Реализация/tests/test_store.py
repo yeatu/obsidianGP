@@ -4058,6 +4058,13 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
     assert port.commits == 1
     assert observed_subjects == [HEAD_1]
 
+    # Snapshot the first append's counters before attempting the second append.
+    # The second attempt must add exactly four root-descriptor reads and no
+    # index-node reads before its exact-child trust attestation is rejected.
+    first_append_node_reads = len(port.index_node_reads)
+    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
+    first_append_read_count = len(port.read_paths)
+
     with pytest.raises(
         MemoryStoreError,
         match="sealed attestation for the exact parent commit and family roots",
@@ -4072,12 +4079,8 @@ def test_v3_store_does_not_inherit_parent_attestation_for_a_new_child_commit() -
             target_type="interaction",
         )
 
-    # Counters are cumulative across both appends. Record the first append's
-    # completed reads, then assert the second attempt adds no node reads before
-    # the exact-child attestation and reads only the four Catalogue descriptors.
-    first_append_node_reads = len(port.index_node_reads)
-    first_append_root_descriptors = len(port.catalogue_root_descriptor_reads)
-    first_append_read_count = len(port.read_paths)
+    # Counters are cumulative across both appends. The second attempt must
+    # not read index nodes before the exact-child attestation.
     assert observed_subjects == [HEAD_1, first.commit_sha]
     assert port.catalogue_root_attestation_reads[-1][0].memory_commit_sha == first.commit_sha
     assert port.head == first.commit_sha
