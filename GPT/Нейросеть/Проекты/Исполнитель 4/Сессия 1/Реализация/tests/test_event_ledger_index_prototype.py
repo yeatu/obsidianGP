@@ -1227,6 +1227,23 @@ def test_streaming_event_audit_rejects_duplicate_keys_in_exact_commit_record_sch
         audit_event_ledger_stream(port, exact_head, page_size=1)
 
 
+def test_streaming_event_audit_rejects_noncanonical_record_schema_bytes() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    append_synthetic_event(port, 1)
+    exact_head = port.head
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    raw = port.snapshots[exact_head][schema_path]
+    # The JSON remains valid and has unique keys, but a leading space is not
+    # part of the canonical serializer output accepted by Store.
+    port.snapshots[exact_head][schema_path] = b" " + raw
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="required interaction_record schema is invalid",
+    ):
+        audit_event_ledger_stream(port, exact_head, page_size=1)
+
+
 def test_streaming_event_ledger_auditor_rejects_missing_corrupt_event_and_payload() -> None:
     from sfra_memory.event_ledger import audit_event_ledger_stream
 
