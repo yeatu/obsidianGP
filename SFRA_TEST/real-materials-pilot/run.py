@@ -234,6 +234,7 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
     fence_char = None
     fence_length = 0
     in_html_comment = False
+    in_indented_code = False
     backtick = chr(96)
     for line in re.split(r"\r\n|\r|\n", raw_text):
         if fence_char is not None:
@@ -254,6 +255,24 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
             if marker[0] != backtick or backtick not in info:
                 fence_char = marker[0]
                 fence_length = len(marker)
+                in_indented_code = False
+                continue
+
+        # CommonMark indented code blocks are non-rendered source code too.
+        # Preserve their blank-line boundaries but never feed their contents
+        # to semantic, heading, task-marker, or HTML-comment extraction.
+        if not in_html_comment:
+            if in_indented_code:
+                if not line.strip():
+                    visible_lines.append("")
+                    continue
+                if line.startswith("    ") or line.startswith("\t"):
+                    visible_lines.append("")
+                    continue
+                in_indented_code = False
+            if line.startswith("    ") or line.startswith("\t"):
+                in_indented_code = True
+                visible_lines.append("")
                 continue
 
         # A leading HTML comment is not whitespace. Keep a barrier so text
