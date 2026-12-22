@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import sys
 from types import MappingProxyType
 
 import pytest
@@ -5791,6 +5792,30 @@ def test_v2_writer_normalizes_recursive_packaged_catalogue_schema_before_commit(
 
 
 
+
+
+def test_memory_store_json_integer_limit_is_independent_of_cpython_setting() -> None:
+    from sfra_memory import store as store_module
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        # Simulate an embedding application which disables CPython's process-wide
+        # conversion ceiling. The memory parser must retain its own hard limit.
+        sys.set_int_max_str_digits(0)
+        maximum = store_module._MAX_PERSISTED_JSON_INTEGER_TOKEN_DIGITS
+        accepted = b'{"value":' + b"9" * maximum + b"}"
+        rejected = b'{"value":' + b"9" * (maximum + 1) + b"}"
+
+        parsed = MemoryStore._json_object(accepted, "bounded integer object")
+        assert parsed["value"] > 0
+
+        with pytest.raises(
+            MemoryStoreError,
+            match="bounded integer object is not valid UTF-8 JSON or exceeds parser bounds",
+        ):
+            MemoryStore._json_object(rejected, "bounded integer object")
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
 
 
 @pytest.mark.parametrize(
