@@ -1,11 +1,14 @@
 import hashlib
 import json
+import sys
 
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest, logical_record_id
 from sfra_memory.event_ledger import (
     EVENT_LEDGER_HEAD_PATH,
+    EventLedgerIndexError,
+    _strict_json_object,
     event_id_key,
     event_ledger_root_path,
     event_payload_object_path,
@@ -46,6 +49,52 @@ from test_store import (
     _candidate_entity_record,
     _candidate_relation_record,
 )
+
+
+def test_event_ledger_strict_json_parser_enforces_stable_bounds() -> None:
+    previous_digit_limit = sys.get_int_max_str_digits()
+    try:
+        # The parser's 4,300-digit contract must not depend on CPython's
+        # process-wide safety setting.
+        sys.set_int_max_str_digits(0)
+        accepted_integer = b'{"value":' + b"9" * 4300 + b"}"
+        parsed = _strict_json_object(accepted_integer, "synthetic event")
+        assert parsed["value"] == int("9" * 4300)
+
+        for digit_count in (4301, 5000):
+            oversized_integer = b'{"value":' + b"9" * digit_count + b"}"
+            with pytest.raises(EventLedgerIndexError, match="exceeds parser bounds"):
+                _strict_json_object(oversized_integer, "synthetic event")
+    finally:
+        sys.set_int_max_str_digits(previous_digit_limit)
+
+    depth_64 = b'{"value":' + b"[" * 63 + b"0" + b"]" * 63 + b"}"
+    depth_65 = b'{"value":' + b"[" * 64 + b"0" + b"]" * 64 + b"}"
+    assert isinstance(_strict_json_object(depth_64, "synthetic event"), dict)
+    with pytest.raises(EventLedgerIndexError, match="exceeds parser bounds"):
+        _strict_json_object(depth_65, "synthetic event")
+
+    string_with_delimiters = canonical_json_bytes({
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    })
+    assert _strict_json_object(string_with_delimiters, "synthetic event") == {
+        "value": "[" * 100 + ' escaped quote: " and braces: ' + "{" * 100
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+        pytest.param(b'{"value":1,"value":2}', id="duplicate-key"),
+    ],
+)
+def test_event_ledger_strict_json_parser_rejects_non_json_values(raw: bytes) -> None:
+    with pytest.raises(EventLedgerIndexError):
+        _strict_json_object(raw, "synthetic event")
 
 
 def _candidate_port(port=None):
