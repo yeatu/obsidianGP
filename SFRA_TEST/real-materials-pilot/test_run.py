@@ -1093,10 +1093,10 @@ def test_multiline_code_span_literal_html_comments_remain_semantically_visible()
     project = _RUNNER_NAMESPACE["_visible_markdown_text_for_semantic_checks"]
     raw_text = (
         "Visible before.\n"
-        "\`code span opens\n"
+        "`code span opens\n"
         "<!-- literal-html-comment-token -->\n"
         "<div>literal-html-element-token</div>\n"
-        "and closes\` Visible after."
+        "and closes` Visible after."
     )
     visible = project(raw_text).casefold()
 
@@ -1110,7 +1110,7 @@ def test_multiline_code_span_html_comment_content_is_not_structural_evidence():
     bullets = _RUNNER_NAMESPACE["_markdown_bullet_inventory"]
     raw_text = (
         "Visible before.\n"
-        "\`code span opens\n"
+        "`code span opens\n"
         "<!--\n"
         "## Hidden comment heading\n"
         "- [ ] hidden comment task\n"
@@ -1119,7 +1119,7 @@ def test_multiline_code_span_html_comment_content_is_not_structural_evidence():
         "## Hidden HTML heading\n"
         "- [ ] hidden HTML task\n"
         "</div>\n"
-        "and closes\`\n"
+        "and closes`\n"
         "## Visible heading\n"
         "- [ ] visible task"
     )
