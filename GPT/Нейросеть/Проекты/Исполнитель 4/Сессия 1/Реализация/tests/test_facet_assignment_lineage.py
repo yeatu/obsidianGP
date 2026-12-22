@@ -604,7 +604,7 @@ def test_network_lineage_reference_reads_reuse_one_group_budgeted_reader_snapsho
     assert all(tree is tree_budget for _path, tree, _api in port.budgeted_calls)
     assert all(api is api_budget for _path, _tree, api in port.budgeted_calls)
     assert tree_budget.used == len(port.budgeted_calls)
-    assert api_budget.used == len(port.budgeted_calls)
+    assert api_budget.used == 2 * len(port.budgeted_calls)
 
 
 def test_network_backed_reference_reads_use_the_invocation_api_and_tree_budgets() -> None:
