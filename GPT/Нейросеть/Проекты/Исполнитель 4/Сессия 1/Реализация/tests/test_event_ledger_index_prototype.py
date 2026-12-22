@@ -8604,6 +8604,10 @@ def test_public_v2_local_inventory_uses_path_only_fallback_without_blob_reader()
             return getattr(delegate, name)
 
         @property
+        def read_file_streaming_with_budget(self):
+            raise AssertionError("path-only local inventory must not require a budgeted reader")
+
+        @property
         def iter_file_entries(self):
             lookups["iter_file_entries"] += 1
             return None
