@@ -4745,3 +4745,33 @@ def test_v2_writer_treats_unmarked_blob_capability_as_network_before_local_reads
     assert delegate.read_paths == []
     assert delegate.budgeted_branch_head_reads == []
     assert delegate.budgeted_reads == []
+
+
+def test_v2_store_port_detection_does_not_read_untrusted_class_attribute() -> None:
+    delegate = make_v2_fake_port()
+
+    class HostileClassPort:
+        network_backed = True
+
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    result = MemoryStore(HostileClassPort()).append_record_v2(
+        sample_interaction(),
+        record_kind="interaction_record",
+        event_id="session-v2-hostile-class-attribute",
+        actor_type="user",
+        actor_id="owner",
+        created_at="2026-12-22T11:02:00Z",
+        target_type="interaction",
+    )
+
+    assert result.sequence == 1
+    assert delegate.commits == 1
+    assert delegate.budgeted_branch_head_reads
+    assert delegate.budgeted_reads
+
