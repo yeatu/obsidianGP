@@ -1057,7 +1057,12 @@ def _markdown_lines_outside_fenced_blocks(raw_text):
         re.IGNORECASE,
     )
     backtick = chr(96)
-    for line in re.split(r"\r\n|\r|\n", protected_text):
+    lines = re.split(r"\r\n|\r|\n", protected_text)
+    # A final line terminator closes the last source line; it does not create
+    # an additional Markdown line for structural inventory purposes.
+    if protected_text.endswith(("\n", "\r")):
+        lines.pop()
+    for line in lines:
         container_line, blockquote_line, blockquote_depth, list_indent = _markdown_container_content(line)
         if fence_char is not None:
             if blockquote_depth == fence_quote_depth:
