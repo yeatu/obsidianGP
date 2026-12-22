@@ -319,7 +319,8 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
-    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "sparse-checkout: |\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
     assert "issues: write" not in workflow
     assert "permissions: {}" in workflow
 
@@ -339,6 +340,36 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     assert "ref: ${{ inputs.source_sha }}" in real_job
     assert "SFRA_SOURCE_SHA: ${{ inputs.source_sha }}" in real_job
     assert "SFRA_CODE_SHA: ${{ github.sha }}" in real_job
+
+
+def test_manual_source_checkout_is_anchored_to_the_exact_vault_allowlist() -> None:
+    repository_root = Path(__file__).resolve().parents[2]
+    workflow = (
+        repository_root / ".github" / "workflows" / "sfra-w1-real-materials-pilot.yml"
+    ).read_text(encoding="utf-8")
+
+    source_checkout = workflow.index(
+        "- name: Check out canonical source at the exact source SHA"
+    )
+    verify_checkout = workflow.index(
+        "- name: Verify pinned code and source checkouts",
+        source_checkout,
+    )
+    source_step = workflow[source_checkout:verify_checkout]
+    verify_step = workflow[verify_checkout:workflow.index(
+        "- name: Run real-materials pilot", verify_checkout
+    )]
+
+    assert "sparse-checkout: |\\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
+    assert 'source_sparse_paths="$(git -C source-checkout sparse-checkout list)"' in verify_step
+    assert 'test "$source_sparse_paths" = "/ГП/"' in verify_step
+    assert (
+        "find source-checkout -mindepth 1 -maxdepth 1 ! -name .git ! -name ГП -print -quit"
+        in verify_step
+    )
+    assert 'test -z "$unexpected_source_entries"' in verify_step
+    assert 'test ! -e "source-checkout/sfra-state"' in verify_step
 
 
 def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin_variables() -> None:
@@ -382,7 +413,8 @@ def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin
     source_step = workflow[source_checkout:workflow.index(
         "- name: Verify pinned code and source checkouts", source_checkout
     )]
-    assert "sparse-checkout: |\n            ГП/" in source_step
+    assert "sparse-checkout: |\n            /ГП/" in source_step
+    assert "sparse-checkout-cone-mode: false" in source_step
     assert "permissions: {}" in workflow
     assert "contents: read" in workflow
     assert "issues: write" not in workflow
