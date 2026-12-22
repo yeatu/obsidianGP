@@ -54,6 +54,40 @@ from test_store import (
 def _candidate_port(port=None):
     candidate = make_v2_fake_port(port)
 
+    # The shared legacy FakeGitDataPort schema only declares entries as an
+    # array. Candidate V3 transcript validation needs the exact item contract
+    # from the same immutable snapshot, so enrich this V3-only fixture schema.
+    schema_path = "memory/v1/schemas/interaction-record.schema.json"
+    schema_raw = candidate.read_file(candidate.head, schema_path)
+    assert schema_raw is not None
+    interaction_schema = json.loads(schema_raw)
+    interaction_schema["properties"]["entries"] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": [
+                "entry_id",
+                "entry_type",
+                "created_at",
+                "speaker_id",
+                "content",
+                "content_format",
+            ],
+            "properties": {
+                "entry_id": {"type": "string", "minLength": 1},
+                "entry_type": {"enum": ["message", "decision"]},
+                "created_at": {"type": "string", "format": "date-time"},
+                "speaker_id": {"type": "string", "minLength": 1},
+                "content": {"type": "string"},
+                "content_format": {"const": "plain_text"},
+            },
+            "additionalProperties": False,
+        },
+    }
+    candidate.snapshots[candidate.head][schema_path] = canonical_json_bytes(
+        interaction_schema
+    )
+
     def git_blob_sha(raw: bytes) -> str:
         header = b"blob " + str(len(raw)).encode("ascii") + bytes((0,))
         return hashlib.sha1(header + raw).hexdigest()
@@ -320,7 +354,9 @@ def _chunked_interaction_from_entries(entries):
             {
                 "entry_type": "message",
                 "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
                 "content": "required entry_id is absent",
+                "content_format": "plain_text",
             },
             id="missing-required-entry-id",
         ),
@@ -329,7 +365,9 @@ def _chunked_interaction_from_entries(entries):
                 "entry_id": "invalid-enum",
                 "entry_type": "not-an-entry-type",
                 "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
                 "content": "invalid entry type",
+                "content_format": "plain_text",
             },
             id="unsupported-entry-type",
         ),
@@ -338,7 +376,9 @@ def _chunked_interaction_from_entries(entries):
                 "entry_id": "extra-property",
                 "entry_type": "message",
                 "created_at": "2026-12-10T00:00:00Z",
+                "speaker_id": "owner",
                 "content": "extra property is forbidden",
+                "content_format": "plain_text",
                 "unrecognized_field": True,
             },
             id="additional-property",
