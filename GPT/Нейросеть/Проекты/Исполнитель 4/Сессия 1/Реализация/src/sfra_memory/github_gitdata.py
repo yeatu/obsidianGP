@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import time
@@ -86,6 +87,17 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError("GitHub response JSON contains duplicate object keys")
         result[key] = value
     return result
+
+
+def _reject_non_finite_json_constant(token: str) -> None:
+    raise ValueError(f"GitHub response JSON contains non-standard numeric constant: {token}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("GitHub response JSON contains a non-finite floating-point number")
+    return value
 
 
 class GitDataError(RuntimeError):
@@ -320,6 +332,8 @@ class GitHubGitDataPort:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
                 object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_non_finite_json_constant,
+                parse_float=_parse_finite_json_float,
             )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             raise GitDataError(
