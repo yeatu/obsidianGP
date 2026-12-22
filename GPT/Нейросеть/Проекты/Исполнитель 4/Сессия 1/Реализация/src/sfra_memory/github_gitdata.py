@@ -737,6 +737,11 @@ class GitHubGitDataPort:
             )
             if not _SHA_RE.fullmatch(expected_parent_sha):
                 raise ValueError("expected_parent_sha must be a full Git SHA")
+        if type(request_budget) is not GitHubGetRequestBudget:
+            raise ValueError(
+                "trusted memory commit verification requires an exact API GET budget"
+            )
+        _validate_api_request_budget_chain(request_budget)
 
         value = self._request(
             "GET",
@@ -1175,6 +1180,11 @@ class GitHubGitDataPort:
             expected_signature,
         ):
             raise ValueError("blob entry descriptor was not issued by this adapter for these exact fields")
+        if request_budget is None:
+            raise ValueError(
+                "network-backed GitHubGitDataPort blob reads require an exact API GET budget"
+            )
+        _validate_api_request_budget_chain(request_budget)
 
         blob = (
             self._request("GET", f"{self._repo_api}/git/blobs/{blob_sha}")

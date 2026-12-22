@@ -418,17 +418,36 @@ def test_gitdata_rejects_untrusted_memory_commit_provenance(monkeypatch, overrid
     fake = FakeGitHubApi()
     fake.commits[fake.branch_head].update(override)
     port = make_port(monkeypatch, fake)
+    budget = GitHubGetRequestBudget(limit=1)
 
-    assert port.verify_trusted_memory_commit(fake.branch_head) is False
+    assert port.verify_trusted_memory_commit(
+        fake.branch_head,
+        request_budget=budget,
+    ) is False
+
+
+def test_gitdata_trusted_commit_verifier_requires_api_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+
+    with pytest.raises(
+        ValueError,
+        match="trusted memory commit verification requires an exact API GET budget",
+    ):
+        port.verify_trusted_memory_commit(fake.branch_head)
+
+    assert fake.calls == []
 
 
 def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
 
+    budget = GitHubGetRequestBudget(limit=1)
     assert port.verify_trusted_memory_commit(
         fake.branch_head,
         expected_parent_sha="3" * 40,
+        request_budget=budget,
     ) is False
 
 
@@ -4030,3 +4049,25 @@ def test_gitdata_constructor_normalizes_builtin_integer_timeout():
 
     assert type(port.timeout) is float
     assert port.timeout == 1.0
+
+def test_gitdata_blob_entry_reader_requires_api_budget_before_http(monkeypatch):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    path = "memory/v1/catalogue/current.json"
+    blob_sha = "b" * 40
+    entry = GitBlobEntry(
+        commit_sha=fake.branch_head,
+        path=path,
+        blob_sha=blob_sha,
+        size=1,
+        _signature=port._blob_entry_signature(fake.branch_head, path, blob_sha, 1),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="network-backed GitHubGitDataPort blob reads require an exact API GET budget",
+    ):
+        port.read_blob_entry(entry)
+
+    assert fake.calls == []
+
