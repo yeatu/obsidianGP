@@ -1705,11 +1705,16 @@ def append_candidate_taxonomy_event(
     reviewer: str | None = None,
     reviewed_at: str | None = None,
     actor_id: str = "yeatu",
+    snapshot_raw: bytes | None = None,
 ) -> str:
     from sfra_memory.event_ledger import prepare_event_ledger_commit
 
     pair = load_pair_from_atomic_port(port)
-    snapshot_bytes = canonical_json_bytes(snapshot)
+    snapshot_bytes = (
+        canonical_json_bytes(snapshot)
+        if snapshot_raw is None
+        else snapshot_raw
+    )
     snapshot_digest = content_digest(snapshot_bytes)
     taxonomy_id = snapshot["taxonomy_id"]
     version = snapshot["version"]
@@ -1823,6 +1828,75 @@ def make_valid_candidate_taxonomy_history() -> AtomicEventLedgerPort:
         reviewed_at=activation_time,
     )
     return port
+
+
+def test_streaming_event_audit_rejects_noncanonical_initial_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, _initial_digest = seed_candidate_taxonomy_catalogue(port)
+    snapshot_path = "memory/v1/taxonomy/core-v1.json"
+    pretty_snapshot = json.dumps(
+        initial,
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    catalogue_path = "memory/v1/catalogue/current.json"
+    catalogue = json.loads(port.snapshots[port.head][catalogue_path])
+    catalogue["taxonomy"]["sha256"] = content_digest(pretty_snapshot)
+    port.snapshots[port.head][snapshot_path] = pretty_snapshot
+    port.snapshots[port.head][catalogue_path] = canonical_json_bytes(catalogue)
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="initial facet taxonomy snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
+
+
+def test_streaming_event_audit_rejects_noncanonical_event_linked_taxonomy_snapshot() -> None:
+    port, _root = make_empty_atomic_ledger_port()
+    initial, initial_digest = seed_candidate_taxonomy_catalogue(port)
+    created_at = "2026-12-10T10:00:00Z"
+    proposed = dict(initial)
+    proposed.update({
+        "version": 2,
+        "status": "review",
+        "created_at": created_at,
+        "parent_taxonomy": {
+            "taxonomy_id": "sfra.core",
+            "version": 1,
+            "sha256": initial_digest,
+        },
+        "description": "Synthetic non-canonical snapshot.",
+    })
+    pretty_snapshot = json.dumps(
+        proposed,
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    append_candidate_taxonomy_event(
+        port,
+        proposed,
+        event_id="taxonomy-proposal-noncanonical-snapshot",
+        event_type="facet_taxonomy_proposed",
+        created_at=created_at,
+        snapshot_raw=pretty_snapshot,
+    )
+
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="taxonomy event snapshot failed schema or hierarchy validation",
+    ):
+        audit_event_ledger_stream(
+            port,
+            port.head,
+            page_size=1,
+            scan_orphan_taxonomy_snapshots=True,
+        )
 
 
 def test_streaming_event_audit_replays_taxonomy_proposal_activation_and_snapshot_reachability():
