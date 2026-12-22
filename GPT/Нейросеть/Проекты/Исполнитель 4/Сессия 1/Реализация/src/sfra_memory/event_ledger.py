@@ -2466,8 +2466,33 @@ def audit_event_ledger_stream(
             )
         return raw
 
+    # Nested index readers (including EventLedgerIndexPair and the v3
+    # payload-map reader) perform their own adapter classification and method
+    # lookup. Give them a read-only view over this invocation's captured
+    # capabilities so they cannot re-resolve descriptors on the original port.
+    captured_capabilities = {
+        "read_file_streaming": read_exact_file_legacy
+        if read_exact_file_legacy is not None
+        else None,
+        "read_file": read_exact_file_legacy,
+        "read_file_streaming_with_budget": budgeted_exact_read,
+        "iter_file_entries": entry_iterator_capability,
+        "read_blob_entry": blob_reader_capability,
+        "iter_paths": iter_paths_capability,
+    }
+
+    class CapturedEventLedgerAuditPort:
+        network_backed = network_backed
+        is_network_backed = network_backed
+
+        def __getattr__(self, name):
+            if name in captured_capabilities:
+                return captured_capabilities[name]
+            return getattr(port, name)
+
+    audit_port = CapturedEventLedgerAuditPort()
     pair, payload_index = _open_event_ledger_audit_indexes(
-        port,
+        audit_port,
         commit_sha,
         root_bytes,
         tree_get_budget=payload_tree_get_budget,
