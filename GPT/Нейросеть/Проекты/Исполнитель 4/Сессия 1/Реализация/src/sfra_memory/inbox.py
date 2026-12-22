@@ -37,6 +37,21 @@ class InboxPlanError(ValueError):
     """The immutable inbox tree or a rejection record violates its contract."""
 
 
+def _inbox_directory_signature(
+    value: os.stat_result,
+) -> tuple[int, int, int, int, int, int, int]:
+    """Capture identity and entry-set change metadata for one inbox directory."""
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_nlink,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class InboxPlan:
     """Bounded list of pending request paths and explicitly rejected IDs."""
@@ -427,6 +442,7 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
     if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
         raise InboxPlanError("inbox v1 root is missing or unsafe")
     expected_root_identity = (root_metadata.st_dev, root_metadata.st_ino)
+    expected_root_signature = _inbox_directory_signature(root_metadata)
     if (
         not _OS_OPEN_SUPPORTS_DIR_FD
         or not _OS_STAT_SUPPORTS_DIR_FD
@@ -447,16 +463,17 @@ def build_inbox_plan(inbox_root: str | Path) -> InboxPlan:
         named_root = root.lstat()
         if (
             not stat.S_ISDIR(opened_root.st_mode)
-            or (opened_root.st_dev, opened_root.st_ino) != expected_root_identity
+            or _inbox_directory_signature(opened_root) != expected_root_signature
             or stat.S_ISLNK(named_root.st_mode)
             or not stat.S_ISDIR(named_root.st_mode)
-            or (named_root.st_dev, named_root.st_ino) != expected_root_identity
+            or _inbox_directory_signature(named_root) != expected_root_signature
         ):
             raise InboxPlanError("inbox root changed or is unavailable")
         return _build_inbox_plan_from_root(
             root,
             root_descriptor,
             expected_root_identity,
+            expected_root_signature,
         )
     finally:
         os.close(root_descriptor)
@@ -466,11 +483,13 @@ def _build_inbox_plan_from_root(
     root: Path,
     root_descriptor: int,
     expected_root_identity: tuple[int, int],
+    expected_root_signature: tuple[int, int, int, int, int, int, int],
 ) -> InboxPlan:
     requests: dict[str, str] = {}
     rejection_paths: dict[str, str] = {}
     allowed_directories = {"requests", "payloads", "rejections"}
     directory_identities: dict[str, tuple[int, int]] = {}
+    directory_signatures: dict[str, tuple[int, int, int, int, int, int, int]] = {}
     file_identities: dict[str, tuple[int, int, int, int, int, int, int]] = {}
     tree_entries: list[tuple[str, os.stat_result]] = []
     try:
@@ -504,6 +523,7 @@ def _build_inbox_plan_from_root(
             if relative not in allowed_directories:
                 raise InboxPlanError("inbox tree contains an unexpected directory")
             directory_identities[relative] = (metadata.st_dev, metadata.st_ino)
+            directory_signatures[relative] = _inbox_directory_signature(metadata)
             continue
         if not stat.S_ISREG(metadata.st_mode):
             raise InboxPlanError("inbox tree contains a non-regular entry")
@@ -576,11 +596,11 @@ def _build_inbox_plan_from_root(
         raise InboxPlanError("inbox root changed during plan construction") from None
     if (
         not stat.S_ISDIR(opened_root_before_return.st_mode)
-        or (opened_root_before_return.st_dev, opened_root_before_return.st_ino)
-        != expected_root_identity
+        or _inbox_directory_signature(opened_root_before_return)
+        != expected_root_signature
         or stat.S_ISLNK(root_before_return.st_mode)
         or not stat.S_ISDIR(root_before_return.st_mode)
-        or (root_before_return.st_dev, root_before_return.st_ino) != expected_root_identity
+        or _inbox_directory_signature(root_before_return) != expected_root_signature
     ):
         raise InboxPlanError("inbox root changed during plan construction")
     directory_descriptors: dict[str, int] = {}
@@ -613,6 +633,10 @@ def _build_inbox_plan_from_root(
                 or stat.S_ISLNK(named_directory.st_mode)
                 or not stat.S_ISDIR(named_directory.st_mode)
                 or (named_directory.st_dev, named_directory.st_ino) != expected_identity
+                or _inbox_directory_signature(opened_directory)
+                != directory_signatures[directory_name]
+                or _inbox_directory_signature(named_directory)
+                != directory_signatures[directory_name]
             ):
                 os.close(directory_descriptor)
                 raise InboxPlanError("inbox directory changed during plan construction")
@@ -654,6 +678,40 @@ def _build_inbox_plan_from_root(
                 or current_signature != expected_signature
             ):
                 raise InboxPlanError("inbox file changed during plan construction")
+
+        # Revalidate entry-set signatures after every rejection/file read.
+        # The inventory check alone leaves a race while tombstones are opened.
+        try:
+            final_root_fd = os.fstat(root_descriptor)
+            final_root_named = root.lstat()
+            if (
+                not stat.S_ISDIR(final_root_fd.st_mode)
+                or _inbox_directory_signature(final_root_fd) != expected_root_signature
+                or stat.S_ISLNK(final_root_named.st_mode)
+                or not stat.S_ISDIR(final_root_named.st_mode)
+                or _inbox_directory_signature(final_root_named) != expected_root_signature
+            ):
+                raise InboxPlanError("inbox root changed during plan construction")
+            for directory_name, directory_descriptor in directory_descriptors.items():
+                opened_directory = os.fstat(directory_descriptor)
+                named_directory = os.stat(
+                    directory_name,
+                    dir_fd=root_descriptor,
+                    follow_symlinks=False,
+                )
+                expected_signature = directory_signatures[directory_name]
+                if (
+                    not stat.S_ISDIR(opened_directory.st_mode)
+                    or not stat.S_ISDIR(named_directory.st_mode)
+                    or stat.S_ISLNK(named_directory.st_mode)
+                    or _inbox_directory_signature(opened_directory) != expected_signature
+                    or _inbox_directory_signature(named_directory) != expected_signature
+                ):
+                    raise InboxPlanError(
+                        "inbox directory changed during plan construction"
+                    )
+        except OSError:
+            raise InboxPlanError("inbox directory changed during plan construction") from None
     finally:
         for directory_descriptor in directory_descriptors.values():
             os.close(directory_descriptor)
