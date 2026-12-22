@@ -81,7 +81,9 @@ class GitHubREST:
 
     def create_comment(self, issue_number: int, body: str) -> None:
         issue_number = _validate_issue_number(issue_number)
-        if not isinstance(body, str):
+        # Use the concrete runtime type rather than isinstance(): an arbitrary
+        # object may spoof __class__ and execute caller code during that check.
+        if not issubclass(type(body), str):
             raise ValueError("comment body must be text")
         # Reject oversized input before UTF-8 conversion. This builtin length
         # operation bypasses caller-defined str-subclass hooks and ensures the
