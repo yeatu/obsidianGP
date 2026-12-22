@@ -31,6 +31,7 @@ from sfra_memory.github_gitdata import (
     BranchConflict,
     GitDataError,
     GitHubGetRequestBudget,
+    GitTreeRequestBudget,
     GitHubGitDataPort,
     MEMORY_BRANCH,
     MEMORY_ROOT,
@@ -448,7 +449,8 @@ def test_gitdata_requires_the_exact_parent_for_a_trusted_memory_commit(monkeypat
 def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verification(monkeypatch):
     fake = FakeGitHubApi()
     port = make_port(monkeypatch, fake)
-    budget = GitHubGetRequestBudget(limit=3)
+    budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=32, parent=budget)
     original_head = fake.branch_head
 
     commit_sha = port.commit_files(
@@ -457,10 +459,15 @@ def test_gitdata_publishes_trusted_memory_commit_only_after_signature_verificati
         message="verified memory writer commit",
         require_trusted_memory_commit=True,
         request_budget=budget,
+        tree_get_budget=tree_budget,
     )
 
     assert fake.branch_head == commit_sha
-    assert budget.used == 3
+    assert budget.used == sum(1 for call in fake.calls if call[0] == "GET")
+    assert tree_budget.used == sum(
+        1 for call in fake.calls if call[0] == "GET" and "/git/trees/" in call[1]
+    )
+    assert budget.used > 3
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert any(method == "POST" and route.endswith("/graphql") for method, route, *_ in fake.calls)
     assert not any(
@@ -483,7 +490,8 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
     fake.created_commit_verified = False
     port = make_port(monkeypatch, fake)
     original_head = fake.branch_head
-    budget = GitHubGetRequestBudget(limit=3)
+    budget = GitHubGetRequestBudget(limit=64)
+    tree_budget = GitTreeRequestBudget(limit=32, parent=budget)
 
     with pytest.raises(GitDataError, match="verified single-parent"):
         port.commit_files(
@@ -492,13 +500,55 @@ def test_gitdata_does_not_publish_an_unverified_memory_commit(monkeypatch):
             message="unverified memory writer commit",
             require_trusted_memory_commit=True,
             request_budget=budget,
+            tree_get_budget=tree_budget,
         )
 
     assert fake.branch_head == original_head
     assert budget.used == 3
+    assert tree_budget.used == 0
     assert list(fake.refs) == [MEMORY_BRANCH]
     assert not any(
         method == "PATCH" and route.endswith("/git/refs/heads/sfra-memory")
+        for method, route, *_ in fake.calls
+    )
+
+
+
+
+@pytest.mark.parametrize(
+    "api_limit,tree_limit,expected_message",
+    [
+        (3, 32, "cannot reserve the shared GET budget"),
+        (64, 1, "cannot reserve the shared Tree GET budget"),
+    ],
+)
+def test_gitdata_trusted_commit_preflights_readback_budgets_before_staging(
+    monkeypatch,
+    api_limit,
+    tree_limit,
+    expected_message,
+):
+    fake = FakeGitHubApi()
+    port = make_port(monkeypatch, fake)
+    api_budget = GitHubGetRequestBudget(limit=api_limit)
+    tree_budget = GitTreeRequestBudget(limit=tree_limit, parent=api_budget)
+
+    with pytest.raises(GitDataError, match=expected_message):
+        port.commit_files(
+            {"memory/v1/ledger/HEAD.json": b'{"sequence":1}'},
+            expected_head=fake.branch_head,
+            message="read-back budget must be reserved before publication",
+            require_trusted_memory_commit=True,
+            request_budget=api_budget,
+            tree_get_budget=tree_budget,
+        )
+
+    assert fake.branch_head == "1" * 40
+    assert list(fake.refs) == [MEMORY_BRANCH]
+    assert api_budget.used == 0
+    assert tree_budget.used == 0
+    assert not any(
+        method == "POST" and route.endswith("/git/refs")
         for method, route, *_ in fake.calls
     )
 
