@@ -2789,3 +2789,64 @@ def test_v3_writer_appends_authenticated_facet_review_as_single_lineage_successo
     assert audited.facet_assignment_reviews_verified == 1
     assert audited.facet_assignment_id_entries_verified == 2
     assert audited.facet_assignment_cardinality_groups_verified == 1
+
+
+def test_v3_facet_assignment_entity_target_resolves_against_exact_knowledge_registry():
+    port = _candidate_port()
+    taxonomy_sha = seed_candidate_assignment_environment(port)
+    _install_candidate_knowledge_schema(port)
+
+    assignment_schema_path = "memory/v1/schemas/facet-assignment.schema.json"
+    assignment_schema = json.loads(port.snapshots[port.head][assignment_schema_path])
+    assignment_schema["properties"]["target"]["properties"]["target_type"] = {
+        "enum": ["artifact", "entity", "relation"]
+    }
+    port.snapshots[port.head][assignment_schema_path] = canonical_json_bytes(assignment_schema)
+
+    entity = _candidate_entity_record(
+        "sfra", "person", "fixture/person/facet-target", "Synthetic Facet Target",
+    )
+    entity_id = entity["body"]["entity"]["entity_id"]
+    store = MemoryStore(port)
+    store.append_record_v3(
+        entity,
+        record_kind="knowledge_record",
+        event_id="v3-facet-target-entity",
+        actor_type="system",
+        actor_id="synthetic-test",
+        created_at=ENTITY_CREATED_AT,
+        target_type="entity",
+    )
+
+    assignment = make_candidate_assignment()
+    assignment["taxonomy"]["taxonomy_sha256"] = taxonomy_sha
+    assignment["target"]["target_type"] = "entity"
+    assignment["target"]["target_id"] = entity_id
+    assignment["assignment_id"] = logical_record_id(assignment, "assignment_id")
+    appended = store.append_record_v3(
+        assignment,
+        record_kind="facet_assignment",
+        event_id="v3-facet-target-existing-entity",
+        actor_type="assistant",
+        actor_id="synthetic-model",
+        created_at=assignment["created_at"],
+        target_type="facet_assignment",
+    )
+    assert appended.sequence == 2
+
+    missing = json.loads(json.dumps(assignment))
+    missing["target"]["target_id"] = "ent:" + "f" * 64
+    missing["assignment_id"] = logical_record_id(missing, "assignment_id")
+    before = port.head
+    with pytest.raises(MemoryStoreError, match="candidate knowledge entity target is missing from the exact registry"):
+        store.append_record_v3(
+            missing,
+            record_kind="facet_assignment",
+            event_id="v3-facet-target-missing-entity",
+            actor_type="assistant",
+            actor_id="synthetic-model",
+            created_at=missing["created_at"],
+            target_type="facet_assignment",
+        )
+    assert port.head == before
+    assert port.commits == 2
