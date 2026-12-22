@@ -229,14 +229,14 @@ This checkpoint supersedes the older W1 branch-order and exact-head status snaps
 
 ### Unified runtime candidate
 
-[PR #1701](https://github.com/yeatu/obsidianGP/pull/1701) is the current combined W1/E2/B1 candidate at exact HEAD `dd0d210035f8a9a04154e4bbebcd3aa0143228b2` (119 commits ahead / 0 behind main; 11 changed paths). It combines:
+[PR #1701](https://github.com/yeatu/obsidianGP/pull/1701) is the current combined W1/E2/B1 candidate at exact HEAD `d5978a5bd14e1efc7083013a6f35371d8f814f0a` (121 commits ahead / 0 behind main; 12 changed paths). It combines:
 - W1 semantic/full-corpus SearchVault → B1 Context Pack → W1 projection acceptance, including visible-Markdown/hidden-HTML structural checks;
 - E2 canonical relative source-path validation;
 - B1 required dependency-context and task-marker filter behavior.
 
 The three components share the exact main base and their changed paths are disjoint. The standalone W1 PR #1648 and duplicate hidden-HTML PR #1675 were closed unmerged after their code was carried into the newer W1 line and then into #1701. Do not treat those closed PRs as merged commits.
 
-Exact-head checks for #1701: E2 lexical benchmark, search-kernel synthetic tests and E3 V2.1 application tests **SUCCESS**. E3 V2.2 core tests, B1 tests and W1 synthetic round-trip remain **QUEUED**. Producer Integration, synthetic gold benchmark and read-only pilot top-level runs are **CANCELLED**; the PR-event `real-materials-pilot` and live `synthetic-issue` jobs are **SKIPPED** by the workflow guard. There is no combined-head Producer acceptance or real-source pilot acceptance.
+On prior HEAD `dd0d210…`, E2 lexical benchmark, SearchKernel synthetic tests and E3 V2.1 application tests succeeded; the W1 synthetic round-trip failed one stale dependency-contract assertion (206 passed, 1 failed), while Producer Integration, synthetic gold and read-only pilot top-level runs were cancelled. The regression was corrected on current HEAD `d5978a5…`: it now asserts that real-source pilot setup/install are manual-dispatch-only and that PR events use the isolated harness. All ten fresh exact-head checks for `d5978a5…` are currently **QUEUED/PENDING**; no current-head pass is claimed. The PR-event `real-materials-pilot` and live `synthetic-issue` jobs remain **SKIPPED** by the workflow guard. There is no combined-head Producer acceptance or real-source pilot acceptance.
 
 ### Production synthetic-Issue isolation
 
