@@ -373,3 +373,76 @@ def test_network_backed_reader_shares_get_budget_through_eventledger_payload_ind
         tree is port.tree_budget and api is port.api_budget
         for _path, tree, api in port.reads
     )
+
+def test_reader_v2_payload_index_reuses_captured_local_reader() -> None:
+    delegate = ExactCommitPort()
+    payload = b"v2 indexed flat payload through a one-shot local reader"
+    digest = content_digest(payload)
+    flat_path = payload_chunk_path("artifacts", digest, FLAT_SHA256_V1)
+    delegate.files[flat_path] = payload
+    pair = empty_event_ledger_pair_for_commit(delegate, COMMIT)
+    event_id = "reader-v2-one-shot-local-seed"
+    event_sha = content_digest(b"reader-v2-one-shot-local-seed")
+    assert pair.append(event_id, event_sha, chunk_refs=[("artifacts", digest)])
+    root_bytes = pair.root_descriptor()
+    delegate.files.update(pair.pending_updates())
+    root_sha = content_digest(root_bytes)
+    root_path = event_ledger_root_path(root_sha)
+    delegate.files[root_path] = root_bytes
+    delegate.files[EVENT_LEDGER_HEAD_PATH] = canonical_json_bytes({
+        "event_count": 1,
+        "event_id_key": event_id_key(event_id),
+        "event_sha256": event_sha,
+        "format": "sfra.memory.event-ledger-head.v2",
+        "previous_event_sha256": None,
+        "root_path": root_path,
+        "root_sha256": root_sha,
+        "schema_version": 2,
+        "sequence": 1,
+    })
+    manifest = {
+        "media_type": "application/octet-stream",
+        "sha256": digest,
+        "byte_size": len(payload),
+        "parts": [{"path": flat_path, "sha256": digest, "byte_size": len(payload)}],
+    }
+
+    class OneShotLocalPort:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            if self.streaming_getter_reads > 1:
+                raise AssertionError("local streaming reader descriptor was resolved twice")
+            return self._read_file_streaming
+
+        def _read_file_streaming(self, commit_sha: str, path: str):
+            return delegate.read_file_streaming(commit_sha, path)
+
+        def read_file(self, commit_sha: str, path: str):
+            return delegate.read_file(commit_sha, path)
+
+        def __getattr__(self, name):
+            return getattr(delegate, name)
+
+    port = OneShotLocalPort()
+    reader = MemoryReader(port)
+    reader._snapshot_meta[COMMIT] = ("sfra.memory.catalogue.v2", 1)
+
+    restored = reader._read_payload_manifest_bytes(
+        COMMIT,
+        manifest,
+        namespace="artifacts",
+    )
+
+    assert restored == payload
+    assert port.streaming_getter_reads == 1
+    assert any(
+        path.startswith("memory/v1/event-ledger/nodes/")
+        for _commit, path in delegate.calls
+    )
+    assert all(commit_sha == COMMIT for commit_sha, _path in delegate.calls)
