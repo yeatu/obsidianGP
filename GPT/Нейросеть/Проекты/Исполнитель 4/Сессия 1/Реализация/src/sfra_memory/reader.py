@@ -432,6 +432,10 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        # Adapter payloads and this parser are trust boundaries. Reject bytes
+        # subclasses before decode/len/truthiness can dispatch to caller hooks.
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact built-in bytes")
         try:
             value = _loads_reader_json(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
@@ -445,9 +449,16 @@ class MemoryReader:
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
         """Read one blob at an exact commit without requiring a commit-wide path index."""
         streaming_reader = getattr(self.port, "read_file_streaming", None)
-        if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+        raw = (
+            streaming_reader(commit_sha, path)
+            if callable(streaming_reader)
+            else self.port.read_file(commit_sha, path)
+        )
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError(
+                "exact-commit memory reader returned non-exact bytes"
+            )
+        return raw
 
     def _load_payload_chunk_index(
         self,
