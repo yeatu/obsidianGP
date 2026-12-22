@@ -53,13 +53,14 @@ class _Client:
         self.comments: list[dict[str, object]] = []
         self.issue_reads = 0
         self.comment_writes = 0
+        self.current_title = "[SFRA] synthetic delivery recovery"
 
     def get_issue(self, issue_number: int) -> dict[str, object]:
         assert issue_number == self.issue_number
         self.issue_reads += 1
         return {
             "number": issue_number,
-            "title": "[SFRA] synthetic delivery recovery",
+            "title": self.current_title,
             "user": {"login": "yeatu"},
             "body": BODY,
         }
@@ -267,6 +268,28 @@ def test_different_issue_deliveries_can_build_independent_compositions_concurren
             (issue_number, "STARTED"),
             (issue_number, "COMPLETED"),
         ]
+
+
+def test_live_issue_renamed_to_reserved_synthetic_title_is_rejected_before_snapshot_build(monkeypatch):
+    client = _Client(37)
+    client.current_title = "[SFRA] [SYNTHETIC-TEST] retitled after opened webhook"
+
+    def forbidden_build(**kwargs):
+        raise AssertionError("reserved live Issue title must not build E1/E3")
+
+    monkeypatch.setattr(
+        github_worker, "build_ephemeral_w1_composition", forbidden_build
+    )
+
+    result = _run(client, 37, workspace="/synthetic/runner-temp/37-retitled")
+
+    assert result.outcome == "REJECTED"
+    assert result.snapshot_id is None
+    assert client.issue_reads == 1
+    markers = authenticated_markers(37, client.comments)
+    assert [marker.state for marker in markers] == ["STARTED", "REJECTED"]
+    assert client.comment_writes == 2
+    assert '"error_code":"invalid_issue_record"' in client.comments[-1]["body"]
 
 
 def test_failed_terminal_marker_is_not_retried_or_rebuilt(monkeypatch):

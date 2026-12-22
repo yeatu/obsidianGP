@@ -131,15 +131,19 @@ def _bind_status_to_event(
         status["transport_status"] == "REJECTED"
         and status["error_code"] == "request_body_changed"
     )
+    invalid_issue_rejection = (
+        status["transport_status"] == "REJECTED"
+        and status["error_code"] == "invalid_issue_record"
+    )
     if not digest_matches_event and not body_changed_rejection:
         raise ValueError("worker status body digest differs from the opened event")
     if status["worker_commit_sha"] != worker_commit_sha:
         raise ValueError("worker status commit differs from the executing GitHub Actions commit")
 
-    # The worker has re-read a different current body and intentionally rejected
-    # it. Its current-body digest is expected to differ from this webhook event;
-    # do not bind that rejection to stale event request metadata.
-    if body_changed_rejection:
+    # Adapter preflight rejections are emitted before request parsing or source
+    # indexing. Issue number, event digest (when unchanged), and worker SHA are
+    # still bound above; no result projection is permitted for either rejection.
+    if body_changed_rejection or invalid_issue_rejection:
         return
 
     envelope = _event_body_envelope(request)

@@ -13,6 +13,14 @@ MAX_BODY_BYTES = 32 * 1024
 class EventRejection(ValueError):
     """An event is not an authorized SFRA request."""
 
+
+def validate_production_issue_title(title: object) -> None:
+    """Reject titles that are not production SFRA requests or are reserved probes."""
+    if type(title) is not str or not title.startswith(TITLE_PREFIX):
+        raise EventRejection("wrong_title_prefix")
+    if title.startswith(SYNTHETIC_TEST_TITLE_PREFIX):
+        raise EventRejection("synthetic_issue_not_allowed")
+
 @dataclass(frozen=True, slots=True)
 class OpenedIssueRequest:
     issue_number: int
@@ -50,10 +58,11 @@ def _parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
     if type(number) is not int or number < 1:
         raise EventRejection("invalid_issue_number")
     title = issue.get("title")
-    if type(title) is not str or not title.startswith(TITLE_PREFIX):
-        raise EventRejection("wrong_title_prefix")
-    if title.startswith(SYNTHETIC_TEST_TITLE_PREFIX) and not allow_synthetic_probe:
-        raise EventRejection("synthetic_issue_not_allowed")
+    if allow_synthetic_probe:
+        if type(title) is not str or not title.startswith(TITLE_PREFIX):
+            raise EventRejection("wrong_title_prefix")
+    else:
+        validate_production_issue_title(title)
     user = issue.get("user")
     if (
         not isinstance(user, Mapping)
