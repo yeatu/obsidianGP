@@ -638,7 +638,7 @@ class GitHubGitDataPort:
             )
         )
         tree_sha = value.get("tree", {}).get("sha")
-        if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+        if type(tree_sha) is not str or not _SHA_RE.fullmatch(tree_sha):
             raise GitDataError("GitHub commit has no valid tree identity")
         self._commit_tree_cache[commit_sha] = tree_sha
         while len(self._commit_tree_cache) > self._commit_tree_cache_limit:
@@ -1460,7 +1460,7 @@ class GitHubGitDataPort:
                 {"base_tree": base_tree, "tree": tree_items},
             )
             tree_sha = tree.get("sha")
-            if not isinstance(tree_sha, str) or not _SHA_RE.fullmatch(tree_sha):
+            if type(tree_sha) is not str or not _SHA_RE.fullmatch(tree_sha):
                 raise GitDataError("GitHub did not acknowledge the new memory tree")
             commit = self._request(
                 "POST",
@@ -1468,7 +1468,7 @@ class GitHubGitDataPort:
                 {"message": message, "tree": tree_sha, "parents": [expected_head]},
             )
             commit_sha = commit.get("sha")
-            if not isinstance(commit_sha, str) or not _SHA_RE.fullmatch(commit_sha):
+            if type(commit_sha) is not str or not _SHA_RE.fullmatch(commit_sha):
                 raise GitDataError("GitHub did not acknowledge the new memory commit")
 
             self._request(
