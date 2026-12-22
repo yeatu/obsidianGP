@@ -32,6 +32,7 @@ from .github_gitdata import (
     MEMORY_BRANCH,
     MEMORY_ROOT,
     is_network_backed_gitdata_port,
+    _validate_tree_request_budget_chain,
 )
 
 
@@ -308,26 +309,24 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError("catalogue object audit Tree GET budget is invalid")
     if request_budget is not None and type(request_budget) is not GitHubGetRequestBudget:
         raise CatalogueObjectAuditError("catalogue object audit GitHub GET budget is invalid")
-    if request_budget is not None:
-        if not network_backed or tree_get_budget is None:
-            raise CatalogueObjectAuditError(
-                "GitHub GET request budget requires a network-backed audit and Tree GET budget"
-            )
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and ancestor is not request_budget:
-            ancestor = ancestor.parent
-        if ancestor is None:
-            raise CatalogueObjectAuditError(
-                "Tree GET and GitHub GET budgets must share the same parent chain"
-            )
-    elif tree_get_budget is not None:
-        ancestor = tree_get_budget.parent
-        while ancestor is not None and not isinstance(ancestor, GitHubGetRequestBudget):
-            ancestor = ancestor.parent
-        if ancestor is not None:
-            raise CatalogueObjectAuditError(
-                "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
-            )
+    if request_budget is not None and (
+        not network_backed or tree_get_budget is None
+    ):
+        raise CatalogueObjectAuditError(
+            "GitHub GET request budget requires a network-backed audit and Tree GET budget"
+        )
+    if tree_get_budget is not None:
+        try:
+            _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        except ValueError as exc:
+            message = str(exc)
+            if message == "request_budget is required when tree_get_budget has a GitHub GET budget ancestor":
+                message = (
+                    "request_budget is required when the Tree GET budget has a GitHub GET budget ancestor"
+                )
+            elif message == "tree and GitHub GET budgets must share the same parent chain":
+                message = "Tree GET and GitHub GET budgets must share the same parent chain"
+            raise CatalogueObjectAuditError(message) from None
     if type(phase_position) is not int or not 0 <= phase_position < (1 << 63):
         raise CatalogueObjectAuditError("catalogue object audit phase position is outside the bounded range")
     if max_phase_items_per_invocation is not None and (
