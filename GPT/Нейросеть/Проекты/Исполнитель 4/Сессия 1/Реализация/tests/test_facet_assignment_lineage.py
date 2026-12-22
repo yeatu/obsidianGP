@@ -999,7 +999,7 @@ def test_lineage_public_byte_parsers_reject_hostile_bytes_before_any_byte_hook()
     root_bytes, _root_sha = persist(index, port)
     event_root_sha = sha(b"synthetic-event-ledger-root")
 
-    with pytest.raises(FacetAssignmentLineageError, match="exact built-in bytes"):
+    with pytest.raises(FacetAssignmentLineageError, match="not valid unambiguous UTF-8 JSON"):
         _strict_json_object(HostileBytes(root_bytes), "hostile lineage root")
 
     with pytest.raises(FacetAssignmentLineageError, match="empty or oversized"):
