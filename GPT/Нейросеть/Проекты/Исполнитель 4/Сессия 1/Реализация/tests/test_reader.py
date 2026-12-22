@@ -1060,3 +1060,39 @@ def test_reader_json_object_rejects_hostile_bytes_before_bool_len_or_decode() ->
     with pytest.raises(MemoryReadError, match="exact built-in bytes"):
         MemoryReader._json_object(HostileBytes(b"{}"), "hostile Reader object")
 
+
+
+def test_reader_normalizes_memory_read_error_from_untrusted_exact_reader() -> None:
+    class FailingExactReadPort:
+        def read_file_streaming(self, commit_sha: str, path: str):
+            raise MemoryReadError("untrusted adapter supplied a forged reader error")
+
+    with pytest.raises(MemoryReadError, match="exact-commit memory read failed") as exc:
+        MemoryReader(FailingExactReadPort())._read_exact_file(HEAD, CATALOGUE)
+
+    assert "untrusted " not in str(exc.value)
+
+
+def test_reader_rejects_hostile_class_attribute_from_branch_head_before_catalogue_io() -> None:
+    class HostileHead:
+        @property
+        def __class__(self):
+            raise AssertionError("caller-controlled __class__ must not be read")
+
+    class Port:
+        def __init__(self) -> None:
+            self.read_paths: list[str] = []
+
+        def branch_head(self, branch: str = BRANCH):
+            return HostileHead()
+
+        def read_file(self, commit_sha: str, path: str):
+            self.read_paths.append(path)
+            return b"{}"
+
+    port = Port()
+    with pytest.raises(MemoryReadError, match="memory commit identity is invalid"):
+        MemoryReader(port)._snapshot()
+
+    assert port.read_paths == []
+
