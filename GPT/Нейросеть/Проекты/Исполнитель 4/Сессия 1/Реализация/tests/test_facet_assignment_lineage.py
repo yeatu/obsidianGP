@@ -629,3 +629,101 @@ def test_candidate_v3_cardinality_scan_rejects_missing_group_representative() ->
             load_assignment=lambda _digest: existing,
             candidate_v3=True,
         )
+
+
+def test_lineage_strict_json_rejects_hostile_bytes_before_any_subclass_hook() -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    callbacks: list[str] = []
+
+    class HostileBytes(bytes):
+        def __bool__(self):
+            callbacks.append("__bool__")
+            raise AssertionError("bytes truthiness hook must not run")
+
+        def __len__(self):
+            callbacks.append("__len__")
+            raise AssertionError("bytes length hook must not run")
+
+        def decode(self, *args, **kwargs):
+            callbacks.append("decode")
+            raise AssertionError("bytes decode hook must not run")
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(
+            HostileBytes(b'{"value":1}'),
+            "synthetic lineage object",
+        )
+
+    assert callbacks == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b'{"value":' + b"[" * 1_500 + b"0" + b"]" * 1_500 + b"}",
+            id="excessive-nesting",
+        ),
+        pytest.param(
+            b'{"value":' + b"9" * 5_000 + b"}",
+            id="integer-string-limit",
+        ),
+        pytest.param(b'{"value":NaN}', id="nan"),
+        pytest.param(b'{"value":Infinity}', id="positive-infinity"),
+        pytest.param(b'{"value":-Infinity}', id="negative-infinity"),
+        pytest.param(b'{"value":1e10000}', id="float-overflow"),
+    ],
+)
+def test_lineage_strict_json_normalizes_parser_bounds_and_non_finite_numbers(
+    raw: bytes,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not valid unambiguous UTF-8 JSON or exceeds parser bounds",
+    ):
+        lineage_module._strict_json_object(raw, "synthetic lineage object")
+
+
+def test_lineage_strict_json_normalizes_canonical_serializer_recursion(
+    monkeypatch,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    def fail_canonicalize(_value):
+        raise RecursionError("synthetic lineage canonical serialization overflow")
+
+    monkeypatch.setattr(lineage_module, "canonical_json_bytes", fail_canonicalize)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="cannot be represented as bounded canonical JSON",
+    ):
+        lineage_module._strict_json_object(
+            b'{"value":1}',
+            "synthetic lineage object",
+        )
+
+
+def test_lineage_strict_json_rejects_empty_and_oversized_raw_bytes_before_decode(
+    monkeypatch,
+) -> None:
+    from sfra_memory import facet_assignment_lineage as lineage_module
+
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(b"", "empty lineage object")
+
+    monkeypatch.setattr(lineage_module, "MAX_BLOB_BYTES", 4)
+    with pytest.raises(
+        FacetAssignmentLineageError,
+        match="not exact, non-empty, bounded built-in bytes",
+    ):
+        lineage_module._strict_json_object(b'{"value":1}', "oversized lineage object")
+
