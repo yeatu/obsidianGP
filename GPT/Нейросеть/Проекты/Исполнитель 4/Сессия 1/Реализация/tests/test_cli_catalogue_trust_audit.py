@@ -193,6 +193,12 @@ def test_audit_catalogue_bootstrap_cli_rejects_output_directory_swap_during_file
         return descriptor
 
     monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+    # The helper checks operation identity in os.supports_dir_fd. Preserve
+    # the real platform capabilities while registering this test wrapper for
+    # the descriptor-relative open call it delegates to the original os.open.
+    supported_dir_fd = set(os.supports_dir_fd)
+    supported_dir_fd.add(swap_output_after_open)
+    monkeypatch.setattr(cli.os, "supports_dir_fd", supported_dir_fd)
 
     assert cli.main([
         "audit-catalogue-bootstrap",
@@ -271,6 +277,12 @@ def test_audit_catalogue_successor_cli_rejects_output_directory_swap_during_file
         return descriptor
 
     monkeypatch.setattr(cli.os, "open", swap_output_after_open)
+    # The helper checks operation identity in os.supports_dir_fd. Preserve
+    # the real platform capabilities while registering this test wrapper for
+    # the descriptor-relative open call it delegates to the original os.open.
+    supported_dir_fd = set(os.supports_dir_fd)
+    supported_dir_fd.add(swap_output_after_open)
+    monkeypatch.setattr(cli.os, "supports_dir_fd", supported_dir_fd)
 
     assert cli.main([
         "audit-catalogue-successor",
