@@ -807,16 +807,113 @@ def validate_facet_assignment(
                 raise FacetValidationError("single-cardinality facet already has a different active value")
 
 
+def _snapshot_transition_scalar_mapping(
+    value: Any,
+    label: str,
+) -> dict[str, Any]:
+    """Detach one bounded target/review object using builtin scalar values only."""
+    if not issubclass(type(value), Mapping):
+        raise FacetValidationError(f"{label} must be an object")
+
+    is_builtin_dict = issubclass(type(value), dict)
+    expected_entries: list[tuple[Any, Any]] = []
+    copied: dict[str, Any] = {}
+    try:
+        iterator = iter(dict.items(value) if is_builtin_dict else value)
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                raise ValueError(f"{label} mapping could not be enumerated safely") from None
+
+            if len(expected_entries) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                raise ValueError(f"{label} exceeds the configured field-count limit")
+            if is_builtin_dict:
+                key, item = entry
+                expected_entries.append((key, item))
+            else:
+                key, item = entry, None
+            if not issubclass(type(key), str):
+                raise ValueError(f"{label} contains a non-string key")
+            if str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+                raise ValueError(f"{label} contains an oversized key")
+            canonical_key = str.__str__(key)
+            if not canonical_key or canonical_key in copied:
+                raise ValueError(f"{label} contains an empty or duplicate canonical key")
+            if not is_builtin_dict:
+                item = value[canonical_key]
+            copied[canonical_key] = _normalize_facet_filter_scalar(
+                item,
+                f"{label}.{canonical_key}",
+            )
+
+        if is_builtin_dict:
+            if not _facet_builtin_dict_matches_snapshot(value, expected_entries):
+                raise ValueError(f"{label} mapping changed during snapshot")
+        else:
+            # Custom Mapping values are captured once into immutable scalars.
+            # Recheck the bounded key inventory after callbacks so a lookup
+            # cannot silently add, remove or rename a transition field.
+            iterator = iter(value)
+            current_keys: list[str] = []
+            while True:
+                try:
+                    key = next(iterator)
+                except StopIteration:
+                    break
+                except Exception:
+                    raise ValueError(f"{label} mapping changed during snapshot") from None
+                if len(current_keys) >= _MAX_EFFECTIVE_FACET_ASSIGNMENT_FIELDS:
+                    raise ValueError(f"{label} mapping changed during snapshot")
+                if not issubclass(type(key), str) or str.__len__(key) > _MAX_EFFECTIVE_FACET_ASSIGNMENT_KEY_CHARS:
+                    raise ValueError(f"{label} mapping changed during snapshot")
+                current_keys.append(str.__str__(key))
+            if (
+                len(current_keys) != len(copied)
+                or set(current_keys) != set(copied)
+            ):
+                raise ValueError(f"{label} mapping changed during snapshot")
+    except FacetValidationError:
+        raise
+    except ValueError as exc:
+        raise FacetValidationError(str(exc)) from None
+    except Exception:
+        raise FacetValidationError(f"{label} could not be snapshotted safely") from None
+    return copied
+
+
 def _snapshot_transition_assignment(
     assignment: Mapping[str, Any],
     label: str,
 ) -> dict[str, Any]:
-    """Detach one transition assignment before provenance or lineage reads."""
+    """Detach transition inputs, including bounded nested target/review mappings."""
     try:
-        return _snapshot_effective_facet_assignments((assignment,))[0]
+        normalized = _snapshot_effective_facet_assignments((assignment,))[0]
+        if "target" not in normalized:
+            raise FacetValidationError(f"{label}.target must be an object")
+        normalized["target"] = _snapshot_transition_scalar_mapping(
+            normalized["target"],
+            f"{label}.target",
+        )
+        review = normalized.get("review")
+        if review is not None:
+            normalized["review"] = _snapshot_transition_scalar_mapping(
+                review,
+                f"{label}.review",
+            )
+        for field in ("origin", "created_at"):
+            value = normalized.get(field)
+            if not issubclass(type(value), str):
+                raise FacetValidationError(f"{label}.{field} must be a string")
+            if str.__len__(value) > _MAX_FACET_QUERY_SCALAR_CHARS:
+                raise FacetValidationError(f"{label}.{field} exceeds the configured length limit")
+            normalized[field] = str.__str__(value)
+        return normalized
+    except FacetValidationError:
+        raise
     except ValueError as exc:
-        if issubclass(type(exc), FacetValidationError):
-            raise
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
     except Exception:
         raise FacetValidationError(f"{label} could not be snapshotted safely") from None
