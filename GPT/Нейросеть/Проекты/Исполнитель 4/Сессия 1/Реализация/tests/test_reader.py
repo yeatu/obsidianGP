@@ -1001,3 +1001,46 @@ def test_memory_reader_preserves_explicit_local_port_without_reading_instance_cl
     assert restored["records"][0]["entries"][0]["content"].startswith(
         "We decided"
     )
+
+
+
+def test_budgeted_reader_port_rejects_hostile_bytes_from_nested_index_reads() -> None:
+    from sfra_memory.reader import _BudgetedMemoryReaderPort
+
+    class HostileBytes(bytes):
+        def __len__(self):
+            raise AssertionError("caller-defined __len__ must not run")
+
+        def __bool__(self):
+            raise AssertionError("caller-defined __bool__ must not run")
+
+        def decode(self, *args, **kwargs):
+            raise AssertionError("caller-defined decode must not run")
+
+    def hostile_exact_reader(
+        commit_sha,
+        path,
+        *,
+        tree_get_budget,
+        request_budget,
+    ):
+        assert commit_sha == HEAD_1
+        assert path == "memory/v1/ledger/v3/nodes/hostile.json"
+        return HostileBytes(b"x")
+
+    port = _BudgetedMemoryReaderPort(
+        object(),
+        8,
+        branch_head_reader=lambda *_args, **_kwargs: HEAD_1,
+        exact_path_reader=hostile_exact_reader,
+    )
+
+    with pytest.raises(
+        MemoryReadError,
+        match="exact memory file read did not return exact bytes",
+    ):
+        port.read_file_streaming(
+            HEAD_1,
+            "memory/v1/ledger/v3/nodes/hostile.json",
+        )
+
