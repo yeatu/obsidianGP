@@ -1073,6 +1073,8 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
                 )
 
     def read_blob_entry(entry, *, request_budget=None) -> bytes:
+        if request_budget is not None:
+            request_budget.consume()
         snapshot = port.snapshots.get(entry.commit_sha)
         if snapshot is None:
             raise AssertionError("synthetic blob read escaped its immutable commit")
