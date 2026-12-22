@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files as resource_files
@@ -48,7 +50,15 @@ from .facet_engine import (
     validate_facet_assignment,
     validate_taxonomy,
 )
-from .github_gitdata import BranchConflict, MEMORY_BRANCH, MEMORY_ROOT, MAX_BLOB_BYTES
+from .github_gitdata import (
+    BranchConflict,
+    GitDataError,
+    GitHubGetRequestBudget,
+    GitTreeRequestBudget,
+    MEMORY_BRANCH,
+    MEMORY_ROOT,
+    MAX_BLOB_BYTES,
+)
 from .payload_chunk_manifest import (
     PayloadChunkManifestError,
     PayloadChunkManifestPart,
@@ -71,6 +81,10 @@ from .entity_registry import (
 _MAX_RETRIES = 4
 # A one-time pre-sidecar scan must never grow into an unbounded legacy ledger replay.
 _MAX_CANDIDATE_FACET_LINEAGE_BOOTSTRAP_EVENTS = 100_000
+# One budget spans all exact-commit object and B+ tree reads in a candidate V3 append.
+# API budget counts actual GitHub GET attempts, including retries, not logical items.
+_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS = 256
+_MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS = 192
 _ARTIFACT_CHUNK_BYTES = 480 * 1024
 _MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_INTERACTION_BYTES = 240 * 1024
@@ -81,6 +95,19 @@ _ID_FIELDS = {
     "computation_artifact": ("artifact_id", "computation-artifact.schema.json", "computation_artifacts", "computation_artifact_added"),
     "facet_assignment": ("assignment_id", "facet-assignment.schema.json", "facet_assignments", "facet_assignment_proposed"),
 }
+
+@dataclass(slots=True)
+class _CandidateV3ReadBudgetContext:
+    port: Any
+    request_budget: GitHubGetRequestBudget
+    tree_get_budget: GitTreeRequestBudget
+
+
+_CANDIDATE_V3_READ_BUDGET: ContextVar[_CandidateV3ReadBudgetContext | None] = ContextVar(
+    "sfra_candidate_v3_read_budget",
+    default=None,
+)
+
 _EVENT_TYPES = {
     "knowledge_record_added",
     "interaction_record_added",
@@ -1284,12 +1311,7 @@ class MemoryStore:
         validate_facet_semantics: bool = True,
     ) -> None:
         path = f"{MEMORY_ROOT}schemas/{schema_name}"
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
-        raw_schema = (
-            streaming_reader(head, path)
-            if callable(streaming_reader)
-            else self.port.read_file(head, path)
-        )
+        raw_schema = self._read_exact_candidate_file(head, path)
         if raw_schema is None:
             raise MemorySchemaError(f"required schema is missing: {schema_name}")
         schema = self._json_object(raw_schema, schema_name)
@@ -1302,7 +1324,69 @@ class MemoryStore:
         if schema_name == "facet-assignment.schema.json" and validate_facet_semantics:
             self._validate_facet_assignment(head, record)
 
+    @contextmanager
+    def _candidate_v3_read_budget(self) -> Iterator[_CandidateV3ReadBudgetContext | None]:
+        """Install one shared GET/Tree budget for one candidate V3 append call."""
+        port = self.port
+        budgeted_reader = getattr(port, "read_file_streaming_with_budget", None)
+        network_backed = getattr(port, "network_backed", False) is True
+        if network_backed and not callable(budgeted_reader):
+            raise MemoryStoreError(
+                "network-backed candidate V3 appends require read_file_streaming_with_budget() "
+                "to enforce a shared GitHub GET request ceiling"
+            )
+
+        context = None
+        if callable(budgeted_reader):
+            request_budget = GitHubGetRequestBudget(
+                limit=_MAX_CANDIDATE_V3_APPEND_GITHUB_GET_ATTEMPTS,
+                purpose="candidate V3 Store append",
+            )
+            tree_get_budget = GitTreeRequestBudget(
+                limit=_MAX_CANDIDATE_V3_APPEND_TREE_GET_ATTEMPTS,
+                purpose="candidate V3 Store append Git tree reads",
+                parent=request_budget,
+            )
+            context = _CandidateV3ReadBudgetContext(
+                port=port,
+                request_budget=request_budget,
+                tree_get_budget=tree_get_budget,
+            )
+
+        token = _CANDIDATE_V3_READ_BUDGET.set(context)
+        try:
+            yield context
+        finally:
+            _CANDIDATE_V3_READ_BUDGET.reset(token)
+
+    def _candidate_v3_read_budgets(
+        self,
+    ) -> tuple[GitTreeRequestBudget | None, GitHubGetRequestBudget | None]:
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is None or context.port is not self.port:
+            return None, None
+        return context.tree_get_budget, context.request_budget
+
     def _read_exact_candidate_file(self, head: str, path: str) -> bytes | None:
+        context = _CANDIDATE_V3_READ_BUDGET.get()
+        if context is not None and context.port is self.port:
+            budgeted_reader = getattr(self.port, "read_file_streaming_with_budget", None)
+            if not callable(budgeted_reader):
+                raise MemoryStoreError(
+                    "candidate V3 append lost its budgeted exact-commit reader"
+                )
+            try:
+                return budgeted_reader(
+                    head,
+                    path,
+                    tree_get_budget=context.tree_get_budget,
+                    request_budget=context.request_budget,
+                )
+            except GitDataError as exc:
+                raise MemoryStoreError(
+                    f"candidate V3 append exhausted its shared GitHub GET budget: {exc}"
+                ) from None
+
         streaming_reader = getattr(self.port, "read_file_streaming", None)
         if callable(streaming_reader):
             return streaming_reader(head, path)
@@ -1436,10 +1520,14 @@ class MemoryStore:
                 raise FacetAssignmentLineageError(
                     "facet-assignment lineage root is missing or corrupt"
                 )
+            tree_get_budget, request_budget = self._candidate_v3_read_budgets()
             index = FacetAssignmentLineageIndex.from_root_descriptor(
                 self.port,
                 head,
                 root_bytes,
+                tree_get_budget=tree_get_budget,
+                request_budget=request_budget,
+                network_backed=getattr(self.port, "network_backed", False) is True,
             )
             if index.assignment_event_count != sidecar_head["assignment_event_count"]:
                 raise FacetAssignmentLineageError(
@@ -3646,17 +3734,18 @@ class MemoryStore:
         """
         from .event_ledger_v3_store import append_record_v3
 
-        return append_record_v3(
-            self,
-            record,
-            record_kind=record_kind,
-            event_id=event_id,
-            actor_type=actor_type,
-            actor_id=actor_id,
-            created_at=created_at,
-            target_type=target_type,
-            additional_objects=additional_objects,
-        )
+        with self._candidate_v3_read_budget():
+            return append_record_v3(
+                self,
+                record,
+                record_kind=record_kind,
+                event_id=event_id,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                created_at=created_at,
+                target_type=target_type,
+                additional_objects=additional_objects,
+            )
 
     def append_interaction_record_v3(
         self,
