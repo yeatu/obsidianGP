@@ -3687,3 +3687,56 @@ def test_v3_public_append_snapshots_hostile_mapping_and_string_subclasses_withou
     assert all(type(key) is str for key in hostile_additional_objects._lookups)
     assert port.commits == 1
 
+
+def test_v3_catalogue_schema_loader_normalizes_deep_json_recursion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DeepSchemaResource:
+        def joinpath(self, _path: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return "[" * 1_500 + "0" + "]" * 1_500
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "resource_files",
+        lambda _package: DeepSchemaResource(),
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
+
+
+def test_v3_catalogue_schema_loader_normalizes_recursive_schema_walker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SchemaResource:
+        def joinpath(self, _path: str):
+            return self
+
+        def read_text(self, encoding: str = "utf-8") -> str:
+            return '{"type":"object"}'
+
+    def fail_check_schema(_schema: object) -> None:
+        raise RecursionError("synthetic V3 catalogue schema recursion overflow")
+
+    monkeypatch.setattr(
+        v3_store_module,
+        "resource_files",
+        lambda _package: SchemaResource(),
+    )
+    monkeypatch.setattr(
+        v3_store_module.Draft202012Validator,
+        "check_schema",
+        fail_check_schema,
+    )
+
+    with pytest.raises(
+        MemoryStoreError,
+        match="catalogue failed validation against catalogue-v2.schema.json: RecursionError",
+    ):
+        v3_store_module._validate_catalogue({})
