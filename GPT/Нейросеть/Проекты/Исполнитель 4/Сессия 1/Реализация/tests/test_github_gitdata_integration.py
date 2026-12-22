@@ -927,7 +927,7 @@ def test_gitdata_public_readers_reject_budget_subclasses_before_http(monkeypatch
 
     api_budget = module.GitHubGetRequestBudget(limit=5)
     hostile_tree_budget = HostileTreeBudget(limit=5, parent=api_budget)
-    with pytest.raises(ValueError, match="tree_get_budget must be a GitTreeRequestBudget"):
+    with pytest.raises(ValueError, match="exact built-in Tree budgets"):
         port.read_file_streaming_with_budget(
             fake.branch_head,
             "memory/v1/catalogue/current.json",
