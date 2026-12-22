@@ -319,13 +319,22 @@ def test_manual_dispatch_runs_gq030_regressions_before_source_checkout() -> None
     assert "issues: write" not in workflow
     assert "permissions: {}" in workflow
 
-    # Preserve the historical PR #505 path; manual-only preflight steps
-    # must not silently alter the existing one-shot acceptance route.
-    historical_condition = workflow[
-        workflow.index("github.event.pull_request.number == 505"):
-        workflow.index("github.event_name == 'workflow_dispatch'", workflow.index("github.event.pull_request.number == 505"))
-    ]
-    assert "github.event.pull_request.base.ref == 'main'" in historical_condition
+    # Real source access is only available to manual dispatch on canonical main.
+    condition_start = workflow.index("    if: >-", workflow.index("  real-materials-pilot:"))
+    condition_end = workflow.index("    runs-on:", condition_start)
+    condition = workflow[condition_start:condition_end]
+    assert "github.event_name == 'workflow_dispatch'" in condition
+    assert "github.ref == 'refs/heads/main'" in condition
+    assert "inputs.confirm_read_only == true" in condition
+    assert "github.event.pull_request" not in condition
+    assert "pull_request" not in condition
+    real_job = workflow[workflow.index("  real-materials-pilot:"):workflow.index("  harness-tests:")]
+    assert "github.event.pull_request" not in real_job
+    assert "historical PR pilot" not in real_job
+    assert "ref: ${{ github.sha }}" in real_job
+    assert "ref: ${{ inputs.source_sha }}" in real_job
+    assert "SFRA_SOURCE_SHA: ${{ inputs.source_sha }}" in real_job
+    assert "SFRA_CODE_SHA: ${{ github.sha }}" in real_job
 
 
 def test_manual_dispatch_uses_standing_owner_authorization_without_per_sha_admin_variables() -> None:
