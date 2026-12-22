@@ -8,6 +8,7 @@ import sfra_memory.event_ledger as event_ledger_module
 import pytest
 
 from sfra_memory.canonical import canonical_json_bytes, content_digest
+from sfra_memory.github_gitdata import GitBlobEntry
 from sfra_memory.event_ledger import (
     EventLedgerIndexError,
     EventLedgerStreamAuditError,
@@ -1066,7 +1067,7 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
             raise AssertionError("synthetic blob listing escaped its immutable commit")
         for path, raw in sorted(port.snapshots[commit_sha].items()):
             if path.startswith(prefix):
-                yield SimpleNamespace(
+                yield GitBlobEntry(
                     commit_sha=commit_sha,
                     path=path,
                     size=len(raw),
@@ -1080,7 +1081,7 @@ def _enable_synthetic_blob_entry_capability(port) -> None:
         if snapshot is None:
             raise AssertionError("synthetic blob read escaped its immutable commit")
         raw = snapshot.get(entry.path)
-        if not isinstance(raw, bytes) or len(raw) != entry.size:
+        if type(raw) is not bytes or len(raw) != entry.size:
             raise ValueError("synthetic blob entry is missing or changed")
         port.blob_reads.append(entry.path)
         return raw
@@ -2048,7 +2049,12 @@ def test_public_v2_payload_inventory_charges_blob_get_to_shared_api_budget() -> 
     raw_chunk = b"synthetic orphan payload"
     digest = content_digest(raw_chunk)
     path = payload_chunk_path("interactions", digest, FLAT_SHA256_V1)
-    entry = SimpleNamespace(commit_sha=exact_head, path=path, size=len(raw_chunk))
+    entry = GitBlobEntry(
+        commit_sha=exact_head,
+        path=path,
+        size=len(raw_chunk),
+        blob_sha=content_digest(raw_chunk),
+    )
 
     class BudgetedNetworkPort:
         network_backed = True
@@ -2334,3 +2340,34 @@ def test_event_ledger_json_parsers_reject_bytes_subclasses_before_methods() -> N
         match="event JSON must be non-empty and within the Git blob size limit",
     ):
         event_ledger_module._validated_event_record(HostileBytes(b"{}"))
+
+
+
+def test_event_ledger_inventory_rejects_blob_entry_subclasses_before_attribute_access() -> None:
+    from sfra_memory.event_ledger import audit_event_ledger_stream
+
+    port, _record, _chunks, result = _append_public_v3_chunked_interaction()
+
+    class HostileBlobEntry(GitBlobEntry):
+        def __getattribute__(self, _name):
+            raise AssertionError("caller-defined __getattribute__ must not run")
+
+    def hostile_entries(commit_sha, prefix, **_kwargs):
+        yield HostileBlobEntry(
+            commit_sha=commit_sha,
+            path=f"{prefix}{'a' * 64}.json",
+            blob_sha="b" * 40,
+            size=1,
+        )
+
+    port.iter_file_entries = hostile_entries
+    with pytest.raises(
+        EventLedgerStreamAuditError,
+        match="inventory returned a non-canonical blob entry descriptor",
+    ):
+        audit_event_ledger_stream(
+            port,
+            result.commit_sha,
+            page_size=1,
+            scan_orphan_payload_chunks=True,
+        )
