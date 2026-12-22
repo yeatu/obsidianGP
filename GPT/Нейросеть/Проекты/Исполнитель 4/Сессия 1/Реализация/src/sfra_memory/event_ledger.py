@@ -2190,10 +2190,6 @@ def audit_event_ledger_stream(
             getattr(port, "network_backed", None),
             getattr(port, "is_network_backed", None),
         )
-        capability_snapshot["read_file_streaming"] = getattr(
-            port, "read_file_streaming", None
-        )
-        capability_snapshot["read_file"] = getattr(port, "read_file", None)
         capability_snapshot["read_file_streaming_with_budget"] = getattr(
             port, "read_file_streaming_with_budget", None
         )
@@ -2231,6 +2227,18 @@ def audit_event_ledger_stream(
             capability_snapshot["read_blob_entry"],
         ),
     )
+    # Local exact readers are only used when there is no budget-aware reader.
+    # Do not resolve optional fallback properties for budgeted or network paths.
+    if not callable(budgeted_exact_read) and not network_backed:
+        try:
+            capability_snapshot["read_file_streaming"] = getattr(
+                port, "read_file_streaming", None
+            )
+            capability_snapshot["read_file"] = getattr(port, "read_file", None)
+        except Exception:
+            raise EventLedgerStreamAuditError(
+                "EventLedger audit adapter capability lookup failed"
+            ) from None
     if (
         inventory_requested
         and not network_backed
