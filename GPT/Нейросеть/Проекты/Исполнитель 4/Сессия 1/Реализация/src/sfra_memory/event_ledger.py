@@ -2535,25 +2535,6 @@ def audit_event_ledger_stream(
     if (
         payload_root_contract.schema_version == 3
         and not callable(budgeted_exact_read)
-        and explicitly_local
-    ):
-        # Local V2 bootstrap can use the captured ordinary exact reader. Only
-        # after the root proves V3 do we resolve the mandatory Tree-budgeted
-        # capability, then pin it into the shared audit snapshot.
-        try:
-            budgeted_exact_read = getattr(
-                original_port,
-                "read_file_streaming_with_budget",
-                None,
-            )
-        except Exception:
-            raise EventLedgerStreamAuditError(
-                "EventLedger audit adapter capability lookup failed"
-            ) from None
-        capability_snapshot["read_file_streaming_with_budget"] = budgeted_exact_read
-    if (
-        payload_root_contract.schema_version == 3
-        and not callable(budgeted_exact_read)
     ):
         raise EventLedgerStreamAuditError(
             "v3 EventLedger auditing requires read_file_streaming_with_budget()"
