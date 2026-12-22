@@ -170,8 +170,8 @@ class _JsonArrayObjectProjector:
         self._after_comma = False
 
     def feed(self, chunk: bytes) -> None:
-        if not isinstance(chunk, bytes):
-            raise MemoryReadError("interaction transcript chunk is not bytes")
+        if type(chunk) is not bytes:
+            raise MemoryReadError("interaction transcript chunk is not exact bytes")
         try:
             text = self._utf8.decode(chunk, final=False)
         except UnicodeDecodeError:
@@ -351,20 +351,46 @@ class MemoryReader:
 
     @staticmethod
     def _json_object(raw: bytes, label: str) -> dict[str, Any]:
+        if type(raw) is not bytes:
+            raise MemoryReadError(f"{label} is not exact built-in bytes")
         try:
             value = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise MemoryReadError(f"{label} is not valid UTF-8 JSON") from None
-        if not isinstance(value, dict):
+        if type(value) is not dict:
             raise MemoryReadError(f"{label} must be a JSON object")
         return value
 
     def _read_exact_file(self, commit_sha: str, path: str) -> bytes | None:
-        """Read one blob at an exact commit without requiring a commit-wide path index."""
-        streaming_reader = getattr(self.port, "read_file_streaming", None)
+        """Read an exact-commit blob, normalizing adapter failures and bytes."""
+        try:
+            streaming_reader = getattr(self.port, "read_file_streaming", None)
+        except Exception:
+            raise MemoryReadError(
+                "exact-commit memory reader capability lookup failed"
+            ) from None
         if callable(streaming_reader):
-            return streaming_reader(commit_sha, path)
-        return self.port.read_file(commit_sha, path)
+            reader = streaming_reader
+        else:
+            try:
+                reader = getattr(self.port, "read_file", None)
+            except Exception:
+                raise MemoryReadError(
+                    "exact-commit memory reader capability lookup failed"
+                ) from None
+            if not callable(reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose an exact-commit file reader"
+                )
+        try:
+            raw = reader(commit_sha, path)
+        except Exception:
+            raise MemoryReadError("exact-commit memory read failed") from None
+        if raw is not None and type(raw) is not bytes:
+            raise MemoryReadError(
+                "exact-commit memory read did not return exact built-in bytes"
+            )
+        return raw
 
     def _load_payload_chunk_index(
         self,
@@ -581,12 +607,24 @@ class MemoryReader:
         # Only None means "use the current branch head". An explicitly supplied
         # falsey value (notably an empty SHA) must fail closed instead of silently
         # switching the read to a different snapshot.
-        head = (
-            self.port.branch_head(MEMORY_BRANCH)
-            if commit_sha is None
-            else commit_sha
-        )
-        if not isinstance(head, str):
+        if commit_sha is None:
+            try:
+                branch_head_reader = getattr(self.port, "branch_head", None)
+            except Exception:
+                raise MemoryReadError(
+                    "memory branch-head capability lookup failed"
+                ) from None
+            if not callable(branch_head_reader):
+                raise MemoryReadError(
+                    "MemoryReader port does not expose a branch-head reader"
+                )
+            try:
+                head = branch_head_reader(MEMORY_BRANCH)
+            except Exception:
+                raise MemoryReadError("memory branch-head read failed") from None
+        else:
+            head = commit_sha
+        if not issubclass(type(head), str):
             raise MemoryReadError("memory commit identity is invalid")
         # A Git commit identity is exactly 40 hexadecimal characters. Check
         # the caller-owned string before making a builtin copy so an oversized
