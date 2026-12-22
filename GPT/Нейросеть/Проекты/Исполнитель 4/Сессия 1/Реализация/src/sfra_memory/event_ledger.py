@@ -2157,7 +2157,7 @@ def audit_event_ledger_stream(
         MAX_V3_PAYLOAD_AUDIT_TREE_GETS,
     )
 
-    # Resolve every adapter capability exactly once. Dynamic descriptors are
+    # Resolve adapter capabilities exactly once. Dynamic descriptors are
     # not a stable interface: a second lookup can return a different callable
     # and cause nested index readers to classify the same port differently.
     original_port = port
@@ -2172,19 +2172,6 @@ def audit_event_ledger_stream(
             return None
         return value if callable(value) else None
 
-    streaming_reader_capability = read_port_capability("read_file_streaming")
-    exact_reader_capability = read_port_capability("read_file")
-    budgeted_exact_read = read_port_capability("read_file_streaming_with_budget")
-    branch_head_with_budget_capability = read_port_capability("branch_head_with_budget")
-    entry_iterator_capability = read_port_capability("iter_file_entries")
-    blob_reader_capability = read_port_capability("read_blob_entry")
-    iter_paths_capability = read_port_capability("iter_paths")
-    read_exact_file_legacy = (
-        streaming_reader_capability
-        if streaming_reader_capability is not None
-        else exact_reader_capability
-    )
-
     marker_lookup_failed = False
     try:
         network_marker_values = (
@@ -2195,15 +2182,43 @@ def audit_event_ledger_stream(
         network_marker_values = (None, None)
         marker_lookup_failed = True
 
-    if (
+    known_network_backed = (
         issubclass(type(original_port), GitHubGitDataPort)
         or marker_lookup_failed
         or any(value is True for value in network_marker_values)
-    ):
+    )
+    explicitly_local = (
+        not known_network_backed
+        and any(value is False for value in network_marker_values)
+    )
+
+    streaming_reader_capability = read_port_capability("read_file_streaming")
+    exact_reader_capability = read_port_capability("read_file")
+    # EventLedger B+ roots and nodes always use the per-invocation Tree budget,
+    # including for deterministic local adapters.
+    budgeted_exact_read = read_port_capability("read_file_streaming_with_budget")
+    # Branch-head capability is only a network signal here; the audit is pinned
+    # to the caller-supplied commit and never reads the current branch head.
+    # Do not evaluate a local adapter's unused descriptor.
+    branch_head_with_budget_capability = (
+        None
+        if explicitly_local
+        else read_port_capability("branch_head_with_budget")
+    )
+    entry_iterator_capability = read_port_capability("iter_file_entries")
+    blob_reader_capability = read_port_capability("read_blob_entry")
+    iter_paths_capability = read_port_capability("iter_paths")
+    read_exact_file_legacy = (
+        streaming_reader_capability
+        if streaming_reader_capability is not None
+        else exact_reader_capability
+    )
+
+    if known_network_backed:
         network_backed = True
-    elif any(value is False for value in network_marker_values):
+    elif explicitly_local:
         # Explicit local adapters may expose budget-aware methods for
-        # deterministic accounting without issuing GitHub REST requests.
+        # deterministic Tree accounting without issuing GitHub REST requests.
         network_backed = False
     elif capability_lookup_failed:
         # An unreadable capability cannot be used to prove an adapter local.
