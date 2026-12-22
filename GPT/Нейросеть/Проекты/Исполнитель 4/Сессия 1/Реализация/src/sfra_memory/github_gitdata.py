@@ -2246,6 +2246,8 @@ def is_network_backed_gitdata_port(
 
     if marker_lookup_failed:
         return True
+    if type(marker_values) is not tuple or len(marker_values) != 2:
+        return True
     # A local opt-out is valid only when every supplied marker is an exact
     # boolean. Malformed declarations must not weaken the network GET budget.
     if any(value is not None and type(value) is not bool for value in marker_values):
