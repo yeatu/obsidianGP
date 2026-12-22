@@ -353,6 +353,10 @@ def audit_catalogue_object_files(
         raise CatalogueObjectAuditError(
             "catalogue object audit total-item preflight must be callable"
         )
+    if consume_inventory_item is not None and not callable(consume_inventory_item):
+        raise CatalogueObjectAuditError(
+            "catalogue object inventory item consumer must be callable"
+        )
     if consume_inventory_item is not None and not callable(preflight_total_items):
         raise CatalogueObjectAuditError(
             "budgeted catalogue object audit requires a full-inventory capacity preflight"
