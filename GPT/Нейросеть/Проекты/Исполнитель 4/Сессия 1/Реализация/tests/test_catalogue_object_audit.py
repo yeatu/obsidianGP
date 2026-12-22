@@ -766,3 +766,23 @@ def test_catalogue_object_audit_preflights_full_indexed_count_before_directory_s
     assert port.entry_paths == []
     assert port.blob_reads == []
 
+
+def test_catalogue_object_audit_rejects_cyclic_tree_budget_before_any_reads() -> None:
+    from sfra_memory.github_gitdata import GitTreeRequestBudget
+
+    port = populated_fixture()
+    tree_budget = GitTreeRequestBudget(limit=8)
+    tree_budget.parent = tree_budget
+
+    with pytest.raises(
+        CatalogueObjectAuditError,
+        match="Git tree budget chain contains a cycle",
+    ):
+        audit_catalogue_object_files(
+            port,
+            PINNED_COMMIT,
+            tree_get_budget=tree_budget,
+            network_backed=False,
+        )
+
+    assert port.reads == []
