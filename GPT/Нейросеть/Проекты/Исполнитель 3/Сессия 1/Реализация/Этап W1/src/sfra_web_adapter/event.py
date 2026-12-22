@@ -26,33 +26,50 @@ def parse_opened_issue_event(payload: Mapping[str, object], *, event_name: str,
                               action: str, allowed_author: str = EXPECTED_AUTHOR,
                               expected_repository: str = EXPECTED_REPOSITORY) -> OpenedIssueRequest:
     """Validate event metadata and bind exact UTF-8 body bytes."""
-    if event_name != "issues" or action != "opened":
+    if type(event_name) is not str or type(action) is not str or (
+        event_name != "issues" or action != "opened"
+    ):
         raise EventRejection("unsupported_event")
+    if (
+        type(allowed_author) is not str
+        or not allowed_author
+        or type(expected_repository) is not str
+        or not expected_repository
+    ):
+        raise EventRejection("invalid_policy")
     repository, issue, sender = payload.get("repository"), payload.get("issue"), payload.get("sender")
     if not isinstance(repository, Mapping) or not isinstance(issue, Mapping):
         raise EventRejection("invalid_event_shape")
     full_name = repository.get("full_name")
-    if full_name != expected_repository:
+    if type(full_name) is not str or full_name != expected_repository:
         raise EventRejection("wrong_repository")
     if "pull_request" in issue:
         raise EventRejection("pull_request_not_allowed")
     number = issue.get("number")
-    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+    if type(number) is not int or number < 1:
         raise EventRejection("invalid_issue_number")
     title = issue.get("title")
-    if not isinstance(title, str) or not title.startswith(TITLE_PREFIX):
+    if type(title) is not str or not title.startswith(TITLE_PREFIX):
         raise EventRejection("wrong_title_prefix")
     if title.startswith(SYNTHETIC_TEST_TITLE_PREFIX):
         raise EventRejection("synthetic_issue_not_allowed")
     user = issue.get("user")
-    if not isinstance(user, Mapping) or user.get("login") != allowed_author:
+    if (
+        not isinstance(user, Mapping)
+        or type(user.get("login")) is not str
+        or user.get("login") != allowed_author
+    ):
         raise EventRejection("author_not_allowed")
-    if not isinstance(sender, Mapping) or sender.get("login") != allowed_author:
+    if (
+        not isinstance(sender, Mapping)
+        or type(sender.get("login")) is not str
+        or sender.get("login") != allowed_author
+    ):
         raise EventRejection("sender_not_allowed")
     raw_body = issue.get("body")
     if raw_body is None:
         body = b""
-    elif isinstance(raw_body, str):
+    elif type(raw_body) is str:
         try:
             body = raw_body.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
