@@ -15,6 +15,7 @@ extract_json_section = _RUNNER_NAMESPACE["extract_json_section"]
 validate_full_commit_sha = _RUNNER_NAMESPACE["validate_full_commit_sha"]
 PilotFailure = _RUNNER_NAMESPACE["PilotFailure"]
 format_failure_report = _RUNNER_NAMESPACE["format_failure_report"]
+format_query_summary_row = _RUNNER_NAMESPACE["format_query_summary_row"]
 list_markdown_files = _RUNNER_NAMESPACE["list_markdown_files"]
 resolve_path_without_symlinks = _RUNNER_NAMESPACE["resolve_path_without_symlinks"]
 
@@ -2638,3 +2639,50 @@ def test_canonical_source_path_validator_rejects_windows_drive_relative_paths(pa
     validate = _RUNNER_NAMESPACE["validate_canonical_source_path"]
     with pytest.raises(PilotFailure, match="canonical relative POSIX"):
         validate(path)
+
+
+
+def test_query_summary_rows_render_filter_only_cases_without_read_fields() -> None:
+    filter_only = {
+        "case": "structured-explicit-task-marker-search",
+        "matched_path": None,
+        "read_outcome": "NOT_RUN_FILTER_ONLY",
+        "excluded_paths": ["excluded/note.md"],
+        "literal_line_markers": ["- [ ] "],
+        "b1_included_count": 2,
+        "w1_projected_item_count": 2,
+    }
+    content_case = {
+        "case": "search-and-read",
+        "matched_path": "tasks/open.md",
+        "read_outcome": "COMPLETED",
+        "node_read_status": "ok",
+        "document_read_status": "ok",
+        "context_pack_status": "ok",
+        "included": 1,
+        "deferred": 0,
+        "stable_node_id_on_fresh_build": True,
+    }
+
+    filter_row = format_query_summary_row(filter_only)
+    content_row = format_query_summary_row(content_case)
+
+    assert "| structured-explicit-task-marker-search | filter-only | not run | not run |" in filter_row
+    assert "excluded paths, task markers; B1=2; W1=2" in filter_row
+    assert "| search-and-read | tasks/open.md | ok | ok | ok (1 / 0) | True |" == content_row
+
+
+def test_query_summary_row_escapes_markdown_table_delimiters() -> None:
+    item = {
+        "case": "content",
+        "matched_path": "tasks/a|b.md",
+        "read_outcome": "COMPLETED",
+        "node_read_status": "ok",
+        "document_read_status": "ok",
+        "context_pack_status": "ok",
+        "included": 1,
+        "deferred": 0,
+        "stable_node_id_on_fresh_build": True,
+    }
+
+    assert "tasks/a\\\\|b.md" in format_query_summary_row(item)
