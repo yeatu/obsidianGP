@@ -2175,6 +2175,66 @@ def load_lineage_from_port(port: AtomicEventLedgerPort) -> FacetAssignmentLineag
     return FacetAssignmentLineageIndex.from_root_descriptor(port, port.head, root_bytes)
 
 
+def test_event_ledger_sidecar_check_falls_back_when_local_streaming_reader_raises() -> None:
+    port, root_bytes = make_empty_atomic_ledger_port()
+    pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.budgeted_getter_reads = 0
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming_with_budget(self):
+            self.budgeted_getter_reads += 1
+            raise AssertionError("local sidecar check without Tree budget must skip budgeted reader")
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.read_calls.append((commit_sha, exact_path))
+                return port.read_file(commit_sha, exact_path)
+            return tracked
+
+    local_port = ExplicitLocalPortWithUnavailableStreamingReader()
+    pair._sidecar_read_port = local_port
+    pair._sidecar_read_tree_get_budget = None
+    pair._sidecar_read_request_budget = None
+
+    payload = event_payload(1)
+    event = event_record(
+        synthetic_id(1),
+        1,
+        content_digest(payload),
+        None,
+    )
+    plan = prepare_event_ledger_commit(
+        pair,
+        expected_head_sha=port.head,
+        event_bytes=event,
+        payload_object_bytes=payload,
+    )
+
+    assert plan is not None
+    assert local_port.budgeted_getter_reads == 0
+    assert local_port.streaming_getter_reads == 1
+    assert local_port.exact_getter_reads == 1
+    assert local_port.read_calls == [
+        (port.head, FACET_ASSIGNMENT_LINEAGE_HEAD_PATH)
+    ]
+
+
 def test_event_ledger_and_lineage_sidecar_publish_atomically_and_refresh_anchor() -> None:
     port, root_bytes = make_empty_atomic_ledger_port()
     pair = EventLedgerIndexPair.from_root_descriptor(port, port.head, root_bytes)
@@ -7823,6 +7883,47 @@ def test_event_ledger_root_loader_preserves_local_streaming_compatibility() -> N
     # explicitly local in-memory adapter; root loading still reads exact nodes.
     assert port.calls
     assert all(commit_sha == "a" * 40 for commit_sha, _path in port.calls)
+
+
+def test_event_ledger_root_loader_falls_back_when_optional_local_streaming_reader_raises() -> None:
+    source_pair, descriptor = build_event_ledger_indexes([])
+    delegate = LedgerPort(persist_all_nodes(source_pair))
+
+    class ExplicitLocalPortWithUnavailableStreamingReader:
+        network_backed = False
+
+        def __init__(self) -> None:
+            self.streaming_getter_reads = 0
+            self.exact_getter_reads = 0
+            self.read_calls: list[tuple[str, str]] = []
+
+        @property
+        def read_file_streaming(self):
+            self.streaming_getter_reads += 1
+            raise RuntimeError("optional local streaming reader is unavailable")
+
+        @property
+        def read_file(self):
+            self.exact_getter_reads += 1
+
+            def tracked(commit_sha: str, exact_path: str) -> bytes | None:
+                self.read_calls.append((commit_sha, exact_path))
+                return delegate.read_file(commit_sha, exact_path)
+            return tracked
+
+    port = ExplicitLocalPortWithUnavailableStreamingReader()
+    loaded = EventLedgerIndexPair.from_root_descriptor(
+        port,
+        "a" * 40,
+        descriptor,
+        read_path_streaming=True,
+    )
+
+    assert loaded.ordered._read_path_streaming is True
+    assert port.streaming_getter_reads == 1
+    assert port.exact_getter_reads == 1
+    assert port.read_calls
+    assert all(commit_sha == "a" * 40 for commit_sha, _path in port.read_calls)
 
 
 def test_event_ledger_root_loader_does_not_let_local_streaming_flag_bypass_network_budgets() -> None:
