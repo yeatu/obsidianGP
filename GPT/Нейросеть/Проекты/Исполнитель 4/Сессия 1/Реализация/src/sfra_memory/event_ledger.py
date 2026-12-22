@@ -3038,7 +3038,10 @@ def audit_event_ledger_stream(
 
                 if record_kind == "knowledge_record" and payload_record.get("record_kind") in {"entity", "relation"}:
                     try:
-                        entity_registry_audit.add_knowledge_record(payload_record)
+                        entity_registry_audit.add_knowledge_record(
+                            payload_record,
+                            object_sha256=payload_sha,
+                        )
                     except EntityRegistryStreamAuditError as exc:
                         raise EventLedgerStreamAuditError(
                             f"Entity Registry record failed identity/bounds validation: {exc}"
@@ -3106,6 +3109,39 @@ def audit_event_ledger_stream(
                         raise EventLedgerStreamAuditError(
                             f"facet-assignment event {sequence} failed schema/taxonomy validation: {type(exc).__name__}"
                         ) from exc
+
+                    assignment_target = payload_record.get("target")
+                    if not isinstance(assignment_target, Mapping):
+                        raise EventLedgerStreamAuditError(
+                            "facet-assignment target is malformed"
+                        )
+                    assignment_target_type = assignment_target.get("target_type")
+                    assignment_target_id = assignment_target.get("target_id")
+                    if assignment_target_type == "entity":
+                        if not entity_registry_audit.contains_entity(assignment_target_id):
+                            raise EventLedgerStreamAuditError(
+                                "facet assignment entity target is missing from prior Entity Registry events"
+                            )
+                    elif assignment_target_type == "relation":
+                        if not entity_registry_audit.contains_relation(assignment_target_id):
+                            raise EventLedgerStreamAuditError(
+                                "facet assignment relation target is missing from prior Entity Registry events"
+                            )
+                    if assignment_target_type in {"entity", "relation"}:
+                        target_content_hash = assignment_target.get("content_hash")
+                        # Legacy V2 events may omit the exact immutable revision.
+                        # Any supplied hash is checked against an earlier Registry event.
+                        if (
+                            target_content_hash is not None
+                            and not entity_registry_audit.contains_target_revision(
+                                assignment_target_type,
+                                assignment_target_id,
+                                target_content_hash,
+                            )
+                        ):
+                            raise EventLedgerStreamAuditError(
+                                f"facet assignment {assignment_target_type} target content hash does not match a prior Entity Registry revision"
+                            )
 
                     assignment_id = payload_record.get("assignment_id")
                     taxonomy_ref = payload_record.get("taxonomy")
