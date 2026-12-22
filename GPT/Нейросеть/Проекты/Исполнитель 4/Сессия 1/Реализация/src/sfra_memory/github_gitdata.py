@@ -766,11 +766,19 @@ class GitHubGitDataPort:
         request_budget: GitHubGetRequestBudget | None = None,
     ) -> Iterator[GitBlobEntry]:
         """Yield exact-commit blob identities under one linked API/Tree GET budget pair."""
-        if tree_get_budget is None or request_budget is None:
+        if request_budget is not None and tree_get_budget is None:
+            raise ValueError(
+                "request_budget requires tree_get_budget for exact prefix traversal"
+            )
+        if tree_get_budget is None:
             raise ValueError(
                 "network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair"
             )
         _validate_tree_request_budget_chain(tree_get_budget, request_budget)
+        if request_budget is None:
+            raise ValueError(
+                "network-backed GitHubGitDataPort prefix traversal requires an exact linked API/Tree GET budget pair"
+            )
         return self._iter_file_entries(
             commit_sha,
             prefix,
