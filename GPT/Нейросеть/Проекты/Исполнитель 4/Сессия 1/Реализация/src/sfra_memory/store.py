@@ -1364,6 +1364,14 @@ class MemoryStore:
         if type(raw) is not bytes:
             raise MemoryStoreError(f"{label} is not exact bytes")
 
+        def reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("persisted JSON contains duplicate object keys")
+                result[key] = value
+            return result
+
         def reject_non_finite_constant(token: str) -> None:
             raise ValueError(f"{token} is not a JSON number")
 
@@ -1376,6 +1384,7 @@ class MemoryStore:
         try:
             value = json.loads(
                 raw.decode("utf-8", errors="strict"),
+                object_pairs_hook=reject_duplicate_pairs,
                 parse_constant=reject_non_finite_constant,
                 parse_float=parse_finite_float,
             )
