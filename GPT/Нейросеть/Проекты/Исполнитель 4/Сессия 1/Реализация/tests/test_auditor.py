@@ -1194,3 +1194,66 @@ def test_memory_audit_rejects_malformed_paths_inside_dynamic_v1_namespaces(unexp
     with pytest.raises(MemoryAuditError):
         MemoryAuditor(port).audit()
 
+
+
+
+@pytest.mark.parametrize(
+    "capability",
+    ("branch_head_with_budget", "iter_file_entries", "read_blob_entry"),
+)
+def test_network_memory_auditor_normalizes_capability_getter_failures_before_reads(
+    capability: str,
+) -> None:
+    class UnreadableAuditPort:
+        network_backed = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def _branch_head(self, branch: str = BRANCH, *, request_budget):
+            self.calls.append("branch-head")
+            return "f" * 40
+
+        def _iter_file_entries(
+            self,
+            commit_sha: str,
+            prefix: str,
+            *,
+            tree_get_budget,
+            request_budget,
+        ):
+            self.calls.append("path-iterator")
+            return iter(())
+
+        def _read_blob_entry(self, entry, *, request_budget):
+            self.calls.append("blob-read")
+            return b"{}"
+
+        @property
+        def branch_head_with_budget(self):
+            if capability == "branch_head_with_budget":
+                raise RuntimeError("untrusted branch capability getter")
+            return self._branch_head
+
+        @property
+        def iter_file_entries(self):
+            if capability == "iter_file_entries":
+                raise RuntimeError("untrusted path iterator capability getter")
+            return self._iter_file_entries
+
+        @property
+        def read_blob_entry(self):
+            if capability == "read_blob_entry":
+                raise RuntimeError("untrusted blob reader capability getter")
+            return self._read_blob_entry
+
+    port = UnreadableAuditPort()
+    exact_commit = None if capability == "branch_head_with_budget" else "f" * 40
+    with pytest.raises(
+        MemoryAuditError,
+        match="network-backed memory audit capability lookup failed",
+    ) as exc:
+        MemoryAuditor(port, max_api_gets=16).audit(exact_commit)
+
+    assert "untrusted " not in str(exc.value)
+    assert port.calls == []
